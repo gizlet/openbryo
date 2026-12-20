@@ -6950,10 +6950,27 @@ mod tests {
         db.speaker_infos.insert(speaker, vec![0, 1, 2]);
         db.topic_infos.insert(700, vec![0]);
         db.topic_infos.insert(701, vec![1, 2]);
+        db.emotions.insert((710, 1), openbryo_formats::esm::DialogueEmotion {
+            kind: 5, value: 75, use_animation: true,
+        });
         let esm = test_dialogue_esm(db);
         let mut rpg = RpgState::default();
         let mut dlg = DialogueSession::start(&esm, &rpg, speaker, "Test", None, false, None);
         assert_eq!(dlg.current_info_id, Some(710));
+        let director = crate::director::ScriptDirector::new();
+        let speaker_ref = dlg.speaker_ref_id;
+        let check = |rpg: &RpgState, func_id, comp_val| {
+            let mut ctx = rpg.build_condition_context(speaker, None, false, None);
+            ctx.speaker_ref_id = speaker_ref;
+            let c = Condition { func_id, comp_val, param1: 0, param2: 0, ..gate };
+            openbryo_formats::esm::eval_condition_with_esm(&c, &ctx, &esm)
+        };
+        director.sample_dialogue(&mut rpg, Some(&dlg));
+        assert_eq!(check(&rpg, 123, 1.0), Some(true));
+        assert_eq!(check(&rpg, 435, 5.0), Some(true));
+        assert_eq!(check(&rpg, 436, 75.0), Some(true));
+        director.sample_dialogue(&mut rpg, None);
+        assert_eq!(check(&rpg, 435, 0.0), None);
         let available = |s: &DialogueSession| s.choices.iter().position(|c| c.info_form_id == Some(711));
         assert_eq!(available(&dlg), None);
         assert_eq!(dlg.choices[0].info_form_id, Some(712));

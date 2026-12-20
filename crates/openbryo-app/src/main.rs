@@ -14171,6 +14171,11 @@ fn main() {
             AppOverlay::None => {}
         }
 
+        // Keep the current response synchronized even while gameplay is paused for dialogue.
+        director.sample_dialogue(&mut rpg, match &overlay {
+            AppOverlay::Dialogue(session) if !close_overlay => Some(session),
+            _ => None,
+        });
         // Tick `Begin MenuMode` scripts (quests + enabled scene objects/actors) with real `dt` while open.
         if let Some(menu_id) = overlay.menu_mode_id() {
             let mm_out = director.dispatch_menu_mode(

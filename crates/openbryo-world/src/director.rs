@@ -5,7 +5,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use openbryo_formats::esm::{eval_conditions_with_esm, CompiledScript, EsmIndex, ImadSample};
-use openbryo_formats::factions::{ActorActivity, VatsConditionState};
+use openbryo_formats::factions::{ActorActivity, SpokenResponse, VatsConditionState};
 use openbryo_formats::math::Vec3;
 
 use crate::gameplay::TerminalHackSession;
@@ -2030,6 +2030,36 @@ impl ScriptDirector {
         self.current_scene_line.as_ref().map(|l| l.speaker_ref_id)
     }
 
+    fn scene_response(&self) -> Option<SpokenResponse> {
+        let line = self.current_scene_line.as_ref()?;
+        Some(SpokenResponse {
+            speaker: line.speaker_ref_id,
+            target: line.target_ref_id,
+            topic: line.topic_id,
+            info: line.info_form_id,
+            number: line.response_num,
+        })
+    }
+
+    /// Preserve script speech behind the dialogue menu, restoring it on close.
+    /// Only changing the active response needs a fresh copy of a shared snapshot.
+    pub fn sample_dialogue(&self, rpg: &mut RpgState, session: Option<&crate::rpg::DialogueSession>) {
+        let speech = if let Some(session) = session {
+            session.current_voice_line().map(|(_, topic, info, number)| SpokenResponse {
+                speaker: session.speaker_ref_id,
+                target: Some(PLAYER_REF_ID),
+                topic,
+                info,
+                number,
+            })
+        } else {
+            self.scene_response()
+        };
+        if rpg.world_snapshot.condition_frame().and_then(|frame| frame.speech) != speech {
+            std::sync::Arc::make_mut(&mut rpg.world_snapshot).condition_frame_mut().speech = speech;
+        }
+    }
+
     /// Return `(speaker_name, spoken_text)` for the active multi-NPC `Say`/`SayTo` scene line.
     pub fn active_subtitle(&self) -> Option<(&str, &str)> {
         self.current_scene_line
@@ -2060,6 +2090,7 @@ impl ScriptDirector {
         self.stop_trespass(PLAYER_REF_ID, rpg);
         self.current_scene_line = None;
         self.scene_queue.clear();
+        self.sample_dialogue(rpg, None);
         self.current_worldspace_id = if scene.is_interior {
             None
         } else {
@@ -2441,6 +2472,7 @@ impl ScriptDirector {
         frame.first_person = self.first_person;
         frame.raining = self.raining;
         frame.vats = self.vats;
+        frame.speech = self.scene_response();
         self.sample_trespass(scene, esm, rpg, frame);
         frame
             .map_markers
@@ -2991,6 +3023,8 @@ impl ScriptDirector {
             }
         }
 
+        // The next response can start between two full snapshot refreshes.
+        self.sample_dialogue(rpg, None);
         // Execute `INFO` Begin scripts immediately when line starts speaking.
         if let Some((spk_ref, spk_base, scripts)) = begin_exec {
             let self_pos = self
@@ -4584,6 +4618,11 @@ mod tests {
         // Exercise a second response before the linked topic, with a gap in TRDT IDs.
         dlg.infos[0].responses.push("Second response".into());
         dlg.infos[0].response_numbers.push(4);
+        for (number, kind) in [(1, 1), (4, 6)] {
+            dlg.emotions.insert((dlg.infos[0].form_id, number), openbryo_formats::esm::DialogueEmotion {
+                kind, value: 65, use_animation: true,
+            });
+        }
         dlg.topic_infos.insert(DIAL_JOE_COBB_INTRO, vec![0]);
         dlg.topic_infos.insert(DIAL_TRUDY_TO_JOE, vec![1]);
 
@@ -4731,6 +4770,15 @@ mod tests {
         assert!(!dir.is_talking(REF_TRUDY_SALOON));
 
         // Advancing time past Joe Cobb's line automatically chains via `TCLT` to Trudy's reply!
+        let emotion = |rpg: &RpgState, expected| {
+            use openbryo_formats::esm::{eval_condition_with_esm, Condition, CTDA_GET_DIALOGUE_EMOTION};
+            let mut ctx = rpg.build_condition_context(0, None, false, scene.cell_form_id);
+            ctx.speaker_ref_id = REF_JOE_COBB_SALOON;
+            let c = Condition { operator: 0, comp_val: expected, func_id: CTDA_GET_DIALOGUE_EMOTION,
+                param1: 0, param2: 0, run_on: 0, reference: 0 };
+            eval_condition_with_esm(&c, &ctx, &esm)
+        };
+        assert_eq!(emotion(&rpg, 1.0), Some(true));
         assert_eq!(enter_out.speech_starts[0].response_num, 1);
         assert!(!enter_out.speech_starts[0].text.contains("Second response"));
         let mut responses = Vec::new();
@@ -4750,12 +4798,15 @@ mod tests {
                 responses.push((event.speaker_ref_id, event.response_num));
                 if event.response_num == 4 {
                     assert_eq!(event.text, "Second response");
+                    assert_eq!(emotion(&rpg, 6.0), Some(true));
+                    assert_eq!(emotion(&rpg, 1.0), Some(false));
                     assert_eq!(dir.total_scenes_played, 1);
                     dir.sync_speech_audio(event.info_form_id, 4, 0.6);
                     assert_eq!(dir.current_scene_line.as_ref().unwrap().duration_secs, 0.6);
                 }
             }
             if step_out.speech_starts.iter().any(|s| s.speaker_name == "Trudy") {
+                assert_eq!(emotion(&rpg, 6.0), None);
                 trudy_spoke = true;
             }
         }

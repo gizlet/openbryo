@@ -35,6 +35,9 @@ use crate::binio::{BinReader, BinWriter};
 use crate::{is_supported_pack_schema_version, PACK_SCHEMA_VERSION};
 
 const OBIDX_MAGIC: &[u8; 8] = b"OBIDX01\0";
+// Optional suffix. Original v33 readers stop after RACE flags, and packs
+// produced before this extension have no remaining bytes at that point.
+const EMOTION_MAGIC: &[u8; 8] = b"OBEMO01\0";
 
 /// Encode an `EsmIndex` (including its full `DialogueDatabase`) into `index.obidx` bytes.
 pub fn encode_esm_index(esm: &EsmIndex) -> Vec<u8> {
@@ -1854,6 +1857,17 @@ pub fn encode_esm_index(esm: &EsmIndex) -> Vec<u8> {
         w.write_u32(id);
         w.write_u8(u8::from(esm.race_is_child[&id]));
     }
+    if !dialogue.emotions.is_empty() {
+        w.write_bytes(EMOTION_MAGIC);
+        w.write_u32(dialogue.emotions.len() as u32);
+        for (&(id, number), emotion) in &dialogue.emotions {
+            w.write_u32(id);
+            w.write_u8(number);
+            w.write_u8(emotion.kind);
+            w.write_i32(emotion.value);
+            w.write_u8(u8::from(emotion.use_animation));
+        }
+    }
     w.into_bytes()
 }
 
@@ -3075,7 +3089,7 @@ pub fn decode_esm_index(bytes: &[u8], fallback_esm_path: PathBuf) -> Result<EsmI
     }
 
     // 25. DialogueDatabase
-    let dialogue = read_dialogue_db(&mut r, version)?;
+    let mut dialogue = read_dialogue_db(&mut r, version)?;
 
     // 26. VoiceTypes (`VTYP`)
     let vn = r.read_u32()? as usize;
@@ -5194,6 +5208,23 @@ pub fn decode_esm_index(bytes: &[u8], fallback_esm_path: PathBuf) -> Result<EsmI
         merchant_containers = ext.merchant_containers;
     }
 
+    let mut race_is_child = HashMap::new();
+    if version >= 33 {
+        let count = r.read_u32()? as usize;
+        if count > r.remaining() / 5 {
+            return Err(FormatError::InvalidData("truncated RACE flags".into()));
+        }
+        for _ in 0..count {
+            let id = r.read_u32()?;
+            let child = r.read_u8()?;
+            if child > 1 || race_is_child.insert(id, child != 0).is_some() {
+                return Err(FormatError::InvalidData("invalid RACE flags".into()));
+            }
+        }
+        if r.remaining() != 0 {
+            read_emotions(&mut r, &mut dialogue)?;
+        }
+    }
     let mut esm = EsmIndex::from_parts(
         fallback_esm_path,
         base_objects,
@@ -5301,20 +5332,37 @@ pub fn decode_esm_index(bytes: &[u8], fallback_esm_path: PathBuf) -> Result<EsmI
     .with_anim_objects(anim_objects)
     .with_ingredients(ingredients)
     .with_merchant_containers(merchant_containers);
-    if version >= 33 {
-        let count = r.read_u32()? as usize;
-        if count > r.remaining() / 5 {
-            return Err(FormatError::InvalidData("truncated RACE flags".into()));
+    esm.race_is_child = race_is_child;
+    Ok(esm)
+}
+
+fn read_emotions(r: &mut BinReader<'_>, dialogue: &mut DialogueDatabase) -> Result<()> {
+    use openbryo_formats::esm::DialogueEmotion;
+    let invalid = || FormatError::InvalidData("invalid dialogue emotion table".into());
+    if &r.read_array::<8>()? != EMOTION_MAGIC {
+        return Err(invalid());
+    }
+    let count = r.read_u32()? as usize;
+    if count.checked_mul(11) != Some(r.remaining()) {
+        return Err(invalid());
+    }
+    let responses: HashSet<_> = dialogue.infos.iter().flat_map(|info| {
+        info.response_numbers.iter().map(move |&number| (info.form_id, number))
+    }).collect();
+    for _ in 0..count {
+        let key = (r.read_u32()?, r.read_u8()?);
+        let kind = r.read_u8()?;
+        let value = r.read_i32()?;
+        let animation = r.read_u8()?;
+        if kind > 7 || animation > 1 || key.1 == 0 || !responses.contains(&key) {
+            return Err(invalid());
         }
-        for _ in 0..count {
-            let id = r.read_u32()?;
-            let child = r.read_u8()?;
-            if child > 1 || esm.race_is_child.insert(id, child != 0).is_some() {
-                return Err(FormatError::InvalidData("invalid RACE flags".into()));
-            }
+        let emotion = DialogueEmotion { kind, value, use_animation: animation != 0 };
+        if dialogue.emotions.insert(key, emotion).is_some() {
+            return Err(invalid());
         }
     }
-    Ok(esm)
+    Ok(())
 }
 
 const FACEGEN_QUANT_SCALE: f32 = 1024.0;
@@ -5822,6 +5870,7 @@ fn read_dialogue_db(r: &mut BinReader<'_>, version: u32) -> Result<DialogueDatab
     }
 
     Ok(DialogueDatabase {
+        emotions: Default::default(),
         topics,
         infos,
         speaker_infos,
@@ -5989,6 +6038,8 @@ mod tests {
         door_owners.insert(0xBBBB, DoorOwner::World { world_idx: 0 });
 
         let mut dlg = DialogueDatabase::default();
+        let emotion = openbryo_formats::esm::DialogueEmotion { kind: 5, value: 42, use_animation: true };
+        dlg.emotions.insert((0x1F01, 1), emotion);
         dlg.topics.insert(
             0xD001,
             DialogueTopic {
@@ -6342,6 +6393,16 @@ mod tests {
         assert_eq!(decoded.door_owners[&0xAAAA], DoorOwner::Interior { cell_idx: 0 });
         assert_eq!(decoded.worlds[0].grid_index[&(-18, 0)], 0);
         let dd = decoded.dialogue();
+        assert_eq!(dd.emotions[&(0x1F01, 1)], emotion);
+        let end = bytes.len() - EMOTION_MAGIC.len() - 4 - 11;
+        let legacy = decode_esm_index(&bytes[..end], PathBuf::new()).unwrap();
+        assert!(legacy.dialogue().emotions.is_empty());
+        assert!(decode_esm_index(&bytes[..bytes.len() - 1], PathBuf::new()).is_err());
+        for (offset, value) in [(4, 2), (5, 8), (10, 2)] {
+            let mut bad = bytes.clone();
+            bad[bytes.len() - 11 + offset] = value;
+            assert!(decode_esm_index(&bad, PathBuf::new()).is_err());
+        }
         assert_eq!(dd.topics.len(), 1);
         assert_eq!(dd.infos.len(), 1);
         assert_eq!(dd.infos[0].responses[0], "Welcome back to Goodsprings.");

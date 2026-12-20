@@ -2849,6 +2849,9 @@ pub const CTDA_GET_IS_CREATURE_TYPE: u16 = 438;
 pub const CTDA_GET_FACTION_RELATION: u16 = 450;
 pub const CTDA_GET_SCALE: u16 = 24;
 pub const CTDA_GET_DISPOSITION: u16 = 76;
+pub const CTDA_IS_GREETING_PLAYER: u16 = 123;
+pub const CTDA_GET_DIALOGUE_EMOTION: u16 = 435;
+pub const CTDA_GET_DIALOGUE_EMOTION_VALUE: u16 = 436;
 pub const CTDA_GET_IS_ALIGNMENT: u16 = 474;
 pub const CTDA_GET_TRESPASS_WARNING_LEVEL: u16 = 144;
 pub const CTDA_IS_TRESPASSING: u16 = 145;
@@ -3380,6 +3383,20 @@ fn eval_condition_inner(
             // SetOwnership without an argument stores PlayerRef, XOWN uses the base.
             let owner_base = |id| if id == PLAYER_REF { PLAYER_BASE } else { id };
             flag(owner.is_some_and(|id| owner_base(id) == owner_base(cond.param1)))
+        }
+        CTDA_GET_DIALOGUE_EMOTION | CTDA_GET_DIALOGUE_EMOTION_VALUE => {
+            let line = frame?.speech.filter(|s| s.speaker != 0 && s.speaker == subj_ref)?;
+            let emotion = esm?.dialogue().emotions.get(&(line.info, line.number))?;
+            if cond.func_id == CTDA_GET_DIALOGUE_EMOTION {
+                f32::from(emotion.kind)
+            } else {
+                emotion.value as f32
+            }
+        }
+        CTDA_IS_GREETING_PLAYER => {
+            let line = frame?.speech.filter(|s| s.speaker != 0 && s.speaker == subj_ref)?;
+            let topic = esm?.dialogue().topics.get(&line.topic)?;
+            flag(line.target? == PLAYER_REF && topic.edid.eq_ignore_ascii_case("GREETING"))
         }
         CTDA_GET_IS_ALIGNMENT => {
             // The parameter is the FNV alignment enum. The two extreme bands
@@ -4546,8 +4563,32 @@ impl DialogueInfo {
     }
 }
 
+/// Per-response TRDT metadata, separate from the speaker's default AI mood.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DialogueEmotion {
+    pub kind: u8,
+    pub value: i32,
+    pub use_animation: bool,
+}
+
+impl DialogueEmotion {
+    fn from_trdt(data: &[u8]) -> Option<Self> {
+        let kind = u32_le(data.get(..4)?);
+        if kind > 7 || data.get(12) == Some(&0) {
+            return None;
+        }
+        Some(Self {
+            kind: kind as u8,
+            value: i32::from_le_bytes(data.get(4..8)?.try_into().ok()?),
+            use_animation: data.get(20).is_some_and(|flags| flags & 1 != 0),
+        })
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct DialogueDatabase {
+    /// Keyed by remapped INFO ID and authored response number, independent of localized text.
+    pub emotions: std::collections::BTreeMap<(u32, u8), DialogueEmotion>,
     pub topics: HashMap<u32, DialogueTopic>,
     pub infos: Vec<DialogueInfo>,
     pub speaker_infos: HashMap<u32, Vec<usize>>,
@@ -11672,6 +11713,9 @@ fn apply_dialogue_plugin(
                     }
                     for &idx in &removed_set {
                         if let Some(info) = db.infos.get_mut(idx) {
+                            for number in info.response_numbers.drain(..) {
+                                db.emotions.remove(&(info.form_id, number));
+                            }
                             info.responses.clear();
                         }
                     }
@@ -11754,6 +11798,9 @@ fn apply_topic_info_children_plugin(
         if (flags & REC_FLAG_DELETED) != 0 {
             if let Some(&idx) = info_index_by_id.get(&form_id) {
                 let old_dial = db.infos[idx].dial_id;
+                for number in db.infos[idx].response_numbers.drain(..) {
+                    db.emotions.remove(&(form_id, number));
+                }
                 db.infos[idx].responses.clear();
                 if let Some(list) = db.topic_infos.get_mut(&old_dial) {
                     list.retain(|&i| i != idx);
@@ -11774,6 +11821,8 @@ fn apply_topic_info_children_plugin(
         let mut responses = Vec::new();
         let mut response_numbers = Vec::new();
         let mut pending_resp_num: Option<u8> = None;
+        let mut pending_emotion = None;
+        let mut emotions = Vec::new();
         let mut response_sound_id: Option<u32> = None;
         let mut conditions = Vec::new();
         let mut linked_topics = Vec::new();
@@ -11827,10 +11876,8 @@ fn apply_topic_info_children_plugin(
                     }
                 }
                 b"TRDT" if sub_data.len() >= 13 => {
-                    let rn = sub_data[12];
-                    if rn > 0 {
-                        pending_resp_num = Some(rn);
-                    }
+                    pending_resp_num = (sub_data[12] > 0).then_some(sub_data[12]);
+                    pending_emotion = DialogueEmotion::from_trdt(sub_data);
                     if response_sound_id.is_none() && sub_data.len() >= 20 {
                         let sid = u32_le(&sub_data[16..20]);
                         if sid != 0 {
@@ -11843,9 +11890,13 @@ fn apply_topic_info_children_plugin(
                     let rnum = pending_resp_num
                         .take()
                         .unwrap_or((responses.len() + 1).min(255) as u8);
+                    let emotion = pending_emotion.take();
                     if !s.is_empty() {
                         responses.push(s);
                         response_numbers.push(rnum);
+                        if let Some(emotion) = emotion {
+                            emotions.push(((form_id, rnum), emotion));
+                        }
                     }
                 }
                 b"TCLT" if sub_data.len() >= 4 => {
@@ -11941,6 +11992,10 @@ fn apply_topic_info_children_plugin(
                 ex.prompt_override = Some(p);
             }
             if !responses.is_empty() {
+                for &number in &ex.response_numbers {
+                    db.emotions.remove(&(form_id, number));
+                }
+                db.emotions.extend(emotions);
                 ex.responses = responses;
                 ex.response_numbers = response_numbers;
             }
@@ -11983,6 +12038,7 @@ fn apply_topic_info_children_plugin(
             || !follow_up_infos.is_empty()
             || !add_topics.is_empty()
         {
+            db.emotions.extend(emotions);
             let primary_speaker = speaker_ids.first().copied();
             let idx = db.infos.len();
             db.infos.push(DialogueInfo {
@@ -17698,6 +17754,8 @@ fn parse_topic_info_children(
         let mut responses = Vec::new();
         let mut response_numbers = Vec::new();
         let mut pending_resp_num: Option<u8> = None;
+        let mut pending_emotion = None;
+        let mut emotions = Vec::new();
         let mut response_sound_id: Option<u32> = None;
         let mut conditions = Vec::new();
         let mut linked_topics = Vec::new();
@@ -17754,10 +17812,8 @@ fn parse_topic_info_children(
                     }
                 }
                 b"TRDT" if sub_data.len() >= 13 => {
-                    let rn = sub_data[12];
-                    if rn > 0 {
-                        pending_resp_num = Some(rn);
-                    }
+                    pending_resp_num = (sub_data[12] > 0).then_some(sub_data[12]);
+                    pending_emotion = DialogueEmotion::from_trdt(sub_data);
                     if response_sound_id.is_none() && sub_data.len() >= 20 {
                         let sid = u32_le(&sub_data[16..20]);
                         if sid != 0 {
@@ -17770,9 +17826,13 @@ fn parse_topic_info_children(
                     let rnum = pending_resp_num
                         .take()
                         .unwrap_or((responses.len() + 1).min(255) as u8);
+                    let emotion = pending_emotion.take();
                     if !s.is_empty() {
                         responses.push(s);
                         response_numbers.push(rnum);
+                        if let Some(emotion) = emotion {
+                            emotions.push(((form_id, rnum), emotion));
+                        }
                     }
                 }
                 b"TCLT" if sub_data.len() >= 4 => {
@@ -17865,6 +17925,7 @@ fn parse_topic_info_children(
                 speaker_ids.push(ov);
             }
         }
+        db.emotions.extend(emotions);
         let primary_speaker = speaker_ids.first().copied();
         let idx = db.infos.len();
         db.infos.push(DialogueInfo {
@@ -23288,6 +23349,37 @@ mod tests {
 
     fn condition(func_id: u16, param1: u32, comp_val: f32) -> Condition {
         Condition { operator: 0, comp_val, func_id, param1, param2: 0, run_on: 0, reference: 0 }
+    }
+
+    #[test]
+    fn dialogue_emotions_follow_response_numbers_and_plugin_replacements() {
+        let response = |number: u8, kind: u32, value: i32, text: &str| {
+            let mut trdt = [0u8; 24];
+            trdt[..4].copy_from_slice(&kind.to_le_bytes());
+            trdt[4..8].copy_from_slice(&value.to_le_bytes());
+            trdt[12] = number;
+            trdt[20] = 1;
+            [sub(b"TRDT", &trdt), sub(b"NAM1", text.as_bytes())].concat()
+        };
+        let mut db = DialogueDatabase::default();
+        let id = 0x0300_0111;
+        let first = [response(1, 3, 75, "First"), response(7, 5, 40, "Second"),
+            response(8, 5, 0, ""), sub(b"NAM1", b"No metadata"), response(10, 8, 0, "Unknown")].concat();
+        parse_topic_info_children(&rec(b"INFO", 0, id, &first), 99, &mut db).unwrap();
+        assert_eq!(db.emotions.len(), 2);
+        assert_eq!(db.emotions[&(id, 1)], DialogueEmotion { kind: 3, value: 75, use_animation: true });
+        assert_eq!(db.emotions[&(id, 7)].kind, 5);
+        let remap = FormIdRemapper { master_map: vec![0], plugin_slot: 3 };
+        let mut index = HashMap::from([(id, 0)]);
+        let mut report = PluginApplyReport::default();
+        let apply = |db: &mut DialogueDatabase, idx: &mut HashMap<u32, usize>, report: &mut PluginApplyReport, flags, body: &[u8]| {
+            apply_topic_info_children_plugin(&rec(b"INFO", flags, 0x0100_0111, body), 99, &remap, db, idx, report).unwrap();
+        };
+        apply(&mut db, &mut index, &mut report, 0, &response(6, 0, -5, "Replacement"));
+        assert_eq!(db.emotions.len(), 1);
+        assert_eq!(db.emotions[&(id, 6)].value, -5);
+        apply(&mut db, &mut index, &mut report, REC_FLAG_DELETED, &[]);
+        assert!(db.emotions.is_empty());
     }
 
     #[test]

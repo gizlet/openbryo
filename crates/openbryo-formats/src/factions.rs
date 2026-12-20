@@ -52,6 +52,16 @@ impl std::ops::DerefMut for SceneActivity {
     }
 }
 
+/// A dialogue page or a scripted line. Response numbers may have gaps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SpokenResponse {
+    pub speaker: u32,
+    pub target: Option<u32>,
+    pub topic: u32,
+    pub info: u32,
+    pub number: u8,
+}
+
 /// Supplemental, transient CTDA input. No save slots or FormIDs encoded as floats.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ConditionFrame {
@@ -61,6 +71,7 @@ pub struct ConditionFrame {
     /// Current use events expire when the director replaces the scene snapshot.
     pub item_uses: HashMap<u32, ItemUse>,
     pub active_menu: Option<u32>,
+    pub speech: Option<SpokenResponse>,
     /// Runtime map marker visibility (1 visible, 2 discovered).
     pub map_markers: HashMap<u32, u8>,
     pub effects: Vec<ActiveConditionEffect>,
