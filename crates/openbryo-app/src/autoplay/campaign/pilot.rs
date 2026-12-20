@@ -557,8 +557,14 @@ impl Pilot {
         }
         let mut pad = self.nav.approach(v, goal, dt)?;
         if matches!(goal, Goal::Shoot(_)) {
-            if q.edid == "VMQ01"
-                && self.primm_leg > 0
+            // In a town firefight spend earned AP when taking sustained damage.
+            // The targeting menu still has to offer this opponent and a viable shot.
+            let under_fire = matches!(q.edid.as_str(), "VMS16" | "VMS16b")
+                && v.rpg.hp < v.rpg.max_hp * 0.8
+                && v.rpg
+                    .equipped_weapon_ammo_status(v.esm)
+                    .is_some_and(|(_, clip, _, _)| clip > 0);
+            if ((q.edid == "VMQ01" && self.primm_leg > 0) || under_fire)
                 && self.vats_wait <= 0.0
                 && v.rpg.ap >= openbryo_world::gameplay::weapon_vats_ap_cost(v.esm, v.rpg)
                 && !v.rpg.weapon_holstered

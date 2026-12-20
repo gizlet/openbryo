@@ -1225,8 +1225,9 @@ impl WorldStreamer {
         keys.sort_unstable();
 
         let mut tcells: HashMap<(i32, i32), Vec<f32>> = HashMap::new();
-        let mut batches = Vec::new();
+        let mut batches = Vec::with_capacity(keys.iter().map(|k| self.chunks[k].batches.len()).sum());
         let mut collider = SpatialCollider::default();
+        collider.reserve_triangles(keys.iter().map(|k| self.chunks[k].collider_tris.len()).sum());
         let mut point_lights = Vec::new();
         let mut doors = Vec::new();
         let mut swing_doors = Vec::new();

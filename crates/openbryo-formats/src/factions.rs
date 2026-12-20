@@ -52,12 +52,26 @@ impl std::ops::DerefMut for SceneActivity {
     }
 }
 
+/// A dialogue page or a scripted line. Response numbers may have gaps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SpokenResponse {
+    pub speaker: u32,
+    pub target: Option<u32>,
+    pub topic: u32,
+    pub info: u32,
+    pub number: u8,
+}
+
 /// Supplemental, transient CTDA input. No save slots or FormIDs encoded as floats.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ConditionFrame {
     pub actors: HashMap<u32, ActorActivity>,
     pub first_person: Option<bool>,
+    pub raining: Option<bool>,
+    /// Current use events expire when the director replaces the scene snapshot.
+    pub item_uses: HashMap<u32, ItemUse>,
     pub active_menu: Option<u32>,
+    pub speech: Option<SpokenResponse>,
     /// Runtime map marker visibility (1 visible, 2 discovered).
     pub map_markers: HashMap<u32, u8>,
     pub effects: Vec<ActiveConditionEffect>,
@@ -70,12 +84,17 @@ pub struct ConditionFrame {
     pub other_refs: HashSet<u32>,
     /// Companions, teammates and followers as identified by the combat system.
     pub player_allies: HashSet<u32>,
+    /// Active warning number by witness. Absence means no alarm was sampled.
+    pub trespass_warnings: HashMap<u32, u32>,
+    pub player_trespassing: Option<bool>,
     pub vats: Option<VatsConditionState>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct ActorActivity {
     pub moving: Option<bool>,
+    pub running: Option<bool>,
+    pub swimming: Option<bool>,
     /// World-space facing, including the skeleton's local forward axis.
     pub forward_xy: Option<[f32; 2]>,
     /// Signs of the actor root's forward/left projections on world up.
@@ -93,6 +112,14 @@ pub struct ActorActivity {
     /// Body part enum (BPTD), not the engine's compact limb index.
     pub hit_location: Option<i32>,
     pub friend_hits: u32,
+    pub attacker: Option<u32>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ItemUse {
+    pub base: u32,
+    pub activated: bool,
+    pub added_lists: Vec<u32>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

@@ -9,7 +9,8 @@ use openbryo_formats::bsa::Vfs;
 use openbryo_formats::esm::EsmIndex;
 use openbryo_formats::{FormatError, Result};
 use openbryo_world::actors::AnimLibrary;
-use openbryo_world::scene::{CellTarget, DoorCellTarget, Scene};
+use openbryo_world::scene::{CellTarget, DoorCellTarget, NifCache, Scene};
+use openbryo_world::streaming::{diff_streaming_window, CellChunk, WorldStreamer};
 
 use crate::binio::{BinReader, BinWriter};
 use crate::manifest::{PackManifest, PackedCellEntry};
@@ -314,6 +315,37 @@ fn collect_sharded_archives(
     }
     out.extend(numbered.into_iter().map(|(_, _, p)| p));
     out
+}
+
+/// Decode only the requested tiles. Keep the caller working and bound concurrent
+/// inflations, including on hosts with many cores. Completion order is immaterial
+/// because the streamer takes ownership by coordinate in its usual grid order.
+fn decode_window<T: Send>(
+    grids: &[(i32, i32)],
+    workers: usize,
+    decode: impl Fn((i32, i32)) -> Result<T> + Sync,
+) -> Result<HashMap<(i32, i32), T>> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let next = AtomicUsize::new(0);
+    let run = || {
+        let mut tiles = Vec::new();
+        while let Some(&grid) = grids.get(next.fetch_add(1, Ordering::Relaxed)) {
+            tiles.push((grid, decode(grid)?));
+        }
+        Ok::<_, FormatError>(tiles)
+    };
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (1..workers.min(grids.len()))
+            .filter_map(|_| std::thread::Builder::new().spawn_scoped(scope, &run).ok())
+            .collect();
+        let mut tiles = HashMap::with_capacity(grids.len());
+        tiles.extend(run()?);
+        for handle in handles {
+            tiles.extend(handle.join().expect("tile decoder panicked")?);
+        }
+        Ok(tiles)
+    })
 }
 
 /// Handle to an opened `<data_dir>/.openbryo/` packed dataset (including Gizlet Schema 4
@@ -900,6 +932,44 @@ impl PackedDataset {
         Ok(Some(self.load_scene_entry_filtered(entry, is_enabled)?))
     }
 
+    /// Open the requested exterior window, decoding the largest packed cells
+    /// first. Only the independent CPU tile reads can run concurrently. Keep the
+    /// non-Unix fallback serial because cloned static archive handles share a cursor.
+    pub fn open_exterior_window_filtered(
+        &self,
+        esm: &EsmIndex,
+        world_edid: &str,
+        center: (i32, i32),
+        radius: i32,
+        nif_cache: &mut NifCache,
+        is_enabled: impl Fn(u32) -> bool + Sync,
+    ) -> Result<(WorldStreamer, Scene)> {
+        let workers = if cfg!(unix) {
+            std::thread::available_parallelism().map_or(1, |n| n.get().min(3))
+        } else {
+            1
+        };
+        let (_, mut grids) = diff_streaming_window(&HashSet::new(), center, radius);
+        grids.sort_by_cached_key(|&(x, y)| {
+            std::cmp::Reverse(self.find_exterior_tile(world_edid, x, y).map(|e| e.byte_len))
+        });
+        let mut tiles = decode_window(&grids, workers, |(x, y)| {
+            Ok(self
+                .load_exterior_tile_filtered(world_edid, x, y, &is_enabled)?
+                .map(|scene| CellChunk::from_tile_scene((x, y), scene)))
+        })?;
+        WorldStreamer::open_with_tile_loader(
+            esm,
+            world_edid,
+            center.0,
+            center.1,
+            radius,
+            nif_cache,
+            0,
+            |x, y| Ok(tiles.remove(&(x, y)).flatten()),
+        )
+    }
+
     fn find_exterior_cell(&self, world_edid: &str, gx: i32, gy: i32) -> Option<&PackedCellEntry> {
         let w_low = world_edid.to_ascii_lowercase();
         // 1. O(1) exact center-grid match (preferring 1×1 tile if both exact and legacy exist).
@@ -1167,6 +1237,30 @@ mod tests {
     use crate::manifest::PackManifest;
     use crate::obidx::write_esm_index_file;
     use crate::{PACK_DIR_NAME, PACK_SCHEMA_VERSION};
+
+    #[test]
+    fn parallel_windows_load_each_requested_grid_once_and_propagate_errors() {
+        let (_, grids) = diff_streaming_window(&HashSet::new(), (-8, 4), 1);
+        for workers in [1, 3] {
+            let seen = std::sync::Mutex::new(HashSet::new());
+            let mut tiles = decode_window(&grids, workers, |grid| {
+                assert!(seen.lock().unwrap().insert(grid));
+                Ok((grid != (-8, 3)).then_some(grid))
+            })
+            .unwrap();
+            assert_eq!(tiles.len(), 9);
+            for &key in &grids {
+                assert_eq!(tiles.remove(&key).unwrap(), (key != (-8, 3)).then_some(key));
+            }
+            let bad = decode_window(&grids, workers, |grid| {
+                if grid == (-9, 5) {
+                    return Err(FormatError::InvalidData("bad tile".into()));
+                }
+                Ok(grid)
+            });
+            assert!(matches!(bad, Err(FormatError::InvalidData(_))));
+        }
+    }
 
     #[test]
     fn try_open_discovers_split_mount_gizla_layout() {

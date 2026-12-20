@@ -999,6 +999,7 @@ pub fn apply_alch_effects(esm: &EsmIndex, form_id: u32, rpg: &mut RpgState) -> A
     let Some(alch) = esm.alchs.get(&form_id) else {
         return out;
     };
+    rpg.record_item_use(crate::script::PLAYER_REF_ID, form_id, false);
     let source_name = if !alch.full_name.is_empty() {
         alch.full_name.clone()
     } else {
@@ -2583,6 +2584,25 @@ impl WeatherEngine {
         }
     }
 
+    /// WTHR DATA[11], xEdit wbWthrDataClassification. Neither the weather's
+    /// name nor its fog/particle settings identify rain. In a mixed transition
+    /// the precipitation fade points are unavailable in the index.
+    pub fn is_raining(&self, esm: &EsmIndex) -> Option<bool> {
+        let rain = |id| match esm.weathers.get(&id)?.precip_flags & 0x3f {
+            4 => Some(true),
+            1 | 2 | 8 => Some(false),
+            _ => None,
+        };
+        if !(0.0..=1.0).contains(&self.blend) {
+            return None;
+        }
+        if self.blend == 1.0 {
+            return rain(self.active_weather_id);
+        }
+        let previous = rain(self.previous_weather_id?)?;
+        (self.blend == 0.0 || previous == rain(self.active_weather_id)?).then_some(previous)
+    }
+
     /// Sample blended sky, sunlight, ambient, and fog parameters from `WTHR` records at `hour` (`0.0..24.0`).
     pub fn sample(&self, esm: &EsmIndex, hour: f32) -> Option<WeatherAtmosphere> {
         let active = esm
@@ -2841,12 +2861,34 @@ mod tests {
         rpg.add_item(&esm, 0x202, 1);
         rpg.add_item(&esm, 0x401, 1);
 
+        // Distinguish AR from the item's DT when checking the equipment snapshot.
+        esm.armors.get_mut(&0x401).unwrap().ar = 12;
         let _ = rpg.equip_or_use(&esm, 0x201);
+        let condition = |rpg: &RpgState, func_id, param1, comp_val| {
+            use openbryo_formats::esm::{eval_condition_with_esm, Condition};
+            let ctx = rpg.build_condition_context(crate::polish::PLAYER_BASE_ID, None, false, None);
+            let c = Condition { func_id, param1, param2: 0, comp_val, operator: 0, run_on: 0, reference: 0 };
+            eval_condition_with_esm(&c, &ctx, &esm)
+        };
+        assert_eq!(condition(&rpg, 246, 0x201, 1.0), Some(true));
+        assert_eq!(condition(&rpg, 247, 0x2f, 1.0), Some(true));
+        assert_eq!(condition(&rpg, 259, 0, 0.0), Some(true));
         assert_eq!(rpg.effective_special()[0], str0 + 2);
         assert_eq!(rpg.active_effects.len(), 1);
 
         // Equip ENCH armor
         let _ = rpg.equip_or_use(&esm, 0x401);
+        assert_eq!(condition(&rpg, 81, 0, 12.0), Some(true));
+        {
+            use openbryo_formats::esm::{eval_condition_with_esm, ActorConditionState, Condition};
+            let mut npc = rpg.build_condition_context(201, None, false, None);
+            let state = ActorConditionState { equipped: vec![0x401], ..Default::default() };
+            std::sync::Arc::make_mut(&mut npc.world).actors.insert(201, state);
+            let rating = Condition { func_id: 81, param1: 0, param2: 0, comp_val: 12.0, operator: 0, run_on: 0, reference: 0 };
+            assert_eq!(eval_condition_with_esm(&rating, &npc, &esm), Some(true));
+        }
+        assert_eq!(condition(&rpg, 246, 0x201, 0.0), Some(true));
+        assert_eq!(condition(&rpg, 247, 0x18, 1.0), Some(true));
         assert_eq!(rpg.skill(Skill::Speech), speech0 + 5);
 
         // Radiation tiers: 220 -> Minor (-1 END), 620 -> Critical (-3 END, -2 AGI, -1 STR)
@@ -3008,6 +3050,19 @@ mod tests {
         for _ in 0..30 { we.step(0.2); }
         let d0 = we.sample(&esm, 14.0).unwrap();
         assert!(d0.is_dust_storm && d0.fog_far < c0.fog_far);
+        assert_eq!(we.is_raining(&esm), Some(false));
+        let mut rainy = esm.weathers[&0x8002].clone();
+        rainy.form_id = 0x8003;
+        rainy.precip_flags = 0x84;
+        esm.weathers.insert(0x8003, rainy);
+        we.force_weather(0x8003, false);
+        assert_eq!(we.is_raining(&esm), Some(false));
+        we.step(0.1);
+        assert_eq!(we.is_raining(&esm), None);
+        we.force_weather(0x8003, true);
+        assert_eq!(we.is_raining(&esm), Some(true));
+        we.force_weather(0x8004, true);
+        assert_eq!(we.is_raining(&esm), None);
         we.sync_from_rpg(None);
         for _ in 0..30 { we.step(0.2); }
         assert!(!we.sample(&esm, 14.0).unwrap().is_dust_storm);

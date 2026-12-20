@@ -1068,21 +1068,13 @@ fn load_scene_any_filtered(
         if radius > 0 {
             if let Some((w, gx, gy)) = resolved_ext {
                 if pack.has_individual_tiles(w) {
-                    if let Ok((streamer, mut scene)) = WorldStreamer::open_with_tile_loader(
+                    if let Ok((streamer, mut scene)) = pack.open_exterior_window_filtered(
                         esm,
                         w,
-                        gx,
-                        gy,
+                        (gx, gy),
                         radius,
                         nif_cache,
-                        0,
-                        |tx, ty| {
-                            Ok(pack
-                                .load_exterior_tile_filtered(w, tx, ty, |rid| {
-                                    is_ref_enabled_opt(esm, rpg, rid)
-                                })?
-                                .map(|sc| CellChunk::from_tile_scene((tx, ty), sc)))
-                        },
+                        |rid| is_ref_enabled_opt(esm, rpg, rid),
                     ) {
                         prepare_streamed_scene(&mut scene, &streamer, packed, vfs, esm, rpg);
                         return Ok(scene);
@@ -1124,21 +1116,13 @@ fn load_door_destination_any_filtered(
         if radius > 0 {
             if let DoorCellTarget::Exterior { world_edid, gx, gy } = target {
                 if pack.has_individual_tiles(world_edid) {
-                    if let Ok((streamer, mut scene)) = WorldStreamer::open_with_tile_loader(
+                    if let Ok((streamer, mut scene)) = pack.open_exterior_window_filtered(
                         esm,
                         world_edid,
-                        *gx,
-                        *gy,
+                        (*gx, *gy),
                         radius,
                         nif_cache,
-                        0,
-                        |tx, ty| {
-                            Ok(pack
-                                .load_exterior_tile_filtered(world_edid, tx, ty, |rid| {
-                                    is_ref_enabled_opt(esm, rpg, rid)
-                                })?
-                                .map(|sc| CellChunk::from_tile_scene((tx, ty), sc)))
-                        },
+                        |rid| is_ref_enabled_opt(esm, rpg, rid),
                     ) {
                         prepare_streamed_scene(&mut scene, &streamer, packed, vfs, esm, rpg);
                         return Ok(scene);
@@ -3472,21 +3456,13 @@ fn load_scene_and_streamer_filtered(
     if let Some(ds) = packed {
         if let Some((w, gx, gy)) = resolved_ext {
             if ds.has_individual_tiles(w) {
-                if let Ok((streamer, mut scene)) = WorldStreamer::open_with_tile_loader(
+                if let Ok((streamer, mut scene)) = ds.open_exterior_window_filtered(
                     esm,
                     w,
-                    gx,
-                    gy,
+                    (gx, gy),
                     radius,
                     nif_cache,
-                    0,
-                    |tx, ty| {
-                        Ok(ds
-                            .load_exterior_tile_filtered(w, tx, ty, |rid| {
-                                is_ref_enabled_opt(esm, rpg, rid)
-                            })?
-                            .map(|sc| CellChunk::from_tile_scene((tx, ty), sc)))
-                    },
+                    |rid| is_ref_enabled_opt(esm, rpg, rid),
                 ) {
                     prepare_streamed_scene(&mut scene, &streamer, packed, vfs, esm, rpg);
                     return Ok((scene, Some(streamer)));
@@ -3517,21 +3493,13 @@ fn load_door_and_streamer_filtered(
     if let DoorCellTarget::Exterior { world_edid, gx, gy } = target {
         if let Some(ds) = packed {
             if ds.has_individual_tiles(world_edid) {
-                if let Ok((streamer, mut scene)) = WorldStreamer::open_with_tile_loader(
+                if let Ok((streamer, mut scene)) = ds.open_exterior_window_filtered(
                     esm,
                     world_edid,
-                    *gx,
-                    *gy,
+                    (*gx, *gy),
                     radius,
                     nif_cache,
-                    0,
-                    |tx, ty| {
-                        Ok(ds
-                            .load_exterior_tile_filtered(world_edid, tx, ty, |rid| {
-                                is_ref_enabled_opt(esm, rpg, rid)
-                            })?
-                            .map(|sc| CellChunk::from_tile_scene((tx, ty), sc)))
-                    },
+                    |rid| is_ref_enabled_opt(esm, rpg, rid),
                 ) {
                     prepare_streamed_scene(&mut scene, &streamer, packed, vfs, esm, rpg);
                     return Ok((scene, Some(streamer)));
@@ -14203,6 +14171,11 @@ fn main() {
             AppOverlay::None => {}
         }
 
+        // Keep the current response synchronized even while gameplay is paused for dialogue.
+        director.sample_dialogue(&mut rpg, match &overlay {
+            AppOverlay::Dialogue(session) if !close_overlay => Some(session),
+            _ => None,
+        });
         // Tick `Begin MenuMode` scripts (quests + enabled scene objects/actors) with real `dt` while open.
         if let Some(menu_id) = overlay.menu_mode_id() {
             let mm_out = director.dispatch_menu_mode(
@@ -17152,6 +17125,7 @@ fn main() {
             } else {
                 1.0
             };
+            let before_motion = player.foot_pos;
             let was_grounded = player.grounded;
             let step_sfx = if wakeup_active || player.is_seated {
                 false
@@ -17170,6 +17144,8 @@ fn main() {
                     &scene.collider,
                 )
             };
+            director.sample_player_motion(player, before_motion, dt);
+            director.raining = weather_engine.is_raining(&esm);
             world_ambience.player_was_grounded = was_grounded;
             if step_sfx {
                 let mode = if player.crouching {
@@ -19173,7 +19149,7 @@ fn main() {
                             ActorAnimKind::Back
                         } else if r_dot.abs() > f_dot.abs() * 1.1 {
                             if r_dot > 0.0 { ActorAnimKind::StrafeRight } else { ActorAnimKind::StrafeLeft }
-                        } else if spd > 190.0 {
+                        } else if spd > openbryo_world::physics::PLAYER_RUN_THRESHOLD {
                             ActorAnimKind::Run
                         } else {
                             ActorAnimKind::Walk
@@ -19937,8 +19913,7 @@ fn sync_world_lod_for_scene(
             .copied()
             .collect()
     };
-    let catalog_ref = mgr.catalog().clone();
-    let delta = mgr.update_with_loader(player_cell, &active_cells, |key| {
+    let delta = mgr.update_with_catalog_loader(player_cell, &active_cells, |catalog_ref, key| {
         if let Some(lp) = lod_pack {
             lp.read_tile_mesh(&lod_world_lower, key).ok().flatten()
         } else {

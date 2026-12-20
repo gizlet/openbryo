@@ -20,7 +20,12 @@ impl Combat {
         let r = v.rpg;
         self.stimpak_wait -= dt;
         self.shot_wait -= dt;
-        if r.hp < r.max_hp * 0.6 && self.stimpak_wait <= 0.0 {
+        if r.hp < r.max_hp * 0.6
+            && self.stimpak_wait <= 0.0
+            && r.inventory
+                .iter()
+                .any(|it| it.count > 0 && openbryo_world::rpg::is_engine_stimpak(v.esm, it.form_id))
+        {
             self.stimpak_wait = 0.5;
             return Ok(InputFrame::press(CONTROLLER_BUTTON_DPAD_UP));
         }

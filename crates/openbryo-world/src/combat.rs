@@ -739,6 +739,8 @@ pub fn build_world_snapshot(
         player_pos: player_pos.to_array(),
         player_sneaking: rpg.player_sneaking,
         player_in_combat,
+        // Snapshot refreshes and streaming cell seams are not load events.
+        player_entering_space: prev.player_entering_space,
         talking: talking.iter().copied().collect(),
         loaded: true,
         containers: scene.containers.iter().map(|c| (c.form_id, c.initial_items.clone())).collect(),

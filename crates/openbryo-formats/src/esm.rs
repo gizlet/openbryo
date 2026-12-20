@@ -2712,6 +2712,9 @@ pub struct WorldSnapshot {
     pub player_pos: [f32; 3],
     pub player_sneaking: bool,
     pub player_in_combat: bool,
+    /// A committed load is visible to OnLoad, package selection and the first
+    /// GameMode dispatch, even when the new scene hasn't been sampled yet.
+    pub player_entering_space: bool,
     /// Speaking references plus their per-frame activity shared with condition contexts.
     pub talking: crate::factions::SceneActivity,
     /// `true` once built from a loaded scene (vs. the empty default).
@@ -2723,6 +2726,12 @@ pub struct WorldSnapshot {
 }
 
 impl WorldSnapshot {
+    /// A loaded scene, including a combat-only snapshot, is a known idle state
+    /// unless a transition is pending. A default snapshot has no observation.
+    pub fn player_moving_into_new_space(&self) -> Option<bool> {
+        (self.loaded || self.player_entering_space).then_some(self.player_entering_space)
+    }
+
     pub fn condition_frame(&self) -> Option<&crate::factions::ConditionFrame> {
         self.talking.frame.as_deref()
     }
@@ -2809,6 +2818,7 @@ pub const CTDA_GET_IN_CELL_PARAM: u16 = 230;
 pub const CTDA_GET_RESTRAINED: u16 = 244;
 pub const CTDA_GET_FRIEND_HIT: u16 = 288;
 pub const CTDA_IS_ESSENTIAL: u16 = 354;
+pub const CTDA_IS_PLAYER_MOVING_INTO_NEW_SPACE: u16 = 358;
 pub const CTDA_IS_CHILD: u16 = 365;
 pub const CTDA_GET_HIT_LOCATION: u16 = 391;
 pub const CTDA_IS_PC_1ST_PERSON: u16 = 392;
@@ -2849,7 +2859,22 @@ pub const CTDA_GET_IS_CREATURE_TYPE: u16 = 438;
 pub const CTDA_GET_FACTION_RELATION: u16 = 450;
 pub const CTDA_GET_SCALE: u16 = 24;
 pub const CTDA_GET_DISPOSITION: u16 = 76;
+pub const CTDA_IS_GREETING_PLAYER: u16 = 123;
+pub const CTDA_GET_DIALOGUE_EMOTION: u16 = 435;
+pub const CTDA_GET_DIALOGUE_EMOTION_VALUE: u16 = 436;
+pub const CTDA_GET_IS_ALIGNMENT: u16 = 474;
+pub const CTDA_GET_TRESPASS_WARNING_LEVEL: u16 = 144;
+pub const CTDA_IS_TRESPASSING: u16 = 145;
 pub const CTDA_GET_HEADING_ANGLE: u16 = 99;
+pub const CTDA_IS_RAINING: u16 = 62;
+pub const CTDA_GET_ATTACKED: u16 = 63;
+pub const CTDA_GET_ARMOR_RATING: u16 = 81;
+pub const CTDA_GET_IS_USED_ITEM: u16 = 246;
+pub const CTDA_GET_IS_USED_ITEM_TYPE: u16 = 247;
+pub const CTDA_GET_USED_ITEM_ACTIVATE: u16 = 259;
+pub const CTDA_GET_IS_OBJECT_TYPE: u16 = 433;
+pub const CTDA_IS_SWIMMING: u16 = 185;
+pub const CTDA_IS_RUNNING: u16 = 287;
 pub const CTDA_IS_FACING_UP: u16 = 106;
 pub const CTDA_IS_LEFT_UP: u16 = 285;
 pub const CTDA_IS_OWNER: u16 = 278;
@@ -3177,6 +3202,41 @@ fn combat_group_counts(ctx: &ConditionContext, esm: Option<&EsmIndex>, subject: 
     Some((members.len(), opponents.len()))
 }
 
+/// Runtime object forms supported by the index (xEdit wbFormTypeEnum).
+/// Some base records only occur in their typed collections in packed data.
+fn object_form_type(esm: &EsmIndex, id: u32) -> Option<u32> {
+    Some(match esm.base_objects.get(&id).map(|base| &base.sig) {
+        Some(b"ACTI") => 0x15,
+        Some(b"TACT") => 0x16,
+        Some(b"TERM") => 0x17,
+        Some(b"ARMO") => 0x18,
+        Some(b"BOOK") => 0x19,
+        Some(b"CLOT") => 0x1a,
+        Some(b"CONT") => 0x1b,
+        Some(b"DOOR") => 0x1c,
+        Some(b"LIGH") => 0x1e,
+        Some(b"MISC") => 0x1f,
+        Some(b"FURN") => 0x27,
+        Some(b"WEAP") => 0x28,
+        Some(b"AMMO") => 0x29,
+        Some(b"NPC_") => 0x2a,
+        Some(b"CREA") => 0x2b,
+        Some(b"KEYM") => 0x2e,
+        Some(b"ALCH") => 0x2f,
+        Some(b"NOTE") => 0x31,
+        None if esm.talking_activators.contains_key(&id) => 0x16,
+        None if esm.terminals.contains_key(&id) => 0x17,
+        None if esm.armors.contains_key(&id) => 0x18,
+        None if esm.containers.contains_key(&id) => 0x1b,
+        None if esm.weapons.contains_key(&id) => 0x28,
+        None if esm.ammos.contains_key(&id) => 0x29,
+        None if esm.npcs.contains_key(&id) => 0x2a,
+        None if esm.creatures.contains_key(&id) => 0x2b,
+        None if esm.alchs.contains_key(&id) => 0x2f,
+        _ => return None,
+    })
+}
+
 fn eval_condition_inner(
     cond: &Condition,
     ctx: &ConditionContext,
@@ -3334,6 +3394,43 @@ fn eval_condition_inner(
             let owner_base = |id| if id == PLAYER_REF { PLAYER_BASE } else { id };
             flag(owner.is_some_and(|id| owner_base(id) == owner_base(cond.param1)))
         }
+        CTDA_GET_DIALOGUE_EMOTION | CTDA_GET_DIALOGUE_EMOTION_VALUE => {
+            let line = frame?.speech.filter(|s| s.speaker != 0 && s.speaker == subj_ref)?;
+            let emotion = esm?.dialogue().emotions.get(&(line.info, line.number))?;
+            if cond.func_id == CTDA_GET_DIALOGUE_EMOTION {
+                f32::from(emotion.kind)
+            } else {
+                emotion.value as f32
+            }
+        }
+        CTDA_IS_GREETING_PLAYER => {
+            let line = frame?.speech.filter(|s| s.speaker != 0 && s.speaker == subj_ref)?;
+            let topic = esm?.dialogue().topics.get(&line.topic)?;
+            flag(line.target? == PLAYER_REF && topic.edid.eq_ignore_ascii_case("GREETING"))
+        }
+        CTDA_GET_IS_ALIGNMENT => {
+            // The parameter is the FNV alignment enum. The two extreme bands
+            // follow good/neutral/evil in record order, not in karma order.
+            let karma = if subj_is_player {
+                *ctx.actor_values.get(&23)?
+            } else if let Some(&value) = ctx.script_locals.get(&(subj_ref, 0x8000 | 23)) {
+                value
+            } else {
+                let stats = subj_profile()?.stats;
+                if !stats.parsed {
+                    return None;
+                }
+                stats.karma
+            };
+            if !karma.is_finite() || cond.param1 > 4 {
+                return None;
+            }
+            let band = if karma >= 750.0 { 3 } else if karma >= 250.0 { 0 }
+                else if karma <= -750.0 { 4 } else if karma <= -250.0 { 2 } else { 1 };
+            flag(cond.param1 == band)
+        }
+        CTDA_GET_TRESPASS_WARNING_LEVEL => *frame?.trespass_warnings.get(&subj_ref)? as f32,
+        CTDA_IS_TRESPASSING if subj_is_player => flag(frame?.player_trespassing?),
         CTDA_GET_DISPOSITION => {
             // SetDisposition currently stores one value per actor, toward the player.
             // Do not apply that override to a different pair of actors.
@@ -3385,6 +3482,66 @@ fn eval_condition_inner(
             let angle = (dx * fy - dy * fx).atan2(dx * fx + dy * fy).to_degrees();
             if angle <= -180.0 { 180.0 } else { angle }
         }
+        CTDA_GET_ATTACKED => {
+            // Only a hit from an identified third party establishes an attack.
+            // Neither a flinch nor self-inflicted damage supplies that evidence.
+            let source = activity?.attacker?;
+            if source == 0 || source == subj_ref {
+                return None;
+            }
+            1.0
+        }
+        CTDA_GET_IS_USED_ITEM => {
+            let event = frame?.item_uses.get(&subj_ref)?;
+            let requested = cond.param1;
+            if requested == 0 {
+                return None;
+            }
+            if event.base == requested || event.added_lists.contains(&requested) {
+                1.0
+            } else if let Some(list) = esm?.form_lists.get(&requested) {
+                flag(list.entries.contains(&event.base))
+            } else {
+                object_form_type(esm?, requested)?;
+                0.0
+            }
+        }
+        CTDA_GET_USED_ITEM_ACTIVATE => flag(frame?.item_uses.get(&subj_ref)?.activated),
+        CTDA_GET_IS_USED_ITEM_TYPE | CTDA_GET_IS_OBJECT_TYPE => {
+            if !matches!(cond.param1, 0x15..=0x1c | 0x1e | 0x1f | 0x27..=0x2b | 0x2e | 0x2f | 0x31) {
+                return None;
+            }
+            let base = if cond.func_id == CTDA_GET_IS_USED_ITEM_TYPE {
+                frame?.item_uses.get(&subj_ref)?.base
+            } else {
+                subj_base
+            };
+            flag(object_form_type(esm?, base)? == cond.param1)
+        }
+        CTDA_GET_ARMOR_RATING => {
+            // AR is distinct from DT. The NPC snapshot can contain only a CNTO
+            // weapon, so an absent ARMO here cannot establish an unarmored NPC.
+            let idx = esm?;
+            let mut total = (subj_is_player && ctx.world.loaded).then_some(0.0);
+            let mut add = |id: &u32| {
+                if let Some(armor) = idx.armors.get(id) {
+                    *total.get_or_insert(0.0) += f32::from(armor.ar);
+                } else if !idx.weapons.contains_key(id) {
+                    return None;
+                }
+                Some(())
+            };
+            if subj_is_player {
+                ctx.equipped_items.iter().try_for_each(&mut add)?;
+            } else {
+                subj_state?.equipped.iter().try_for_each(&mut add)?;
+            }
+            total?
+        }
+        CTDA_IS_PLAYER_MOVING_INTO_NEW_SPACE => flag(ctx.world.player_moving_into_new_space()?),
+        CTDA_IS_RAINING => flag(frame?.raining?),
+        CTDA_IS_SWIMMING => flag(activity?.swimming?),
+        CTDA_IS_RUNNING => flag(activity?.running?),
         CTDA_IS_FACING_UP => flag(activity?.facing_up?),
         CTDA_IS_LEFT_UP => flag(activity?.left_up?),
         CTDA_IS_MOVING => flag(activity?.moving?),
@@ -4417,8 +4574,32 @@ impl DialogueInfo {
     }
 }
 
+/// Per-response TRDT metadata, separate from the speaker's default AI mood.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DialogueEmotion {
+    pub kind: u8,
+    pub value: i32,
+    pub use_animation: bool,
+}
+
+impl DialogueEmotion {
+    fn from_trdt(data: &[u8]) -> Option<Self> {
+        let kind = u32_le(data.get(..4)?);
+        if kind > 7 || data.get(12) == Some(&0) {
+            return None;
+        }
+        Some(Self {
+            kind: kind as u8,
+            value: i32::from_le_bytes(data.get(4..8)?.try_into().ok()?),
+            use_animation: data.get(20).is_some_and(|flags| flags & 1 != 0),
+        })
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct DialogueDatabase {
+    /// Keyed by remapped INFO ID and authored response number, independent of localized text.
+    pub emotions: std::collections::BTreeMap<(u32, u8), DialogueEmotion>,
     pub topics: HashMap<u32, DialogueTopic>,
     pub infos: Vec<DialogueInfo>,
     pub speaker_infos: HashMap<u32, Vec<usize>>,
@@ -9548,6 +9729,7 @@ impl FormIdRemapper {
         match c.func_id {
             CTDA_GET_DISTANCE
             | CTDA_GET_DISPOSITION
+            | CTDA_GET_IS_USED_ITEM
             | CTDA_GET_HEADING_ANGLE
             | CTDA_IS_OWNER
             | CTDA_EXISTS
@@ -11542,6 +11724,9 @@ fn apply_dialogue_plugin(
                     }
                     for &idx in &removed_set {
                         if let Some(info) = db.infos.get_mut(idx) {
+                            for number in info.response_numbers.drain(..) {
+                                db.emotions.remove(&(info.form_id, number));
+                            }
                             info.responses.clear();
                         }
                     }
@@ -11624,6 +11809,9 @@ fn apply_topic_info_children_plugin(
         if (flags & REC_FLAG_DELETED) != 0 {
             if let Some(&idx) = info_index_by_id.get(&form_id) {
                 let old_dial = db.infos[idx].dial_id;
+                for number in db.infos[idx].response_numbers.drain(..) {
+                    db.emotions.remove(&(form_id, number));
+                }
                 db.infos[idx].responses.clear();
                 if let Some(list) = db.topic_infos.get_mut(&old_dial) {
                     list.retain(|&i| i != idx);
@@ -11644,6 +11832,8 @@ fn apply_topic_info_children_plugin(
         let mut responses = Vec::new();
         let mut response_numbers = Vec::new();
         let mut pending_resp_num: Option<u8> = None;
+        let mut pending_emotion = None;
+        let mut emotions = Vec::new();
         let mut response_sound_id: Option<u32> = None;
         let mut conditions = Vec::new();
         let mut linked_topics = Vec::new();
@@ -11697,10 +11887,8 @@ fn apply_topic_info_children_plugin(
                     }
                 }
                 b"TRDT" if sub_data.len() >= 13 => {
-                    let rn = sub_data[12];
-                    if rn > 0 {
-                        pending_resp_num = Some(rn);
-                    }
+                    pending_resp_num = (sub_data[12] > 0).then_some(sub_data[12]);
+                    pending_emotion = DialogueEmotion::from_trdt(sub_data);
                     if response_sound_id.is_none() && sub_data.len() >= 20 {
                         let sid = u32_le(&sub_data[16..20]);
                         if sid != 0 {
@@ -11713,9 +11901,13 @@ fn apply_topic_info_children_plugin(
                     let rnum = pending_resp_num
                         .take()
                         .unwrap_or((responses.len() + 1).min(255) as u8);
+                    let emotion = pending_emotion.take();
                     if !s.is_empty() {
                         responses.push(s);
                         response_numbers.push(rnum);
+                        if let Some(emotion) = emotion {
+                            emotions.push(((form_id, rnum), emotion));
+                        }
                     }
                 }
                 b"TCLT" if sub_data.len() >= 4 => {
@@ -11811,6 +12003,10 @@ fn apply_topic_info_children_plugin(
                 ex.prompt_override = Some(p);
             }
             if !responses.is_empty() {
+                for &number in &ex.response_numbers {
+                    db.emotions.remove(&(form_id, number));
+                }
+                db.emotions.extend(emotions);
                 ex.responses = responses;
                 ex.response_numbers = response_numbers;
             }
@@ -11853,6 +12049,7 @@ fn apply_topic_info_children_plugin(
             || !follow_up_infos.is_empty()
             || !add_topics.is_empty()
         {
+            db.emotions.extend(emotions);
             let primary_speaker = speaker_ids.first().copied();
             let idx = db.infos.len();
             db.infos.push(DialogueInfo {
@@ -17568,6 +17765,8 @@ fn parse_topic_info_children(
         let mut responses = Vec::new();
         let mut response_numbers = Vec::new();
         let mut pending_resp_num: Option<u8> = None;
+        let mut pending_emotion = None;
+        let mut emotions = Vec::new();
         let mut response_sound_id: Option<u32> = None;
         let mut conditions = Vec::new();
         let mut linked_topics = Vec::new();
@@ -17624,10 +17823,8 @@ fn parse_topic_info_children(
                     }
                 }
                 b"TRDT" if sub_data.len() >= 13 => {
-                    let rn = sub_data[12];
-                    if rn > 0 {
-                        pending_resp_num = Some(rn);
-                    }
+                    pending_resp_num = (sub_data[12] > 0).then_some(sub_data[12]);
+                    pending_emotion = DialogueEmotion::from_trdt(sub_data);
                     if response_sound_id.is_none() && sub_data.len() >= 20 {
                         let sid = u32_le(&sub_data[16..20]);
                         if sid != 0 {
@@ -17640,9 +17837,13 @@ fn parse_topic_info_children(
                     let rnum = pending_resp_num
                         .take()
                         .unwrap_or((responses.len() + 1).min(255) as u8);
+                    let emotion = pending_emotion.take();
                     if !s.is_empty() {
                         responses.push(s);
                         response_numbers.push(rnum);
+                        if let Some(emotion) = emotion {
+                            emotions.push(((form_id, rnum), emotion));
+                        }
                     }
                 }
                 b"TCLT" if sub_data.len() >= 4 => {
@@ -17735,6 +17936,7 @@ fn parse_topic_info_children(
                 speaker_ids.push(ov);
             }
         }
+        db.emotions.extend(emotions);
         let primary_speaker = speaker_ids.first().copied();
         let idx = db.infos.len();
         db.infos.push(DialogueInfo {
@@ -23161,6 +23363,59 @@ mod tests {
     }
 
     #[test]
+    fn dialogue_emotions_follow_response_numbers_and_plugin_replacements() {
+        let response = |number: u8, kind: u32, value: i32, text: &str| {
+            let mut trdt = [0u8; 24];
+            trdt[..4].copy_from_slice(&kind.to_le_bytes());
+            trdt[4..8].copy_from_slice(&value.to_le_bytes());
+            trdt[12] = number;
+            trdt[20] = 1;
+            [sub(b"TRDT", &trdt), sub(b"NAM1", text.as_bytes())].concat()
+        };
+        let mut db = DialogueDatabase::default();
+        let id = 0x0300_0111;
+        let first = [response(1, 3, 75, "First"), response(7, 5, 40, "Second"),
+            response(8, 5, 0, ""), sub(b"NAM1", b"No metadata"), response(10, 8, 0, "Unknown")].concat();
+        parse_topic_info_children(&rec(b"INFO", 0, id, &first), 99, &mut db).unwrap();
+        assert_eq!(db.emotions.len(), 2);
+        assert_eq!(db.emotions[&(id, 1)], DialogueEmotion { kind: 3, value: 75, use_animation: true });
+        assert_eq!(db.emotions[&(id, 7)].kind, 5);
+        let remap = FormIdRemapper { master_map: vec![0], plugin_slot: 3 };
+        let mut index = HashMap::from([(id, 0)]);
+        let mut report = PluginApplyReport::default();
+        let apply = |db: &mut DialogueDatabase, idx: &mut HashMap<u32, usize>, report: &mut PluginApplyReport, flags, body: &[u8]| {
+            apply_topic_info_children_plugin(&rec(b"INFO", flags, 0x0100_0111, body), 99, &remap, db, idx, report).unwrap();
+        };
+        apply(&mut db, &mut index, &mut report, 0, &response(6, 0, -5, "Replacement"));
+        assert_eq!(db.emotions.len(), 1);
+        assert_eq!(db.emotions[&(id, 6)].value, -5);
+        apply(&mut db, &mut index, &mut report, REC_FLAG_DELETED, &[]);
+        assert!(db.emotions.is_empty());
+    }
+
+    #[test]
+    fn ctda_alignment_uses_karma_of_the_selected_actor() {
+        let mut ctx = ConditionContext { speaker_ref_id: 91, speaker_base_id: 191, ..Default::default() };
+        let target = |kind| Condition { run_on: 1, ..condition(CTDA_GET_IS_ALIGNMENT, kind, 1.0) };
+        assert_eq!(eval_condition(&target(1), &ctx), None);
+        for (karma, band) in [(-750.0, 4), (-749.0, 2), (-250.0, 2), (-249.0, 1), (0.0, 1),
+            (249.0, 1), (250.0, 0), (749.0, 0), (750.0, 3)] {
+            ctx.actor_values.insert(23, karma);
+            for selector in 0..=4 {
+                assert_eq!(eval_condition(&target(selector), &ctx), Some(selector == band));
+            }
+        }
+        assert_eq!(eval_condition(&target(5), &ctx), None);
+        let subject = condition(CTDA_GET_IS_ALIGNMENT, 4, 1.0);
+        assert_eq!(eval_condition(&subject, &ctx), None);
+        ctx.script_locals.insert((91, 0x8000 | 23), -950.0);
+        assert_eq!(eval_condition(&subject, &ctx), Some(true));
+        assert_eq!(eval_condition(&target(4), &ctx), Some(false));
+        ctx.actor_values.insert(23, f32::NAN);
+        assert_eq!(eval_condition(&target(1), &ctx), None);
+    }
+
+    #[test]
     fn ctda_unavailable_is_never_zero_and_or_stops_at_the_group_boundary() {
         let ctx = ConditionContext::default();
         let unknown = condition(0xfffa, 0, 0.0);
@@ -23298,7 +23553,7 @@ mod tests {
         assert!(flags[&0x0300_0801]);
         read_child_flags(&race(false), Some(&remap), &mut flags).unwrap();
         assert!(!flags[&0x0300_0801]);
-        for id in [76, 99, 278, 415, 518, 519, 520, 521, 525, 526, 527, 528, 612] {
+        for id in [76, 99, 246, 278, 415, 518, 519, 520, 521, 525, 526, 527, 528, 612] {
             assert_eq!(remap.remap_condition(condition(id, 0x0100_0801, 1.0)).param1, 0x0300_0801);
         }
         let c = Condition { param2: 0x0100_0801, ..condition(408, 0, 1.0) };

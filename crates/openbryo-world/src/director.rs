@@ -5,7 +5,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use openbryo_formats::esm::{eval_conditions_with_esm, CompiledScript, EsmIndex, ImadSample};
-use openbryo_formats::factions::{ActorActivity, VatsConditionState};
+use openbryo_formats::factions::{ActorActivity, SpokenResponse, VatsConditionState};
 use openbryo_formats::math::Vec3;
 
 use crate::gameplay::TerminalHackSession;
@@ -862,13 +862,19 @@ fn opening_quest(esm: &EsmIndex) -> Option<&openbryo_formats::esm::QuestRecord> 
     esm.find_quest_by_edid("VCG00")
 }
 
+mod trespass;
+
 #[derive(Clone, Debug, Default)]
 pub struct ScriptDirector {
     tick_accum: f32,
+    trespass: HashMap<u32, trespass::Warning>,
     /// A VM event may enable or move an actor that is absent from the loaded tile.
     pending_arrivals: bool,
     /// Actual gameplay camera, supplied by the renderer before ticking. Unset in headless runs.
     pub first_person: Option<bool>,
+    player_running: Option<bool>,
+    player_swimming: Option<bool>,
+    pub raining: Option<bool>,
     /// Latest resolved VATS shot, cleared by the caller when playback ends.
     vats: Option<VatsConditionState>,
     /// Per `TriggerVolume.form_id` -> set of actor FormIDs currently inside (`PLAYER_REF_ID` + scene actors).
@@ -1544,6 +1550,7 @@ impl ScriptDirector {
         player_pos: Vec3,
         hour: f32,
     ) -> DirectorTickOutput {
+        rpg.record_item_use(actor_ref_id, item_base_id, false);
         let mut out = self.dispatch_item_lifecycle_block(
             BLOCK_ON_EQUIP,
             item_base_id,
@@ -2023,6 +2030,36 @@ impl ScriptDirector {
         self.current_scene_line.as_ref().map(|l| l.speaker_ref_id)
     }
 
+    fn scene_response(&self) -> Option<SpokenResponse> {
+        let line = self.current_scene_line.as_ref()?;
+        Some(SpokenResponse {
+            speaker: line.speaker_ref_id,
+            target: line.target_ref_id,
+            topic: line.topic_id,
+            info: line.info_form_id,
+            number: line.response_num,
+        })
+    }
+
+    /// Preserve script speech behind the dialogue menu, restoring it on close.
+    /// Only changing the active response needs a fresh copy of a shared snapshot.
+    pub fn sample_dialogue(&self, rpg: &mut RpgState, session: Option<&crate::rpg::DialogueSession>) {
+        let speech = if let Some(session) = session {
+            session.current_voice_line().map(|(_, topic, info, number)| SpokenResponse {
+                speaker: session.speaker_ref_id,
+                target: Some(PLAYER_REF_ID),
+                topic,
+                info,
+                number,
+            })
+        } else {
+            self.scene_response()
+        };
+        if rpg.world_snapshot.condition_frame().and_then(|frame| frame.speech) != speech {
+            std::sync::Arc::make_mut(&mut rpg.world_snapshot).condition_frame_mut().speech = speech;
+        }
+    }
+
     /// Return `(speaker_name, spoken_text)` for the active multi-NPC `Say`/`SayTo` scene line.
     pub fn active_subtitle(&self) -> Option<(&str, &str)> {
         self.current_scene_line
@@ -2044,11 +2081,19 @@ impl ScriptDirector {
         player_pos: Vec3,
         hour: f32,
     ) -> DirectorTickOutput {
+        // Direct loads (including save restoration) have no departure scene.
+        // Portal transfers marked this already, before their first PACK query.
+        rpg.begin_player_space_entry();
+        self.player_running = None;
+        self.player_swimming = None;
+        self.raining = None;
         self.trigger_inside.clear();
         self.fired_onload.clear();
         self.in_combat_actors.clear();
+        self.stop_trespass(PLAYER_REF_ID, rpg);
         self.current_scene_line = None;
         self.scene_queue.clear();
+        self.sample_dialogue(rpg, None);
         self.current_worldspace_id = if scene.is_interior {
             None
         } else {
@@ -2145,7 +2190,13 @@ impl ScriptDirector {
         rpg.game_hour = hour.rem_euclid(24.0);
         rpg.advance_rng_epoch();
         let refresh_perception = self.tick_accum + dt >= 0.25 || !rpg.world_snapshot.loaded;
+        self.advance_trespass(dt, scene, esm, rpg, runtimes);
         self.refresh_world_snapshot(scene, esm, rpg, radiant, runtimes, player_pos, refresh_perception);
+        if let Some(witness) = self.trespass_witness(scene, esm, rpg, runtimes) {
+            let mut alarm = ScriptExecReport::default();
+            alarm.trespass_alarms.push((witness, PLAYER_REF_ID, 0));
+            self.apply_report(alarm, scene, esm, rpg, radiant, runtimes, player_pos, hour, &mut out);
+        }
         let early_deaths = self.dispatch_pending_deaths(scene, esm, rpg, radiant, runtimes, player_pos, hour);
         out.merge(early_deaths);
 
@@ -2281,6 +2332,11 @@ impl ScriptDirector {
             if btn_at_tick_start.is_some() && self.last_button_pressed == btn_at_tick_start {
                 self.last_button_pressed = None;
             }
+            // GameMode runs at 4 Hz. Clearing on a render frame instead would
+            // lose transitions between ticks or expose them to only one script.
+            if rpg.world_snapshot.player_entering_space {
+                std::sync::Arc::make_mut(&mut rpg.world_snapshot).player_entering_space = false;
+            }
         }
 
         // 3. Advance active multi-NPC `Say` / `SayTo` scene lines + facing + Begin/End scripts + `SayToDone`
@@ -2378,6 +2434,17 @@ impl ScriptDirector {
         }
     }
 
+    /// Observe displacement after collision. Input alone also moves against a wall.
+    pub fn sample_player_motion(&mut self, player: &crate::physics::PlayerController, before: Vec3, dt: f32) {
+        self.player_swimming = player.walk_mode.then_some(player.is_swimming);
+        let delta = player.foot_pos.sub(before);
+        let speed = delta.x.hypot(delta.y) / dt.clamp(0.0001, 0.05);
+        self.player_running = (player.walk_mode && dt > 0.0 && dt.is_finite() && speed.is_finite()).then_some(
+            player.grounded && !player.is_seated && !player.is_swimming && !player.crouching
+                && speed > crate::physics::PLAYER_RUN_THRESHOLD,
+        );
+    }
+
     /// Milestone M12: rebuild `rpg.world_snapshot` from the live scene (perception refreshed
     /// when `refresh_perception`).
     #[allow(clippy::too_many_arguments)]
@@ -2411,7 +2478,10 @@ impl ScriptDirector {
         let frame = snap.condition_frame_mut();
         frame.actors.reserve(runtimes.len() + 1);
         frame.first_person = self.first_person;
+        frame.raining = self.raining;
         frame.vats = self.vats;
+        frame.speech = self.scene_response();
+        self.sample_trespass(scene, esm, rpg, frame);
         frame
             .map_markers
             .extend(rpg.visible_map_markers.iter().chain(&rpg.shown_map_markers).map(|&id| (id, 1)));
@@ -2461,6 +2531,8 @@ impl ScriptDirector {
                     id,
                     ActorActivity {
                         moving: old_pos.map(|old| old != position),
+                        running: (id == PLAYER_REF_ID).then_some(self.player_running).flatten(),
+                        swimming: (id == PLAYER_REF_ID).then_some(self.player_swimming).flatten(),
                         fleeing,
                         finished_package: prior.and_then(|a| a.finished_package),
                         furniture_ref: furniture,
@@ -2489,6 +2561,20 @@ impl ScriptDirector {
                 let (fx, fy) = crate::radiant::actor_forward_xy(rt.yaw_rad, actor.is_creature);
                 if crate::combat::is_player_side(rpg, actor.form_id) {
                     frame.player_allies.insert(actor.form_id);
+                }
+                // Only an actual swim clip establishes swimming in a water volume.
+                // Actors do not share the player's water-depth state machine.
+                if rt.is_alive_active() && rt.pos.to_array().into_iter().all(f32::is_finite) {
+                    use crate::actors::ActorAnimKind;
+                    let clip = (!rt.anim.base_clip_key.is_empty()).then_some(rt.anim.base_kind);
+                    a.running = clip.map(|kind| kind == ActorAnimKind::Run);
+                    a.swimming = match scene.water_at(rt.pos.x, rt.pos.y) {
+                        None => Some(false),
+                        Some(water) if water.height <= rt.pos.z => Some(false),
+                        Some(water) if water.height.is_finite()
+                            && matches!(clip, Some(ActorAnimKind::SwimIdle | ActorAnimKind::SwimForward)) => Some(true),
+                        _ => None,
+                    };
                 }
                 a.forward_xy = Some([fx, fy]);
                 a.scale = Some(actor.transform.scale * rt.scale_override.clamp(0.1, 10.0));
@@ -2526,6 +2612,7 @@ impl ScriptDirector {
         player_pos: Vec3,
         hour: f32,
     ) -> DirectorTickOutput {
+        rpg.record_item_use(activator_id, base_id, true);
         let mut out = DirectorTickOutput::default();
         let Some(sid) = esm.resolve_object_script(base_id) else {
             return out;
@@ -2719,7 +2806,9 @@ impl ScriptDirector {
                 .and_then(|l| crate::layer3::bptd_part_entry(esm, victim_base_id, false, l))
                 .map(|p| i32::from(p.part_type));
             let frame = std::sync::Arc::make_mut(&mut rpg.world_snapshot).condition_frame_mut();
-            frame.actors.entry(PLAYER_REF_ID).or_default().hit_location = location;
+            let activity = frame.actors.entry(PLAYER_REF_ID).or_default();
+            activity.hit_location = location;
+            activity.attacker = (attacker_id != 0).then_some(attacker_id);
         } else if let Some(rt) = runtimes.iter().find(|rt| rt.form_id == victim_ref_id) {
             use openbryo_formats::factions::{REACTION_ALLY, REACTION_FRIEND};
             let before = rpg.world_snapshot.actors.get(&victim_ref_id);
@@ -2760,6 +2849,7 @@ impl ScriptDirector {
             }
             let activity = world.condition_frame_mut().actors.entry(victim_ref_id).or_default();
             activity.hit_location = part;
+            activity.attacker = (attacker_id != 0).then_some(attacker_id);
             activity.friend_hits = if friendly { activity.friend_hits.saturating_add(1) } else { 0 };
         }
         let mut out = DirectorTickOutput::default();
@@ -2941,6 +3031,8 @@ impl ScriptDirector {
             }
         }
 
+        // The next response can start between two full snapshot refreshes.
+        self.sample_dialogue(rpg, None);
         // Execute `INFO` Begin scripts immediately when line starts speaking.
         if let Some((spk_ref, spk_base, scripts)) = begin_exec {
             let self_pos = self
@@ -3910,6 +4002,7 @@ impl ScriptDirector {
             }
         }
         for alarm_ref in rep.stop_combat_alarms {
+            self.stop_trespass(alarm_ref, rpg);
             if alarm_ref == PLAYER_REF_ID {
                 for rt in runtimes.iter_mut() {
                     if rt.combat_target == Some(PLAYER_REF_ID) {
@@ -3922,16 +4015,22 @@ impl ScriptDirector {
                 runtimes[idx].hostile = false;
             }
         }
-        // `SendAssaultAlarm` / `SendTrespassAlarm`: the victim, members of the alarm faction and
-        // `AIDT`-assisting allies of the victim turn on the perpetrator.
-        for (victim, perp, fac) in rep.assault_alarms {
+        let mut alarms = rep.assault_alarms;
+        for (witness, perp, fac) in rep.trespass_alarms {
+            if perp == PLAYER_REF_ID && self.trespass_escalates(witness, scene, esm, rpg, runtimes) {
+                // Assemble local responders. Permanent faction hostility is a separate script action.
+                alarms.push((witness, perp, fac));
+            }
+        }
+        // Only an assault or an escalated trespass can mobilize allies.
+        for (victim, perp, fac) in alarms {
             let victim_f = crate::script::script_ref_factions(esm, rpg, victim, 0);
             for (a, rt) in scene.actors.iter().zip(runtimes.iter_mut()) {
                 if !rt.is_alive_active() || a.form_id == perp {
                     continue;
                 }
                 if perp == PLAYER_REF_ID
-                    && (rpg.player_teammates.contains(&a.form_id) || rpg.companions.is_companion(a.form_id))
+                    && (rt.following_player || crate::combat::is_player_side(rpg, a.form_id))
                 {
                     continue;
                 }
@@ -4527,6 +4626,11 @@ mod tests {
         // Exercise a second response before the linked topic, with a gap in TRDT IDs.
         dlg.infos[0].responses.push("Second response".into());
         dlg.infos[0].response_numbers.push(4);
+        for (number, kind) in [(1, 1), (4, 6)] {
+            dlg.emotions.insert((dlg.infos[0].form_id, number), openbryo_formats::esm::DialogueEmotion {
+                kind, value: 65, use_animation: true,
+            });
+        }
         dlg.topic_infos.insert(DIAL_JOE_COBB_INTRO, vec![0]);
         dlg.topic_infos.insert(DIAL_TRUDY_TO_JOE, vec![1]);
 
@@ -4674,6 +4778,15 @@ mod tests {
         assert!(!dir.is_talking(REF_TRUDY_SALOON));
 
         // Advancing time past Joe Cobb's line automatically chains via `TCLT` to Trudy's reply!
+        let emotion = |rpg: &RpgState, expected| {
+            use openbryo_formats::esm::{eval_condition_with_esm, Condition, CTDA_GET_DIALOGUE_EMOTION};
+            let mut ctx = rpg.build_condition_context(0, None, false, scene.cell_form_id);
+            ctx.speaker_ref_id = REF_JOE_COBB_SALOON;
+            let c = Condition { operator: 0, comp_val: expected, func_id: CTDA_GET_DIALOGUE_EMOTION,
+                param1: 0, param2: 0, run_on: 0, reference: 0 };
+            eval_condition_with_esm(&c, &ctx, &esm)
+        };
+        assert_eq!(emotion(&rpg, 1.0), Some(true));
         assert_eq!(enter_out.speech_starts[0].response_num, 1);
         assert!(!enter_out.speech_starts[0].text.contains("Second response"));
         let mut responses = Vec::new();
@@ -4693,12 +4806,15 @@ mod tests {
                 responses.push((event.speaker_ref_id, event.response_num));
                 if event.response_num == 4 {
                     assert_eq!(event.text, "Second response");
+                    assert_eq!(emotion(&rpg, 6.0), Some(true));
+                    assert_eq!(emotion(&rpg, 1.0), Some(false));
                     assert_eq!(dir.total_scenes_played, 1);
                     dir.sync_speech_audio(event.info_form_id, 4, 0.6);
                     assert_eq!(dir.current_scene_line.as_ref().unwrap().duration_secs, 0.6);
                 }
             }
             if step_out.speech_starts.iter().any(|s| s.speaker_name == "Trudy") {
+                assert_eq!(emotion(&rpg, 6.0), None);
                 trudy_spoke = true;
             }
         }
@@ -5808,6 +5924,108 @@ mod tests {
         let mut payload = vec![kind, slot, 0, expression.len() as u8, 0];
         payload.extend(expression);
         statement(0x15, &payload)
+    }
+
+    #[test]
+    fn space_entry_reaches_onload_quests_and_references_until_one_game_mode_dispatch() {
+        use crate::script::FN_IS_PLAYER_MOVING_INTO_NEW_SPACE;
+        use openbryo_formats::esm::{BaseObject, QuestRecord};
+        let (mut esm, mut scene) = empty_test_world();
+        let term = test_terminal(201);
+        esm.base_objects.insert(term.base_id, BaseObject {
+            form_id: term.base_id, sig: *b"TERM", edid: String::new(), full_name: String::new(),
+            desc: String::new(), model: None, alt_textures: Vec::new(), open_sound_id: None,
+            close_sound_id: None, script_id: Some(301), furn_marker_flags: 0,
+        });
+        scene.terminals.push(term);
+        esm.quests.insert(401, QuestRecord {
+            form_id: 401, edid: String::new(), full_name: String::new(), flags: 1, priority: 0,
+            script_id: Some(301), stages: Vec::new(), objectives: Vec::new(),
+        });
+        let query = |slot| assign_call(b's', slot, FN_IS_PLAYER_MOVING_INTO_NEW_SPACE, &[]);
+        let bytecode = [event_block(BLOCK_ON_LOAD, &[], &query(1)), event_block(BLOCK_GAME_MODE, &[], &query(2))].concat();
+        esm.scripts.insert(301, ScriptRecord {
+            form_id: 301, edid: String::new(), script_type: 0, ref_count: 0,
+            compiled_size: bytecode.len() as u32, var_count: 2, bytecode, vars: vec![], refs: vec![],
+        });
+        let mut rpg = RpgState::default();
+        let mut ai = RadiantAiState::default();
+        let mut director = ScriptDirector::new();
+        // A direct load has no previous world sample or departing followers.
+        assert_eq!(rpg.world_snapshot.player_moving_into_new_space(), None);
+        director.on_enter_cell(&scene, &esm, &mut rpg, &mut ai, &mut [], Vec3::ZERO, 12.0);
+        assert_eq!(rpg.script_locals[&(201, 1)], 1.0);
+        director.step(0.05, 12.0, Vec3::ZERO, &scene, &esm, &mut rpg, &mut ai, &mut []);
+        let pending = rpg.world_snapshot.clone();
+        assert_eq!(pending.player_moving_into_new_space(), Some(true));
+        assert!(!rpg.script_locals.contains_key(&(401, 2)));
+        director.step(0.20, 12.0, Vec3::ZERO, &scene, &esm, &mut rpg, &mut ai, &mut []);
+        assert_eq!(rpg.script_locals[&(201, 2)], 1.0);
+        assert_eq!(rpg.script_locals[&(401, 2)], 1.0);
+        assert_eq!(rpg.world_snapshot.player_moving_into_new_space(), Some(false));
+        assert_eq!(pending.player_moving_into_new_space(), Some(true));
+        director.step(0.25, 12.0, Vec3::ZERO, &scene, &esm, &mut rpg, &mut ai, &mut []);
+        assert_eq!(rpg.script_locals[&(201, 2)], 0.0);
+        assert_eq!(rpg.script_locals[&(401, 2)], 0.0);
+    }
+
+    #[test]
+    fn travel_pack_distinguishes_loaded_portals_from_walking_and_unsampled_state() {
+        use crate::portal::{transfer_followers_through_portal, ActorTemplateCache};
+        use openbryo_formats::esm::{
+            Condition, PackageRecord, PackageTarget, CTDA_IS_PLAYER_MOVING_INTO_NEW_SPACE, PACK_TYPE_FOLLOW,
+        };
+        let (mut esm, mut scene) = empty_test_world();
+        let mut npc = crate::combat::test_support::npc(501, &[], 0, false, None);
+        npc.packages = vec![601, 602, 603];
+        esm.npcs.insert(501, npc);
+        for (id, value) in [(601, Some(1.0)), (602, Some(0.0)), (603, None)] {
+            let conditions = value.into_iter().map(|comp_val| Condition {
+                operator: 0, func_id: CTDA_IS_PLAYER_MOVING_INTO_NEW_SPACE,
+                param1: 0, param2: 0, comp_val, run_on: 0, reference: 0,
+            }).collect();
+            esm.packages.insert(id, PackageRecord {
+                form_id: id, edid: String::new(), package_type: PACK_TYPE_FOLLOW, flags: 0,
+                schedule: Default::default(), location: None, conditions,
+                target: (id == 601).then_some(PackageTarget {
+                    target_type: 0, target_id: PLAYER_REF_ID, count_or_dist: 0,
+                }),
+                on_begin_script: None, on_end_script: None, on_change_script: None,
+            });
+        }
+        let mut rpg = RpgState::default();
+        scene.is_interior = false;
+        scene.actors.push(make_actor(201, 501, "Observer", Vec3::ZERO));
+        let actors = ActorRuntime::from_scene_actors(&scene.actors, &rpg);
+        let ai = RadiantAiState::new(&scene, &esm);
+        let selected = |rpg: &RpgState, scene: &Scene| {
+            ai.select_active_package(0, 12.0, &scene.actors[0], scene, &esm, rpg).unwrap().form_id
+        };
+        assert_eq!(selected(&rpg, &scene), 603); // missing state cannot pass == 0
+        let mut director = ScriptDirector::new();
+        for (id, x) in [(11, 4095.0), (12, 4097.0)] {
+            // Exterior streaming replaces the tile and samples the new position
+            // without invoking an explicit load or transferring followers.
+            scene.cell_form_id = Some(id);
+            director.refresh_world_snapshot(&scene, &esm, &mut rpg, &ai, &actors, Vec3::X.scale(x), false);
+            assert_eq!(selected(&rpg, &scene), 602);
+        }
+        // A door or fast-travel destination is already loaded before the first
+        // package is resolved, including travel within one exterior worldspace.
+        for interior in [false, true] {
+            let (_, mut dest) = empty_test_world();
+            dest.is_interior = interior;
+            dest.cell_form_id = Some(13);
+            let moved = transfer_followers_through_portal(
+                &scene, &actors, &ai, &dest, Vec3::ZERO, 0.0, &esm, &mut rpg, &mut ActorTemplateCache::new(),
+            );
+            assert_eq!(moved, vec![201]);
+            assert_eq!(selected(&rpg, &scene), 601);
+            let mut dest_ai = RadiantAiState::default();
+            director.on_enter_cell(&dest, &esm, &mut rpg, &mut dest_ai, &mut [], Vec3::ZERO, 12.0);
+            director.step(0.25, 12.0, Vec3::ZERO, &dest, &esm, &mut rpg, &mut dest_ai, &mut []);
+            assert_eq!(selected(&rpg, &scene), 602);
+        }
     }
 
     #[test]

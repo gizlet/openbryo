@@ -955,8 +955,10 @@ pub struct ScriptExecReport {
     pub combat_stops: Vec<u32>,
     pub stop_combat_alarms: Vec<u32>,
     pub force_flee_refs: Vec<u32>,
-    /// `SendAssaultAlarm` / `SendTrespassAlarm` `(victim, perpetrator, faction)`.
+    /// `(victim, perpetrator, faction)` for immediate combat alarms.
     pub assault_alarms: Vec<(u32, u32, u32)>,
+    /// Trespassing has a warning phase before combat can begin.
+    pub trespass_alarms: Vec<(u32, u32, u32)>,
     /// Milestone M12: `Kill` on loaded actors `(victim, killer)` (applied by the director).
     pub kill_requests: Vec<(u32, u32)>,
     /// Milestone M12: `Resurrect` on loaded actors.
@@ -1079,6 +1081,7 @@ impl ScriptExecReport {
         self.stop_combat_alarms.extend(other.stop_combat_alarms);
         self.force_flee_refs.extend(other.force_flee_refs);
         self.assault_alarms.extend(other.assault_alarms);
+        self.trespass_alarms.extend(other.trespass_alarms);
         self.kill_requests.extend(other.kill_requests);
         self.resurrect_requests.extend(other.resurrect_requests);
         self.unconscious_requests.extend(other.unconscious_requests);
@@ -3076,6 +3079,10 @@ fn exec_builtin_call(
         FN_SEND_ASSAULT_ALARM | FN_SEND_TRESPASS_ALARM => {
             let perp = args.first().map(|a| a.as_u32()).unwrap_or(PLAYER_REF_ID);
             let fac = args.get(1).map(|a| a.as_u32()).unwrap_or(0);
+            if func_op == FN_SEND_TRESPASS_ALARM {
+                report.trespass_alarms.push((effective_target, perp, fac));
+                return 0.0;
+            }
             report.assault_alarms.push((effective_target, perp, fac));
             if fac != 0 && perp == PLAYER_REF_ID {
                 rpg.pc_enemy_factions.insert(fac);
@@ -5045,6 +5052,8 @@ fn exec_builtin_call(
             let dlc_id = args.first().map(|a| a.as_u32()).unwrap_or(0);
             if esm.is_dlc_installed(dlc_id) { 1.0 } else { 0.0 }
         }
+        FN_IS_PLAYER_MOVING_INTO_NEW_SPACE => rpg.world_snapshot.player_moving_into_new_space()
+            .map_or(f64::NAN, |active| f64::from(u8::from(active))),
         FN_GET_FRIEND_HIT => activity.map_or(f64::NAN, |a| f64::from(a.friend_hits)),
         op if UNAVAILABLE_QUERIES.contains(&op) => f64::NAN,
         FN_SET_HARDCORE => {
@@ -5689,9 +5698,8 @@ fn grant_player_script_item(
 
 // Recognized queries for which no subsystem currently provides an answer. Keep these
 // visible in the static audit even though the VM knows how to consume the instruction.
-const UNAVAILABLE_QUERIES: [u16; 4] = [
+const UNAVAILABLE_QUERIES: [u16; 3] = [
     FN_HAS_BEEN_EATEN,
-    FN_IS_PLAYER_MOVING_INTO_NEW_SPACE,
     FN_IS_PLAYER_GRABBED_REF,
     FN_GET_OWNER_LAST_TARGET,
 ];
@@ -6601,6 +6609,26 @@ mod tests {
     }
 
     #[test]
+    fn trespass_alarm_survives_report_merge_without_starting_an_assault() {
+        let esm = empty_esm();
+        let mut rpg = RpgState::default();
+        let mut rep = ScriptExecReport::default();
+        let params = [2, 0, b'r', 1, 0, b'r', 2, 0];
+        let refs = [PLAYER_REF_ID, 99];
+        exec_builtin_call(FN_SEND_TRESPASS_ALARM, &params, Some(88), &refs, &esm,
+            &mut rpg, &ScriptContext::default(), &mut rep, &mut 0);
+        let mut merged = ScriptExecReport::default();
+        merged.merge(rep);
+        assert_eq!(merged.trespass_alarms, vec![(88, PLAYER_REF_ID, 99)]);
+        assert!(merged.assault_alarms.is_empty());
+        assert!(!rpg.pc_enemy_factions.contains(&99));
+        exec_builtin_call(FN_SEND_ASSAULT_ALARM, &params, Some(88), &refs, &esm,
+            &mut rpg, &ScriptContext::default(), &mut merged, &mut 0);
+        assert_eq!(merged.assault_alarms, vec![(88, PLAYER_REF_ID, 99)]);
+        assert!(rpg.pc_enemy_factions.contains(&99));
+    }
+
+    #[test]
     fn unsupported_script_comparisons_propagate_without_clobbering_set_targets() {
         let esm = empty_esm();
         let mut rpg = RpgState::default();
@@ -6632,6 +6660,29 @@ mod tests {
         rpg.script_locals.insert((ctx.owner_id, 1), 8.0);
         exec_set_stmt(&stmt, None, &[], &esm, &mut rpg, &ctx, &mut report, &mut 0);
         assert_eq!(rpg.script_locals[&(ctx.owner_id, 1)], 8.0);
+    }
+
+    #[test]
+    fn space_entry_query_preserves_missing_and_loaded_combat_only_states() {
+        use openbryo_formats::esm::{eval_condition, Condition};
+        let esm = empty_esm();
+        let mut rpg = RpgState::default();
+        let mut report = ScriptExecReport::default();
+        let mut expr = query(0x1166, &[]);
+        expr.extend_from_slice(b" 0 ==");
+        let idle = Condition { func_id: 358, operator: 0, comp_val: 0.0, param1: 0, param2: 0, run_on: 0, reference: 0 };
+        for (loaded, entering, expected) in [(false, false, None), (true, false, Some(true)), (true, true, Some(false))] {
+            let world = std::sync::Arc::make_mut(&mut rpg.world_snapshot);
+            world.loaded = loaded;
+            world.player_entering_space = entering;
+            assert!(world.condition_frame().is_none());
+            let ctx = rpg.build_condition_context(0, None, false, None);
+            assert_eq!(eval_condition(&idle, &ctx), expected);
+            let value = eval_rpn(&expr, &[], &esm, &mut rpg, &ScriptContext::default(), &mut report, &mut 0);
+            assert_eq!(value, expected.map(|v| f64::from(u8::from(v))));
+        }
+        assert!(report.unknown_opcodes.is_empty());
+        assert!(!UNAVAILABLE_QUERIES.contains(&0x1166));
     }
 
     #[test]
