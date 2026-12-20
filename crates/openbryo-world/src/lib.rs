@@ -45,10 +45,19 @@ pub enum AlphaMode {
     Additive,
 }
 
+/// A named NIF surface addressed by SwapTexture. A shared local-space mesh
+/// has reference zero until the cell decoder binds a placed instance.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct TextureTarget {
+    pub reference: u32,
+    pub node: String,
+}
+
 /// Compact per-batch surface material properties extracted from NIF `BSShaderPPLightingProperty`
 /// / `BSShaderTextureSet` / `NiMaterialProperty` and ESM `TXST` overrides.
 #[derive(Clone, Debug, PartialEq)]
 pub struct MaterialProps {
+    pub texture_target: Option<Box<TextureTarget>>,
     pub normal_map: Option<String>,
     pub glow_map: Option<String>,
     pub env_mask: Option<String>,
@@ -63,6 +72,7 @@ pub struct MaterialProps {
 impl Default for MaterialProps {
     fn default() -> Self {
         Self {
+            texture_target: None,
             normal_map: None,
             glow_map: None,
             env_mask: None,
@@ -79,6 +89,7 @@ impl Default for MaterialProps {
 /// identical materials.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Default)]
 pub struct MaterialKey {
+    pub texture_target: Option<Box<TextureTarget>>,
     pub normal_map: Option<String>,
     pub glow_map: Option<String>,
     pub env_mask: Option<String>,
@@ -93,7 +104,7 @@ impl MaterialProps {
     /// Returns `true` when all material properties match [`MaterialProps::default`].
     #[inline]
     pub fn is_default(&self) -> bool {
-        !self.has_material_payload() && !self.is_skin
+        !self.has_material_payload() && !self.is_skin && self.texture_target.is_none()
     }
 
     /// Returns `true` when any of the serialized variable-length PBR payload fields
@@ -134,6 +145,7 @@ impl MaterialProps {
             0.0
         };
         Self {
+            texture_target: None,
             normal_map: mesh.normal_map.clone(),
             glow_map: mesh.glow_map.clone(),
             env_mask: mesh.env_mask.clone(),
@@ -158,6 +170,7 @@ impl MaterialProps {
             ((v / max_v).clamp(0.0, 1.0) * 255.0).round() as u8
         };
         MaterialKey {
+            texture_target: self.texture_target.clone(),
             normal_map: self.normal_map.clone(),
             glow_map: self.glow_map.clone(),
             env_mask: self.env_mask.clone(),

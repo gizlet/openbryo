@@ -198,6 +198,19 @@ impl StaticMeshWriter {
         write_mesh_batches_quantized(&mut w, &mesh.batches);
         // Pack v22+: append compact Havok `bhk*` collision triangles (u16 quantized when span fits).
         write_static_collision(&mut w, mesh.has_bhk, &mesh.collision_tris);
+        // Optional tail inside this mesh's bounded zlib payload. Existing meshes
+        // without script-addressable surfaces retain the exact previous layout.
+        let named = mesh.batches.iter().filter(|b| b.material.texture_target.is_some()).count();
+        if named > 0 {
+            w.write_bytes(b"SWAP");
+            w.write_u32(named as u32);
+            for (index, batch) in mesh.batches.iter().enumerate() {
+                if let Some(target) = &batch.material.texture_target {
+                    w.write_u32(index as u32);
+                    w.write_str(&target.node);
+                }
+            }
+        }
         let raw = w.into_bytes();
         let uncompressed_len = raw.len() as u32;
 
@@ -558,12 +571,27 @@ impl StaticMeshPack {
 
         let mut r = BinReader::new(&raw);
         let aabb = r.read_aabb()?;
-        let batches = read_mesh_batches_quantized(&mut r)?;
+        let mut batches = read_mesh_batches_quantized(&mut r)?;
         let (has_bhk, collision_tris) = if self.version >= 22 && r.remaining() >= 1 {
             read_static_collision(&mut r)?
         } else {
             (false, Vec::new())
         };
+        if r.remaining() >= 4 && r.read_slice(4)? == b"SWAP" {
+            let count = r.read_u32()? as usize;
+            if count > batches.len() {
+                return Err(FormatError::InvalidData("too many SwapTexture nodes".into()));
+            }
+            for _ in 0..count {
+                let index = r.read_u32()? as usize;
+                let node = r.read_str()?;
+                let batch = batches.get_mut(index).filter(|b| b.material.texture_target.is_none())
+                    .ok_or_else(|| FormatError::InvalidData("invalid SwapTexture batch".into()))?;
+                batch.material.texture_target = Some(Box::new(openbryo_world::TextureTarget {
+                    reference: 0, node,
+                }));
+            }
+        }
         let decoded = Arc::new(StaticMesh {
             aabb,
             batches,

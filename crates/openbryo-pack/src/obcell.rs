@@ -1804,6 +1804,10 @@ fn decode_cell(
                         sb.alpha_mode,
                         sb.layer,
                     );
+                    let mut material_key = sb.material.key();
+                    if let Some(target) = &mut material_key.texture_target {
+                        target.reference = inst.refr_form_id;
+                    }
                     let key = RebatchKey {
                         bucket_x: bx,
                         bucket_y: by,
@@ -1813,7 +1817,7 @@ fn decode_cell(
                         double_sided: sb.double_sided,
                         unlit: sb.unlit,
                         layer: sb.layer,
-                        material_key: sb.material.key(),
+                        material_key,
                     };
                     let dst = batch_map.entry(key).or_insert_with(|| MeshBatch {
                         vertices: Vec::with_capacity(sb.vertices.len()),
@@ -1825,7 +1829,13 @@ fn decode_cell(
                         layer: sb.layer,
                         aabb: Aabb::EMPTY,
                         max_draw_dist,
-                        material: sb.material.clone(),
+                        material: {
+                            let mut material = sb.material.clone();
+                            if let Some(target) = &mut material.texture_target {
+                                target.reference = inst.refr_form_id;
+                            }
+                            material
+                        },
                     });
                     let base = dst.vertices.len();
                     let base_u32 = base as u32;
@@ -2753,6 +2763,7 @@ pub(crate) fn read_mesh_batches_quantized(r: &mut BinReader<'_>) -> Result<Vec<M
         let max_draw_dist = r.read_f32()?;
         let material = if has_material {
             MaterialProps {
+                texture_target: None,
                 normal_map: r.read_opt_str()?,
                 glow_map: r.read_opt_str()?,
                 env_mask: r.read_opt_str()?,
@@ -3990,6 +4001,25 @@ mod tests {
                 assert!((iv_exp.pos[c] - iv_got.pos[c]).abs() < 0.05);
             }
         }
+
+        // Ordinary surfaces above still coalesce. Script-addressable nodes
+        // keep the instance reference after shared mesh expansion and rebatching.
+        let mut named = local_mesh.clone();
+        named.batches[0].material.texture_target = Some(Box::new(openbryo_world::TextureTarget {
+            reference: 0, node: "panel:0".to_string(),
+        }));
+        let named_path = obstm_path.with_extension("named.obstm");
+        write_static_mesh_pack(&named_path, &[("test.nif".into(), 0, named)]).unwrap();
+        let named_pack = StaticMeshPack::open(&named_path).unwrap();
+        let expanded = decode_scene_with_statics(&v17_bytes, Some(&named_pack)).unwrap();
+        let mut refs: Vec<_> = expanded.batches.iter().map(|b| {
+            let target = b.material.texture_target.as_deref().unwrap();
+            assert_eq!(target.node, "panel:0");
+            target.reference
+        }).collect();
+        refs.sort_unstable();
+        assert_eq!(refs, [0x0010_0001, 0x0010_0002, 0x0010_0003]);
+        let _ = std::fs::remove_file(named_path);
 
         // Missing statics.obstm on an instanced v17 cell must return a clean error.
         assert!(decode_scene(&v17_bytes).is_err());

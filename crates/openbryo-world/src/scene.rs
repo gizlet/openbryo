@@ -34,11 +34,19 @@ pub struct NifCache {
     entries: HashMap<String, (u64, Option<NifFile>)>,
     door_models: HashMap<String, Option<NifDoorModel>>,
     clock: u64,
+    script_textures: Option<std::sync::Arc<crate::script::ScriptTextures>>,
 }
 
 impl NifCache {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Share the compiled swap inventory between raw cells and offline mesh baking.
+    pub fn script_textures(&mut self, esm: &EsmIndex) -> std::sync::Arc<crate::script::ScriptTextures> {
+        self.script_textures.get_or_insert_with(|| {
+            std::sync::Arc::new(crate::script::ScriptTextures::collect(esm))
+        }).clone()
     }
 
     pub fn len(&self) -> usize {
@@ -928,7 +936,11 @@ pub fn refr_transform(pos: [f32; 3], rot: [f32; 3], scale: f32) -> Transform {
 
 /// Convert a parsed local-space `NifFile` (with optional resolved `(submesh_idx, tex_path)` `MODS`
 /// alternate diffuse textures) into local-space `MeshBatch`es merged by material attributes.
-pub fn build_local_nif_batches(nif: &NifFile, alt_textures: &[(u16, String)]) -> (Aabb, Vec<MeshBatch>) {
+pub fn build_local_nif_batches(
+    nif: &NifFile,
+    alt_textures: &[(u16, String)],
+    scripts: &crate::script::ScriptTextures,
+) -> (Aabb, Vec<MeshBatch>) {
     #[derive(Clone, PartialEq, Eq, Hash)]
     struct LocalKey {
         texture: Option<String>,
@@ -957,7 +969,8 @@ pub fn build_local_nif_batches(nif: &NifFile, alt_textures: &[(u16, String)]) ->
             NifAlphaMode::AlphaBlend => AlphaMode::AlphaBlend,
             NifAlphaMode::Additive => AlphaMode::Additive,
         };
-        let material = MaterialProps::from_nif_mesh(mesh);
+        let mut material = MaterialProps::from_nif_mesh(mesh);
+        material.texture_target = scripts.target(0, &mesh.node_name);
 
         let key = LocalKey {
             texture: tex_path,
@@ -1017,6 +1030,7 @@ pub fn build_local_nif_batches(nif: &NifFile, alt_textures: &[(u16, String)]) ->
             .then_with(|| a.double_sided.cmp(&b.double_sided))
             .then_with(|| a.unlit.cmp(&b.unlit))
             .then_with(|| a.texture_path.cmp(&b.texture_path))
+            .then_with(|| a.material.texture_target.cmp(&b.material.texture_target))
     });
 
     (union_aabb, out)
@@ -2827,6 +2841,7 @@ pub(crate) fn emit_refr(
     if is_swing_door {
         nif_cache.ensure_door_model(vfs, model_path);
     }
+    let scripts = nif_cache.script_textures(esm);
     let (nif_opt, door_model_opt) = nif_cache.get_with_door_model(model_path);
     let nif = nif_opt?;
     let xform = refr_transform(refr.pos, refr.rot, refr.scale);
@@ -3253,6 +3268,7 @@ pub(crate) fn emit_refr(
         // Apply ESM MODS alternate texture override if present.
         let mut tex_path = mesh.diffuse_texture.clone();
         let mut material = MaterialProps::from_nif_mesh(mesh);
+        material.texture_target = scripts.target(refr.form_id, &mesh.node_name);
         if !base.alt_textures.is_empty() {
             if let Some(alt) = base.alt_textures.iter().find(|a| {
                 (!mesh.node_name.is_empty() && a.node_name.eq_ignore_ascii_case(&mesh.node_name))
@@ -3499,6 +3515,7 @@ pub(crate) fn finalize_batches(
             .cmp(&rank(b.alpha_mode))
             .then_with(|| a.layer.cmp(&b.layer))
             .then_with(|| a.texture_path.cmp(&b.texture_path))
+            .then_with(|| a.material.texture_target.cmp(&b.material.texture_target))
     });
     batches
 }

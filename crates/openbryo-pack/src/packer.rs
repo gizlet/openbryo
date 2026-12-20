@@ -1302,7 +1302,10 @@ pub fn run_pack(cfg: &PackConfig) -> Result<PackReport> {
     let mut actor_cell_entries: Vec<(u32, u32, String)> = Vec::new();
     let mut seen_cell_keys: HashSet<String> = HashSet::new();
     let mut failed_cells: Vec<String> = Vec::new();
-    let mut static_registry = StaticMeshRegistry::create(pack_dir.join("statics.obstm"))?;
+    let mut shared_nif_cache = NifCache::new();
+    let script_textures = shared_nif_cache.script_textures(&esm);
+    needed_textures.extend(script_textures.paths.iter().cloned());
+    let mut static_registry = StaticMeshRegistry::create(pack_dir.join("statics.obstm"), script_textures)?;
     let mut total_static_instances = 0usize;
     let verbose_progress = total_planned >= 25;
     let trim_nif_cache = |cache: &mut NifCache| {
@@ -1318,7 +1321,6 @@ pub fn run_pack(cfg: &PackConfig) -> Result<PackReport> {
         .chain(plan.legacy_exterior_specs.iter())
         .collect();
     let int_total = int_specs.len();
-    let mut shared_nif_cache = NifCache::new();
     for (int_idx, spec) in int_specs.into_iter().enumerate() {
         let target = CellTarget::parse(spec);
         let (cell_key, edid, is_interior, resolved_world, grid) =
@@ -2525,13 +2527,17 @@ struct RegisteredStaticMesh {
 }
 
 struct StaticMeshRegistry {
+    script_textures: std::sync::Arc<openbryo_world::script::ScriptTextures>,
     writer: StaticMeshWriter,
     map: HashMap<StaticMeshKey, Option<RegisteredStaticMesh>>,
 }
 
 impl StaticMeshRegistry {
-    fn create<P: AsRef<Path>>(path: P) -> Result<Self> {
+    fn create<P: AsRef<Path>>(
+        path: P, script_textures: std::sync::Arc<openbryo_world::script::ScriptTextures>,
+    ) -> Result<Self> {
         Ok(Self {
+            script_textures,
             writer: StaticMeshWriter::create(path)?,
             map: HashMap::new(),
         })
@@ -2579,7 +2585,7 @@ impl StaticMeshRegistry {
                 } else {
                     Vec::new()
                 };
-                let (orig_aabb, mut batches) = build_local_nif_batches(nif, alt_textures);
+                let (orig_aabb, mut batches) = build_local_nif_batches(nif, alt_textures, &self.script_textures);
                 let local_diag = if orig_aabb.is_valid() {
                     orig_aabb.max.sub(orig_aabb.min).length()
                 } else {
@@ -2747,7 +2753,11 @@ fn bake_and_write_instanced_cell(
                     double_sided: spec.double_sided,
                     unlit: spec.unlit,
                     layer: spec.layer,
-                    material_key: spec.material_key.clone(),
+                    material_key: {
+                        let mut key = spec.material_key.clone();
+                        if let Some(target) = &mut key.texture_target { target.reference = p.refr_form_id; }
+                        key
+                    },
                 });
             }
             inst_tris_after += reg.triangle_count;

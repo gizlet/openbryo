@@ -1172,36 +1172,80 @@ impl ArgVal {
     }
 }
 
+/// Walk instruction boundaries, including statements inside Begin blocks.
+/// OP_REF has a two-byte operand in place of the usual payload length.
+fn statements(mut code: &[u8]) -> impl Iterator<Item = (u16, &[u8])> {
+    std::iter::from_fn(move || {
+        let header = code.get(..4)?;
+        let op = u16_le(header, 0);
+        let size = if op == OP_REF { 0 } else { u16_le(header, 2) as usize };
+        let payload = code.get(4..4 + size)?;
+        code = &code[4 + size..];
+        Some((op, payload))
+    })
+}
+
 /// `true` when a compiled `SCDA` stream contains a statement-level call to function `op`.
 pub fn scda_calls_function(bytecode: &[u8], op: u16) -> bool {
-    let mut pc = 0usize;
-    let len = bytecode.len();
-    while pc + 2 <= len {
-        let cur = u16_le(bytecode, pc);
-        pc += 2;
-        if cur == OP_REF {
-            pc += 2;
-            continue;
-        }
-        if cur == op {
-            return true;
-        }
-        if pc + 2 > len {
-            break;
-        }
-        let slen = u16_le(bytecode, pc) as usize;
-        pc += 2;
-        if cur == OP_BEGIN {
-            // `Begin` header length covers only the block header; continue into the body.
-            pc += slen.min(len.saturating_sub(pc));
-            continue;
-        }
-        if pc + slen > len {
-            break;
-        }
-        pc += slen;
+    statements(bytecode).any(|(cur, _)| cur == op)
+}
+
+/// The command accepts relative texture paths without the textures folder or DDS suffix.
+pub fn swap_texture_path(raw: &str) -> Option<String> {
+    let path = openbryo_formats::normalize_vfs_path(raw);
+    let mut path = path.strip_prefix("textures\\").unwrap_or(&path).to_string();
+    if path.is_empty() || path.contains([':', '\0']) || path.split('\\').any(|part| matches!(part, "" | "." | "..")) {
+        return None;
     }
-    false
+    if !path.ends_with(".dds") { path.push_str(".dds"); }
+    Some(format!("textures\\{path}"))
+}
+
+/// Only split geometry for node names actually addressed by compiled scripts.
+/// This avoids one draw call per placement for ordinary shared static meshes.
+#[derive(Default)]
+pub struct ScriptTextures {
+    pub paths: std::collections::HashSet<String>,
+    nodes: Vec<String>,
+}
+
+impl ScriptTextures {
+    pub fn collect(esm: &EsmIndex) -> Self {
+        let mut out = Self::default();
+        visit_scda(esm, |code| out.scan(code));
+        out
+    }
+
+    pub fn addresses(&self, name: &str) -> bool {
+        !name.is_empty() && self.nodes.iter().any(|node| name.eq_ignore_ascii_case(node))
+    }
+
+    pub fn target(&self, reference: u32, node: &str) -> Option<Box<crate::TextureTarget>> {
+        self.addresses(node).then(|| Box::new(crate::TextureTarget {
+            reference, node: node.to_ascii_lowercase(),
+        }))
+    }
+
+    fn scan(&mut self, code: &[u8]) {
+        fn text<'a>(data: &mut &'a [u8]) -> Option<&'a str> {
+            let len = u16_le(data.get(..2)?, 0) as usize;
+            let text = std::str::from_utf8(data.get(2..2 + len)?).ok()?;
+            *data = &data[2 + len..];
+            Some(text.trim_end_matches('\0'))
+        }
+        for (op, args) in statements(code) {
+            if op != FN_SWAP_TEXTURE || args.len() < 5 || u16_le(args, 0) != 3
+                || !matches!(args[2], b'r' | b'f' | b's')
+            {
+                continue;
+            }
+            let mut strings = &args[5..];
+            let Some(node) = text(&mut strings).filter(|s| !s.is_empty()) else { continue };
+            let Some(path) = text(&mut strings).and_then(swap_texture_path) else { continue };
+            self.paths.insert(path);
+            if !self.addresses(node) { self.nodes.push(node.to_string()); }
+        }
+    }
 }
 
 /// Inspect all `Begin <block_type>` block IDs contained inside a compiled `SCDA` stream.
@@ -6131,28 +6175,8 @@ fn scan_scda_blob_for_audit(
     stmt_counts: &mut std::collections::HashMap<u16, usize>,
     expr_counts: &mut std::collections::HashMap<u16, usize>,
 ) {
-    let mut pc = 0usize;
-    let len = bytecode.len();
-    while pc + 2 <= len {
-        let op = u16_le(bytecode, pc);
-        pc += 2;
-        if op == OP_REF {
-            if pc + 2 > len {
-                break;
-            }
-            pc += 2;
-            continue;
-        }
-        if pc + 2 > len {
-            break;
-        }
-        let slen = u16_le(bytecode, pc) as usize;
-        pc += 2;
-        if pc + slen > len {
-            break;
-        }
-        let payload = &bytecode[pc..pc + slen];
-        pc += slen;
+    for (op, payload) in statements(bytecode) {
+        let slen = payload.len();
         match op {
             OP_IF | OP_ELSEIF if slen >= 4 => {
                 let expr_len = u16_le(payload, 2) as usize;
@@ -6179,43 +6203,24 @@ fn scan_scda_blob_for_audit(
     }
 }
 
-/// Scan ALL compiled `SCDA` blobs across `SCPT`, `QUST` stage result scripts, `INFO` Begin/End
-/// result scripts, `TERM` menu entries, and `PACK` `POBA`/`POEA`/`POCA` scripts. These counts describe static
-/// dispatch, independent of runtime data availability or the branches actually executed.
-pub fn audit_esm_scda_coverage(esm: &EsmIndex) -> ScdaCoverageAudit {
-    let mut total_blobs = 0usize;
-    let mut stmt_counts: std::collections::HashMap<u16, usize> = std::collections::HashMap::new();
-    let mut expr_counts: std::collections::HashMap<u16, usize> = std::collections::HashMap::new();
-
+fn visit_scda(esm: &EsmIndex, mut visit: impl FnMut(&[u8])) {
     for sc in esm.scripts.values() {
-        if !sc.bytecode.is_empty() {
-            total_blobs += 1;
-            scan_scda_blob_for_audit(&sc.bytecode, &mut stmt_counts, &mut expr_counts);
-        }
+        visit(&sc.bytecode);
     }
     for q in esm.quests.values() {
         for st in &q.stages {
             for rs in &st.result_scripts {
-                if !rs.bytecode.is_empty() {
-                    total_blobs += 1;
-                    scan_scda_blob_for_audit(&rs.bytecode, &mut stmt_counts, &mut expr_counts);
-                }
+                visit(&rs.bytecode);
             }
         }
     }
     for info in &esm.dialogue().infos {
         for rs in info.result_scripts.iter().chain(info.end_scripts.iter()) {
-            if !rs.bytecode.is_empty() {
-                total_blobs += 1;
-                scan_scda_blob_for_audit(&rs.bytecode, &mut stmt_counts, &mut expr_counts);
-            }
+            visit(&rs.bytecode);
         }
     }
     for item in esm.terminals.values().flat_map(|term| &term.items) {
-        if !item.result_script.is_empty() {
-            total_blobs += 1;
-            scan_scda_blob_for_audit(&item.result_script, &mut stmt_counts, &mut expr_counts);
-        }
+        visit(&item.result_script);
     }
     for pk in esm.packages.values() {
         for sc in [
@@ -6226,12 +6231,25 @@ pub fn audit_esm_scda_coverage(esm: &EsmIndex) -> ScdaCoverageAudit {
         .into_iter()
         .flatten()
         {
-            if !sc.bytecode.is_empty() {
-                total_blobs += 1;
-                scan_scda_blob_for_audit(&sc.bytecode, &mut stmt_counts, &mut expr_counts);
-            }
+            visit(&sc.bytecode);
         }
     }
+}
+
+/// Scan ALL compiled `SCDA` blobs across `SCPT`, `QUST` stage result scripts, `INFO` Begin/End
+/// result scripts, `TERM` menu entries, and `PACK` `POBA`/`POEA`/`POCA` scripts. These counts describe static
+/// dispatch, independent of runtime data availability or the branches actually executed.
+pub fn audit_esm_scda_coverage(esm: &EsmIndex) -> ScdaCoverageAudit {
+    let mut total_blobs = 0usize;
+    let mut stmt_counts: std::collections::HashMap<u16, usize> = std::collections::HashMap::new();
+    let mut expr_counts: std::collections::HashMap<u16, usize> = std::collections::HashMap::new();
+
+    visit_scda(esm, |code| {
+        if !code.is_empty() {
+            total_blobs += 1;
+            scan_scda_blob_for_audit(code, &mut stmt_counts, &mut expr_counts);
+        }
+    });
 
     let mut combined: std::collections::HashMap<u16, usize> = stmt_counts.clone();
     for (&op, &cnt) in &expr_counts {
@@ -6615,6 +6633,31 @@ mod tests {
         expr.extend_from_slice(&(params.len() as u16).to_le_bytes());
         expr.extend_from_slice(params);
         expr
+    }
+
+    #[test]
+    fn swap_texture_inventory_uses_only_complete_statement_operands() {
+        let mut args = vec![3, 0, b'r', 1, 0];
+        for text in ["Screen:0", "Interface/Panel"] {
+            args.extend_from_slice(&(text.len() as u16).to_le_bytes());
+            args.extend_from_slice(text.as_bytes());
+        }
+        let mut code = FN_SWAP_TEXTURE.to_le_bytes().to_vec();
+        code.extend_from_slice(&(args.len() as u16).to_le_bytes());
+        code.extend_from_slice(&args);
+        let mut catalog = ScriptTextures::default();
+        catalog.scan(&code[..code.len() - 1]);
+        let mut nested = FN_SHOW_MESSAGE.to_le_bytes().to_vec();
+        nested.extend_from_slice(&(code.len() as u16).to_le_bytes());
+        nested.extend_from_slice(&code);
+        catalog.scan(&nested);
+        assert!(catalog.paths.is_empty());
+        catalog.scan(&code);
+        assert!(catalog.paths.contains(r"textures\interface\panel.dds"));
+        assert!(catalog.addresses("screen:0"));
+        assert!(!catalog.addresses("screen:1"));
+        assert_eq!(swap_texture_path("Data/Textures/PANEL.DDS").as_deref(), Some(r"textures\panel.dds"));
+        assert!(swap_texture_path("../other").is_none());
     }
 
     #[test]
