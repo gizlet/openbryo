@@ -27,9 +27,14 @@ fn all_modeled_notes_survive_full_world_packing() {
             .map(move |c| (w.edid.as_str(), c))
     });
     for (world, cell) in interiors_src.chain(tiles) {
+        // The source index counts REFR headers, including disabled placements.
+        // A terrain-only cell cannot own a note. Unknown counts still need a scan.
+        if !cell.is_populated_or_unknown() {
+            continue;
+        }
         let refs: Vec<_> = source
             .load_cell_meta_contents(cell)
-            .unwrap()
+            .unwrap_or_else(|e| panic!("source {world} CELL {:08X}: {e}", cell.form_id))
             .refrs
             .into_iter()
             .filter(|r| {
