@@ -11,6 +11,7 @@ use openbryo_gfx::sdl::*;
 use openbryo_world::script::{scda_calls_function, FN_SHOW_BARTER_MENU};
 
 mod dialogue;
+mod lucky38;
 mod nellis;
 mod travel;
 use dialogue::conversation;
@@ -211,6 +212,12 @@ impl Pilot {
                 return Ok(Some(InputFrame::press(CONTROLLER_BUTTON_B)));
             }
             AppOverlay::Dialogue(s) => return conversation(v, plan, id, s).map(Some),
+            AppOverlay::MessageBox(m) if plan.route == Route::House => {
+                if let Some((_, _, actor)) = self.goal {
+                    return lucky38::prompt(v, actor, m);
+                }
+                return Ok(None);
+            }
             AppOverlay::MessageBox(m) if v.esm.quests[&id].edid == "VMS23" => {
                 return Ok(self.goal.and_then(|(_, _, rid)| nellis::prompt(v, rid, m)));
             }
@@ -813,6 +820,7 @@ pub(super) fn check_route_metadata(esm: &crate::EsmIndex) {
     // Static reachability only. Walking those hops, locks and all, is checked
     // separately in the continuous integration tests.
     dialogue::check_persuasion(esm);
+    lucky38::check(esm);
     nellis::check(esm);
     travel::check_strip_gates(esm);
     let graph = CellPortalGraph::from_esm(esm);
