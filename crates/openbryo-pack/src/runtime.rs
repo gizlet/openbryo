@@ -1057,54 +1057,30 @@ impl PackedDataset {
                 if let Some(crea) = esm.creatures.get(&base_id) {
                     if let Some(target_skel) = crea.skeleton_model.as_deref() {
                         let target_skel_low = target_skel.replace('/', "\\").to_ascii_lowercase();
-                        let mut skel_cells: Vec<usize> = Vec::new();
-                        for (other_id, other_crea) in &esm.creatures {
-                            if *other_id == base_id {
+                        // Hash map order varies across runs. Prefer the same visual parts,
+                        // then the cheapest cell and a stable actor ID for a repeatable replay.
+                        let mut candidates = Vec::new();
+                        for (&other_id, other) in &esm.creatures {
+                            if other_id == base_id || !other.skeleton_model.as_ref().is_some_and(|s|
+                                s.replace('/', "\\").eq_ignore_ascii_case(&target_skel_low)) {
                                 continue;
                             }
-                            let same = other_crea
-                                .skeleton_model
-                                .as_deref()
-                                .map(|s| s.replace('/', "\\").eq_ignore_ascii_case(&target_skel_low))
-                                .unwrap_or(false);
-                            if same {
-                                if let Some(list) = self.actor_base_to_cells.get(other_id) {
-                                    for &idx in list {
-                                        if !skel_cells.contains(&idx) {
-                                            skel_cells.push(idx);
-                                            if skel_cells.len() >= 4 {
-                                                break;
-                                            }
-                                        }
-                                    }
+                            if let Some(cells) = self.actor_base_to_cells.get(&other_id) {
+                                for &idx in cells {
+                                    candidates.push((other.model_parts != crea.model_parts,
+                                        self.manifest.cells[idx].byte_len, other_id, idx));
                                 }
                             }
-                            if skel_cells.len() >= 4 {
-                                break;
-                            }
                         }
-                        for idx in skel_cells {
-                            if let Ok(actors) = self.actors_for_lookup(idx) {
-                                if let Some(mut a) = actors.into_iter().find(|a| {
-                                    a.is_creature
-                                        && a.skin_rig
-                                            .as_ref()
-                                            .map(|r| {
-                                                r.skeleton_path
-                                                    .replace('/', "\\")
-                                                    .eq_ignore_ascii_case(&target_skel_low)
-                                            })
-                                            .unwrap_or(false)
-                                }) {
-                                    a.form_id = actor_ref_id;
-                                    a.base_id = base_id;
-                                    if !crea.full_name.is_empty() {
-                                        a.name = crea.full_name.clone();
-                                    }
-                                    a.edid = crea.edid.clone();
-                                    a.max_hp = crea.health.max(1) as f32;
-                                    a.attack_damage = crea.attack_damage.max(0) as f32;
-                                    return Some(a);
+                        candidates.sort_unstable();
+                        for (_, _, other_id, idx) in candidates.into_iter().take(4) {
+                            let cell = &self.manifest.cells[idx];
+                            let path = self.resolve_pack_file(&format!("cells/{}.obcell", cell.key));
+                            if let Ok(Some(model)) = crate::obcell::read_cell_actor(&path, other_id, true) {
+                                if let Some(actor) = openbryo_world::actors::creature_from_geometry(
+                                    esm, actor_ref_id, base_id, model,
+                                ) {
+                                    return Some(actor);
                                 }
                             }
                         }
@@ -1168,18 +1144,9 @@ impl PackedDataset {
                                 .map(|r| r.skeleton_path.replace('/', "\\").eq_ignore_ascii_case(ts))
                                 .unwrap_or(false)
                         {
-                            let mut m = a;
-                            m.form_id = actor_ref_id;
-                            m.base_id = base_id;
-                            if let Some(crea) = esm.creatures.get(&base_id) {
-                                if !crea.full_name.is_empty() {
-                                    m.name = crea.full_name.clone();
-                                }
-                                m.edid = crea.edid.clone();
-                                m.max_hp = crea.health.max(1) as f32;
-                                m.attack_damage = crea.attack_damage.max(0) as f32;
-                            }
-                            skel_match = Some(m);
+                            skel_match = openbryo_world::actors::creature_from_geometry(
+                                esm, actor_ref_id, base_id, a,
+                            );
                         }
                     }
                 }

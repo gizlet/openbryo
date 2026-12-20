@@ -2213,6 +2213,37 @@ mod tests {
     }
 
     #[test]
+    fn sharing_a_skeleton_does_not_share_stats_or_inventory() {
+        use crate::actors::{creature_from_geometry, ActorSkinRig};
+        use openbryo_formats::esm::CreaRecord;
+        let mut esm = crate::portal::make_two_interior_esm();
+        esm.creatures.insert(501, CreaRecord {
+            form_id: 501, edid: "Target".into(), full_name: "Small creature".into(),
+            skeleton_model: Some("actors/creature/skeleton.nif".into()), model_parts: vec!["body.nif".into()],
+            voice_type_id: None, template_id: None, base_scale: 0.75, acbs_flags: 0, level: 1,
+            health: 18, attack_damage: 4, aggression: 0, inventory: Vec::new(), factions: Vec::new(),
+            packages: Vec::new(), script_id: None, combat_style_id: None, body_part_data_id: None,
+            kffz: Vec::new(), cscr: None, starts_dead: false, stats: Default::default(),
+        });
+        let mut model = make_test_actor(30, 31, "Donor", "Donor", Vec3::ZERO);
+        model.is_creature = true;
+        model.initially_dead = true;
+        model.has_ranged_weapon = true;
+        model.equipped_weapon_id = Some(92);
+        model.loot_items.push((92, 5));
+        assert!(creature_from_geometry(&esm, 502, 501, model.clone()).is_none());
+        model.skin_rig = Some(ActorSkinRig::new(
+            "Actors/Creature/Skeleton.nif".into(), Default::default(), vec![],
+        ));
+        let instance = creature_from_geometry(&esm, 502, 501, model).unwrap();
+        assert_eq!((instance.form_id, instance.base_id), (502, 501));
+        assert_eq!((instance.max_hp, instance.attack_damage), (18.0, 4.0));
+        assert_eq!((instance.transform.scale, instance.local_height), (0.75, 96.0));
+        assert!(!instance.initially_dead && !instance.has_ranged_weapon);
+        assert!(instance.equipped_weapon_id.is_none() && instance.loot_items.is_empty());
+    }
+
+    #[test]
     fn exterior_walkers_keep_their_pose_across_loaded_tiles() {
         use crate::portal::{reconcile_scene_actors, ActorTemplateCache, ActorWorldPlacement};
         use crate::streaming::WorldStreamer;

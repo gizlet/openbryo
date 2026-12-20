@@ -3314,9 +3314,47 @@ fn build_creature(
         scale,
     };
 
-    let world_aabb = transform_aabb(&local_aabb, &transform);
-    let local_height = ((local_aabb.max.z - local_aabb.min.z) * scale).clamp(24.0, 260.0);
     let triangle_count: usize = local_batches.iter().map(|(b, _)| b.indices.len() / 3).sum();
+    let (merged_batches, batch_rigs) = merge_actor_batches(local_batches);
+    let skin_rig = Some(ActorSkinRig::new(
+        normalize_vfs_path(skel_path),
+        skeleton,
+        batch_rigs,
+    ));
+    Some(assemble_creature(
+        esm, &crea, placed.form_id, placed.starts_dead, transform, local_aabb,
+        triangle_count, (idx as f32) * 1.37, merged_batches, skin_rig,
+    ))
+}
+
+/// Reuse geometry for a missing placement in a legacy pack. Combat stats, inventory,
+/// initial state, and body scale must come from the requested CREA and its templates.
+pub fn creature_from_geometry(
+    esm: &EsmIndex, form_id: u32, base_id: u32, model: ActorInstance,
+) -> Option<ActorInstance> {
+    let crea = resolve_creature(esm, base_id)?;
+    let path = normalize_vfs_path(crea.skeleton_model.as_deref()?);
+    if !model.is_creature || path.is_empty()
+        || normalize_vfs_path(&model.skin_rig.as_ref()?.skeleton_path) != path
+    {
+        return None;
+    }
+    let mut transform = model.transform;
+    transform.scale = crea.base_scale.clamp(0.2, 6.0);
+    Some(assemble_creature(
+        esm, &crea, form_id, false, transform, model.local_aabb, model.triangle_count,
+        model.phase, model.batches, model.skin_rig,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn assemble_creature(
+    esm: &EsmIndex, crea: &CreaRecord, form_id: u32, starts_dead: bool,
+    transform: Transform, local_aabb: Aabb, triangle_count: usize, phase: f32,
+    merged_batches: Vec<MeshBatch>, skin_rig: Option<ActorSkinRig>,
+) -> ActorInstance {
+    let world_aabb = transform_aabb(&local_aabb, &transform);
+    let local_height = ((local_aabb.max.z - local_aabb.min.z) * transform.scale).clamp(24.0, 260.0);
     let name = if !crea.full_name.is_empty() {
         crea.full_name.clone()
     } else if !crea.edid.is_empty() {
@@ -3331,19 +3369,13 @@ fn build_creature(
         .map(|p| crate::combat::actor_max_health(Some(esm), p, 1))
         .unwrap_or(crea.health.max(1) as f32);
     let attack_damage = crea.attack_damage.max(0) as f32;
-    let loot_items = resolve_actor_loot(esm, &crea.inventory, crea.level.max(1) as u32, placed.form_id);
+    let loot_items = resolve_actor_loot(esm, &crea.inventory, crea.level.max(1) as u32, form_id);
 
-    let (merged_batches, batch_rigs) = merge_actor_batches(local_batches);
-    let skin_rig = Some(ActorSkinRig::new(
-        normalize_vfs_path(skel_path),
-        skeleton,
-        batch_rigs,
-    ));
-    let (has_ranged_weapon, equipped_weapon_id) = creature_ranged_and_weapon(esm, &crea);
-    let initially_dead = placed.starts_dead || crea.starts_dead;
+    let (has_ranged_weapon, equipped_weapon_id) = creature_ranged_and_weapon(esm, crea);
+    let initially_dead = starts_dead || crea.starts_dead;
 
-    Some(ActorInstance {
-        form_id: placed.form_id,
+    ActorInstance {
+        form_id,
         base_id: crea.form_id,
         race_id: None,
         name,
@@ -3363,10 +3395,10 @@ fn build_creature(
         local_height,
         aabb: world_aabb,
         triangle_count,
-        phase: (idx as f32) * 1.37,
+        phase,
         batches: merged_batches,
         skin_rig,
-    })
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
