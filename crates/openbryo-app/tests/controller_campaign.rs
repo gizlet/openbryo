@@ -5,7 +5,7 @@
 use std::{
     env,
     fs::{self, File},
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::Command,
 };
 
@@ -16,18 +16,53 @@ fn play(route: &str, finale: &str) {
             .join(format!("{route}-{}", std::process::id()));
     fs::create_dir_all(output.parent().unwrap()).unwrap();
     fs::create_dir(&output).unwrap();
-    let report = output.join("report.json");
-    let log = output.join("play.log");
+    let original = run(&data, &output, route, finale, false);
+    let replay = run(&data, &output, route, finale, true);
+    assert_eq!(
+        campaign(&original),
+        campaign(&replay),
+        "{route} campaign evidence changed on replay"
+    );
+}
+
+// Compare the complete ordered route receipt, including the dialogue, battle
+// and ending frames. Wall-clock timings and path-planner counters differ.
+fn campaign(json: &str) -> &str {
+    json.split_once(r#""campaign":"#)
+        .unwrap()
+        .1
+        .split_once(r#","mode":"#)
+        .unwrap()
+        .0
+}
+
+#[test]
+fn replay_compares_all_campaign_frames_independently_of_mode() {
+    let record = r#"{"campaign":{"complete":true,"quests":[{"frame":12}]},"mode":"autoplay"}"#;
+    let replay = record.replace("autoplay", "replay");
+    assert_eq!(campaign(record), campaign(&replay));
+    assert_ne!(campaign(record), campaign(&replay.replace("12", "13")));
+}
+
+fn run(data: &Path, output: &Path, route: &str, finale: &str, replay: bool) -> String {
+    let tape = output.join("input.obinput");
+    let mut command = Command::new(env!("CARGO_BIN_EXE_openbryo"));
+    let (mode, saves, report, log) = if replay {
+        command.arg("--replay").arg(&tape);
+        ("replay", "replay-saves", "replay.json", "replay.log")
+    } else {
+        command.args(["--autoplay", route, "--record"]).arg(&tape);
+        ("autoplay", "saves", "report.json", "play.log")
+    };
+    let report = output.join(report);
+    let log = output.join(log);
     let trace = File::create(&log).unwrap();
-    let status = Command::new(env!("CARGO_BIN_EXE_openbryo"))
+    let status = command
         .arg("--data")
         .arg(data)
-        .args(["--autoplay", route])
         .args(["--bitmap-font", "--width", "640", "--height", "480"])
         .arg("--save-dir")
-        .arg(output.join("saves"))
-        .arg("--record")
-        .arg(output.join("input.obinput"))
+        .arg(output.join(saves))
         .arg("--autoplay-report")
         .arg(&report)
         .stdout(trace.try_clone().unwrap())
@@ -36,7 +71,7 @@ fn play(route: &str, finale: &str) {
         .expect("launch controller test");
     assert!(
         status.success(),
-        "{route} exited {status}. See {}",
+        "{route} {mode} exited {status}. See {}",
         log.display()
     );
     // The in-process evaluator checks the full ordered evidence and replay
@@ -44,7 +79,7 @@ fn play(route: &str, finale: &str) {
     let json = fs::read_to_string(&report).unwrap();
     for expected in [
         format!(r#""route":"{route}""#),
-        r#""mode":"autoplay""#.into(),
+        format!(r#""mode":"{mode}""#),
         r#""pass":true"#.into(),
         r#""campaign":{"complete":true"#.into(),
         format!(r#""edid":"{finale}""#),
@@ -55,6 +90,7 @@ fn play(route: &str, finale: &str) {
             report.display()
         );
     }
+    json
 }
 
 macro_rules! controller_route {

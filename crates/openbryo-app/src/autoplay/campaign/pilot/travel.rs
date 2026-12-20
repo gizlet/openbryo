@@ -1,7 +1,57 @@
 //! Resolve named story objectives, authored landmarks and live portal paths.
-use super::{active, dist, Goal, Pilot, Vec3, View, MOTEL};
+use super::{active, dist, Goal, Pilot, Vec3, View};
 use openbryo_formats::esm::{eval_conditions_with_esm, QuestObjective, QuestRecord};
 use openbryo_world::{portal::PortalNode, rpg::ActorAiState};
+
+// Follow the caravan approach and motel parking lot, then the highways via
+// El Dorado and the 188 Trading Post. A direct walk crosses a Cazador nest.
+pub(super) const MOTEL: [u32; 2] = [0x0016_50b0, 0x000b_af5e];
+pub(super) const BOULDER: [u32; 3] = [0x0015_5953, 0x000e_7d95, 0x000c_df06];
+pub(super) const FREESIDE: [u32; 2] = [0x000e_7795, 0x000f_4cbd];
+pub(super) const STRIP_GATE: u32 = 0x0011_6425;
+
+fn caravan(
+    v: &View<'_>,
+    route: &[u32],
+    leg: &mut usize,
+    radius: f32,
+) -> Result<Option<(u32, Goal)>, String> {
+    let Some(w) = v.world else { return Ok(None) };
+    while let Some(&rid) = route.get(*leg) {
+        let position = v
+            .esm
+            .find_map_marker_by_id(rid)
+            .map(|m| m.pos)
+            .or_else(|| v.esm.persistent_positions.get(&rid).copied())
+            .ok_or_else(|| format!("Missing road marker {rid:08X}"))?;
+        let mut pos = Vec3::from_array(position);
+        if rid == BOULDER[0] || rid == BOULDER[1] {
+            // Stay west of the hostiles at the station, then east of the
+            // fire ants by the dry lake before turning for the ruins.
+            let service = v
+                .esm
+                .find_map_marker_by_id(BOULDER[0])
+                .ok_or("Missing El Dorado service station")?
+                .pos[0];
+            let lake = v
+                .esm
+                .find_map_marker_by_id(BOULDER[1])
+                .ok_or("Missing El Dorado dry lake")?
+                .pos[0];
+            pos.x = service
+                + if rid == BOULDER[0] {
+                    (lake - service) * 0.23
+                } else {
+                    0.0
+                };
+        }
+        if dist(w.player.foot_pos, pos) >= radius {
+            return Ok(Some((rid, Goal::Reach(pos))));
+        }
+        *leg += 1;
+    }
+    Ok(None)
+}
 
 /// Named openers cover cases where a quest only appears after the first
 /// conversation. These are pointers into QOBJ, never coordinates or stage writes.
@@ -359,23 +409,14 @@ impl Pilot {
         } else {
             None
         };
-        // Follow the open side of the motel instead of walking into its fence.
-        let mut motel = None;
-        if q.edid == "VMQ01" && !w.scene.is_interior && obj.is_some_and(|o| o.index == 45) {
-            while let Some(&rid) = MOTEL.get(self.motel_leg) {
-                let pos = Vec3::from_array(
-                    *v.esm
-                        .persistent_positions
-                        .get(&rid)
-                        .ok_or("Missing Novac motel waypoint")?,
-                );
-                if dist(w.player.foot_pos, pos) < 250.0 {
-                    self.motel_leg += 1;
-                } else {
-                    motel = Some((rid, Goal::Reach(pos)));
-                    break;
-                }
-            }
+        let mut landmark = None;
+        if !w.scene.is_interior && w.world_edid == "WastelandNV" {
+            landmark = match (q.edid.as_str(), obj.map(|o| o.index)) {
+                ("VMQ01", Some(45)) => caravan(v, &MOTEL, &mut self.motel_leg, 250.)?,
+                ("VMQ01", Some(50)) => caravan(v, &BOULDER, &mut self.boulder_leg, 1550.)?,
+                ("VMQTops", Some(10)) => caravan(v, &FREESIDE, &mut self.freeside_leg, 1650.)?,
+                _ => None,
+            };
         }
         if q.edid == "VMQ01" && w.scene.is_interior && obj.is_some_and(|o| o.index == 45) {
             self.witness_room = w.scene.cell_form_id;
@@ -389,11 +430,21 @@ impl Pilot {
             // the motel using the entrance we can reach from this interior.
             if let Some(marker) = v.esm.find_map_marker_by_edid_or_name("NovacMapMarker") {
                 if let Some((door @ Goal::Door(_), _)) = target(v, marker.form_id, false, false) {
-                    motel = Some((marker.form_id, door));
+                    landmark = Some((marker.form_id, door));
                 }
             }
         }
-        let candidate = motel
+        if q.edid == "VMQTops" && !w.scene.is_interior && w.world_edid == "FreesideWorld" {
+            // The Strip entrance has a greeter. Speak to him before trying
+            // the locked gate or walking into the armed exclusion area.
+            if w.scene.doors.iter().any(|d| {
+                d.form_id == STRIP_GATE && v.rpg.effective_lock(d.form_id, d.lock).is_some()
+            }) {
+                let greeter = 0x0011_9793;
+                landmark = target(v, greeter, false, false).map(|(goal, _)| (greeter, goal));
+            }
+        }
+        let candidate = landmark
             .or(town_road)
             .or(road)
             .or(highway)

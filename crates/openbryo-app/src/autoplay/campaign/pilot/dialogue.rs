@@ -201,6 +201,14 @@ pub(super) fn conversation(
                 return None;
             }
             let mut rank = score(info, view, plan, id)?;
+            // A forced greeter can legitimately open the route even when
+            // the displayed objective points to a different character.
+            if view.esm.quests[&id].edid == "VMQTops"
+                && topic.is_some_and(|t| t.edid == super::GREETER_TOPIC)
+                && view.rpg.skill(crate::Skill::Science) >= 80
+            {
+                rank = 12;
+            }
             if combat_target {
                 if info
                     .result_scripts

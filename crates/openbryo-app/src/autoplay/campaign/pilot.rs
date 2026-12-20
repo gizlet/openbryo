@@ -16,6 +16,9 @@ use dialogue::conversation;
 use travel::objective;
 pub(super) use travel::target;
 
+const MAIN_BUILD: [u8; 7] = [4, 3, 7, 7, 10, 6, 3];
+const GREETER_TOPIC: &str = "VFreeformFreesideVFSSecuritronGreeterTopic003";
+
 #[derive(Default)]
 pub(super) struct Pilot {
     nav: Nav,
@@ -32,6 +35,8 @@ pub(super) struct Pilot {
     highway_leg: usize,
     novac_leg: usize,
     motel_leg: usize,
+    boulder_leg: usize,
+    freeside_leg: usize,
     witness_room: Option<u32>,
     first_exit: Option<Vec3>,
     rescue_cell: Option<u32>,
@@ -42,10 +47,6 @@ pub(super) struct Pilot {
     last_terminal: Option<(u32, u32, usize)>,
     pub(super) goal: Option<(u32, i32, u32)>,
 }
-
-// Novac's caravan approach leads into the motel parking lot, east of the
-// fence around the pool. Both are named persistent XMarker references.
-const MOTEL: [u32; 2] = [0x0016_50b0, 0x000b_af5e];
 
 fn row(current: usize, wanted: usize, accept: i32) -> InputFrame {
     InputFrame::press(match current.cmp(&wanted) {
@@ -95,14 +96,37 @@ impl Pilot {
                 }
             }
             if let AppOverlay::CharGen(cg) = v.overlay {
-                if plan.route == Route::Goodsprings
+                // The four main routes need Speech in Primm and Science at
+                // the Strip. Spend the same forty points as a human player.
+                if !plan.route.local()
+                    && matches!(cg.hook_mode, Some(CharGenHookRequest::Special { .. }))
+                {
+                    let build = MAIN_BUILD;
+                    let pad = if let Some(i) = (0..7).find(|&i| cg.special[i] > build[i]) {
+                        row(cg.special_selected, i, CONTROLLER_BUTTON_DPAD_LEFT)
+                    } else if let Some(i) = (0..7).find(|&i| cg.special[i] < build[i]) {
+                        row(cg.special_selected, i, CONTROLLER_BUTTON_DPAD_RIGHT)
+                    } else {
+                        InputFrame::press(CONTROLLER_BUTTON_A)
+                    };
+                    return Ok(Some(pad));
+                }
+                if plan.route != Route::Powder
                     && matches!(cg.hook_mode, Some(CharGenHookRequest::TagSkills { .. }))
                 {
-                    let wanted = [
-                        Skill::Explosives.index(),
-                        Skill::Barter.index(),
-                        Skill::Speech.index(),
-                    ];
+                    let wanted = if plan.route == Route::Goodsprings {
+                        [
+                            Skill::Explosives.index(),
+                            Skill::Barter.index(),
+                            Skill::Speech.index(),
+                        ]
+                    } else {
+                        [
+                            Skill::Guns.index(),
+                            Skill::Science.index(),
+                            Skill::Speech.index(),
+                        ]
+                    };
                     let next = (0..Skill::COUNT)
                         .find(|i| cg.tag_skills[*i] && !wanted.contains(i))
                         .or_else(|| wanted.into_iter().find(|&i| !cg.tag_skills[i]));
@@ -206,15 +230,21 @@ impl Pilot {
             AppOverlay::LevelUp(lu)
                 if !plan.route.local() && lu.step == 0 && lu.points_remaining > 0 =>
             {
-                // The captive witness has an authored Speech 40 option.
-                // Use earned points, then leave the rest to the ordinary build.
-                let i = Skill::Speech.index();
-                if lu.base_skills[i].saturating_add(lu.added_skills[i]) < 40 {
-                    return Ok(Some(row(
-                        lu.skill_selected,
-                        i,
-                        CONTROLLER_BUTTON_DPAD_RIGHT,
-                    )));
+                // Prioritize the Deputy's Speech reply and the Strip greeter's
+                // Science check using only points visible in the level-up menu.
+                for (skill, needed) in [
+                    (Skill::Speech, 40),
+                    (Skill::Science, 80),
+                    (Skill::Speech, 100),
+                ] {
+                    let i = skill.index();
+                    if lu.base_skills[i].saturating_add(lu.added_skills[i]) < needed {
+                        return Ok(Some(row(
+                            lu.skill_selected,
+                            i,
+                            CONTROLLER_BUTTON_DPAD_RIGHT,
+                        )));
+                    }
                 }
                 return Ok(None);
             }
@@ -426,10 +456,14 @@ impl Pilot {
         }
         self.vats_wait -= dt;
         let obj = objective(v, q);
-        let travelling =
-            q.edid == "VMQ01" && !w.scene.is_interior && obj.is_some_and(|o| o.index == 40);
+        let travelling = !w.scene.is_interior
+            && w.world_edid == "WastelandNV"
+            && matches!(
+                (q.edid.as_str(), obj.map(|o| o.index)),
+                ("VMQ01", Some(40 | 50)) | ("VMQTops", Some(10))
+            );
         self.last_meal -= dt;
-        if travelling
+        if (travelling || q.edid == "VMQTops")
             && v.rpg.hp < v.rpg.max_hp * 0.75
             && self.last_meal <= 0.
             && !w.director.player_controls.pipboy_disabled
@@ -462,8 +496,10 @@ impl Pilot {
                 dist(a.pos, w.player.foot_pos).total_cmp(&dist(b.pos, w.player.foot_pos))
             })
             .map(|rt| (rt.form_id, Goal::Shoot(rt.world_aabb.center())));
-        if q.edid == "VMQ01"
-            && w.scene.is_interior
+        if !v.rpg.has_pending_level_up() {
+            self.level_menu_attempts = 0;
+        }
+        if ((q.edid == "VMQ01" && w.scene.is_interior) || q.edid == "VMQTops")
             && threat.is_none()
             && v.rpg.has_pending_level_up()
             && !w.director.player_controls.pipboy_disabled
@@ -473,8 +509,11 @@ impl Pilot {
             }
             self.level_menu_attempts += 1;
             println!(
-                "[route] Pip-Boy level {} points={}",
-                v.rpg.level, v.rpg.pending_skill_points
+                "[route] Pip-Boy level {} points={} speech={} science={}",
+                v.rpg.level,
+                v.rpg.pending_skill_points,
+                v.rpg.skill(Skill::Speech),
+                v.rpg.skill(Skill::Science)
             );
             return Ok(Some(InputFrame::press(CONTROLLER_BUTTON_B)));
         }
@@ -518,9 +557,9 @@ impl Pilot {
         }
         let mut pad = self.nav.approach(v, goal, dt)?;
         if matches!(goal, Goal::Shoot(_)) {
-            // In a town firefight spend earned AP when taking sustained damage.
-            // The targeting menu still has to offer this opponent and a viable shot.
-            let under_fire = matches!(q.edid.as_str(), "VMS16" | "VMS16b")
+            // Town raids and street ambushes can exhaust the player in a few
+            // seconds. Spend earned AP only for an offered, viable shot.
+            let under_fire = matches!(q.edid.as_str(), "VMS16" | "VMS16b" | "VMQTops")
                 && v.rpg.hp < v.rpg.max_hp * 0.8
                 && v.rpg
                     .equipped_weapon_ammo_status(v.esm)
@@ -619,10 +658,16 @@ pub(super) fn check_route_metadata(esm: &crate::EsmIndex) {
     // The Novac perk gates an opener, while the follow-up contains the
     // result. This verifies the plan against the actual records, without
     // granting the perk or selecting anything in a live dialogue session.
-    for rid in MOTEL {
+    for rid in travel::MOTEL {
         assert!(
             esm.persistent_positions.contains_key(&rid),
-            "Missing Novac approach marker {rid:08X}"
+            "Missing caravan route marker {rid:08X}"
+        );
+    }
+    for rid in travel::BOULDER.into_iter().chain(travel::FREESIDE) {
+        assert!(
+            esm.find_map_marker_by_id(rid).is_some(),
+            "Missing highway map marker {rid:08X}"
         );
     }
     let perk = esm.find_perk_by_edid("ConfirmedBachelor").unwrap();
@@ -650,6 +695,32 @@ pub(super) fn check_route_metadata(esm: &crate::EsmIndex) {
         }),
         "Missing Novac perk-gated follow-up to Boulder City"
     );
+
+    // The Strip entrance remains locked until the game runs an eligible
+    // response. Check that the offered skill threshold is attainable at
+    // level four from the same SPECIAL and tag choices used in the menus.
+    let rules = openbryo_world::layer3::GmstRules::from_esm(esm);
+    assert_eq!(MAIN_BUILD.iter().sum::<u8>(), 40);
+    let tagged =
+        |skill| openbryo_world::rpg::compute_base_skill(MAIN_BUILD, skill) + rules.tag_skill_bonus;
+    let cost =
+        40u8.saturating_sub(tagged(Skill::Speech)) + 80u8.saturating_sub(tagged(Skill::Science));
+    assert!(u32::from(cost) <= 3 * (rules.level_up_skill_base + u32::from(MAIN_BUILD[4]) / 2));
+    assert!(dialogue.infos.iter().any(|i| {
+        dialogue
+            .topics
+            .get(&i.dial_id)
+            .is_some_and(|t| t.edid == GREETER_TOPIC)
+            && i.conditions.iter().any(|c| {
+                c.func_id == openbryo_formats::esm::CTDA_GET_ACTOR_VALUE
+                    && c.param1 == Skill::Science.av_index()
+                    && c.comp_val == 80.0
+            })
+            && i.result_scripts.iter().chain(&i.end_scripts).any(|script| {
+                script.refs.contains(&travel::STRIP_GATE)
+                    && scda_calls_function(&script.bytecode, openbryo_world::script::FN_UNLOCK)
+            })
+    }));
 
     // Static reachability only. Walking those hops, locks and all, is checked
     // separately in the continuous integration tests.
