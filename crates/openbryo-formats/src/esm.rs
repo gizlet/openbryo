@@ -3335,6 +3335,23 @@ fn eval_condition_inner(
     };
 
     let frame = ctx.world.condition_frame();
+    let location = |id: u32| {
+        use crate::location::ReferenceLocation;
+        let here = |pos| ReferenceLocation::at(esm, ctx.current_cell_id, ctx.current_worldspace_id, pos);
+        if matches!(id, PLAYER_REF | PLAYER_BASE) {
+            return Some(here(ctx.world.loaded.then_some(ctx.world.player_pos)));
+        }
+        if let Some(state) = ctx.world.actors.get(&id) {
+            return Some(here(Some(state.pos)));
+        }
+        if let Some(&captured) = frame.and_then(|f| f.locations.get(&id)) {
+            return Some(captured);
+        }
+        if let Some(placed) = esm.and_then(|idx| ReferenceLocation::authored(idx, id)) {
+            return Some(placed);
+        }
+        (id != 0 && id == ctx.speaker_ref_id).then(|| here(None))
+    };
     let activity = frame.and_then(|f| f.actors.get(&subj_ref));
     let weapon = || {
         let idx = esm?;
@@ -3688,36 +3705,13 @@ fn eval_condition_inner(
             }
         }
         CTDA_GET_DISTANCE => {
-            if cond.param1 == 0 || cond.param1 == PLAYER_REF || eff_run_on == 1 {
-                let dist3 = |a: [f32; 3], b: [f32; 3]| {
-                    let d = [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
-                    (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt()
-                };
-                ctx.distance_to_player
-                    .or_else(|| {
-                        let who = if eff_run_on == 1 && cond.param1 != 0 && cond.param1 != PLAYER_REF {
-                            ctx.world.actors.get(&cond.param1)
-                        } else {
-                            subj_state
-                        };
-                        who.map(|s| dist3(s.pos, ctx.world.player_pos))
-                    })
-                    .unwrap_or(1_000_000.0)
+            let other = if cond.param1 == 0 { PLAYER_REF } else { cond.param1 };
+            let speaker_player = (subj_ref == ctx.speaker_ref_id && matches!(other, PLAYER_REF | PLAYER_BASE))
+                || (subj_is_player && other == ctx.speaker_ref_id);
+            if let Some(measured) = ctx.distance_to_player.filter(|v| speaker_player && v.is_finite()) {
+                measured
             } else {
-                let a = if subj_is_player {
-                    Some(ctx.world.player_pos)
-                } else {
-                    subj_state.map(|s| s.pos)
-                };
-                let b = ctx.world.actors.get(&cond.param1).map(|s| s.pos);
-                match (a, b) {
-                    (Some(a), Some(b)) => {
-                        let d = [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
-                        (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt()
-                    }
-                    // Either reference is not loaded near the player: treat as far away.
-                    _ => 1_000_000.0,
-                }
+                location(subj_ref)?.distance(location(other)?)?
             }
         }
         CTDA_GET_LOCKED => {
@@ -4004,24 +3998,8 @@ fn eval_condition_inner(
             } else {
                 subj_ref
             };
-            let cell_id = if who == PLAYER_REF
-                || who == ctx.speaker_ref_id
-                || (ctx.is_interior && ctx.world.actors.contains_key(&who))
-            {
-                ctx.current_cell_id
-            } else {
-                esm.and_then(|e| e.persistent_actors.get(&who))
-                    .and_then(|m| match m.home_owner {
-                        DoorOwner::Interior { cell_idx } => {
-                            esm.and_then(|e| e.interior_cells.get(cell_idx).map(|c| c.form_id))
-                        }
-                        DoorOwner::World { .. } => None,
-                    })
-            };
-            if cond.func_id == CTDA_GET_IN_CELL_PARAM && cell_id.is_none() {
-                return None;
-            }
-            flag(cell_id == Some(cond.param1))
+            if cond.param1 == 0 { return None; }
+            flag(location(who)?.cell? == cond.param1)
         }
         CTDA_IS_IN_INTERIOR => {
             if ctx.is_interior { 1.0 } else { 0.0 }
@@ -4029,20 +4007,7 @@ fn eval_condition_inner(
         // Use the same game platform as SCDA on desktop and handheld.
         CTDA_IS_XBOX | CTDA_IS_PS3 => 0.0,
         CTDA_IS_WIN32 => 1.0,
-        CTDA_GET_IN_WORLDSPACE => {
-            let world_id = if subj_is_player || subj_ref == ctx.speaker_ref_id {
-                ctx.current_worldspace_id
-            } else {
-                esm.and_then(|e| e.persistent_actors.get(&subj_ref))
-                    .and_then(|m| match m.home_owner {
-                        DoorOwner::World { world_idx } => {
-                            esm.and_then(|e| e.worlds.get(world_idx).map(|w| w.form_id))
-                        }
-                        DoorOwner::Interior { .. } => None,
-                    })
-            };
-            if world_id == Some(cond.param1) { 1.0 } else { 0.0 }
-        }
+        CTDA_GET_IN_WORLDSPACE => flag(location(subj_ref)?.in_world(cond.param1)?),
         CTDA_GET_DISABLED => {
             let target = if cond.run_on == 2 && cond.reference != 0 {
                 cond.reference
