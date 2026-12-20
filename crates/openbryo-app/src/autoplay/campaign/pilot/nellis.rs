@@ -1,4 +1,4 @@
-//! The embassy marker points to Pearl, behind a locked gate. Follow the
+//! Both the embassy and House point to Pearl behind a locked gate. Follow the
 //! normal entrance and its conversations before asking her for support.
 use super::{active, dist, target, Goal, Vec3, View};
 use openbryo_formats::esm::QuestRecord;
@@ -18,6 +18,20 @@ const PATIENTS: [(u32, u32, u8); 3] = [
     (0x0010_09f5, 0x0010_09fe, 50),
     (0x0010_09f4, 0x0010_09ff, 60),
 ];
+
+// The same offered pledge completes a different objective depending on
+// who sent the player. House also displays an optional hostile alternative.
+pub(in super::super) fn recruitment_objective(edid: &str) -> Option<i32> {
+    match edid {
+        "VMS23" => Some(10),
+        "VMQHouse3" => Some(40),
+        _ => None,
+    }
+}
+
+pub(super) fn recruiting(v: &View<'_>, q: &QuestRecord) -> bool {
+    recruitment_objective(&q.edid).is_some_and(|index| active(v, q.form_id, index))
+}
 
 fn local(v: &View<'_>, actor: u32, name: &str) -> Option<f32> {
     let placed = v.esm.persistent_actors.get(&actor)?;
@@ -142,7 +156,7 @@ impl Nellis {
         mission: &QuestRecord,
     ) -> Result<Option<(u32, Goal)>, String> {
         let Some(w) = v.world else { return Ok(None) };
-        if mission.edid != "VMS23" || !active(v, mission.form_id, 10) {
+        if !recruiting(v, mission) {
             return Ok(None);
         }
         let story = v
@@ -313,6 +327,31 @@ pub(super) fn check(esm: &crate::EsmIndex) {
     assert_eq!(perk.min_level, 4);
     assert!(perk.entries.iter().any(|e| matches!(e.kind, openbryo_formats::esm::PerkEntryKind::EntryPoint{entry_point: 10, function: 2, value} if value == 2.)));
     let db = esm.dialogue();
+    let pledge = db.infos.iter().find(|i| i.form_id == 0x14392c).unwrap();
+    for (edid, outbound, report) in [("VMS23", 10, 30), ("VMQHouse3", 40, 45)] {
+        assert_eq!(recruitment_objective(edid), Some(outbound));
+        let mission = esm.find_quest_by_edid(edid).unwrap();
+        assert!(mission
+            .objectives
+            .iter()
+            .any(|o| o.index == outbound && o.target_refs.contains(&PEARL)));
+        let mut completes = false;
+        let mut displays = false;
+        for script in pledge.result_scripts.iter().chain(&pledge.end_scripts) {
+            super::dialogue::effects(script, |op, quest, index| {
+                if quest == mission.form_id {
+                    completes |= op == openbryo_world::script::FN_SET_OBJECTIVE_COMPLETED
+                        && index == Some(outbound);
+                    displays |= op == openbryo_world::script::FN_SET_OBJECTIVE_DISPLAYED
+                        && index == Some(report);
+                }
+            });
+        }
+        assert!(
+            completes && displays,
+            "Missing offered Pearl pledge for {edid}"
+        );
+    }
     for id in [
         0x1048b4, 0xff779, 0x1050fd, 0x1050fe, 0x14392c, 0x1050ea, 0x100a79, 0x100623, 0x105202,
         0x105201, 0x1051fe, 0x107add, 0x107ae7, 0x100622, 0xffca5,

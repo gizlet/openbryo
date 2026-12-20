@@ -345,7 +345,7 @@ pub(super) fn conversation(
             let mut rank = score(info, view, plan, id)?;
             if matches!(
                 view.esm.quests[&id].edid.as_str(),
-                "VMQHouse1" | "VMQHouse2"
+                "VMQHouse1" | "VMQHouse2" | "VMQHouse3"
             ) {
                 rank = rank.max(super::lucky38::priority(
                     view,
@@ -414,16 +414,17 @@ pub(super) fn conversation(
             {
                 rank = rank.max(24);
             }
-            if view.esm.quests[&id].edid == "VMS23" {
+            if super::nellis::recruiting(view, &view.esm.quests[&id]) {
                 rank = rank.max(super::nellis::dialogue_priority(edid));
-                if active(view, id, 30)
-                    && matches!(
-                        edid,
-                        "VMS23VStreetDennisCrockerTopic006" | "VMS23VStreetDennisCrockerTopic021"
-                    )
-                {
-                    rank = rank.max(15);
-                }
+            }
+            if view.esm.quests[&id].edid == "VMS23"
+                && active(view, id, 30)
+                && matches!(
+                    edid,
+                    "VMS23VStreetDennisCrockerTopic006" | "VMS23VStreetDennisCrockerTopic021"
+                )
+            {
+                rank = rank.max(15);
             }
             if view.esm.quests[&id].edid == "VMS29" {
                 rank = rank.max(super::kings::priority(edid));

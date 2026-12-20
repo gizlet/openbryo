@@ -36,6 +36,7 @@ pub(super) fn priority(v: &View<'_>, speaker: u32, info: u32) -> u8 {
         0x120f24 | 0x120efe if v.rpg.item_count(CHIP) > 0 => 24,
         0x14b644 | 0x120f08 | 0x14b65c | 0x120f00 => 25,
         0x120f17 | 0x120f0b => 24,
+        0x14188f if active(v, 0x147887, 45) => 26,
         _ => 0,
     }
 }

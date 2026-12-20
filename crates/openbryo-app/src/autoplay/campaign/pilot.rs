@@ -24,6 +24,7 @@ mod travel;
 mod warning;
 mod weather;
 use dialogue::conversation;
+pub(super) use nellis::recruitment_objective;
 use travel::objective;
 pub(super) use travel::target;
 
@@ -246,23 +247,25 @@ impl Pilot {
                 return Ok(Some(InputFrame::press(CONTROLLER_BUTTON_B)));
             }
             AppOverlay::Dialogue(s) => return conversation(v, plan, id, s).map(Some),
-            AppOverlay::MessageBox(m)
-                if matches!(
-                    v.esm.quests[&id].edid.as_str(),
-                    "VMQHouse1" | "VMQHouse3" | "VMQYesMan01" | "VMQ02" | "VMQ05"
-                ) =>
-            {
-                if let Some((_, _, actor)) = self.goal.filter(|(qid, _, _)| *qid == id) {
-                    return lucky38::prompt(v, actor, m);
-                }
-                return Ok(None);
-            }
-            AppOverlay::MessageBox(m) if v.esm.quests[&id].edid == "VMS23" => {
-                return Ok(self.goal.and_then(|(_, _, rid)| {
-                    nellis::prompt(v, rid, m).or_else(|| lake::prompt(v, rid, m))
-                }));
-            }
             AppOverlay::MessageBox(m) if !plan.route.local() => {
+                let q = &v.esm.quests[&id];
+                if let Some((_, _, rid)) = self.goal.filter(|(qid, _, _)| *qid == id) {
+                    if matches!(
+                        q.edid.as_str(),
+                        "VMQHouse1" | "VMQHouse3" | "VMQYesMan01" | "VMQ02" | "VMQ05"
+                    ) {
+                        if let Some(pad) = lucky38::prompt(v, rid, m)? {
+                            return Ok(Some(pad));
+                        }
+                    }
+                    if nellis::recruiting(v, q) {
+                        if let Some(pad) =
+                            nellis::prompt(v, rid, m).or_else(|| lake::prompt(v, rid, m))
+                        {
+                            return Ok(Some(pad));
+                        }
+                    }
+                }
                 return warning::prompt(v.esm, plan.route, proof.index, m);
             }
             AppOverlay::PipBoy(pb) if self.heal_item.is_some() || self.equip_item.is_some() => {
@@ -318,7 +321,7 @@ impl Pilot {
                     ),
                     (
                         Skill::Medicine,
-                        if v.esm.quests[&id].edid == "VMS23" {
+                        if recruitment_objective(&v.esm.quests[&id].edid).is_some() {
                             60
                         } else {
                             0
@@ -535,7 +538,8 @@ impl Pilot {
         if q.edid == "VMQHouse1" && self.demo.watching(v, id, dt)? {
             return Ok(Some(InputFrame::default()));
         }
-        if q.edid == "VMS23" && self.nellis.listening(v, dt)? {
+        let recruiting = nellis::recruiting(v, q);
+        if recruiting && self.nellis.listening(v, dt)? {
             return Ok(Some(InputFrame::default()));
         }
         if q.edid == "VMS29"
@@ -668,9 +672,10 @@ impl Pilot {
         let travelling = !w.scene.is_interior
             && w.world_edid == "WastelandNV"
             && (fort_bound
+                || recruiting
                 || matches!(
                     (q.edid.as_str(), obj.map(|o| o.index)),
-                    ("VMQ01", Some(40 | 50)) | ("VMQTops", Some(10)) | ("VMS23", Some(10))
+                    ("VMQ01", Some(40 | 50)) | ("VMQTops", Some(10))
                 ));
         self.last_meal -= dt;
         if (travelling || q.edid == "VMQTops")
@@ -723,7 +728,10 @@ impl Pilot {
         if ((q.edid == "VMQ01" && w.scene.is_interior)
             || fort_bound
             || (takeover::prepare(v, q) && w.world_edid == "TheStripWorldNew")
-            || matches!(q.edid.as_str(), "VMQTops" | "VMS23" | "VMS29" | "VMQ05"))
+            || matches!(
+                q.edid.as_str(),
+                "VMQTops" | "VMS23" | "VMQHouse3" | "VMS29" | "VMQ05"
+            ))
             && threat.is_none()
             && v.rpg.has_pending_level_up()
             && !w.director.player_controls.pipboy_disabled
@@ -779,7 +787,7 @@ impl Pilot {
             );
             self.nav.retrace(std::mem::take(&mut self.rescue_walk));
         }
-        let lake_input = if q.edid == "VMS23" && threat.is_none() {
+        let lake_input = if recruiting && threat.is_none() {
             self.nellis
                 .lake
                 .controls(v, rid, goal, dt, &mut self.equip_item)?
@@ -802,11 +810,11 @@ impl Pilot {
             let marker = match (q.edid.as_str(), obj.map(|o| o.index), rid) {
                 _ if debrief::gate(v, q) => Some(debrief::STRIP_GATE),
                 ("VMQ05", _, _) => republic::return_marker(v, rid, goal),
-                ("VMS23", Some(10), lake::REST_STOP) => Some(rid),
-                ("VMS23", Some(10), lake::FRONT_ROAD) if v.stage("VMS15") >= 40 => Some(rid),
+                (_, _, lake::REST_STOP) if recruiting => Some(rid),
+                (_, _, lake::FRONT_ROAD) if recruiting && v.stage("VMS15") >= 40 => Some(rid),
                 // The Strip's north gate marker is in Freeside. Walk the
                 // actual gate and the southbound Strip doors from there.
-                ("VMS23", Some(30), _) | ("VMS29", Some(70), _)
+                ("VMS23", Some(30), _) | ("VMQHouse3", Some(45), _) | ("VMS29", Some(70), _)
                     if !w.scene.is_interior && w.world_edid == "WastelandNV" =>
                 {
                     Some(0x0015_ec3f)
@@ -838,6 +846,7 @@ impl Pilot {
             // Town raids and street ambushes can exhaust the player in a few
             // seconds. Spend earned AP only for an offered, viable shot.
             let under_fire = (fort_bound
+                || recruiting
                 || matches!(q.edid.as_str(), "VMS16" | "VMS16b" | "VMQTops" | "VMS23"))
                 && v.rpg.hp < v.rpg.max_hp * 0.8
                 && v.rpg
