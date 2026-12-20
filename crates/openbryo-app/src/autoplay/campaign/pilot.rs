@@ -36,6 +36,8 @@ pub(super) struct Pilot {
     primm_leg: usize,
     highway_leg: usize,
     novac_leg: usize,
+    motel_leg: usize,
+    witness_room: Option<u32>,
     first_exit: Option<Vec3>,
     rescue_cell: Option<u32>,
     rescue_walk: Vec<Vec3>,
@@ -45,6 +47,10 @@ pub(super) struct Pilot {
     last_terminal: Option<(u32, u32, usize)>,
     pub(super) goal: Option<(u32, i32, u32)>,
 }
+
+// Novac's caravan approach leads into the motel parking lot, east of the
+// fence around the pool. Both are named persistent XMarker references.
+const MOTEL: [u32; 2] = [0x0016_50b0, 0x000b_af5e];
 
 fn row(current: usize, wanted: usize, accept: i32) -> InputFrame {
     InputFrame::press(match current.cmp(&wanted) {
@@ -1123,7 +1129,42 @@ impl Pilot {
         } else {
             None
         };
+        // Follow the open side of the motel instead of walking into its fence.
+        let mut motel = None;
+        if q.edid == "VMQ01" && !w.scene.is_interior && obj.is_some_and(|o| o.index == 45) {
+            while let Some(&rid) = MOTEL.get(self.motel_leg) {
+                let pos = Vec3::from_array(
+                    *v.esm
+                        .persistent_positions
+                        .get(&rid)
+                        .ok_or("Missing Novac motel waypoint")?,
+                );
+                if dist(w.player.foot_pos, pos) < 250.0 {
+                    self.motel_leg += 1;
+                } else {
+                    motel = Some((rid, Goal::Reach(pos)));
+                    break;
+                }
+            }
+        }
+        if q.edid == "VMQ01" && w.scene.is_interior && obj.is_some_and(|o| o.index == 45) {
+            self.witness_room = w.scene.cell_form_id;
+        }
+        if q.edid == "VMQ01"
+            && w.scene.is_interior
+            && self.witness_room == w.scene.cell_form_id
+            && obj.is_some_and(|o| o.index == 50)
+        {
+            // Both Boulder City QSTAs test GetInWorldspace. Step back out of
+            // the motel using the entrance we can reach from this interior.
+            if let Some(marker) = v.esm.find_map_marker_by_edid_or_name("NovacMapMarker") {
+                if let Some((door @ Goal::Door(_), _)) = target(v, marker.form_id, false, false) {
+                    motel = Some((marker.form_id, door));
+                }
+            }
+        }
         let candidate = threat
+            .or(motel)
             .or(town_road)
             .or(road)
             .or(highway)
@@ -1287,6 +1328,41 @@ pub(super) fn check_route_metadata(esm: &crate::EsmIndex) {
     for stage in [5, 10, 50, 60, 65, 70] {
         assert!(stages.contains(&stage), "No stage INFO for {stage}");
     }
+
+    // The Novac perk gates an opener, while the follow-up contains the
+    // result. This verifies the plan against the actual records, without
+    // granting the perk or selecting anything in a live dialogue session.
+    for rid in MOTEL {
+        assert!(
+            esm.persistent_positions.contains_key(&rid),
+            "Missing Novac approach marker {rid:08X}"
+        );
+    }
+    let perk = esm.find_perk_by_edid("ConfirmedBachelor").unwrap();
+    assert!(perk.is_playable && !perk.is_hidden && perk.min_level == 2);
+    let main = esm.find_quest_by_edid("VMQ01").unwrap();
+    let dialogue = esm.dialogue();
+    assert!(
+        dialogue.infos.iter().any(|opener| {
+            opener.conditions.iter().any(|c| {
+                c.func_id == openbryo_formats::esm::CTDA_HAS_PERK
+                    && c.param1 == perk.form_id
+                    && c.run_on == 1
+            }) && opener.follow_up_infos.iter().any(|next| {
+                let Some(reply) = dialogue.infos.iter().find(|i| i.form_id == *next) else {
+                    return false;
+                };
+                let mut found = false;
+                for result in reply.result_scripts.iter().chain(&reply.end_scripts) {
+                    effects(result, |op, id, number| {
+                        found |= op == FN_SET_STAGE && id == main.form_id && number == Some(50);
+                    });
+                }
+                found
+            })
+        }),
+        "Missing Novac perk-gated follow-up to Boulder City"
+    );
 
     // Static reachability only. Walking those hops, locks and all, is checked
     // separately in the continuous integration tests.
