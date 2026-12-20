@@ -98,6 +98,8 @@ pub(super) struct Nav {
     aim_wait: f32,
     pub repaths: u32,
     pub recoveries: u32,
+    /// A closed swing door pressed on the way to another destination.
+    pub(super) intermediate_door: Option<u32>,
 }
 
 impl Nav {
@@ -137,6 +139,7 @@ impl Nav {
         dt: f32,
         find_path: bool,
     ) -> Result<InputFrame, String> {
+        self.intermediate_door = None;
         let w = view.world.ok_or("Missing world")?;
         let p = &w.player;
         let s = &w.scene;
@@ -418,6 +421,7 @@ impl Nav {
                         })
                 {
                     self.anchor = None;
+                    self.intermediate_door = Some(door.refr_form_id);
                     println!(
                         "[nav] A on closed door {:08X} before {goal:?}",
                         door.refr_form_id
