@@ -458,6 +458,24 @@ pub struct CompiledScript {
     pub refs: Vec<u32>,
 }
 
+/// Only XPPA points with an authored arrival action require an index entry.
+/// The positions, next links and dwell times already live on the scene markers.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PatrolAction {
+    pub script: Option<CompiledScript>,
+    pub idle: Option<u32>,
+    pub topic: Option<u32>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PatrolData {
+    pub actions: HashMap<u32, PatrolAction>,
+    /// PACK::PKPT, where an omitted flag is distinct from an explicit zero.
+    pub repeatable: HashMap<u32, bool>,
+    /// ACHR/ACRE::XLKR supplies the seed of a Near Linked Reference patrol.
+    pub actor_links: HashMap<u32, u32>,
+}
+
 /// `REFR` `XLOC` lock metadata for locked doors and containers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LockData {
@@ -5928,6 +5946,7 @@ pub struct EsmIndex {
     pub door_portals: Vec<DoorPortalRecord>,
     /// Placed XTEL REFR -> DOOR base from REFR::NAME, also available on indexed standalone packs.
     pub door_bases: HashMap<u32, u32>,
+    pub patrol: PatrolData,
     /// Persistent `ACHR`/`ACRE` actor metadata (`ref_id -> base_id, home_owner, home_pos`).
     pub persistent_actors: HashMap<u32, PersistentActorMeta>,
     /// Milestone M12 (Pack v32): `ACHR::XMRC` merchant chests (`actor_ref -> (chest_ref, chest CONT base)`).
@@ -6406,7 +6425,7 @@ impl EsmIndex {
                     parse_loading_screens_buf(&data, &mut loading_screens)?;
                 } else if &label == b"PACK" {
                     let data = reader.read_span(pos + 24, group_size - 24)?;
-                    parse_packages_buf(&data, &mut packages)?;
+                    parse_packages_buf(&data, &mut packages, &mut enable_idx.patrol)?;
                 } else if &label == b"MESG" {
                     let data = reader.read_span(pos + 24, group_size - 24)?;
                     parse_messages_buf(&data, &mut messages)?;
@@ -6797,6 +6816,7 @@ impl EsmIndex {
             door_owners,
             door_portals,
             door_bases,
+            patrol: enable_idx.patrol,
             persistent_actors,
             merchant_containers,
             persistent_positions,
@@ -7077,6 +7097,7 @@ impl EsmIndex {
             door_owners,
             door_portals: Vec::new(),
             door_bases: HashMap::new(),
+            patrol: PatrolData::default(),
             persistent_actors: HashMap::new(),
             merchant_containers: HashMap::new(),
             persistent_positions: HashMap::new(),
@@ -9541,7 +9562,7 @@ impl EsmIndex {
                 } else if &label == b"GLOB" {
                     apply_globals_plugin(data, &remapper, &mut self.globals, &mut report)?;
                 } else if &label == b"PACK" {
-                    apply_packages_plugin(data, &remapper, &mut self.packages, &mut report)?;
+                    apply_packages_plugin(data, &remapper, &mut self.packages, &mut self.patrol, &mut report)?;
                 } else if &label == b"SCPT" {
                     apply_scripts_plugin(data, &remapper, &mut self.scripts, &mut report)?;
                 } else if &label == b"VTYP" {
@@ -12582,6 +12603,7 @@ fn apply_packages_plugin(
     buf: &[u8],
     remapper: &FormIdRemapper,
     out: &mut HashMap<u32, PackageRecord>,
+    patrol: &mut PatrolData,
     report: &mut PluginApplyReport,
 ) -> Result<()> {
     walk_records(buf, |sig, flags, raw_id, raw| {
@@ -12591,12 +12613,14 @@ fn apply_packages_plugin(
         let form_id = remapper.remap(raw_id);
         if (flags & REC_FLAG_DELETED) != 0 {
             out.remove(&form_id);
+            patrol.repeatable.remove(&form_id);
             report.records_deleted += 1;
             return Ok(());
         }
         let body = maybe_decompress(flags, raw)?;
         let mut edid = String::new();
         let mut pkdt: Option<(u32, u8)> = None;
+        let mut repeat = None;
         let mut schedule: Option<PackageSchedule> = None;
         let mut location: Option<PackageLocation> = None;
         let mut location_alt: Option<PackageLocation> = None;
@@ -12606,6 +12630,7 @@ fn apply_packages_plugin(
         for (sub_sig, sub_data) in SubrecordIter::new(&body) {
             match &sub_sig {
                 b"EDID" => edid = read_cstr(sub_data),
+                b"PKPT" => repeat = sub_data.first().copied(),
                 b"PKDT" if sub_data.len() >= 5 => {
                     pkdt = Some((u32_le(&sub_data[0..4]), sub_data[4]));
                 }
@@ -12712,6 +12737,12 @@ fn apply_packages_plugin(
                     on_change_script: None,
                 },
             );
+        }
+        // A partial plugin override can omit PKDT while replacing just PKPT.
+        if out[&form_id].package_type != PACK_TYPE_PATROL {
+            patrol.repeatable.remove(&form_id);
+        } else if let Some(flag) = repeat {
+            patrol.repeatable.insert(form_id, flag != 0);
         }
         report.records_applied += 1;
         Ok(())
@@ -13013,6 +13044,8 @@ fn index_plugin_cell_children_buf(
         let is_ref_like = &sig == b"REFR" || &sig == b"ACHR" || &sig == b"ACRE" || &sig == b"PGRE";
         if is_ref_like {
             let form_id = remapper.remap(raw_id);
+            esm.patrol.actions.remove(&form_id);
+            esm.patrol.actor_links.remove(&form_id);
             if (flags & REC_FLAG_DELETED) != 0 {
                 esm.door_portals.retain(|d| d.door_ref_id != form_id);
                 esm.door_bases.remove(&form_id);
@@ -13048,6 +13081,12 @@ fn index_plugin_cell_children_buf(
                 let mut xrdo: Option<(f32, u8, f32)> = None;
                 for (sub_sig, sub_data) in SubrecordIter::new(&body) {
                     match &sub_sig {
+                        b"XPPA" => index_patrol_action(&mut esm.patrol, form_id, &body, Some(remapper)),
+                        b"XLKR" if is_actor && sub_data.len() >= 4 => {
+                            if let Some(link) = remapper.remap_nz(u32_le(sub_data)) {
+                                esm.patrol.actor_links.insert(form_id, link);
+                            }
+                        }
                         b"EDID" => edid = read_cstr(sub_data),
                         b"NAME" if sub_data.len() >= 4 => {
                             base_id = remapper.remap(u32_le(&sub_data[0..4]));
@@ -13872,6 +13911,7 @@ impl BufferedCursor {
 
 #[derive(Default)]
 struct RefEnableIndex {
+    patrol: PatrolData,
     enable_parents: HashMap<u32, (u32, bool)>,
     initially_disabled: HashSet<u32>,
     /// Collected persistent `REFR::XRDO` records:
@@ -13884,26 +13924,69 @@ struct RefEnableIndex {
     scratch: Vec<u8>,
 }
 
-/// Fast subrecord scanner extracting `(parent_ref_id, opposite)` from an `XESP` subrecord if present.
-fn find_xesp_in_record(flags: u32, raw: &[u8]) -> Option<(u32, bool)> {
-    let scan = |body: &[u8]| -> Option<(u32, bool)> {
-        for (sig, data) in SubrecordIter::new(body) {
-            if &sig == b"XESP" && data.len() >= 4 {
-                let parent = u32_le(&data[0..4]);
-                if parent != 0 {
-                    let opposite = data.len() >= 5 && (data[4] & XESP_FLAG_OPPOSITE) != 0;
-                    return Some((parent, opposite));
+/// XPPA owns its own SCDA and 1-based reference table. INAM/TNAM elsewhere
+/// in a placed reference can describe unrelated data (e.g. a map marker).
+fn index_patrol_action(
+    patrol: &mut PatrolData, form_id: u32, body: &[u8], remapper: Option<&FormIdRemapper>,
+) {
+    let mut fields = SubrecordIter::new(body);
+    if !fields.any(|(tag, _)| &tag == b"XPPA") {
+        return;
+    }
+    let mut action = PatrolAction::default();
+    for (tag, data) in fields {
+        match &tag {
+            b"INAM" if data.len() == 4 => action.idle = remap_opt_nz(u32_le(data), remapper),
+            b"SCHR" | b"SCTX" | b"SLSD" | b"SCVR" => {}
+            b"SCDA" if !data.is_empty() => {
+                action.script = Some(CompiledScript { bytecode: data.to_vec(), refs: Vec::new() });
+            }
+            b"SCRO" | b"SCRV" if data.len() == 4 => {
+                if let Some(script) = &mut action.script {
+                    let id = u32_le(data);
+                    script.refs.push(if &tag == b"SCRV" {
+                        SCRV_REF_TAG | (id & 0xffff)
+                    } else {
+                        remap_opt_id(id, remapper)
+                    });
                 }
             }
+            b"TNAM" if data.len() == 4 => {
+                action.topic = remap_opt_nz(u32_le(data), remapper);
+                break;
+            }
+            _ => break,
         }
-        None
-    };
-    if (flags & REC_FLAG_COMPRESSED) != 0 {
-        let body = maybe_decompress(flags, raw).ok()?;
-        scan(&body)
-    } else {
-        scan(raw)
     }
+    if action != PatrolAction::default() {
+        patrol.actions.insert(form_id, action);
+    }
+}
+
+/// Reuse the temporary-reference XESP scan for patrol data in the same buffer.
+fn index_temp_ref(
+    flags: u32, raw: &[u8], form_id: u32, is_actor: bool, patrol: &mut PatrolData,
+) -> Option<(u32, bool)> {
+    let body = maybe_decompress(flags, raw).ok()?;
+    let mut parent = None;
+    for (sig, data) in SubrecordIter::new(&body) {
+        match &sig {
+            b"XPPA" => index_patrol_action(patrol, form_id, &body, None),
+            b"XLKR" if is_actor && data.len() >= 4 => {
+                if let Some(link) = remap_opt_nz(u32_le(data), None) {
+                    patrol.actor_links.insert(form_id, link);
+                }
+            }
+            b"XESP" if data.len() >= 4 => {
+                let id = u32_le(data);
+                if id != 0 {
+                    parent = Some((id, data.len() >= 5 && (data[4] & XESP_FLAG_OPPOSITE) != 0));
+                }
+            }
+            _ => {}
+        }
+    }
+    parent
 }
 
 pub fn ensure_sound_prefix(raw: &str) -> String {
@@ -14120,7 +14203,8 @@ fn count_refs_in_child_grup(
                         .read_into_at(pos + 24, size as usize, &mut enable_idx.scratch)
                         .is_ok()
                 {
-                    if let Some(link) = find_xesp_in_record(flags, &enable_idx.scratch) {
+                    let is_actor = &sig != b"REFR";
+                    if let Some(link) = index_temp_ref(flags, &enable_idx.scratch, form_id, is_actor, &mut enable_idx.patrol) {
                         enable_idx.enable_parents.insert(form_id, link);
                     }
                 }
@@ -14276,6 +14360,12 @@ fn index_refr_headers_buf(
                 let mut merchant_cont: Option<u32> = None;
                 for (sub_sig, sub_data) in SubrecordIter::new(&body) {
                     match &sub_sig {
+                        b"XPPA" => index_patrol_action(&mut enable_idx.patrol, form_id, &body, None),
+                        b"XLKR" if is_actor && sub_data.len() >= 4 => {
+                            if let Some(link) = remap_opt_nz(u32_le(sub_data), None) {
+                                enable_idx.patrol.actor_links.insert(form_id, link);
+                            }
+                        }
                         b"EDID" => edid = read_cstr(sub_data),
                         b"NAME" if sub_data.len() >= 4 => {
                             base_id = u32_le(&sub_data[0..4]);
@@ -18127,7 +18217,9 @@ fn parse_loading_screens_buf(buf: &[u8], out: &mut Vec<LoadingScreenRecord>) -> 
     })
 }
 
-fn parse_packages_buf(buf: &[u8], out: &mut HashMap<u32, PackageRecord>) -> Result<()> {
+fn parse_packages_buf(
+    buf: &[u8], out: &mut HashMap<u32, PackageRecord>, patrol: &mut PatrolData,
+) -> Result<()> {
     walk_records(buf, |sig, flags, form_id, raw| {
         if &sig != b"PACK" || (flags & REC_FLAG_DELETED) != 0 {
             return Ok(());
@@ -18135,6 +18227,7 @@ fn parse_packages_buf(buf: &[u8], out: &mut HashMap<u32, PackageRecord>) -> Resu
         let body = maybe_decompress(flags, raw)?;
         let mut edid = String::new();
         let mut pk_flags = 0u32;
+        let mut repeat = None;
         let mut package_type = PACK_TYPE_SANDBOX;
         let mut schedule = PackageSchedule::default();
         let mut location: Option<PackageLocation> = None;
@@ -18175,6 +18268,7 @@ fn parse_packages_buf(buf: &[u8], out: &mut HashMap<u32, PackageRecord>) -> Resu
         for (sub_sig, sub_data) in SubrecordIter::new(&body) {
             match &sub_sig {
                 b"EDID" => edid = read_cstr(sub_data),
+                b"PKPT" => repeat = sub_data.first().copied(),
                 b"PKDT" if sub_data.len() >= 5 => {
                     pk_flags = u32_le(&sub_data[0..4]);
                     package_type = sub_data[4];
@@ -18280,6 +18374,9 @@ fn parse_packages_buf(buf: &[u8], out: &mut HashMap<u32, PackageRecord>) -> Resu
         // If PLDT has loc_type 3/2 with no ref but PLD2 specifies a concrete ref (like SunnyMeetPlayer),
         // prefer concrete location when location is None.
         let final_loc = location.or(location_alt);
+        if let Some(flag) = repeat.filter(|_| package_type == PACK_TYPE_PATROL) {
+            patrol.repeatable.insert(form_id, flag != 0);
+        }
         out.insert(
             form_id,
             PackageRecord {
@@ -24651,6 +24748,7 @@ mod tests {
         let pack_body = [
             sub(b"EDID", b"VGSVictorCircuitPatrol\0"),
             sub(b"PKDT", &pkdt),
+            sub(b"PKPT", &[0, 0]),
             sub(b"PSDT", &psdt),
             sub(b"PLDT", &pldt),
             sub(b"PTDT", &ptdt),
@@ -24725,6 +24823,12 @@ mod tests {
                 sub(b"XPRD", &3.5f32.to_le_bytes()),
                 sub(b"XPPA", &[]),
                 sub(b"INAM", &0x0007_1ee3u32.to_le_bytes()),
+                sub(b"SCHR", &[0; 20]),
+                sub(b"SCDA", &[0x33, 0x10, 5, 0, 1, 0, b'r', 3, 0]),
+                sub(b"SCRO", &0u32.to_le_bytes()),
+                sub(b"SCRV", &3u32.to_le_bytes()),
+                sub(b"SCRO", &0x2000u32.to_le_bytes()),
+                sub(b"TNAM", &0x2001u32.to_le_bytes()),
                 sub(b"XESP", &[0x01, 0x02, 0x03, 0x00, 0x01, 0x00, 0x00, 0x00]),
             ]
             .concat(),
@@ -24844,6 +24948,10 @@ mod tests {
         assert_eq!(contents.refrs[0].patrol_idle_secs, Some(3.5));
         assert!(contents.refrs[0].is_patrol_point);
         assert_eq!(contents.refrs[0].patrol_idle_id, Some(0x0007_1ee3));
+        assert!(!esm.patrol.repeatable[&pack.form_id]);
+        let point = &esm.patrol.actions[&0x0016_adc6];
+        assert_eq!((point.idle, point.topic), (Some(0x0007_1ee3), Some(0x2001)));
+        assert_eq!(point.script.as_ref().unwrap().refs, [0, SCRV_REF_TAG | 3, 0x2000]);
         assert_eq!(contents.refrs[0].enable_parent_id, Some(0x0003_0201));
 
         assert_eq!(contents.navmeshes.len(), 1);
@@ -24856,6 +24964,36 @@ mod tests {
         assert_eq!(nav.external_conns.len(), 1);
         assert_eq!(nav.external_conns[0].target_navm_id, 0x0017_7f71);
         assert_eq!(nav.external_conns[0].target_tri, 42);
+
+        let mut esm = esm;
+        let remapper = FormIdRemapper { master_map: vec![0], plugin_slot: 5 };
+        let replace = |esm: &mut EsmIndex, flags, fields: Vec<Vec<u8>>| {
+            let refs = [
+                rec(b"REFR", flags, 0x0016_adc6, &fields.concat()),
+                rec(b"ACHR", flags, 0x0100_1000, &sub(b"XLKR", &0x0100_1042u32.to_le_bytes())),
+            ].concat();
+            index_plugin_cell_children_buf(&refs, DoorOwner::Interior { cell_idx: 0 }, None, None,
+                true, &remapper, esm, None, &mut PluginApplyReport::default());
+        };
+        let result = vec![sub(b"XPPA", &[]), sub(b"SCDA", &[1, 2]),
+            sub(b"SCRO", &0x0100_1234u32.to_le_bytes()), sub(b"SCRV", &1u32.to_le_bytes()),
+            sub(b"TNAM", &0x0100_1001u32.to_le_bytes())];
+        replace(&mut esm, 0, result.clone());
+        let point = &esm.patrol.actions[&0x0016_adc6];
+        assert_eq!(point.script.as_ref().unwrap().refs, [0x0500_1234, SCRV_REF_TAG | 1]);
+        assert_eq!((point.idle, point.topic), (None, Some(0x0500_1001)));
+        assert_eq!(esm.patrol.actor_links[&0x0500_1000], 0x0500_1042);
+        replace(&mut esm, 0, vec![sub(b"TNAM", &42u32.to_le_bytes())]);
+        assert!(esm.patrol.actions.is_empty(), "ordinary TNAM does not trigger speech");
+        replace(&mut esm, 0, result);
+        replace(&mut esm, REC_FLAG_DELETED, vec![]);
+        assert!(esm.patrol.actions.is_empty() && esm.patrol.actor_links.is_empty());
+        for flags in [0, REC_FLAG_DELETED] {
+            let body = rec(b"PACK", flags, 0x0016_addc, &sub(b"PKPT", &[1]));
+            apply_packages_plugin(&body, &remapper, &mut esm.packages, &mut esm.patrol,
+                &mut PluginApplyReport::default()).unwrap();
+            assert_eq!(esm.patrol.repeatable.get(&0x0016_addc), (flags == 0).then_some(&true));
+        }
         let _ = std::fs::remove_file(&tmp);
     }
 
