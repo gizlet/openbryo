@@ -5,7 +5,7 @@ use super::super::{
     nav::{dist, Goal, Nav},
 };
 use super::{active, AppOverlay, Evidence, InputFrame, Plan, Route, View};
-use crate::{CharGenHookRequest, DialogueSession, Skill, Vec3};
+use crate::{CharGenHookRequest, DialogueSession, LootSource, Skill, Vec3};
 use openbryo_formats::esm::{
     eval_conditions_with_esm, CompiledScript, DialogueInfo, QuestObjective, QuestRecord,
     QUEST_STAGE_FAIL,
@@ -13,9 +13,11 @@ use openbryo_formats::esm::{
 use openbryo_gfx::sdl::*;
 use openbryo_world::{
     portal::PortalNode,
+    rpg::ActorAiState,
     script::{
-        FN_COMPLETE_QUEST, FN_FAIL_QUEST, FN_SET_OBJECTIVE_COMPLETED, FN_SET_OBJECTIVE_DISPLAYED,
-        FN_SET_STAGE, FN_START_QUEST,
+        scda_calls_function, FN_COMPLETE_QUEST, FN_FAIL_QUEST, FN_SET_OBJECTIVE_COMPLETED,
+        FN_SET_OBJECTIVE_DISPLAYED, FN_SET_STAGE, FN_SHOW_BARTER_MENU, FN_SHOW_REPAIR_MENU,
+        FN_START_QUEST,
     },
 };
 
@@ -25,6 +27,8 @@ pub(super) struct Pilot {
     combat: Combat,
     delay: f32,
     waiting: f32,
+    attempts: usize,
+    last_terminal: Option<(u32, usize)>,
     goal: Option<(u32, i32, u32)>,
 }
 
@@ -84,6 +88,12 @@ fn score(info: &DialogueInfo, view: &View<'_>, plan: &Plan, current: u32) -> Opt
     let mut other_route = false;
     let mut advances = false;
     for script in info.result_scripts.iter().chain(&info.end_scripts) {
+        if [FN_SHOW_BARTER_MENU, FN_SHOW_REPAIR_MENU]
+            .iter()
+            .any(|&op| scda_calls_function(&script.bytecode, op))
+        {
+            return None;
+        }
         effects(script, |op, id, number| {
             let Some(q) = view.esm.quests.get(&id) else {
                 return;
@@ -144,6 +154,11 @@ fn conversation(
         return Ok(InputFrame::press(CONTROLLER_BUTTON_A));
     }
     let dialogue = view.esm.dialogue();
+    let target = objective(view, &view.esm.quests[&id]);
+    // A completed objective often leaves the speaker at the top-level menu.
+    // Prefer closing it once the next task points elsewhere, while still
+    // allowing an immediate follow-up that advances the route.
+    let leave = target.is_some_and(|o| !o.target_refs.contains(&s.speaker_ref_id));
     let next = s
         .choices
         .iter()
@@ -152,6 +167,9 @@ fn conversation(
             if c.is_continue_followup {
                 return Some((i, 100));
             }
+            if c.is_goodbye {
+                return Some((i, if leave { 4 } else { 0 }));
+            }
             if c.is_barter_shortcut || c.skill_check.is_some_and(|k| !k.passed) {
                 return None;
             }
@@ -159,12 +177,10 @@ fn conversation(
             if topic.is_some_and(|t| t.edid.to_ascii_lowercase().contains("debug")) {
                 return None;
             }
-            if !c.is_goodbye && s.visited_dials.contains(&c.dial_id) {
+            if s.visited_dials.contains(&c.dial_id) {
                 return None;
             }
-            let Some(info) = c.info_idx.and_then(|index| dialogue.infos.get(index)) else {
-                return c.is_goodbye.then_some((i, 0));
-            };
+            let info = c.info_idx.and_then(|index| dialogue.infos.get(index))?;
             let mut rank = score(info, view, plan, id)?;
             // Menus can lead to a second topic before any quest result is attached.
             for linked in &info.linked_topics {
@@ -174,8 +190,8 @@ fn conversation(
                     }
                 }
             }
-            if c.is_goodbye && rank <= 3 {
-                rank = 0;
+            if c.skill_check.is_some() && rank >= 8 {
+                rank += 1;
             }
             Some((i, rank))
         })
@@ -203,7 +219,11 @@ fn objective<'a>(v: &View<'a>, q: &'a QuestRecord) -> Option<&'a QuestObjective>
     let order: &[i32] = match q.edid.as_str() {
         "VMS16" => &[70, 65, 10, 20, 30, 40, 45, 50, 60, 5],
         "VMS16b" => &[70, 10, 15, 20, 60],
-        "VMQ01" => &[60, 50, 40, 30, 20],
+        "VMQ01" => &[60, 50, 45, 40, 36, 34, 30, 20],
+        "VMQTops" => &[43, 40, 60, 65, 20, 10, 5],
+        "VHDLegionBattle" => &[41, 40, 30, 20, 10],
+        "vHDBattleController" => &[45, 10],
+        "VMQYesMan03" => &[100, 90, 80, 77],
         _ => &[],
     };
     for index in order {
@@ -213,6 +233,19 @@ fn objective<'a>(v: &View<'a>, q: &'a QuestRecord) -> Option<&'a QuestObjective>
             .filter(visible)
             .find(|o| o.index == *index)
         {
+            if q.edid == "VMQ01" && o.index == 40 {
+                // The displayed maps end at town markers. On reaching Novac
+                // use the named witness QSTA to continue the conversation.
+                if let Some(witness) = q.objectives.iter().find(|o| o.index == 45) {
+                    if v.world.is_some_and(|w| {
+                        w.runtimes.iter().any(|rt| {
+                            witness.target_refs.contains(&rt.form_id) && rt.is_alive_active()
+                        })
+                    }) {
+                        return Some(witness);
+                    }
+                }
+            }
             return Some(o);
         }
     }
@@ -220,6 +253,14 @@ fn objective<'a>(v: &View<'a>, q: &'a QuestRecord) -> Option<&'a QuestObjective>
         return Some(o);
     }
     let index = match q.edid.as_str() {
+        "VMS16" if v.stage("VMS16") == 0 => {
+            return v
+                .esm
+                .find_quest_by_edid("VMQ01")?
+                .objectives
+                .iter()
+                .find(|o| o.index == 20)
+        }
         "VMS16" | "VMQHouse1" => 5,
         "VMS16b" => 20,
         "VMQ01" | "VMS23" => 30,
@@ -238,20 +279,20 @@ fn objective<'a>(v: &View<'a>, q: &'a QuestRecord) -> Option<&'a QuestObjective>
     q.objectives.iter().find(|o| o.index == index)
 }
 
-fn target(v: &View<'_>, id: u32, attack: bool) -> Option<(Goal, f32)> {
+fn target(v: &View<'_>, id: u32, attack: bool, loot: bool) -> Option<(Goal, f32)> {
     let w = v.world?;
     let scene = &w.scene;
     let foot = w.player.foot_pos;
-    if !v.rpg.is_ref_enabled(v.esm, id) || v.rpg.dead_actors.contains(&id) {
+    if !v.rpg.is_ref_enabled(v.esm, id)
+        || (!loot && v.rpg.dead_actors.contains(&id))
+        || v.rpg.picked_up_refs.contains(&id)
+    {
         return None;
     }
-    if let Some((i, rt)) = w
-        .runtimes
-        .iter()
-        .enumerate()
-        .find(|(_, rt)| rt.form_id == id && rt.is_alive_active())
-    {
-        let goal = if attack || rt.hostile {
+    if let Some((i, rt)) = w.runtimes.iter().enumerate().find(|(_, rt)| {
+        rt.form_id == id && (rt.is_alive_active() || (loot && rt.state == ActorAiState::Dead))
+    }) {
+        let goal = if rt.is_alive_active() && (attack || rt.hostile) {
             Goal::Shoot(rt.world_aabb.center())
         } else {
             Goal::Actor(i)
@@ -265,6 +306,38 @@ fn target(v: &View<'_>, id: u32, attack: bool) -> Option<(Goal, f32)> {
         .find(|(_, d)| d.form_id == id)
     {
         return Some((Goal::Door(i), dist(foot, d.pos)));
+    }
+    if let Some((i, d)) = scene
+        .swing_doors
+        .iter()
+        .enumerate()
+        .find(|(_, d)| d.refr_form_id == id)
+    {
+        return Some((Goal::SwingDoor(i), dist(foot, d.pos)));
+    }
+    if let Some((i, t)) = scene
+        .terminals
+        .iter()
+        .enumerate()
+        .find(|(_, t)| t.form_id == id)
+    {
+        return Some((Goal::Terminal(i), dist(foot, t.pos)));
+    }
+    if let Some((i, a)) = scene
+        .world_items
+        .iter()
+        .enumerate()
+        .find(|(_, a)| a.form_id == id)
+    {
+        return Some((Goal::WorldItem(i), dist(foot, a.pos)));
+    }
+    if let Some((i, c)) = scene
+        .containers
+        .iter()
+        .enumerate()
+        .find(|(_, c)| c.form_id == id)
+    {
+        return Some((Goal::Container(i), dist(foot, c.pos)));
     }
     if let Some((i, a)) = scene
         .activators
@@ -280,14 +353,23 @@ fn target(v: &View<'_>, id: u32, attack: bool) -> Option<(Goal, f32)> {
     if let Some(m) = scene.markers.iter().find(|m| m.form_id == id) {
         return Some((Goal::Reach(m.pos), dist(foot, m.pos)));
     }
-    let here = PortalNode::from_scene(scene, v.esm)?;
+    let here = if scene.is_interior {
+        PortalNode::from_scene(scene, v.esm)?
+    } else {
+        PortalNode::Worldspace(v.esm.find_world(&w.world_edid)?.form_id)
+    };
     let (there, pos) = if let Some(a) = v.rpg.world_actors.get(id) {
-        if a.is_dead {
+        if a.is_dead && !loot {
             return None;
         }
         (
             PortalNode::from_cell_id(v.esm, a.cell_id)?,
             Vec3::from_array(a.pos),
+        )
+    } else if let Some(marker) = v.esm.find_map_marker_by_id(id) {
+        (
+            PortalNode::Worldspace(marker.world_id),
+            Vec3::from_array(marker.pos),
         )
     } else if let Some(a) = v.esm.persistent_actors.get(&id) {
         (
@@ -310,13 +392,31 @@ fn target(v: &View<'_>, id: u32, attack: bool) -> Option<(Goal, f32)> {
         Some(pos),
     )?;
     let hop = path.first()?;
-    let door = scene
+    // A parallel XTEL can be closer and usable while the BFS door is locked
+    // or disabled. Only consider doors leading to the *same* next graph node.
+    if let Some((index, door)) = scene
         .doors
         .iter()
-        .position(|d| d.form_id == hop.door_ref_id)
-        .map(Goal::Door)
-        .unwrap_or(Goal::Reach(hop.door_pos));
-    Some((door, dist(foot, hop.door_pos)))
+        .enumerate()
+        .filter(|(_, d)| {
+            v.esm
+                .door_owners
+                .get(&d.dest_door_ref_id)
+                .and_then(|&owner| PortalNode::from_owner(v.esm, owner))
+                == Some(hop.to_node)
+                && v.rpg.is_ref_enabled(v.esm, d.form_id)
+                && v.rpg
+                    .effective_lock(d.form_id, d.lock)
+                    .is_none_or(|l| l.key_form_id.is_some_and(|key| v.rpg.item_count(key) > 0))
+        })
+        .min_by(|(_, a), (_, b)| dist(foot, a.pos).total_cmp(&dist(foot, b.pos)))
+    {
+        return Some((Goal::Door(index), dist(foot, door.pos)));
+    }
+    if scene.doors.iter().any(|d| d.form_id == hop.door_ref_id) {
+        return None;
+    }
+    Some((Goal::Reach(hop.door_pos), dist(foot, hop.door_pos)))
 }
 
 impl Pilot {
@@ -357,6 +457,49 @@ impl Pilot {
         };
         match v.overlay {
             AppOverlay::Dialogue(s) => return conversation(v, plan, id, s).map(Some),
+            AppOverlay::Loot(loot) => {
+                let (rid, items) = match loot.source {
+                    LootSource::Actor(i) => {
+                        let id = w.scene.actors[i].form_id;
+                        (id, v.rpg.actor_loot.get(&id))
+                    }
+                    LootSource::Container(i) => {
+                        let id = w.scene.containers[i].form_id;
+                        (id, v.rpg.container_contents.get(&id))
+                    }
+                };
+                let take = self.goal.is_some_and(|(_, _, target)| target == rid)
+                    && loot.active_pane == 0
+                    && items.is_some_and(|list| !list.is_empty());
+                return Ok(Some(InputFrame::press(if take {
+                    CONTROLLER_BUTTON_X
+                } else {
+                    CONTROLLER_BUTTON_B
+                })));
+            }
+            AppOverlay::Terminal(term) if term.unlocked => {
+                let entry = term
+                    .entry_meta
+                    .iter()
+                    .position(|m| !m.result_script.is_empty());
+                let Some(entry) = entry else {
+                    return Err(format!("No actionable entry at {}", term.terminal_edid));
+                };
+                let key = (term.terminal_ref_id, entry);
+                if self.last_terminal == Some(key) {
+                    return Ok(Some(InputFrame::press(CONTROLLER_BUTTON_B)));
+                }
+                if term.selected_entry == entry {
+                    self.last_terminal = Some(key);
+                }
+                return Ok(Some(row(term.selected_entry, entry, CONTROLLER_BUTTON_A)));
+            }
+            AppOverlay::Terminal(term) => {
+                return Err(format!(
+                    "Quest terminal {} requires access, Science {}/{}",
+                    term.terminal_edid, term.player_science, term.required_science
+                ))
+            }
             AppOverlay::None => {}
             _ => return Ok(None),
         }
@@ -398,7 +541,11 @@ impl Pilot {
                             return None;
                         }
                     }
-                    target(v, rid, attack).map(|(g, d)| (rid, g, d))
+                    let loot = matches!(
+                        (q.edid.as_str(), o.index),
+                        ("VMQ01", 36 | 46) | ("VMQTops", 43) | ("VMQYesMan01", 10 | 15)
+                    );
+                    target(v, rid, attack, loot).map(|(g, d)| (rid, g, d))
                 })
                 .min_by(|a, b| a.2.total_cmp(&b.2))
                 .map(|(rid, g, _)| (rid, g))
@@ -416,11 +563,21 @@ impl Pilot {
             }
             return Ok(Some(InputFrame::default()));
         };
-        self.waiting = 0.;
         let key = (id, obj.map_or(-1, |o| o.index), rid);
+        if matches!(goal, Goal::Reach(pos) if dist(w.player.foot_pos, pos) < 25.0) {
+            self.waiting += dt;
+            if self.waiting > 30.0 {
+                return Err(format!("Reached {} QOBJ={} marker {rid:08X} without an interaction or quest transition", q.edid,key.1));
+            }
+        } else {
+            self.waiting = 0.;
+        }
         if self.goal != Some(key) {
             println!("[route] {} QOBJ={} QSTA={rid:08X} {goal:?}", q.edid, key.1);
             self.goal = Some(key);
+            self.waiting = 0.;
+            self.last_terminal = None;
+            self.attempts = 0;
         }
         let mut pad = self.nav.approach(v, goal, dt)?;
         if matches!(goal, Goal::Shoot(_)) {
@@ -428,7 +585,95 @@ impl Pilot {
         }
         if pad.held(CONTROLLER_BUTTON_A) {
             self.delay = 0.65;
+            // Door travel may leave the same QSTA selected. Bound repeated
+            // interactions with the actual target, excluding intermediate hops.
+            if !matches!(goal, Goal::Door(_)) {
+                self.attempts += 1;
+                if self.attempts > 4 {
+                    return Err(format!(
+                        "No progress at {} QOBJ={} QSTA={rid:08X} {goal:?}",
+                        q.edid, key.1
+                    ));
+                }
+            }
         }
         Ok(Some(pad))
+    }
+}
+
+#[cfg(test)]
+pub(super) fn check_route_metadata(esm: &crate::EsmIndex) {
+    use openbryo_world::portal::CellPortalGraph;
+    use std::collections::BTreeSet;
+
+    // Verify that the policy can recognize real result records, including
+    // cross-quest freeform dialogue and reference-prefixed statements.
+    let qid = esm.find_quest_by_edid("VMS16").unwrap().form_id;
+    let mut recruits = BTreeSet::new();
+    let mut stages = BTreeSet::new();
+    for info in &esm.dialogue().infos {
+        if esm
+            .dialogue()
+            .topics
+            .get(&info.dial_id)
+            .is_some_and(|t| t.edid.to_ascii_lowercase().contains("debug"))
+        {
+            continue;
+        }
+        for result in info.result_scripts.iter().chain(&info.end_scripts) {
+            effects(result, |op, id, number| {
+                if let Some(n) = number.filter(|_| id == qid) {
+                    match op {
+                        FN_SET_OBJECTIVE_COMPLETED => {
+                            recruits.insert(n);
+                        }
+                        FN_SET_STAGE => {
+                            stages.insert(n);
+                        }
+                        _ => {}
+                    }
+                }
+            });
+        }
+    }
+    for index in [20, 30, 40, 45] {
+        assert!(recruits.contains(&index), "No recruit INFO for {index}");
+    }
+    for stage in [5, 10, 50, 60, 65, 70] {
+        assert!(stages.contains(&stage), "No stage INFO for {stage}");
+    }
+
+    // Static reachability only. Walking those hops, locks and all, is checked
+    // separately in the continuous integration tests.
+    let graph = CellPortalGraph::from_esm(esm);
+    let mut from = PortalNode::Worldspace(esm.default_world().unwrap().form_id);
+    for (name, indices) in [
+        ("VMS16", &[5, 10, 20, 30, 40, 45, 50, 65][..]),
+        ("VMS16b", &[20, 10, 15][..]),
+        ("VMQ01", &[30, 34, 45, 60][..]),
+        ("VMQTops", &[10][..]),
+    ] {
+        let q = esm.find_quest_by_edid(name).unwrap();
+        for &index in indices {
+            let o = q.objectives.iter().find(|o| o.index == index).unwrap();
+            let to = o
+                .target_refs
+                .iter()
+                .find_map(|id| {
+                    esm.persistent_actors
+                        .get(id)
+                        .and_then(|a| PortalNode::from_owner(esm, a.home_owner))
+                })
+                .unwrap_or_else(|| panic!("Missing {name} actor QSTA {index}"));
+            let path = graph
+                .find_portal_path_nodes(from, to, None, None)
+                .unwrap_or_else(|| {
+                    panic!("No XTEL path for {name} QOBJ {index} from {from:?} to {to:?}")
+                });
+            assert!(path
+                .iter()
+                .all(|hop| hop.door_ref_id != 0 && hop.dest_door_ref_id != 0));
+            from = to;
+        }
     }
 }

@@ -9,6 +9,10 @@ use openbryo_world::{navmesh::NavMeshGraph, rpg::relative_bearing_deg};
 pub(super) enum Goal {
     Door(usize),
     Actor(usize),
+    WorldItem(usize),
+    Container(usize),
+    Terminal(usize),
+    SwingDoor(usize),
     Activator(usize),
     Furniture(usize),
     Reach(Vec3),
@@ -20,6 +24,10 @@ impl Goal {
     fn matches(self, hit: LookHit) -> bool {
         match (self, hit) {
             (Self::Door(i), LookHit::Door(j))
+            | (Self::WorldItem(i), LookHit::WorldItem(j))
+            | (Self::Container(i), LookHit::Container(j))
+            | (Self::Terminal(i), LookHit::Terminal(j))
+            | (Self::SwingDoor(i), LookHit::SwingDoor(j))
             | (Self::Activator(i), LookHit::Activator(j))
             | (Self::Furniture(i), LookHit::Furniture(j)) => i == j,
             (Self::Actor(i), LookHit::Actor { index, dist }) => {
@@ -83,6 +91,22 @@ impl Nav {
         let foot = p.foot_pos;
         let (target, reach) = match goal {
             Goal::Door(i) => (s.doors[i].aabb.center(), crate::DOOR_INTERACT_REACH - 30.0),
+            Goal::WorldItem(i) => (
+                s.world_items[i].aabb.center(),
+                crate::ITEM_INTERACT_REACH - 30.0,
+            ),
+            Goal::Container(i) => (
+                s.containers[i].aabb.center(),
+                crate::CONT_INTERACT_REACH - 30.0,
+            ),
+            Goal::Terminal(i) => (
+                s.terminals[i].aabb.center(),
+                crate::ACTIVATOR_INTERACT_REACH - 30.0,
+            ),
+            Goal::SwingDoor(i) => (
+                s.swing_doors[i].aabb.center(),
+                crate::DOOR_INTERACT_REACH - 30.0,
+            ),
             Goal::Activator(i) => (
                 s.activators[i].aabb.center(),
                 crate::ACTIVATOR_INTERACT_REACH - 30.0,
@@ -216,5 +240,25 @@ impl Nav {
             pad.ly = 0.0;
         }
         Ok(pad)
+    }
+}
+
+#[cfg(test)]
+mod focus_tests {
+    use super::*;
+
+    #[test]
+    fn quest_objects_require_the_exact_crosshair_prompt() {
+        for (goal, hit) in [
+            (Goal::WorldItem(7), LookHit::WorldItem(7)),
+            (Goal::Container(7), LookHit::Container(7)),
+            (Goal::Terminal(7), LookHit::Terminal(7)),
+            (Goal::SwingDoor(7), LookHit::SwingDoor(7)),
+        ] {
+            assert!(goal.matches(hit));
+            assert!(!goal.matches(LookHit::None));
+            assert!(!goal.matches(LookHit::Door(7)));
+            assert!(!goal.matches(LookHit::Container(8)));
+        }
     }
 }

@@ -425,6 +425,7 @@ mod tests {
         let path =
             std::path::PathBuf::from(std::env::var_os("OPENBRYO_DATA").expect("set OPENBRYO_DATA"));
         let esm = EsmIndex::open(path.join("FalloutNV.esm")).unwrap();
+        pilot::check_route_metadata(&esm);
         for route in ENDINGS
             .into_iter()
             .chain([Route::Goodsprings, Route::Powder])
