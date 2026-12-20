@@ -32,6 +32,7 @@ pub(super) struct Pilot {
     level_menu_attempts: u8,
     bought_supplies: bool,
     primm_leg: usize,
+    passed_racetrack: bool,
     first_exit: Option<Vec3>,
     rescue_cell: Option<u32>,
     rescue_walk: Vec<Vec3>,
@@ -963,6 +964,23 @@ impl Pilot {
                 }
             }
         }
+        // Cross the dry lake by the racetrack instead of climbing the
+        // cliffs above the springs on the direct line from Primm to Nipton.
+        let lake = if q.edid == "VMQ01"
+            && !self.passed_racetrack
+            && !w.scene.is_interior
+            && obj.is_some_and(|o| o.index == 40)
+        {
+            v.esm
+                .find_map_marker_by_edid_or_name("IvanpahRacetrackMapMarker")
+                .and_then(|marker| {
+                    let point = Vec3::from_array(marker.pos);
+                    self.passed_racetrack = dist(w.player.foot_pos, point) < 550.;
+                    (!self.passed_racetrack).then_some((marker.form_id, Goal::Reach(point)))
+                })
+        } else {
+            None
+        };
         let town_road = if self.returning_to_town {
             v.esm
                 .find_quest_by_edid("VCG02")
@@ -972,7 +990,7 @@ impl Pilot {
         } else {
             None
         };
-        let candidate = threat.or(town_road).or(road).or_else(|| {
+        let candidate = threat.or(town_road).or(road).or(lake).or_else(|| {
             let o = obj?;
             let attack = matches!(
                 (q.edid.as_str(), o.index),
