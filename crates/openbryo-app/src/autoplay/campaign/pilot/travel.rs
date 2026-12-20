@@ -283,6 +283,9 @@ impl Pilot {
     ) -> Result<Option<(u32, Goal)>, String> {
         let Some(w) = v.world else { return Ok(None) };
         let id = q.form_id;
+        if let Some(waypoint) = self.nellis.goal(v, q)? {
+            return Ok(Some(waypoint));
+        }
         // The testimony completes VMQ01, but the hostage exchange can still
         // be active. Resolve its actual Jessup and Monroe targets before the
         // long walk to Freeside, and let the game issue the outcome reward.
