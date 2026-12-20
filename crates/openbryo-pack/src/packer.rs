@@ -1285,6 +1285,7 @@ pub fn run_pack(cfg: &PackConfig) -> Result<PackReport> {
     fs::write(pack_dir.join(crate::shared_infos::FILE_NAME), crate::shared_infos::encode(&esm)?)?;
     let index_bytes = write_esm_index_file(&esm, pack_dir.join("index.obidx"))? as u64;
     fs::write(pack_dir.join(crate::door_bases::FILE_NAME), crate::door_bases::encode(&esm)?)?;
+    fs::write(pack_dir.join(crate::destruction::FILE_NAME), crate::destruction::encode(&esm)?)?;
     fs::write(pack_dir.join(crate::patrol::FILE_NAME), crate::patrol::encode(&esm)?)?;
     fs::write(pack_dir.join(crate::package_dialogue::FILE_NAME), crate::package_dialogue::encode(&esm)?)?;
     let esm_index_secs = t_idx.elapsed().as_secs_f64();
