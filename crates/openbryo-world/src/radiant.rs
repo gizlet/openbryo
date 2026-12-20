@@ -2168,7 +2168,7 @@ mod tests {
         use crate::streaming::WorldStreamer;
         use crate::terrain::TerrainHeightMap;
         use openbryo_formats::esm::{DoorOwner, PersistentActorMeta, WorldMeta};
-        let mut esm = crate::portal::tests::make_two_interior_esm();
+        let mut esm = crate::portal::make_two_interior_esm();
         let world = esm.worlds[0].form_id;
         let cell = esm.worlds[0].cells[0].form_id;
         esm.worlds.push(WorldMeta { form_id: 77, edid: "Other".into(), ..Default::default() });
@@ -2196,13 +2196,15 @@ mod tests {
         let stale = ActorWorldPlacement { pos: start.to_array(), cell_id: world,
             active_pack_id: Some(74), ..reg.get(81).unwrap().clone() };
         reg.record(stale.clone());
-        for mut invalid in [live[0].clone(), live[0].clone(), live[0].clone()].into_iter().enumerate() {
-            match invalid.0 {
-                0 => invalid.1.state = ActorAiState::Inactive,
-                1 => invalid.1.pos.x = f32::NAN,
-                _ => invalid.1.form_id += 1,
+        for case in 0..4 {
+            let mut invalid = live[0].clone();
+            match case {
+                0 => invalid.state = ActorAiState::Inactive,
+                1 => invalid.pos.x = f32::NAN,
+                2 => invalid.state = ActorAiState::Dead,
+                _ => invalid.form_id += 1,
             }
-            reg.capture_exterior_walkers(&scene, &[invalid.1], &esm);
+            reg.capture_exterior_walkers(&scene, &[invalid], &esm);
             assert_eq!(reg.get(81), Some(&stale));
         }
         for other in [77, esm.interior_cells[0].form_id] {
@@ -2237,7 +2239,7 @@ mod tests {
         use crate::portal::{reconcile_scene_actors, ActorTemplateCache};
         use crate::terrain::TerrainHeightMap;
         use openbryo_formats::esm::{DoorOwner, PersistentActorMeta};
-        let mut esm = crate::portal::tests::make_two_interior_esm();
+        let mut esm = crate::portal::make_two_interior_esm();
         let mut rpg = RpgState::default();
         let mut scene = make_test_scene("outside", vec![], vec![]);
         scene.is_interior = false;
@@ -2246,7 +2248,9 @@ mod tests {
         terrain.insert(-18, 0, vec![0.0; 33 * 33]);
         scene.collider.set_terrain(terrain);
         let mut templates = ActorTemplateCache::new();
-        for (id, y) in [(51, 10.0), (52, 20.0), (53, 6100.0)] {
+        esm.initially_disabled_refs.insert(83);
+        esm.enable_parents.insert(54, (83, false));
+        for (id, y) in [(51, 10.0), (52, 20.0), (53, 6100.0), (54, 30.0)] {
             esm.initially_disabled_refs.insert(id);
             esm.persistent_actors.insert(id, PersistentActorMeta {
                 ref_id: id, base_id: 80, is_creature: false, edid: String::new(),
@@ -2256,9 +2260,9 @@ mod tests {
         }
         let build = |id, base| Some(make_test_actor(id, base, "Wanderer", "Wanderer", Vec3::ZERO));
         assert_eq!(reconcile_scene_actors(&mut scene, &esm, &rpg, &mut templates, None, build), (0, 0));
-        rpg.enabled_refs.extend([53, 52, 51]);
-        assert_eq!(reconcile_scene_actors(&mut scene, &esm, &rpg, &mut templates, None, build), (0, 2));
-        assert_eq!(scene.actors.iter().map(|a| a.form_id).collect::<Vec<_>>(), vec![51, 52]);
+        rpg.enabled_refs.extend([53, 52, 51, 83]);
+        assert_eq!(reconcile_scene_actors(&mut scene, &esm, &rpg, &mut templates, None, build), (0, 3));
+        assert_eq!(scene.actors.iter().map(|a| a.form_id).collect::<Vec<_>>(), vec![51, 52, 54]);
         assert_eq!(scene.actors[0].transform.translation.y, 10.0);
         assert_eq!(scene.actors[1].transform.translation.y, 20.0);
         assert_eq!(reconcile_scene_actors(&mut scene, &esm, &rpg, &mut templates, None, build), (0, 0));
@@ -2266,7 +2270,7 @@ mod tests {
 
     #[test]
     fn travel_near_current_location_stays_at_the_package_start_position() {
-        let mut esm = crate::portal::tests::make_two_interior_esm();
+        let mut esm = crate::portal::make_two_interior_esm();
         let mut scene = make_test_scene("room", vec![], vec![]);
         let origin = Vec3::new(100.0, 100.0, 0.0);
         scene.actors.push(make_test_actor(51, 52, "Guard", "Guard", origin));
@@ -2298,7 +2302,7 @@ mod tests {
     #[test]
     fn distant_travel_uses_only_same_world_finite_marker_coordinates() {
         use openbryo_formats::esm::{DoorOwner, WorldMeta};
-        let mut esm = crate::portal::tests::make_two_interior_esm();
+        let mut esm = crate::portal::make_two_interior_esm();
         esm.worlds.push(WorldMeta { form_id: 77, edid: "Other".into(), ..Default::default() });
         let mut scene = make_test_scene("outside", vec![], vec![]);
         scene.cell_form_id = Some(esm.worlds[0].form_id);

@@ -44,6 +44,8 @@ pub(super) struct Progress {
     received_weapon: Option<u32>,
     target_geckos: BTreeSet<u32>,
     gecko_deaths: BTreeSet<u32>,
+    player_kills: BTreeSet<u32>,
+    broken_targets: BTreeSet<u32>,
     targets: BTreeSet<u32>,
     last_rt: bool,
     guide_package: Option<u32>,
@@ -78,8 +80,10 @@ impl Progress {
             .map_or_else(|| "null".to_string(), |id| id.to_string());
         let geckos: Vec<_> = self.target_geckos.iter().copied().collect();
         let deaths: Vec<_> = self.gecko_deaths.iter().copied().collect();
+        let shots: Vec<_> = self.player_kills.iter().copied().collect();
+        let broken: Vec<_> = self.broken_targets.iter().copied().collect();
         format!(
-            r#""tutorial_weapon":{rifle},"guide_package":{travel},"gecko_targets":{geckos:?},"gecko_deaths":{deaths:?},"milestones":[{}],"hooks":[{hooks}],"dialogue_turns":{{{turns}}},"bottles":{},"geckos":{},"sunny_distance":{},"shots":{}"#,
+            r#""tutorial_weapon":{rifle},"guide_package":{travel},"gecko_targets":{geckos:?},"gecko_deaths":{deaths:?},"geckos_killed_by_player":{shots:?},"broken_bottles":{broken:?},"milestones":[{}],"hooks":[{hooks}],"dialogue_turns":{{{turns}}},"bottles":{},"geckos":{},"sunny_distance":{},"shots":{}"#,
             self.milestones.join(","),
             self.bottles,
             self.geckos,
@@ -184,11 +188,12 @@ impl Progress {
         if !w.scene.is_interior && self.talked {
             self.targets
                 .extend(w.scene.target_bottles.iter().map(|a| a.form_id));
-            self.bottles = self
-                .targets
-                .iter()
-                .filter(|id| view.rpg.destroyed_refs.contains(id))
-                .count();
+            self.broken_targets.extend(
+                self.targets
+                    .iter()
+                    .filter(|id| view.rpg.destroyed_refs.contains(id)),
+            );
+            self.bottles = self.broken_targets.len();
             if pad.rt > 0.35 && !self.last_rt {
                 self.shots += 1;
                 if shown(10)
@@ -204,6 +209,20 @@ impl Progress {
                 if let Some(o) = q.objectives.iter().find(|o| o.index == 30) {
                     self.target_geckos.extend(&o.target_refs);
                 }
+                if shown(50) {
+                    for a in &w.scene.actors {
+                        if a.is_creature
+                            && a.edid.to_ascii_lowercase().contains("gecko")
+                            && view
+                                .esm
+                                .resolve_object_script(a.base_id)
+                                .and_then(|sid| view.esm.scripts.get(&sid))
+                                .is_some_and(|sc| sc.refs.contains(&q.form_id))
+                        {
+                            self.target_geckos.insert(a.form_id);
+                        }
+                    }
+                }
                 for &id in &self.target_geckos {
                     if view.rpg.dead_actors.contains(&id)
                         && view
@@ -214,6 +233,9 @@ impl Progress {
                             .is_some_and(|c| c.edid.to_ascii_lowercase().contains("gecko"))
                     {
                         self.gecko_deaths.insert(id);
+                        if view.rpg.actor_killers.get(&id) == Some(&crate::PLAYER_REF_ID) {
+                            self.player_kills.insert(id);
+                        }
                     }
                 }
                 self.geckos = self.gecko_deaths.len();
@@ -298,7 +320,12 @@ impl Progress {
                     && self.gecko_deaths == self.target_geckos
                     && done(30)
             }
-            11 => view.quest_done("VCG02"),
+            11 => {
+                view.quest_done("VCG02")
+                    && view.quest_done("VCG01")
+                    && (!shown(50) || done(50))
+                    && self.gecko_deaths == self.target_geckos
+            }
             _ => false,
         };
         if reached {
