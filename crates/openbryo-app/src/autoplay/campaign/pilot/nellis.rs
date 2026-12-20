@@ -7,6 +7,7 @@ const SHACK: u32 = 0x0015_78f1;
 const ENTRANCE: u32 = 0x000f_f57a;
 const GUARD: u32 = 0x000f_f57c;
 const RAQUEL: u32 = 0x000f_f269;
+#[cfg(test)]
 const PEARL: u32 = 0x000f_f26b;
 const DOCTOR: u32 = 0x000f_f267;
 const PETE: u32 = 0x000f_f26c;
@@ -60,9 +61,80 @@ pub(super) fn prompt(
 pub(super) struct Nellis {
     passed_shack: bool,
     last: Option<(u16, i32, u32)>,
+    lecture_idle: f32,
+    lecture_line: Option<(u32, u8)>,
 }
 
 impl Nellis {
+    /// Interrupting the lecture cancels the tour. Remain in the museum
+    /// until the actor's last SayToDone releases the conversation.
+    pub(super) fn listening(&mut self, v: &View<'_>, dt: f32) -> Result<bool, String> {
+        let Some(w) = v.world else { return Ok(false) };
+        let Some((i, actor)) = w
+            .runtimes
+            .iter()
+            .enumerate()
+            .find(|(_, a)| a.form_id == PETE && a.is_alive_active())
+        else {
+            return Ok(false);
+        };
+        let q = v
+            .esm
+            .find_quest_by_edid("VFreeformNellis")
+            .ok_or("Missing Nellis dialogue")?;
+        let var = |name| {
+            super::super::variable(v.esm, q.form_id, name)
+                .map(|key| v.rpg.script_locals.get(&key).copied().unwrap_or_default())
+        };
+        let lecture = var("iPeteLecture")?;
+        let line = w
+            .director
+            .current_scene_line
+            .as_ref()
+            .filter(|l| l.started && l.speaker_ref_id == PETE);
+        if lecture == 0. && line.is_none() {
+            self.lecture_idle = 0.;
+            self.lecture_line = None;
+            return Ok(false);
+        }
+        if let Some(l) = line {
+            let key = (l.info_form_id, l.response_num);
+            if self.lecture_line != Some(key) {
+                let topic = v
+                    .esm
+                    .dialogue()
+                    .topics
+                    .get(&l.topic_id)
+                    .map(|t| t.edid.as_str());
+                println!(
+                    "[route] museum topic={topic:?} info={:08X} response={}",
+                    l.info_form_id, l.response_num
+                );
+                self.lecture_line = Some(key);
+                self.lecture_idle = 0.;
+            }
+        }
+        if self.lecture_idle == 0.
+            || (self.lecture_idle / 10.).floor() != ((self.lecture_idle + dt) / 10.).floor()
+        {
+            println!(
+                "[route] lecture={lecture} oral={} heard={} position={:?} ai={:?}",
+                var("iOralTradition")?,
+                var("iHeardStory")?,
+                actor.pos,
+                w.radiant.actor_snapshot(i)
+            );
+        }
+        self.lecture_idle += dt;
+        if self.lecture_idle > 90. {
+            return Err(format!(
+                "No new museum response in 90s, lecture={lecture}, last={:?}, Pete at {:?}",
+                self.lecture_line, actor.pos
+            ));
+        }
+        Ok(true)
+    }
+
     pub(super) fn goal(
         &mut self,
         v: &View<'_>,
@@ -129,6 +201,16 @@ impl Nellis {
             }
             return Ok(None);
         }
+        let Some(task) = story
+            .objectives
+            .iter()
+            .find(|o| o.index == objective && active(v, story.form_id, o.index))
+        else {
+            return Ok(None);
+        };
+        let offered = v
+            .rpg
+            .eligible_quest_targets(v.esm, task, w.scene.cell_form_id);
         let rid = match objective {
             25 => {
                 let side = v
@@ -137,26 +219,35 @@ impl Nellis {
                     .ok_or("Missing Nellis dialogue")?;
                 let access = super::super::variable(v.esm, side.form_id, "iMedicineManActive")?;
                 let medicine = v.rpg.skill(crate::Skill::Medicine);
-                if v.rpg
-                    .script_locals
-                    .get(&access)
-                    .copied()
-                    .unwrap_or_default()
-                    == 0.
-                {
-                    DOCTOR
-                } else if let Some(&(patient, _, _)) = PATIENTS.iter().find(|&&(actor, _, need)| {
+                let next_patient = PATIENTS.iter().find(|&&(actor, _, need)| {
                     medicine >= need
                         && local(v, actor, "BoomerHealed") == Some(0.)
                         && !v.rpg.dead_actors.contains(&actor)
-                }) {
+                });
+                if offered.contains(&DOCTOR)
+                    && v.rpg
+                        .script_locals
+                        .get(&access)
+                        .copied()
+                        .unwrap_or_default()
+                        == 0.
+                {
+                    DOCTOR
+                } else if let Some(&(patient, _, _)) =
+                    next_patient.filter(|_| offered.contains(&DOCTOR))
+                {
                     patient
-                } else {
+                } else if offered.contains(&PETE) {
                     PETE
+                } else if offered.contains(&RAQUEL) {
+                    RAQUEL
+                } else {
+                    return Err(format!(
+                        "No available Boomer assistance task, fame={fame} targets={offered:?}"
+                    ));
                 }
             }
-            30 | 55 => PEARL,
-            35 | 50 => 0x000f_f26a, // Loyal
+            30 | 35 | 50 | 55 => return Ok(offered.into_iter().find_map(approach)),
             _ => return Ok(None),
         };
         Ok(approach(rid))
@@ -170,8 +261,17 @@ pub(super) fn dialogue_priority(topic: &str) -> u8 {
         | "VFreeformNellisNellisPearlTopic010"
         | "VFreeformNellisNellisPearlTopic016" => 14,
         "VFreeformNellisNellisArgyllTopic001" | "VFreeformNellisNellisArgyllTopic003" => 12,
-        "VFreeformNellisNellisPeteTopic001" | "VFreeformNellisNellisPeteTopic005" => 12,
-        _ => 0,
+        // Each mural question is SayOnce. Prefer a successful check about
+        // the subject, then the available positive non-skill response.
+        _ => match topic.strip_prefix("VFreeformNellisNellisPeteTopic") {
+            Some("001" | "005") => 12,
+            Some("019" | "023" | "031" | "035" | "039" | "043") => 15,
+            Some(
+                "010" | "011" | "012" | "013" | "014" | "015" | "018" | "022" | "030" | "034"
+                | "038" | "042",
+            ) => 10,
+            _ => 0,
+        },
     }
 }
 
@@ -179,7 +279,7 @@ pub(super) fn dialogue_priority(topic: &str) -> u8 {
 pub(super) fn check(esm: &crate::EsmIndex) {
     assert!(esm.find_map_marker_by_id(SHACK).is_some());
     assert!(esm.persistent_positions.contains_key(&ENTRANCE));
-    for actor in [GUARD, RAQUEL, PEARL, DOCTOR] {
+    for actor in [GUARD, RAQUEL, PEARL, DOCTOR, PETE] {
         assert!(esm.persistent_actors.contains_key(&actor));
     }
     let quest = esm.find_quest_by_edid("VMS15").unwrap();
