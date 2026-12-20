@@ -5514,6 +5514,41 @@ mod tests {
             assert_eq!(rpg.quest_stage(qid), expected);
         }
 
+        // A filtered player combat block must ignore faction hostility and
+        // actual NPC-on-NPC combat. Ending a fight retains the last opponent.
+        let id = 0x0030_0205;
+        let filtered = |kind, target, stage| {
+            let mut script = make_block_script(id, kind, qid, stage);
+            script.refs.push(target);
+            script.bytecode[6..8].copy_from_slice(&11u16.to_le_bytes());
+            script.bytecode.splice(14..14, [1, 0, b'r', 2, 0]);
+            script
+        };
+        scene.actors.push(make_actor(900, 0x0030_0105, "Initiator", Vec3::ZERO));
+        scene.actors.push(make_actor(901, 902, "Opponent", Vec3::X));
+        let mut ai = RadiantAiState::new(&scene, &esm);
+        let mut live = ActorRuntime::from_scene_actors(&scene.actors, &rpg);
+        let mut combat = ScriptDirector::new();
+        let mut state = RpgState::new_game(&esm);
+        let mut run = |esm: &EsmIndex, target: Option<u32>| {
+            live[0].hostile = true;
+            live[0].state = if target.is_some() { ActorAiState::Attack } else { ActorAiState::Idle };
+            live[0].combat_target = target;
+            let mut out = DirectorTickOutput::default();
+            combat.step_combat_lifecycle(12.0, Vec3::ZERO, &scene, esm, &mut state,
+                &mut ai, &mut live, &mut out);
+            (out.blocks_executed, state.quest_stage(qid))
+        };
+        esm.scripts.insert(id, filtered(BLOCK_ON_START_COMBAT, PLAYER_REF_ID, 10));
+        assert_eq!(run(&esm, None), (0, 0));
+        assert_eq!(run(&esm, Some(901)), (0, 0));
+        esm.scripts.insert(id, filtered(BLOCK_ON_COMBAT_END, 902, 20));
+        assert_eq!(run(&esm, None), (1, 20));
+        esm.scripts.insert(id, filtered(BLOCK_ON_START_COMBAT, PLAYER_REF_ID, 30));
+        assert_eq!(run(&esm, Some(PLAYER_REF_ID)), (1, 30));
+        assert_eq!(run(&esm, Some(PLAYER_REF_ID)), (0, 30));
+        scene.actors.clear();
+
         // ScriptEffectStart -> Update -> Finish lifecycle!
         assert_eq!(dir.enqueue_script_effects_for_form(PLAYER_REF_ID, 7, 0x0030_0301, &esm, &mut rpg), 1);
         assert_eq!(dir.enqueue_script_effects_for_form(PLAYER_REF_ID, 7, 0x0030_0302, &esm, &mut rpg), 1);
