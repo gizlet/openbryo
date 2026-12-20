@@ -209,7 +209,10 @@ impl Nav {
                         s,
                         &w.runtimes,
                         &view.rpg.picked_up_refs,
-                        |id| view.rpg.is_ref_enabled(view.esm, id),
+                        |id| {
+                            !view.rpg.destroyed_refs.contains(&id)
+                                && view.rpg.is_ref_enabled(view.esm, id)
+                        },
                     );
                     if goal.matches(hit) && !w.director.player_controls.activate_disabled {
                         self.anchor = None;
