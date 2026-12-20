@@ -428,6 +428,16 @@ impl Pilot {
     ) -> Result<Option<(u32, Goal)>, String> {
         let Some(w) = v.world else { return Ok(None) };
         let id = q.form_id;
+        if self.custody.waiting(v) {
+            // The normal marker watchdog also bounds the equipment handoff.
+            return Ok(Some((
+                super::debrief::STRIP_GATE,
+                Goal::Reach(w.player.foot_pos),
+            )));
+        }
+        if let Some(waypoint) = super::debrief::goal(v, q)? {
+            return Ok(Some(waypoint));
+        }
         if let Some(waypoint) = self.visit.goal(v, q)? {
             return Ok(Some(waypoint));
         }

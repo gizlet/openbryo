@@ -224,6 +224,9 @@ impl Campaign {
             view.world.is_some(),
         )?;
         self.pilot.returns.observe(view, frame)?;
+        if matches!(route, Route::House | Route::YesMan) {
+            self.pilot.custody.observe(view, frame)?;
+        }
         let Some(w) = view.world else { return Ok(()) };
         let r = view.rpg;
         let done = |id| r.quests.iter().any(|q| q.quest_id == id && q.completed);

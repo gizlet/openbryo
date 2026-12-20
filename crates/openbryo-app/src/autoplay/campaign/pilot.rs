@@ -10,6 +10,7 @@ use openbryo_formats::esm::QuestRecord;
 use openbryo_gfx::sdl::*;
 use openbryo_world::script::{scda_calls_function, FN_SHOW_BARTER_MENU};
 
+mod debrief;
 mod dialogue;
 mod fort;
 mod kings;
@@ -39,10 +40,11 @@ pub(super) struct Pilot {
     kings: Option<kings::Observation>,
     demo: lucky38::Demonstration,
     visit: fort::Visit,
+    pub(super) custody: debrief::Custody,
     pub(super) returns: super::returns::Returns,
     delay: f32,
     waiting: f32,
-    attempts: usize,
+    attempts: std::collections::BTreeMap<u32, u8>,
     vats_wait: f32,
     level_menu_attempts: u8,
     bought_supplies: bool,
@@ -719,7 +721,7 @@ impl Pilot {
             self.goal = Some(key);
             self.waiting = 0.;
             self.last_terminal = None;
-            self.attempts = 0;
+            self.attempts.clear();
         }
         self.nav.enable_detours();
         if return_walk && matches!(goal, Goal::Door(_)) && !self.rescue_walk.is_empty() {
@@ -750,6 +752,7 @@ impl Pilot {
         }
         if threat.is_none() && lake_input.is_none() {
             let marker = match (q.edid.as_str(), obj.map(|o| o.index), rid) {
+                _ if debrief::gate(v, q) => Some(debrief::STRIP_GATE),
                 ("VMQ05", _, _) => republic::return_marker(v, rid, goal),
                 ("VMS23", Some(10), lake::REST_STOP) => Some(rid),
                 ("VMS23", Some(10), lake::FRONT_ROAD) if v.stage("VMS15") >= 40 => Some(rid),
@@ -821,20 +824,58 @@ impl Pilot {
         }
         if pad.held(CONTROLLER_BUTTON_A) {
             self.delay = 0.65;
-            // Door travel may leave the same QSTA selected. Bound repeated
-            // interactions with the actual target, excluding intermediate hops.
-            if !matches!(goal, Goal::Door(_)) {
-                self.attempts += 1;
-                if self.attempts > 4 {
-                    return Err(format!(
-                        "No progress at {} QOBJ={} QSTA={rid:08X} {goal:?}",
-                        q.edid, key.1
-                    ));
-                }
+            if let Some(blocked) = self.blocked_interaction(rid, goal) {
+                return Err(format!(
+                    "No progress at {} QOBJ={} QSTA={rid:08X} {goal:?} interaction={blocked:08X}",
+                    q.edid, key.1
+                ));
             }
         }
         Ok(Some(pad))
     }
+
+    // One objective can traverse several distinct room doors. Bound each
+    // pressed reference independently, even when two blocked doors alternate.
+    // XTEL travel can retain the same QSTA through many cells.
+    fn blocked_interaction(&mut self, rid: u32, goal: Goal) -> Option<u32> {
+        let actual = self
+            .nav
+            .intermediate_door
+            .take()
+            .or_else(|| (!matches!(goal, Goal::Door(_))).then_some(rid))?;
+        let attempts = self.attempts.entry(actual).or_default();
+        *attempts += 1;
+        (*attempts > 4).then_some(actual)
+    }
+}
+
+#[test]
+fn opening_room_doors_does_not_consume_console_attempts() {
+    let mut pilot = Pilot::default();
+    let console = 0x12a410;
+    let goal = Goal::Activator(0);
+    for door in [0x12a92f, 0x12af4c, 0x133d75, 0x12a92e] {
+        pilot.nav.intermediate_door = Some(door);
+        assert_eq!(pilot.blocked_interaction(console, goal), None);
+    }
+    for _ in 0..4 {
+        assert_eq!(pilot.blocked_interaction(console, goal), None);
+    }
+    assert_eq!(pilot.blocked_interaction(console, goal), Some(console));
+}
+
+#[test]
+fn alternating_room_doors_keep_their_individual_limits() {
+    let mut pilot = Pilot::default();
+    for _ in 0..4 {
+        for door in [12, 34] {
+            pilot.nav.intermediate_door = Some(door);
+            assert_eq!(pilot.blocked_interaction(56, Goal::Door(0)), None);
+            assert_eq!(pilot.blocked_interaction(56, Goal::Door(0)), None);
+        }
+    }
+    pilot.nav.intermediate_door = Some(12);
+    assert_eq!(pilot.blocked_interaction(56, Goal::Door(0)), Some(12));
 }
 
 #[cfg(test)]
@@ -958,6 +999,7 @@ pub(super) fn check_route_metadata(esm: &crate::EsmIndex) {
     // separately in the continuous integration tests.
     dialogue::check_persuasion(esm);
     lucky38::check(esm);
+    debrief::check(esm);
     fort::check(esm);
     nellis::check(esm);
     lake::check(esm);
