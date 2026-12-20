@@ -4355,7 +4355,6 @@ impl DialogueSession {
 
         let mut choices = Vec::new();
         let mut seen_prompts: HashSet<String> = HashSet::new();
-        let mut seen_skill_avs: HashSet<u32> = HashSet::new();
 
         let make_skill_check = |info: &DialogueInfo| -> Option<DialogueSkillCheck> {
             let cond = extract_skill_check(&info.conditions)?;
@@ -4441,9 +4440,6 @@ impl DialogueSession {
                 {
                     let key = prompt.to_ascii_lowercase();
                     if seen_prompts.insert(key) {
-                        if let Some(s) = sc {
-                            seen_skill_avs.insert(s.av_index);
-                        }
                         choices.push(DialogueChoice {
                             dial_id,
                             info_idx: Some(info_idx),
@@ -4483,25 +4479,8 @@ impl DialogueSession {
                     }
                 }
             }
-            // Fallback if NPC has no flagged top-level topics: collect clean dialogue_type==0 topics
-            if candidate_dials.is_empty() && choices.is_empty() {
-                for &idx in indices {
-                    let dial_id = db.infos[idx].dial_id;
-                    if seen_dials.contains(&dial_id) {
-                        if let Some(topic) = db.topics.get(&dial_id) {
-                            if topic.dialogue_type == 0
-                                && topic.form_id >= 0x100
-                                && !topic.edid.eq_ignore_ascii_case("GREETING")
-                                && !topic.full_name.is_empty()
-                                && !topic.full_name.starts_with("PLAYER ")
-                                && !candidate_dials.contains(&dial_id)
-                            {
-                                candidate_dials.push(dial_id);
-                            }
-                        }
-                    }
-                }
-            }
+            // A passing skill condition selects a reply within a topic. Only the
+            // active links, top-level flags and learned topics can expose that topic.
 
             // Sort unvisited before visited, then by FormID for deterministic order
             candidate_dials.sort_by_key(|&id| (self.visited_dials.contains(&id), id));
@@ -4512,9 +4491,6 @@ impl DialogueSession {
                 if let Some((info_idx, info_fid, prompt, sc)) = pick_info_for_topic(dial_id) {
                     let key = prompt.to_ascii_lowercase();
                     if seen_prompts.insert(key) {
-                        if let Some(s) = sc {
-                            seen_skill_avs.insert(s.av_index);
-                        }
                         choices.push(DialogueChoice {
                             dial_id,
                             info_idx: Some(info_idx),
@@ -4526,96 +4502,6 @@ impl DialogueSession {
                             is_continue_followup: false,
                         });
                     }
-                }
-            }
-
-            // 4b. Surface authentic `FalloutNV.esm` `CTDA` skill-check topics (condition-passing)
-            let mut skill_candidates: HashMap<u32, (i32, usize, u32, u32, String, DialogueSkillCheck)> =
-                HashMap::new();
-            for &idx in indices {
-                let info = &db.infos[idx];
-                if info.is_say_once() && rpg.said_infos.contains(&info.form_id) {
-                    continue;
-                }
-                if !eval_conditions_with_esm(&info.conditions, &ctx, esm) {
-                    continue;
-                }
-                let Some(cond) = extract_skill_check(&info.conditions) else {
-                    continue;
-                };
-                if seen_skill_avs.contains(&cond.av_index) {
-                    continue;
-                }
-                let Some(topic) = db.topics.get(&info.dial_id) else {
-                    continue;
-                };
-                if topic.dialogue_type != 0 || topic.edid.eq_ignore_ascii_case("GREETING") {
-                    continue;
-                }
-                let prompt = info
-                    .prompt_override
-                    .as_deref()
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or(&topic.full_name)
-                    .trim()
-                    .to_string();
-                if prompt.is_empty()
-                    || prompt.starts_with("VCG")
-                    || prompt.starts_with("VFreeform")
-                    || prompt.starts_with("VMS")
-                    || prompt.starts_with('<')
-                {
-                    continue;
-                }
-                let current = rpg.actor_value(cond.av_index).unwrap_or(15);
-                let passed = current >= cond.threshold;
-                let sc = DialogueSkillCheck {
-                    av_index: cond.av_index,
-                    required: cond.threshold,
-                    current,
-                    passed,
-                };
-                let mut score = if cond.is_pass_branch == passed { 100 } else { 10 };
-                if !self.visited_dials.contains(&info.dial_id) {
-                    score += 20;
-                }
-                if cond.is_pass_branch {
-                    score += 5;
-                }
-                let entry = skill_candidates.get(&cond.av_index);
-                if entry.map(|e| score > e.0).unwrap_or(true) {
-                    skill_candidates.insert(
-                        cond.av_index,
-                        (score, idx, info.dial_id, info.form_id, prompt, sc),
-                    );
-                }
-            }
-            let mut sorted_sc: Vec<_> = skill_candidates.into_iter().collect();
-            sorted_sc.sort_by_key(|(av, _)| *av);
-            for (av, (_, info_idx, dial_id, info_fid, prompt, sc)) in sorted_sc.into_iter().take(2) {
-                let prompt = if !prompt.starts_with('[') {
-                    let sk_name = actor_value_name_en(sc.av_index);
-                    if sc.passed {
-                        format!("[{sk_name} {}] {prompt}", sc.required)
-                    } else {
-                        format!("[{sk_name} {}/{}] {prompt}", sc.current, sc.required)
-                    }
-                } else {
-                    prompt
-                };
-                let key = prompt.to_ascii_lowercase();
-                if seen_prompts.insert(key) {
-                    seen_skill_avs.insert(av);
-                    choices.push(DialogueChoice {
-                        dial_id,
-                        info_idx: Some(info_idx),
-                        info_form_id: Some(info_fid),
-                        prompt,
-                        skill_check: Some(sc),
-                        is_goodbye: false,
-                        is_barter_shortcut: false,
-                        is_continue_followup: false,
-                    });
                 }
             }
         }
@@ -7007,6 +6893,12 @@ mod tests {
                 result_scripts: vec![], end_scripts: vec![],
             });
         }
+        // A successful skill gate does not expose the linked reply until its opener is selected.
+        db.infos[0].linked_topics.push(707);
+        db.infos[7].conditions.push(openbryo_formats::esm::Condition {
+            operator: 3 << 5, comp_val: 1.0, func_id: openbryo_formats::esm::CTDA_GET_ACTOR_VALUE,
+            param1: Skill::Speech.av_index(), param2: 0, run_on: 1, reference: 0,
+        });
         let esm = test_dialogue_esm(db);
         let mut rpg = RpgState::default();
         rpg.known_topics.extend([705, 706]);
@@ -7019,6 +6911,11 @@ mod tests {
         assert_eq!(dlg.choices[6].dial_id, 705);
         assert!(dlg.choices[7].is_goodbye);
         assert!(!dlg.choices.iter().any(|c| c.dial_id == 707));
+        dlg.selected = dlg.choices.iter().position(|c| c.dial_id == 700).unwrap();
+        dlg.choose_selected_with_scripts(&esm, &mut rpg, 8.0);
+        assert_eq!(dlg.choices.len(), 1);
+        assert_eq!(dlg.choices[0].dial_id, 707);
+        assert!(dlg.choices[0].skill_check.is_some_and(|check| check.passed));
     }
 
     #[test]

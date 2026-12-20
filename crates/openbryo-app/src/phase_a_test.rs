@@ -209,12 +209,7 @@ pub fn run_test_phase_a(
     // 4. Real FalloutNV.esm CTDA dialogue skill checks (Easy Pete / Chet / Doc Mitchell / Trudy)
     let dlg_db = esm.dialogue();
     let mut skill_check_infos = 0usize;
-    let mut easy_pete_id = None;
-    for npc in esm.npcs.values() {
-        if npc.edid.eq_ignore_ascii_case("GSEasyPete") {
-            easy_pete_id = Some(npc.form_id);
-        }
-    }
+    let pete = esm.find_npc_by_edid("GSEasyPete").ok_or("missing explosives trainer")?;
     for info in &dlg_db.infos {
         if let Some(sc) = extract_skill_check(&info.conditions) {
             if sc.threshold >= 15 {
@@ -227,45 +222,40 @@ pub fn run_test_phase_a(
             "expected >= 100 real CTDA skill-check INFOs in FalloutNV.esm, found {skill_check_infos}"
         ));
     }
-    // Verify real Goodsprings speaker (Easy Pete or Doc Mitchell) surfaces a real skill-check topic
-    let check_npc_id = easy_pete_id.unwrap_or(doc_actor.base_id);
-    let check_npc_name = esm
-        .npcs
-        .get(&check_npc_id)
-        .map(|n| n.full_name.clone())
-        .unwrap_or_else(|| doc_actor.name.clone());
-    // Set Explosives & Medicine & Speech to 40 so checks pass cleanly
+    // Component setup: a high skill alone cannot unlock a linked response.
+    // Use the recruitment INFO to display the objective and follow its opener.
+    use openbryo_world::script::{ScriptContext, ScriptVm};
     rpg.skill_points_spent[Skill::Explosives.index()] = 40;
-    rpg.skill_points_spent[Skill::Medicine.index()] = 40;
-    rpg.skill_points_spent[Skill::Speech.index()] = 40;
-    let mut dlg_sess =
-        DialogueSession::start(esm, &rpg, check_npc_id, &check_npc_name, None, false, None);
-    let mut found_sc_choice = dlg_sess
-        .choices
-        .iter()
-        .position(|c| c.skill_check.is_some());
-    if found_sc_choice.is_none() {
-        // Fallback: check Doc Mitchell directly
-        dlg_sess = DialogueSession::start(
-            esm,
-            &rpg,
-            doc_actor.base_id,
-            &doc_actor.name,
-            doc_actor.race_id,
-            false,
-            doc_scene.cell_form_id,
-        );
-        found_sc_choice = dlg_sess
-            .choices
-            .iter()
-            .position(|c| c.skill_check.is_some());
+    let ask = 0x104c27;
+    let answer = 0x104c26;
+    let talk = |rpg: &openbryo_world::rpg::RpgState| {
+        DialogueSession::start(esm, rpg, pete.form_id, &pete.full_name, pete.race_id, false, None)
+    };
+    if talk(&rpg).choices.iter().any(|c| c.dial_id == ask || c.dial_id == answer) {
+        return Err("explosives recruitment available without its objective".into());
     }
-    let sc_idx = found_sc_choice.ok_or("no real skill-check dialogue choice surfaced for Goodsprings NPC")?;
+    let offer = dlg_db.infos.iter().find(|i| i.form_id == 0x10b966).ok_or("missing recruitment offer")?;
+    let ctx = ScriptContext { owner_id: offer.form_id, self_base_id: offer.speaker_id.unwrap_or(0), ..Default::default() };
+    for script in offer.result_scripts.iter().chain(&offer.end_scripts) {
+        ScriptVm::execute_compiled(script, esm, &mut rpg, &ctx);
+    }
+    let mut dlg_sess = talk(&rpg);
+    if dlg_sess.choices.iter().any(|c| c.dial_id == answer) {
+        return Err("linked explosives check appeared before its opening question".into());
+    }
+    while dlg_sess.advance_page() {}
+    dlg_sess.selected = dlg_sess.choices.iter().position(|c| c.dial_id == ask)
+        .ok_or("recruitment offer did not enable the opening question")?;
+    dlg_sess.choose_selected_with_scripts(esm, &mut rpg, 15.0);
+    while dlg_sess.advance_page() {}
+    let sc_idx = dlg_sess.choices.iter().position(|c| c.dial_id == answer && c.skill_check.is_some_and(|sc| {
+        sc.passed && sc.av_index == Skill::Explosives.av_index() && sc.required == 25
+    })).ok_or("missing linked explosives skill check")?;
     let sc_prompt = dlg_sess.choices[sc_idx].prompt.clone();
     let xp_before_sc = rpg.xp;
     dlg_sess.selected = sc_idx;
-    let _ = dlg_sess.choose_selected_with_scripts(esm, &mut rpg, 15.0);
-    if rpg.xp < xp_before_sc + 15 {
+    let outcome = dlg_sess.choose_selected_with_scripts(esm, &mut rpg, 15.0);
+    if !outcome.skill_check_passed || rpg.xp < xp_before_sc + 15 {
         return Err(format!(
             "passing skill-check choice '{sc_prompt}' did not award +15 XP ({xp_before_sc} -> {})",
             rpg.xp
