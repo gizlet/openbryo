@@ -16,6 +16,7 @@ mod kings;
 mod lake;
 mod lucky38;
 mod nellis;
+mod regulators;
 mod travel;
 mod warning;
 mod weather;
@@ -725,6 +726,16 @@ impl Pilot {
         }
         if threat.is_none() && lake_input.is_none() {
             let marker = match (q.edid.as_str(), obj.map(|o| o.index), rid) {
+                // Return to the city visited during the hostage exchange,
+                // then take the dam road south of the lake. Once on that
+                // road, keep walking even as distance from the city grows.
+                ("VMQ05", Some(10), 0x0013_155f)
+                    if !w.scene.is_interior
+                        && w.world_edid == "WastelandNV"
+                        && matches!(goal, Goal::Reach(pos) if dist(w.player.foot_pos, pos) > 22000.) =>
+                {
+                    Some(travel::BOULDER[2])
+                }
                 ("VMS23", Some(10), lake::REST_STOP) => Some(rid),
                 ("VMS23", Some(10), lake::FRONT_ROAD) if v.stage("VMS15") >= 40 => Some(rid),
                 // The Strip's north gate marker is in Freeside. Walk the
@@ -742,6 +753,12 @@ impl Pilot {
         }
         let mut pad = match (lake_input, goal) {
             (Some(pad), _) => pad,
+            (None, Goal::Shoot(point)) if threat.is_none() => {
+                match regulators::aim(v, rid, point, dt) {
+                    Some(pad) => pad,
+                    None => self.nav.approach(v, goal, dt)?,
+                }
+            }
             (None, Goal::Reach(point))
                 if (fort_bound && travelling && travel::canyon_bend(self.cove_leg))
                     || fort::on_trail(rid) =>
@@ -931,6 +948,7 @@ pub(super) fn check_route_metadata(esm: &crate::EsmIndex) {
     kings::check(esm);
     warning::check(esm);
     travel::check_strip_gates(esm);
+    regulators::check(esm);
     weather::check(esm);
     let graph = CellPortalGraph::from_esm(esm);
     let mut from = PortalNode::Worldspace(esm.default_world().unwrap().form_id);

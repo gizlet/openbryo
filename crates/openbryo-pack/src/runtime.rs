@@ -818,6 +818,9 @@ impl PackedDataset {
         if let Some(path) = self.pack_file_map.get(crate::door_bases::FILE_NAME) {
             crate::door_bases::load(&mut esm, path)?;
         }
+        if let Some(path) = self.pack_file_map.get(crate::destruction::FILE_NAME) {
+            crate::destruction::load(&mut esm, path)?;
+        }
         if let Some(path) = self.pack_file_map.get(crate::patrol::FILE_NAME) {
             crate::patrol::load(&mut esm, path)?;
         }

@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 
 use openbryo_formats::esm::{
     eval_conditions_with_esm, extract_skill_check, strip_dialogue_stage_tags, CompiledScript,
-    ConditionContext, DialogueInfo, DoorOwner, EsmIndex,
+    ConditionContext, DialogueInfo, EsmIndex,
 };
 use openbryo_formats::lip::LipPose;
 use openbryo_formats::math::{Aabb, Mat3, Transform, Vec3};
@@ -30,6 +30,7 @@ use crate::stage2::{
 };
 
 pub(crate) mod breath;
+mod waypoint;
 
 pub const BOBBY_PIN_FORM_ID: u32 = 0x0000_000A;
 
@@ -2743,6 +2744,21 @@ impl RpgState {
         scene: &Scene,
         runtimes: &[ActorRuntime],
     ) -> QuestWaypoint {
+        self.resolve_quest_waypoint_with_graph(esm, player_pos, player_yaw_deg, scene, runtimes, "", None)
+    }
+
+    /// Live HUD and snapshot callers share the scene's cached portal graph.
+    #[allow(clippy::too_many_arguments)]
+    pub fn resolve_quest_waypoint_with_graph(
+        &self,
+        esm: &EsmIndex,
+        player_pos: Vec3,
+        player_yaw_deg: f32,
+        scene: &Scene,
+        runtimes: &[ActorRuntime],
+        world_edid: &str,
+        graph: Option<&crate::portal::CellPortalGraph>,
+    ) -> QuestWaypoint {
         let make = |quest_title: &str,
                     label: &str,
                     pos: Option<Vec3>,
@@ -2796,155 +2812,10 @@ impl RpgState {
 
         let candidates = self.eligible_quest_targets(esm, obj, scene.cell_form_id);
 
-        // Helper: find an exterior-exiting door inside an interior cell via `esm.door_owners`.
-        let find_exterior_exit_door = || -> Option<Vec3> {
-            scene
-                .doors
-                .iter()
-                .find(|d| {
-                    matches!(
-                        esm.door_owners.get(&d.dest_door_ref_id),
-                        Some(DoorOwner::World { .. })
-                    ) || matches!(
-                        d.dest_target,
-                        Some(crate::scene::DoorCellTarget::Exterior { .. })
-                    )
-                })
-                .or_else(|| scene.doors.first())
-                .map(|d| d.aabb.center())
-        };
-
-        // Pass 1: Prefer a target ref present and alive/active right inside the current scene!
-        let mut best_in_scene: Option<(f32, Vec3, WaypointTargetKind)> = None;
-        for &ref_id in &candidates {
-            if !self.is_ref_enabled(esm, ref_id) {
-                continue;
-            }
-            let found = scene
-                .actors
-                .iter()
-                .enumerate()
-                .find_map(|(i, a)| {
-                    if a.form_id == ref_id {
-                        let rt = runtimes.get(i)?;
-                        if rt.is_alive_active() {
-                            Some((rt.pos, WaypointTargetKind::Actor))
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    }
-                })
-                .or_else(|| {
-                    scene
-                        .activators
-                        .iter()
-                        .find(|a| a.form_id == ref_id)
-                        .map(|a| (a.pos, WaypointTargetKind::Location))
-                })
-                .or_else(|| {
-                    scene
-                        .furniture
-                        .iter()
-                        .find(|f| f.form_id == ref_id)
-                        .map(|f| (f.pos, WaypointTargetKind::Location))
-                })
-                .or_else(|| {
-                    scene
-                        .markers
-                        .iter()
-                        .find(|m| m.form_id == ref_id)
-                        .map(|m| (m.pos, WaypointTargetKind::Location))
-                })
-                .or_else(|| {
-                    scene
-                        .doors
-                        .iter()
-                        .find(|d| d.form_id == ref_id)
-                        .map(|d| (d.aabb.center(), WaypointTargetKind::Door))
-                });
-
-            if let Some((pos, kind)) = found {
-                let d2 = pos.sub(player_pos).length_sq();
-                if best_in_scene.map(|(bd, _, _)| d2 < bd).unwrap_or(true) {
-                    best_in_scene = Some((d2, pos, kind));
-                }
-            }
+        match self.compass_point(esm, scene, runtimes, player_pos, world_edid, graph, &candidates) {
+            Some((point, kind)) => make(&quest_title, &label, Some(point), kind),
+            None => make(&quest_title, &label, None, WaypointTargetKind::None),
         }
-        if let Some((_, pos, kind)) = best_in_scene {
-            return make(&quest_title, &label, Some(pos), kind);
-        }
-
-        // Pass 2: Cross-cell generic routing via `esm.door_owners` + `esm.persistent_positions`!
-        for &ref_id in &candidates {
-            if self.dead_actors.contains(&ref_id) || !self.is_ref_enabled(esm, ref_id) {
-                continue;
-            }
-            match esm.door_owners.get(&ref_id) {
-                Some(DoorOwner::Interior { cell_idx }) => {
-                    // Direct door in current scene leading into `cell_idx`?
-                    if let Some(door_pos) = scene
-                        .doors
-                        .iter()
-                        .find(|d| {
-                            matches!(
-                                esm.door_owners.get(&d.dest_door_ref_id),
-                                Some(DoorOwner::Interior { cell_idx: dc }) if dc == cell_idx
-                            )
-                        })
-                        .map(|d| d.aabb.center())
-                    {
-                        return make(&quest_title, &label, Some(door_pos), WaypointTargetKind::Door);
-                    }
-                    // Otherwise if currently in another interior, exit to exterior first!
-                    if scene.is_interior {
-                        if let Some(exit_pos) = find_exterior_exit_door() {
-                            return make(
-                                &quest_title,
-                                &label,
-                                Some(exit_pos),
-                                WaypointTargetKind::Door,
-                            );
-                        }
-                    }
-                }
-                Some(DoorOwner::World { .. }) => {
-                    if scene.is_interior {
-                        if let Some(exit_pos) = find_exterior_exit_door() {
-                            return make(
-                                &quest_title,
-                                &label,
-                                Some(exit_pos),
-                                WaypointTargetKind::Door,
-                            );
-                        }
-                    } else if let Some(&p) = esm.persistent_positions.get(&ref_id) {
-                        return make(
-                            &quest_title,
-                            &label,
-                            Some(Vec3::new(p[0], p[1], p[2])),
-                            WaypointTargetKind::Location,
-                        );
-                    }
-                }
-                None => {
-                    if !scene.is_interior {
-                        if let Some(&p) = esm.persistent_positions.get(&ref_id) {
-                            return make(
-                                &quest_title,
-                                &label,
-                                Some(Vec3::new(p[0], p[1], p[2])),
-                                WaypointTargetKind::Location,
-                            );
-                        }
-                    }
-                }
-            }
-        }
-
-        // If objective has no live ref match yet and we're in an interior with an exterior exit, don't guess.
-        make(&quest_title, &label, None, WaypointTargetKind::None)
     }
 
     /// Award XP (scaled by Swift Learner & real ESM `PERK` `xp_mult`) and handle level-up progression.
@@ -6359,9 +6230,11 @@ pub enum ShotOutcome {
         hit_point: Vec3,
         toast: String,
     },
+    /// No actor or bottle was hit. A solid surface may still own a script.
     Miss {
         end_point: Vec3,
-        hit_surface: bool,
+        surface: Option<crate::physics::SurfaceHit>,
+        damage: f32,
     },
 }
 
@@ -6488,8 +6361,8 @@ pub fn fire_hitscan_projectile(
     runtimes: &mut [ActorRuntime],
     rpg: &mut RpgState,
 ) -> ShotOutcome {
-    let wall_hit = scene.collider.raycast_distance(origin, dir, max_range);
-    let wall_dist = wall_hit.unwrap_or(max_range);
+    let surface = scene.collider.raycast_surface(origin, dir, max_range);
+    let wall_dist = surface.map_or(max_range, |hit| hit.distance);
 
     let mut best_actor: Option<(usize, f32)> = None;
     for (idx, rt) in runtimes.iter().enumerate() {
@@ -6534,8 +6407,9 @@ pub fn fire_hitscan_projectile(
 
     let Some((actor_idx, hit_t)) = best_actor else {
         return ShotOutcome::Miss {
-            end_point: origin.add(dir.scale(wall_dist)),
-            hit_surface: wall_hit.is_some(),
+            end_point: surface.map_or_else(|| origin.add(dir.scale(max_range)), |hit| hit.point),
+            surface,
+            damage: shot.base,
         };
     };
     let actor = &scene.actors[actor_idx];
@@ -7291,8 +7165,122 @@ mod tests {
     }
 
     #[test]
+    fn compass_follows_enabled_hops_and_never_reuses_another_worlds_coordinates() {
+        use crate::portal::{ActorWorldPlacement, CellPortalGraph, PortalHop, PortalNode};
+        use crate::scene::DoorInstance;
+        use openbryo_formats::esm::{Condition, DoorOwner, QuestObjective, QuestRecord,
+            WorldMeta, CTDA_GET_GLOBAL_VALUE};
+        let mut esm = test_dialogue_esm(Default::default());
+        for (id, name) in [(1, "Here"), (2, "Away"), (3, "Disconnected")] {
+            esm.worlds.push(WorldMeta { form_id: id, edid: name.into(), ..Default::default() });
+        }
+        let mut state = RpgState::default();
+        let target = 42;
+        let quest = 12;
+        esm.quests.insert(quest, QuestRecord {
+            conditions: vec![], form_id: quest, edid: "Quest".into(), full_name: "A journey".into(),
+            flags: 0, priority: 10, script_id: None, stages: vec![],
+            objectives: vec![QuestObjective {
+                index: 1, text: "Find the target".into(), target_refs: vec![target],
+                target_conditions: vec![(target, vec![Condition { operator: 0,
+                    func_id: CTDA_GET_GLOBAL_VALUE, comp_val: 1., param1: 77,
+                    param2: 0, run_on: 0, reference: 0 }])],
+            }],
+        });
+        state.upsert_quest_raw(quest, "Quest", "A journey", 1, false, "");
+        state.displayed_objectives.insert((quest, 1));
+        esm.door_owners.insert(target, DoorOwner::World { world_idx: 1 });
+        esm.persistent_positions.insert(target, [7., 5., 1.]);
+        let mut scene = combat_scene(vec![]);
+        scene.cell_form_id = Some(1);
+        // A visible, nearby exit has no route to the destination. Its position
+        // must not appear when a valid route is blocked on a later hop.
+        scene.doors.push(DoorInstance {
+            form_id: 50, name: String::new(), pos: Vec3::X,
+            aabb: Aabb { min: Vec3::X, max: Vec3::X }, dest_door_ref_id: 51,
+            dest_pos: Vec3::ZERO, dest_rot: [0.; 3], dest_target: None, dest_cell_name: String::new(),
+            open_sound_path: None, lock: None, owner_id: None,
+        });
+        let mut graph = CellPortalGraph::new();
+        let w = PortalNode::Worldspace;
+        let middle = PortalNode::InteriorCell(9);
+        let mut link = |id, from, to, pos| graph.add_edge(PortalHop {
+            door_ref_id: id, door_pos: pos, from_node: from, to_node: to, dest_door_ref_id: id + 1,
+            dest_cell_id: 0, dest_cell_name: String::new(), dest_world_edid: String::new(),
+            dest_pos: Vec3::ZERO, dest_yaw_rad: 0.,
+        });
+        link(50, w(1), w(3), Vec3::X);
+        link(60, w(1), middle, Vec3::Y.scale(1400.));
+        link(62, w(1), middle, Vec3::Y.scale(700.));
+        link(70, middle, w(2), Vec3::X.scale(350.));
+        link(72, middle, w(1), Vec3::Y);
+        let resolve = |state: &RpgState, esm: &EsmIndex, scene: &Scene, world| {
+            state.resolve_quest_waypoint_with_graph(esm, Vec3::ZERO, 90., scene, &[], world, Some(&graph))
+        };
+        let none = |wp: QuestWaypoint| {
+            assert_eq!(wp.label, "Find the target");
+            assert_eq!(wp.target_kind, WaypointTargetKind::None);
+            assert!(wp.world_pos.is_none() && wp.distance_meters.is_none());
+            assert!(wp.bearing_deg.is_none() && wp.rel_bearing_deg.is_none());
+        };
+        none(resolve(&state, &esm, &scene, "Here")); // CTDA gate
+        state.globals.insert(77, 1.);
+        let wp = resolve(&state, &esm, &scene, "Here");
+        assert_eq!(wp.target_kind, WaypointTargetKind::Door);
+        assert_eq!(wp.world_pos, Some(Vec3::Y.scale(700.)));
+        assert_eq!(wp.distance_meters, Some(10.));
+        assert_eq!(wp.rel_bearing_deg, Some(-90.));
+        state.disabled_refs.insert(62);
+        assert_eq!(resolve(&state, &esm, &scene, "Here").distance_meters, Some(20.));
+        state.disabled_refs.clear();
+        for id in [target, 70, 71] {
+            state.disabled_refs.insert(id);
+            none(resolve(&state, &esm, &scene, "Here"));
+            state.disabled_refs.remove(&id);
+        }
+        state.disabled_path_links.insert(70);
+        none(resolve(&state, &esm, &scene, "Here"));
+        state.disabled_path_links.clear();
+        state.script_locals.insert((70, 0xff04), 3.);
+        none(resolve(&state, &esm, &scene, "Here"));
+        state.script_locals.clear();
+        state.destroyed_refs.insert(71);
+        none(resolve(&state, &esm, &scene, "Here"));
+        state.destroyed_refs.clear();
+        none(resolve(&state, &esm, &scene, "Unknown"));
+        let same = resolve(&state, &esm, &scene, "Away");
+        assert_eq!(same.target_kind, WaypointTargetKind::Location);
+        assert_eq!(same.world_pos, Some(Vec3::new(7.,5.,1.)));
+        scene.is_interior = true;
+        scene.cell_form_id = Some(9);
+        assert_eq!(resolve(&state, &esm, &scene, "Here").world_pos, Some(Vec3::X.scale(350.)));
+        scene.cell_form_id = Some(8);
+        none(resolve(&state, &esm, &scene, "Here"));
+        scene.is_interior = false;
+        scene.cell_form_id = Some(1);
+        state.world_actors.record(ActorWorldPlacement {
+            actor_ref_id: target, base_id: 404, is_creature: false, edid: String::new(), cell_id: 1,
+            cell_name: String::new(), world_edid: "Here".into(), pos: [0., 4900., 5.], yaw_rad: 0.,
+            active_pack_id: None, is_following_player: false, is_dead: false, hp: 90.,
+        });
+        let moved = resolve(&state, &esm, &scene, "Here");
+        assert_eq!(moved.target_kind, WaypointTargetKind::Location);
+        assert_eq!(moved.world_pos, Some(Vec3::new(0.,4900.,5.)));
+        state.world_actors.placements.get_mut(&target).unwrap().is_dead = true;
+        none(resolve(&state, &esm, &scene, "Here"));
+        let actor = state.world_actors.placements.get_mut(&target).unwrap();
+        actor.is_dead = false;
+        actor.cell_id = 0;
+        actor.world_edid.clear();
+        none(resolve(&state, &esm, &scene, "Here"));
+        state.world_actors.remove(target);
+        esm.door_owners.remove(&target);
+        none(resolve(&state, &esm, &scene, "Here")); // position alone has no world
+    }
+
+    #[test]
     fn generic_qobj_qsta_compass_and_cross_cell_door_routing_work() {
-        use openbryo_formats::esm::{QuestObjective, QuestRecord};
+        use openbryo_formats::esm::{DoorOwner, QuestObjective, QuestRecord};
         use crate::scene::{CameraSpawn, DoorCellTarget, DoorInstance, SceneStats};
 
         let mut quests = HashMap::new();
