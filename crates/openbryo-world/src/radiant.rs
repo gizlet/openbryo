@@ -347,6 +347,37 @@ impl RadiantActorState {
         ((self.next_u64() >> 40) as f32) / ((1u32 << 24) as f32)
     }
 
+    /// Travel and escort finish upon reaching their destination. Their POEA may
+    /// change the condition that selects the next package, so waiting for a
+    /// package switch would keep the completed package selected indefinitely.
+    fn finish_route(
+        &mut self,
+        actor: &ActorInstance,
+        package: Option<&PackageRecord>,
+        events: &mut RadiantTickEvents,
+    ) {
+        let Some(pack) = package else { return };
+        if self.pack_done_emitted {
+            return;
+        }
+        self.pack_done_emitted = true;
+        if matches!(pack.package_type, PACK_TYPE_TRAVEL | PACK_TYPE_ESCORT) {
+            if let Some(script) = &pack.on_end_script {
+                events.package_scripts.push(PackageScriptEvent {
+                    actor_ref_id: actor.form_id,
+                    actor_base_id: actor.base_id,
+                    script: script.clone(),
+                });
+            }
+        }
+        events.package_lifecycle.push(PackageLifecycleEvent {
+            actor_ref_id: actor.form_id,
+            actor_base_id: actor.base_id,
+            pack_id: pack.form_id,
+            kind: PackageLifecycleKind::Done,
+        });
+    }
+
     fn clear_path(&mut self) {
         self.path.clear();
         self.path_idx = 0;
@@ -659,7 +690,9 @@ impl RadiantAiState {
                 // and `POBA` (OnBegin) + `OnPackageStart` for new package!
                 if let Some(old_pid) = self.actors[i].active_pack_id {
                     if let Some(old_pack) = esm.packages.get(&old_pid) {
-                        if let Some(sc) = &old_pack.on_end_script {
+                        let ended_at_arrival = self.actors[i].pack_done_emitted
+                            && matches!(old_pack.package_type, PACK_TYPE_TRAVEL | PACK_TYPE_ESCORT);
+                        if let Some(sc) = old_pack.on_end_script.as_ref().filter(|_| !ended_at_arrival) {
                             events.package_scripts.push(PackageScriptEvent {
                                 actor_ref_id: actor.form_id,
                                 actor_base_id: actor.base_id,
@@ -801,17 +834,7 @@ impl RadiantAiState {
                         &scene.collider,
                     );
                     if arrived {
-                        if !self.actors[i].pack_done_emitted {
-                            self.actors[i].pack_done_emitted = true;
-                            if let Some(pid) = pack_id {
-                                events.package_lifecycle.push(PackageLifecycleEvent {
-                                    actor_ref_id: actor.form_id,
-                                    actor_base_id: actor.base_id,
-                                    pack_id: pid,
-                                    kind: PackageLifecycleKind::Done,
-                                });
-                            }
-                        }
+                        self.actors[i].finish_route(actor, chosen_pack, &mut events);
                         if let Some(fid) = target_furn_id {
                             self.actors[i].is_seated = true;
                             self.actors[i].seated_furniture_ref_id = Some(fid);
@@ -857,16 +880,8 @@ impl RadiantAiState {
                         rt,
                         &scene.collider,
                     );
-                    if arrived && !self.actors[i].pack_done_emitted {
-                        self.actors[i].pack_done_emitted = true;
-                        if let Some(pid) = pack_id {
-                            events.package_lifecycle.push(PackageLifecycleEvent {
-                                actor_ref_id: actor.form_id,
-                                actor_base_id: actor.base_id,
-                                pack_id: pid,
-                                kind: PackageLifecycleKind::Done,
-                            });
-                        }
+                    if arrived {
+                        self.actors[i].finish_route(actor, chosen_pack, &mut events);
                     }
                 }
                 PACK_TYPE_DIALOGUE => {
@@ -2380,7 +2395,7 @@ mod tests {
                 target: None,
                 conditions: Vec::new(),
                 on_begin_script: None,
-                on_end_script: None,
+                on_end_script: Some(CompiledScript { bytecode: vec![0], refs: vec![] }),
                 on_change_script: None,
             },
         );
@@ -2465,10 +2480,17 @@ mod tests {
 
         // 2. Generic PACK_TYPE_TRAVEL to FURN seats the actor and records current_furniture_ref_id!
         radiant.set_override_package(0, Some(0x0050_0011));
+        let mut endings = 0;
         for _ in 0..160 {
             let ppos = runtimes[0].pos;
-            radiant.step(0.05, 10.0, ppos, true, None, &scene, &esm, &rpg, &mut runtimes);
+            let ev = radiant.step(0.05, 10.0, ppos, true, None, &scene, &esm, &rpg, &mut runtimes);
+            endings += ev.package_scripts.len();
+            if !ev.package_scripts.is_empty() {
+                assert_eq!(ev.package_scripts[0].actor_ref_id, scene.actors[0].form_id);
+                assert!(ev.package_lifecycle.iter().any(|e| e.kind == PackageLifecycleKind::Done));
+            }
         }
+        assert_eq!(endings, 1, "POEA must run on arrival even if the same package stays selected");
         assert!(radiant.actor_snapshot(0).unwrap().is_seated);
         assert_eq!(runtimes[0].current_furniture_ref_id, Some(0x0010_55B8));
         assert_eq!(runtimes[0].state, ActorAiState::Sit);
@@ -2477,6 +2499,7 @@ mod tests {
         radiant.set_override_package(0, Some(0x0050_0012));
         let ppos = runtimes[0].pos.add(Vec3::new(100.0, 0.0, 0.0));
         let ev = radiant.step(0.05, 10.0, ppos, true, None, &scene, &esm, &rpg, &mut runtimes);
+        assert!(ev.package_scripts.is_empty(), "no repeated POEA on the next package switch");
         assert_eq!(ev.force_greets.len(), 1);
         assert_eq!(ev.force_greets[0].actor_form_id, 0x0010_4C0F);
 

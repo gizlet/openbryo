@@ -415,8 +415,7 @@ impl Driver {
             }
             if w.director.player_controls.movement_disabled {
                 InputFrame::default()
-            } else if (35..50).contains(&view.stage("VCG02"))
-                && !w.player.crouching
+            } else if (35..50).contains(&view.stage("VCG02")) != w.player.crouching
                 && !w.director.player_controls.sneaking_disabled
             {
                 InputFrame::press(crate::CONTROLLER_BUTTON_LEFTSTICK)
