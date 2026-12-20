@@ -258,7 +258,13 @@ impl Pilot {
                 if let Some((_, _, rid)) = self.goal.filter(|(qid, _, _)| *qid == id) {
                     if matches!(
                         q.edid.as_str(),
-                        "VMQHouse1" | "VMQHouse3" | "VMQHouse4" | "VMQYesMan01" | "VMQ02" | "VMQ05"
+                        "VMQHouse1"
+                            | "VMQHouse3"
+                            | "VMQHouse4"
+                            | "VMQYesMan01"
+                            | "VMQYesMan02"
+                            | "VMQ02"
+                            | "VMQ05"
                     ) {
                         if let Some(pad) = lucky38::prompt(v, rid, m)? {
                             return Ok(Some(pad));
@@ -822,12 +828,24 @@ impl Pilot {
                 {
                     Some(takeover::FORT)
                 }
+                ("VMQ02", Some(20), _)
+                    if recruiting
+                        && !w.scene.is_interior
+                        && w.world_edid == "WastelandNV"
+                        && travel::arrived_at_fort(v)
+                        && v.stage("VMS15") < 20 =>
+                {
+                    Some(0x13a66a)
+                }
                 ("VMQ05", _, _) => republic::return_marker(v, rid, goal),
                 (_, _, lake::REST_STOP) if recruiting => Some(rid),
                 (_, _, lake::FRONT_ROAD) if recruiting && v.stage("VMS15") >= 40 => Some(rid),
                 // The Strip's north gate marker is in Freeside. Walk the
                 // actual gate and the southbound Strip doors from there.
-                ("VMS23", Some(30), _) | ("VMQHouse3", Some(45), _) | ("VMS29", Some(70), _)
+                ("VMS23", Some(30), _)
+                | ("VMQHouse3", Some(45), _)
+                | ("VMS29", Some(70), _)
+                | ("VMQYesMan02", Some(22), _)
                     if !w.scene.is_interior && w.world_edid == "WastelandNV" =>
                 {
                     Some(0x0015_ec3f)

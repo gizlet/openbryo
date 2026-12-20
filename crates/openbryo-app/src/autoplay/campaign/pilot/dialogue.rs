@@ -388,6 +388,33 @@ pub(super) fn conversation(
                     _ => {}
                 }
             }
+            // Several answers complete the same group of Side Bets markers.
+            // Report Pearl's pledge only if her own script granted it and the
+            // present speaker actually offers the corresponding response.
+            if plan.route == Route::YesMan
+                && id == 0x157322
+                && matches!(s.speaker_ref_id, 0x1164fa | 0x16a21e)
+                && active(view, id, 22)
+                && view.rpg.get_global(view.esm, 0x132f38) == 1.
+            {
+                match info.form_id {
+                    0x157c20 => rank = rank.max(29),
+                    0x157c3e | 0x157c27 | 0x157c25 => return None,
+                    _ if c.dial_id == 0x157c0e && info.linked_topics.contains(&0x157c0d) => {
+                        rank = rank.max(28);
+                    }
+                    _ => {}
+                }
+            }
+            if plan.route == Route::Legion
+                && id == 0x129d14
+                && s.speaker_ref_id == 0x121ff0
+                && active(view, id, 25)
+                && view.rpg.get_global(view.esm, 0x132f38) == 1.
+                && info.form_id == 0x1529c9
+            {
+                rank = rank.max(29);
+            }
             if plan.route == Route::YesMan && s.speaker_ref_id == 0x1164fa {
                 // Ask about the chip before the general question about Benny.
                 // Both lead to the repeatable casino reward. Only this path also
