@@ -68,6 +68,7 @@ pub(super) struct Pilot {
     first_exit: Option<Vec3>,
     rescue_cell: Option<u32>,
     rescue_walk: Vec<Vec3>,
+    suite_walk: gomorrah::SuiteWalk,
     returning_to_town: bool,
     left_exit: bool,
     primm_approach: Option<Vec<(u32, Vec3)>>,
@@ -797,6 +798,13 @@ impl Pilot {
             self.attempts.clear();
         }
         self.nav.enable_detours();
+        if let Some(steps) = self.suite_walk.return_steps(v, rid, goal) {
+            println!(
+                "[route] retrace {} observed suite points to lift {rid:08X}",
+                steps.len()
+            );
+            self.nav.retrace(steps);
+        }
         if return_walk && matches!(goal, Goal::Door(_)) && !self.rescue_walk.is_empty() {
             println!(
                 "[route] retrace {} observed points to exit",
