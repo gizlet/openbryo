@@ -32,6 +32,8 @@ pub(super) struct Pilot {
     highway_leg: usize,
     novac_leg: usize,
     motel_leg: usize,
+    boulder_leg: usize,
+    freeside_leg: usize,
     witness_room: Option<u32>,
     first_exit: Option<Vec3>,
     rescue_cell: Option<u32>,
@@ -42,10 +44,6 @@ pub(super) struct Pilot {
     last_terminal: Option<(u32, u32, usize)>,
     pub(super) goal: Option<(u32, i32, u32)>,
 }
-
-// Novac's caravan approach leads into the motel parking lot, east of the
-// fence around the pool. Both are named persistent XMarker references.
-const MOTEL: [u32; 2] = [0x0016_50b0, 0x000b_af5e];
 
 fn row(current: usize, wanted: usize, accept: i32) -> InputFrame {
     InputFrame::press(match current.cmp(&wanted) {
@@ -613,10 +611,16 @@ pub(super) fn check_route_metadata(esm: &crate::EsmIndex) {
     // The Novac perk gates an opener, while the follow-up contains the
     // result. This verifies the plan against the actual records, without
     // granting the perk or selecting anything in a live dialogue session.
-    for rid in MOTEL {
+    for rid in travel::MOTEL {
         assert!(
             esm.persistent_positions.contains_key(&rid),
-            "Missing Novac approach marker {rid:08X}"
+            "Missing caravan route marker {rid:08X}"
+        );
+    }
+    for rid in travel::BOULDER.into_iter().chain(travel::FREESIDE) {
+        assert!(
+            esm.find_map_marker_by_id(rid).is_some(),
+            "Missing highway map marker {rid:08X}"
         );
     }
     let perk = esm.find_perk_by_edid("ConfirmedBachelor").unwrap();
