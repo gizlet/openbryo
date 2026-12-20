@@ -24,6 +24,7 @@ mod side_bets;
 mod substation;
 mod takeover;
 mod travel;
+mod ultra_luxe;
 mod valley;
 mod walk;
 mod warning;
@@ -47,6 +48,7 @@ pub(super) struct Pilot {
     valley: valley::Road,
     valley_visit: valley::Visit,
     substation: substation::Visit,
+    terrace: ultra_luxe::Approach,
     house_investigation: Option<republic::omertas::Investigation>,
     kings: Option<kings::Observation>,
     demo: lucky38::Demonstration,
@@ -955,6 +957,7 @@ impl Pilot {
                 if (fort_bound && travelling && travel::canyon_bend(self.cove_leg))
                     || (valley_bound && self.valley.on_bend(rid))
                     || self.substation.bend(rid)
+                    || ultra_luxe::bend(rid)
                     || fort::on_trail(rid)
                     || republic::on_road(q, rid) =>
             {
@@ -1217,6 +1220,7 @@ pub(super) fn check_route_metadata(esm: &crate::EsmIndex) {
     valley::check(esm);
     substation::check(esm);
     side_bets::check(esm);
+    ultra_luxe::check(esm);
     let graph = CellPortalGraph::from_esm(esm);
     let mut from = PortalNode::Worldspace(esm.default_world().unwrap().form_id);
     for (name, indices) in [
