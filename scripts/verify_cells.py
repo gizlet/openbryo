@@ -82,6 +82,32 @@ def read_dialogue_table(data, packages):
     return count
 
 
+DIALOGUE_AREA_LIMIT = 65536
+
+
+def read_dialogue_areas(data):
+    # The final CRC covers all preceding bytes, including the OBIDX binding
+    # that the runtime verifies against the speaker and target package fields.
+    check(len(data) >= 20 and data[:8] == b'OBPLA01\0', 'invalid dialogue areas header')
+    count, = struct.unpack_from('<I', data, 8)
+    check(count <= DIALOGUE_AREA_LIMIT and len(data) == 20 + count * 16,
+          'invalid dialogue areas length')
+    crc, = struct.unpack_from('<I', data, len(data) - 4)
+    check(zlib.crc32(memoryview(data)[:-4]) == crc, 'invalid dialogue areas checksum')
+    previous = 0
+    for package, kind, target, radius in struct.iter_unpack('<IiIi', memoryview(data)[12:-8]):
+        check(package > previous and radius >= 0 and 0 <= kind <= 7,
+              'invalid dialogue area')
+        if kind in (0, 1, 4):
+            check(target != 0, 'missing dialogue area form')
+        elif kind == 5:
+            check(target <= 28, 'invalid dialogue area object type')
+        else:
+            check(target == 0, 'unexpected dialogue area operand')
+        previous = package
+    return count
+
+
 def read_destruction_index(data):
     version = data[:8]
     check(20 <= len(data) <= 16 * 1024 * 1024 and version in (b'OBDST01\0', b'OBDST02\0'),
@@ -177,8 +203,13 @@ def campaign_tables(root):
                'destruction.bin': read_destruction_index,
                'package_dialogue.bin': lambda data: read_dialogue_table(data, True),
                'shared_infos.bin': lambda data: read_dialogue_table(data, False)}
-    # The companion is optional for existing v35 installations. If present,
-    # record its fingerprint alongside the other campaign inputs.
+    # Optional companions in existing v35 installations contribute a
+    # fingerprint when present, independently of the mandatory tables.
+    areas = root / 'dialogue_areas.bin'
+    if areas.exists():
+        check(areas.is_file() and areas.stat().st_size <= 20 + 16 * DIALOGUE_AREA_LIMIT,
+              'invalid dialogue areas file')
+        readers[areas.name] = read_dialogue_areas
     activation = root / 'activation.bin'
     if activation.exists():
         check(activation.is_file() and activation.stat().st_size <= 1024 * 1024, 'invalid activation file')

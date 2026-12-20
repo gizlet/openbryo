@@ -1288,6 +1288,7 @@ pub fn run_pack(cfg: &PackConfig) -> Result<PackReport> {
     fs::write(pack_dir.join(crate::destruction::FILE_NAME), crate::destruction::encode(&esm)?)?;
     fs::write(pack_dir.join(crate::patrol::FILE_NAME), crate::patrol::encode(&esm)?)?;
     fs::write(pack_dir.join(crate::package_dialogue::FILE_NAME), crate::package_dialogue::encode(&esm)?)?;
+    fs::write(pack_dir.join(crate::dialogue_areas::FILE_NAME), crate::dialogue_areas::encode(&esm)?)?;
     fs::write(pack_dir.join(crate::activation::FILE_NAME), crate::activation::encode(&esm)?)?;
     let esm_index_secs = t_idx.elapsed().as_secs_f64();
 

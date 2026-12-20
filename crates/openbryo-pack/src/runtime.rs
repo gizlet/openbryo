@@ -831,6 +831,9 @@ impl PackedDataset {
         if let Some(path) = self.pack_file_map.get(crate::package_dialogue::FILE_NAME) {
             crate::package_dialogue::load(&mut esm, path)?;
         }
+        if let Some(path) = self.pack_file_map.get(crate::dialogue_areas::FILE_NAME) {
+            crate::dialogue_areas::load(&mut esm, path)?;
+        }
         if let Some(path) = self.pack_file_map.get(crate::activation::FILE_NAME) {
             if let Err(error) = crate::activation::load(&mut esm, path) {
                 eprintln!("Water activation unavailable for {} ({error})", path.display());
@@ -1605,6 +1608,153 @@ mod tests {
         assert_eq!(esm.destruction_statics[&201], row);
         assert!(esm.destruction_refs.is_empty());
         assert_eq!(bytes, encode(&esm).unwrap());
+    }
+
+    #[test]
+    #[ignore = "requires OPENBRYO_SOURCE_DATA, OPENBRYO_LOCALIZED_ESM and a v35 OPENBRYO_DATA"]
+    fn original_dialogue_areas_match_both_masters_and_standalone_index() {
+        use crate::{dialogue_areas as areas, obidx, package_dialogue};
+        use openbryo_formats::esm::PACK_TYPE_DIALOGUE;
+        let env = |key| PathBuf::from(std::env::var_os(key).unwrap());
+        let tmp = std::env::temp_dir().join(format!("obpla-{}.bin", std::process::id()));
+        let ds = PackedDataset::try_open(env("OPENBRYO_DATA")).unwrap().unwrap();
+        let mut packed = ds.load_esm_index().unwrap();
+        let pkdd = fs::read(ds.resolve_pack_file(package_dialogue::FILE_NAME)).unwrap();
+        let package_fields = |esm: &EsmIndex| esm.packages.iter()
+            .filter(|(_, p)| p.package_type == PACK_TYPE_DIALOGUE)
+            .map(|(&id, p)| (id, (p.location, p.target))).collect::<HashMap<_, _>>();
+        let mut expected = None;
+        for path in [env("OPENBRYO_SOURCE_DATA").join("FalloutNV.esm"), env("OPENBRYO_LOCALIZED_ESM")] {
+            let mut esm = EsmIndex::open(&path).unwrap();
+            let table = areas::encode(&esm).unwrap();
+            if let Some(first) = &expected { assert_eq!(first, &table); }
+            if ds.resolve_pack_file(areas::FILE_NAME).is_file() {
+                assert_eq!(areas::encode(&packed).unwrap(), table);
+            }
+            assert_eq!(esm.dialogue_target_locations.len(), 94);
+            assert_eq!(package_dialogue::encode(&esm).unwrap(), pkdd);
+            let packages = package_fields(&esm);
+            assert_eq!(packages.len(), 332);
+            let fields = std::mem::take(&mut esm.dialogue_target_locations);
+            let core = obidx::encode_esm_index(&esm);
+            esm.dialogue_target_locations = fields.clone();
+            assert!(obidx::encode_esm_index(&esm) == core);
+            drop(esm);
+            let mut decoded = obidx::decode_esm_index(&core, path).unwrap();
+            assert!(decoded.dialogue_target_locations.is_empty());
+            fs::write(&tmp, &table).unwrap();
+            for index in [&mut decoded, &mut packed] {
+                areas::load(index, &tmp).unwrap();
+                assert_eq!(index.dialogue_target_locations, fields);
+                assert_eq!(package_fields(index), packages);
+                assert_eq!(areas::encode(index).unwrap(), table);
+            }
+            assert_eq!(package_dialogue::encode(&packed).unwrap(), pkdd);
+            expected = Some(table);
+        }
+        fs::remove_file(tmp).unwrap();
+    }
+
+    #[test]
+    fn optional_dialogue_areas_round_trip_split_mounts_and_check_pack_identity() {
+        use crate::{dialogue_areas as areas, gzla, obidx, package_dialogue};
+        use openbryo_formats::esm::{PackageDialogue, PackageLocation, PackageRecord, PackageTarget,
+            PACK_TYPE_DIALOGUE, PACK_TYPE_EAT};
+        let tmp = std::env::temp_dir().join(format!("areas-{}-{}", std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));
+        let input = tmp.join("input");
+        let core = input.join(PACK_DIR_NAME);
+        fs::create_dir_all(&core).unwrap();
+        let mut esm = empty_index();
+        let loc = |loc_type, loc_id, radius| PackageLocation { loc_type, loc_id, radius };
+        esm.door_owners.insert(41, openbryo_formats::esm::DoorOwner::Interior { cell_idx: 0 });
+        for id in [501, 502, 503] {
+            esm.packages.insert(id, PackageRecord {
+                form_id: id, edid: format!("Package{id}"), flags: 0,
+                package_type: if id == 503 { PACK_TYPE_EAT } else { PACK_TYPE_DIALOGUE },
+                location: Some(loc(0, 91, 0)), target: Some(PackageTarget {
+                    target_type: 0, target_id: 20, count_or_dist: 300,
+                }), schedule: Default::default(), conditions: vec![], on_begin_script: None,
+                on_end_script: None, on_change_script: None,
+            });
+        }
+        esm.package_dialogues.insert(501, PackageDialogue { fov: 10., topic: None, flags: 256, say_to: false });
+        let legacy = obidx::encode_esm_index(&esm);
+        let pkdd = package_dialogue::encode(&esm).unwrap();
+        esm.dialogue_target_locations.extend([(502, loc(2, 0, 512)), (501, loc(0, 41, 0))]);
+        let bytes = areas::encode(&esm).unwrap();
+        assert_eq!(bytes.len(), 20 + 2 * 16);
+        assert_eq!(&bytes[12..16], &501u32.to_le_bytes());
+        assert_eq!(legacy, obidx::encode_esm_index(&esm));
+        assert_eq!(pkdd, package_dialogue::encode(&esm).unwrap());
+        fs::write(core.join("pack.json"), format!(r#"{{"version":{},"cells":[]}}"#, PACK_SCHEMA_VERSION)).unwrap();
+        fs::write(core.join("index.obidx"), legacy).unwrap();
+        fs::write(core.join(package_dialogue::FILE_NAME), pkdd).unwrap();
+        let open = |dir: &Path| PackedDataset::try_open(dir).unwrap().unwrap().load_esm_index();
+        let old = open(&input).unwrap();
+        assert!(old.dialogue_target_locations.is_empty());
+        assert_eq!(old.package_dialogues, esm.package_dialogues);
+        assert_eq!(old.packages[&501].location, Some(loc(0, 91, 0)));
+        let file = core.join(areas::FILE_NAME);
+        fs::write(&file, &bytes).unwrap();
+        let mut loaded = open(&input).unwrap();
+        assert_eq!(loaded.dialogue_target_locations, esm.dialogue_target_locations);
+        assert_eq!(areas::encode(&loaded).unwrap(), bytes);
+        // Exercise real archive collection and extraction with a tiny metadata-only pack.
+        let split = gzla::split_packed_assets(&gzla::SplitAssetsConfig {
+            input_dir: input.clone(), output_dir: tmp.join("parts"), max_part_mb: 80,
+            ..Default::default()
+        }).unwrap();
+        let app = tmp.join("app");
+        for part in split.parts { gzla::extract_gzla_into_app_root(&part.path, &app).unwrap(); }
+        let restored = open(&app.join("Data")).unwrap();
+        assert_eq!(restored.dialogue_target_locations, esm.dialogue_target_locations);
+        assert_eq!(restored.package_dialogues, esm.package_dialogues);
+        let shard = input.join("secondary").join(PACK_DIR_NAME);
+        fs::create_dir_all(&shard).unwrap();
+        let relocated = shard.join(areas::FILE_NAME);
+        fs::rename(&file, &relocated).unwrap();
+        assert_eq!(open(&input).unwrap().dialogue_target_locations, esm.dialogue_target_locations);
+        // Keep a prior table intact on any rejection, including late failures.
+        let changed = |esm: &mut EsmIndex| {
+            assert!(areas::load(esm, &relocated).is_err());
+            assert_eq!(esm.dialogue_target_locations, loaded.dialogue_target_locations);
+        };
+        esm.packages.get_mut(&501).unwrap().location.as_mut().unwrap().loc_id += 1;
+        changed(&mut esm);
+        esm.packages.get_mut(&501).unwrap().location.as_mut().unwrap().loc_id -= 1;
+        esm.packages.get_mut(&502).unwrap().target.as_mut().unwrap().count_or_dist -= 1;
+        changed(&mut esm);
+        esm.packages.get_mut(&502).unwrap().target.as_mut().unwrap().count_or_dist += 1;
+        esm.door_owners.remove(&41);
+        changed(&mut esm);
+        assert!(areas::encode(&esm).is_err());
+        for bad in [loc(0, 0, 0), loc(1, 41, 0), loc(4, 91, 0), loc(7, 2, 0), loc(2, 0, -1)] {
+            esm.dialogue_target_locations.insert(501, bad);
+            assert!(areas::encode(&esm).is_err());
+        }
+        let corrupt = |offset: usize, value: u32| {
+            let mut row = bytes.clone();
+            row[offset..offset+4].copy_from_slice(&value.to_le_bytes());
+            let n = row.len();
+            let mut crc = flate2::Crc::new();
+            crc.update(&row[..n-4]);
+            row[n-4..].copy_from_slice(&crc.sum().to_le_bytes());
+            row
+        };
+        let mut damaged = bytes.clone();
+        damaged[24] ^= 1;
+        for bad in [bytes[..11].to_vec(), bytes[..bytes.len()-1].to_vec(), [bytes.clone(), vec![0]].concat(),
+            damaged, corrupt(4, 2), corrupt(8, u32::MAX), corrupt(12, 0), corrupt(16, 9),
+            corrupt(20, 91), corrupt(24, u32::MAX), corrupt(28, 501), corrupt(28, 503), corrupt(28, 777),
+            corrupt(bytes.len()-8, 0)] {
+            fs::write(&relocated, bad).unwrap();
+            let previous = loaded.dialogue_target_locations.clone();
+            assert!(areas::load(&mut loaded, &relocated).is_err());
+            assert_eq!(loaded.dialogue_target_locations, previous);
+            assert!(open(&input).is_err());
+        }
+        fs::remove_dir_all(tmp).unwrap();
     }
 
     #[test]
