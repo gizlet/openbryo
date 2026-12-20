@@ -297,7 +297,8 @@ impl Campaign {
         if let Some(&id) = plan.quests.get(e.index) {
             let q = &view.esm.quests[&id];
             let completed = done(id);
-            if q.edid == "VMS23" {
+            let boomer_mission = q.edid == "VMS23" || pilot::recruiting(view, q);
+            if boomer_mission {
                 self.pilot.observe_lake(view, frame, previous)?;
             } else if q.edid == "VMS29" {
                 self.pilot.observe_kings(view, q, frame);
@@ -307,7 +308,7 @@ impl Campaign {
                     self.pilot.observe_khans(view, frame)?;
                 }
             }
-            if q.edid == "VMS23" && w.current_cell == "NellisMuseum" {
+            if boomer_mission && w.current_cell == "NellisMuseum" {
                 // Proximity to a marker alone is not a spoken line. Keep
                 // both observations, including on idle and replay frames.
                 if let Some((i, actor)) = w
@@ -337,7 +338,7 @@ impl Campaign {
                     }
                 }
             }
-            if q.edid == "VMQTops" || q.edid == "VMS23" {
+            if q.edid == "VMQTops" || boomer_mission {
                 let sample = (r.level, r.xp);
                 if self.tops_experience != Some(sample) {
                     println!(
