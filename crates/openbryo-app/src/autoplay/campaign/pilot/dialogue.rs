@@ -204,6 +204,9 @@ pub(super) fn conversation(
         s.cell_form_id,
     );
     ctx.speaker_ref_id = s.speaker_ref_id;
+    ctx.talking_refs.proxy_speech = s
+        .talking_activator_ref
+        .map(|device| (device, s.speaker_ref_id));
     let eligible = |i: &DialogueInfo| {
         i.speaker_id.is_none_or(|id| id == s.speaker_base_id)
             && eval_conditions_with_esm(&i.conditions, &ctx, view.esm)
@@ -375,6 +378,12 @@ pub(super) fn conversation(
             )
         })?;
     if next == s.selected {
+        if let Some(device) = s.talking_activator_ref {
+            println!(
+                "[route] intercom {device:08X} speaker={:08X} current={:?}",
+                s.speaker_ref_id, s.current_info_id
+            );
+        }
         println!(
             "[route] speaker={} INFO={:?} choice={next} topics={:?}",
             s.speaker_edid,
