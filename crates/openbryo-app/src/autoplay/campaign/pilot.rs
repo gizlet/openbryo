@@ -621,7 +621,7 @@ impl Pilot {
             AppOverlay::Dialogue(s)
                 if !self.bought_supplies
                     && v.esm.quests[&id].edid == "VMQ01"
-                    && active(v, id, 34)
+                    && (active(v, id, 34) || active(v, id, 30))
                     && !s.has_more_pages() =>
             {
                 if let Some(i) = s.choices.iter().position(|c| {
@@ -892,7 +892,7 @@ impl Pilot {
             .filter(|a| {
                 a.hostile
                     && a.is_alive_active()
-                    && !travelling
+                    && (!travelling || (visible(a) && dist(a.pos, w.player.foot_pos) < 850.0))
                     && dist(a.pos, w.player.foot_pos) < if sneak { 1500. } else { 1000. }
                     && (!(sneak || return_walk) || visible(a))
             })
