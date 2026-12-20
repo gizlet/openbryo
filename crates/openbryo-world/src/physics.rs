@@ -24,6 +24,8 @@ pub const PLAYER_STEP_HEIGHT: f32 = 28.0;
 pub const PLAYER_GRAVITY: f32 = -900.0;
 pub const PLAYER_JUMP_SPEED: f32 = 340.0;
 pub const PLAYER_WALK_SPEED: f32 = 250.0;
+/// Ground speed separating the player walk and run clips, in units per second.
+pub const PLAYER_RUN_THRESHOLD: f32 = 190.0;
 pub const PLAYER_SPRINT_MULT: f32 = 1.6;
 pub const PLAYER_CROUCH_MULT: f32 = 0.55;
 

@@ -2583,6 +2583,25 @@ impl WeatherEngine {
         }
     }
 
+    /// WTHR DATA[11], xEdit wbWthrDataClassification. Neither the weather's
+    /// name nor its fog/particle settings identify rain. In a mixed transition
+    /// the precipitation fade points are unavailable in the index.
+    pub fn is_raining(&self, esm: &EsmIndex) -> Option<bool> {
+        let rain = |id| match esm.weathers.get(&id)?.precip_flags & 0x3f {
+            4 => Some(true),
+            1 | 2 | 8 => Some(false),
+            _ => None,
+        };
+        if !(0.0..=1.0).contains(&self.blend) {
+            return None;
+        }
+        if self.blend == 1.0 {
+            return rain(self.active_weather_id);
+        }
+        let previous = rain(self.previous_weather_id?)?;
+        (self.blend == 0.0 || previous == rain(self.active_weather_id)?).then_some(previous)
+    }
+
     /// Sample blended sky, sunlight, ambient, and fog parameters from `WTHR` records at `hour` (`0.0..24.0`).
     pub fn sample(&self, esm: &EsmIndex, hour: f32) -> Option<WeatherAtmosphere> {
         let active = esm
@@ -3008,6 +3027,19 @@ mod tests {
         for _ in 0..30 { we.step(0.2); }
         let d0 = we.sample(&esm, 14.0).unwrap();
         assert!(d0.is_dust_storm && d0.fog_far < c0.fog_far);
+        assert_eq!(we.is_raining(&esm), Some(false));
+        let mut rainy = esm.weathers[&0x8002].clone();
+        rainy.form_id = 0x8003;
+        rainy.precip_flags = 0x84;
+        esm.weathers.insert(0x8003, rainy);
+        we.force_weather(0x8003, false);
+        assert_eq!(we.is_raining(&esm), Some(false));
+        we.step(0.1);
+        assert_eq!(we.is_raining(&esm), None);
+        we.force_weather(0x8003, true);
+        assert_eq!(we.is_raining(&esm), Some(true));
+        we.force_weather(0x8004, true);
+        assert_eq!(we.is_raining(&esm), None);
         we.sync_from_rpg(None);
         for _ in 0..30 { we.step(0.2); }
         assert!(!we.sample(&esm, 14.0).unwrap().is_dust_storm);

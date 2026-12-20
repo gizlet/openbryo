@@ -57,6 +57,7 @@ impl std::ops::DerefMut for SceneActivity {
 pub struct ConditionFrame {
     pub actors: HashMap<u32, ActorActivity>,
     pub first_person: Option<bool>,
+    pub raining: Option<bool>,
     pub active_menu: Option<u32>,
     /// Runtime map marker visibility (1 visible, 2 discovered).
     pub map_markers: HashMap<u32, u8>,
@@ -76,6 +77,8 @@ pub struct ConditionFrame {
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct ActorActivity {
     pub moving: Option<bool>,
+    pub running: Option<bool>,
+    pub swimming: Option<bool>,
     /// World-space facing, including the skeleton's local forward axis.
     pub forward_xy: Option<[f32; 2]>,
     /// Signs of the actor root's forward/left projections on world up.

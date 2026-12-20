@@ -7586,6 +7586,63 @@ mod tests {
     }
 
     #[test]
+    fn ctda_motion_and_weather_require_live_observations() {
+        use crate::actors::ActorAnimKind;
+        use crate::director::ScriptDirector;
+        use crate::physics::PlayerController;
+        use crate::radiant::RadiantAiState;
+        use openbryo_formats::esm::{eval_condition, Condition};
+        let esm = ts::esm_with(Vec::new());
+        let mut scene = combat_scene(vec![ts::actor(201, Vec3::ZERO, None)]);
+        let rpg = RpgState::default();
+        let radiant = RadiantAiState::new(&scene, &esm);
+        let mut actors = ActorRuntime::from_scene_actors(&scene.actors, &rpg);
+        let mut dir = ScriptDirector::new();
+        let mut player = PlayerController::spawn_grounded(Vec3::ZERO, 0.0, 0.0, true, true, &scene.collider);
+        let sample = |dir: &ScriptDirector, scene: &Scene, actors: &[ActorRuntime], pos| {
+            let mut state = RpgState::default();
+            dir.refresh_world_snapshot(scene, &esm, &mut state, &radiant, actors, pos, false);
+            state.build_condition_context(201, None, false, None)
+        };
+        let query = |ctx: &ConditionContext, func_id, run_on| {
+            eval_condition(&Condition {
+                operator: 0, func_id, param1: 0, param2: 0, comp_val: 1.0, run_on, reference: 0,
+            }, ctx)
+        };
+        let ctx = sample(&dir, &scene, &actors, Vec3::ZERO);
+        assert_eq!(query(&ctx, 287, 0), None);
+        assert_eq!(query(&ctx, 185, 0), Some(false));
+        for id in [62, 185, 287] {
+            assert_eq!(query(&ctx, id, 1), None);
+        }
+        player.grounded = true;
+        player.foot_pos = Vec3::new(2.5, 0.0, 0.0);
+        dir.sample_player_motion(&player, Vec3::ZERO, 0.01);
+        dir.raining = Some(false);
+        actors[0].anim.set_base_clip(ActorAnimKind::Run, "run", true, 0.0);
+        let ctx = sample(&dir, &scene, &actors, player.foot_pos);
+        assert_eq!(query(&ctx, 287, 0), Some(true));
+        assert_eq!(query(&ctx, 287, 1), Some(true));
+        assert_eq!(query(&ctx, 185, 1), Some(false));
+        assert_eq!(query(&ctx, 62, 0), Some(false));
+        scene.water = Some(crate::scene::WaterPlane {
+            min_x: -20.0, max_x: 20.0, min_y: -20.0, max_y: 20.0, height: 150.0, water_id: None,
+        });
+        dir.raining = Some(true);
+        player.is_swimming = true;
+        dir.sample_player_motion(&player, Vec3::ZERO, 0.01);
+        let ctx = sample(&dir, &scene, &actors, player.foot_pos);
+        assert_eq!(query(&ctx, 185, 0), None);
+        assert_eq!(query(&ctx, 185, 1), Some(true));
+        assert_eq!(query(&ctx, 287, 1), Some(false));
+        assert_eq!(query(&ctx, 62, 0), Some(true));
+        actors[0].anim.set_base_clip(ActorAnimKind::SwimIdle, "swim", true, 0.0);
+        let ctx = sample(&dir, &scene, &actors, player.foot_pos);
+        assert_eq!(query(&ctx, 185, 0), Some(true));
+        assert_eq!(query(&ctx, 287, 0), Some(false));
+    }
+
+    #[test]
     fn ctda_knockdown_uses_the_transformed_body_axes() {
         use crate::director::ScriptDirector;
         use crate::radiant::RadiantAiState;

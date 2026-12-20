@@ -17152,6 +17152,7 @@ fn main() {
             } else {
                 1.0
             };
+            let before_motion = player.foot_pos;
             let was_grounded = player.grounded;
             let step_sfx = if wakeup_active || player.is_seated {
                 false
@@ -17170,6 +17171,8 @@ fn main() {
                     &scene.collider,
                 )
             };
+            director.sample_player_motion(player, before_motion, dt);
+            director.raining = weather_engine.is_raining(&esm);
             world_ambience.player_was_grounded = was_grounded;
             if step_sfx {
                 let mode = if player.crouching {
@@ -19173,7 +19176,7 @@ fn main() {
                             ActorAnimKind::Back
                         } else if r_dot.abs() > f_dot.abs() * 1.1 {
                             if r_dot > 0.0 { ActorAnimKind::StrafeRight } else { ActorAnimKind::StrafeLeft }
-                        } else if spd > 190.0 {
+                        } else if spd > openbryo_world::physics::PLAYER_RUN_THRESHOLD {
                             ActorAnimKind::Run
                         } else {
                             ActorAnimKind::Walk

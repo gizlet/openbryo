@@ -2850,6 +2850,9 @@ pub const CTDA_GET_FACTION_RELATION: u16 = 450;
 pub const CTDA_GET_SCALE: u16 = 24;
 pub const CTDA_GET_DISPOSITION: u16 = 76;
 pub const CTDA_GET_HEADING_ANGLE: u16 = 99;
+pub const CTDA_IS_RAINING: u16 = 62;
+pub const CTDA_IS_SWIMMING: u16 = 185;
+pub const CTDA_IS_RUNNING: u16 = 287;
 pub const CTDA_IS_FACING_UP: u16 = 106;
 pub const CTDA_IS_LEFT_UP: u16 = 285;
 pub const CTDA_IS_OWNER: u16 = 278;
@@ -3385,6 +3388,9 @@ fn eval_condition_inner(
             let angle = (dx * fy - dy * fx).atan2(dx * fx + dy * fy).to_degrees();
             if angle <= -180.0 { 180.0 } else { angle }
         }
+        CTDA_IS_RAINING => flag(frame?.raining?),
+        CTDA_IS_SWIMMING => flag(activity?.swimming?),
+        CTDA_IS_RUNNING => flag(activity?.running?),
         CTDA_IS_FACING_UP => flag(activity?.facing_up?),
         CTDA_IS_LEFT_UP => flag(activity?.left_up?),
         CTDA_IS_MOVING => flag(activity?.moving?),
