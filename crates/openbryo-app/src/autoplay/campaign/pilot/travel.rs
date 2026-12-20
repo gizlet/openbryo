@@ -10,6 +10,7 @@ pub(super) const BOULDER: [u32; 3] = [0x0015_5953, 0x000e_7d95, 0x000c_df06];
 pub(super) const FREESIDE: [u32; 2] = [0x000e_7795, 0x000f_4cbd];
 pub(super) const STRIP_GATE: u32 = 0x0011_6425;
 const SUITE_INTERCOM: u32 = 0x0012_9556;
+pub(super) const SWANK: u32 = 0x0011_5f07;
 
 fn caravan(
     v: &View<'_>,
@@ -446,11 +447,33 @@ impl Pilot {
                 landmark = target(v, greeter, false, false).map(|(goal, _)| (greeter, goal));
             }
         }
+        // Swank has two low-level Speech checks before meeting Benny. The
+        // earned experience can fund the higher check on the intercom.
+        if q.edid == "VMQTops"
+            && obj.is_some_and(|o| matches!(o.index, 5 | 10))
+            && v.rpg.skill(crate::Skill::Speech) < 50
+            && w.runtimes
+                .iter()
+                .any(|a| a.form_id == SWANK && a.is_alive_active() && !a.hostile)
+            && !v.rpg.completed_objectives.contains(&(id, 10))
+        {
+            let persuasion = super::super::variable(v.esm, id, "SwankPersuade")?;
+            if v.rpg
+                .script_locals
+                .get(&persuasion)
+                .copied()
+                .unwrap_or_default()
+                < 2.
+            {
+                landmark = target(v, SWANK, false, false).map(|(goal, _)| (SWANK, goal));
+            }
+        }
         // Entering the presidential suite completes QOBJ 20 immediately.
         // Benny's call then takes 15 seconds and requires standing within
         // 250 units of the wall intercom. Let the room's script place it.
         if q.edid == "VMQTops"
             && v.rpg.quest_stage(id) == 20
+            && obj.is_some_and(|o| o.index == 20)
             && v.rpg.completed_objectives.contains(&(id, 20))
             && w.scene.is_interior
             && v.esm

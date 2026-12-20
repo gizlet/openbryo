@@ -129,6 +129,61 @@ fn score(info: &DialogueInfo, view: &View<'_>, plan: &Plan, current: u32) -> Opt
     (!reject && (!other_route || advances)).then_some(rank)
 }
 
+#[cfg(test)]
+pub(super) fn check_persuasion(esm: &crate::EsmIndex) {
+    let db = esm.dialogue();
+    let id = |edid: &str| db.topics.values().find(|t| t.edid == edid).unwrap().form_id;
+    let swank = esm.persistent_actors[&super::travel::SWANK].base_id;
+    let speech = |topic, threshold| {
+        db.topic_infos[&topic]
+            .iter()
+            .map(|&i| &db.infos[i])
+            .find(|i| {
+                i.conditions.iter().any(|c| {
+                    c.func_id == openbryo_formats::esm::CTDA_GET_ACTOR_VALUE
+                        && c.param1 == crate::Skill::Speech.av_index()
+                        && c.cmp_op() == 3
+                        && c.comp_val == threshold
+                })
+            })
+            .unwrap()
+    };
+    let start = id("SwankBennyBetrayalSpeech");
+    let first = speech(id("VMQTopsVMQTopsSwankTopic015"), 15.);
+    let second = speech(id("VMQTopsVMQTopsSwankTopic018"), 30.);
+    assert!(db.topics[&start].is_top_level());
+    assert!(db.topic_infos[&start]
+        .iter()
+        .any(|&i| db.infos[i].linked_topics.contains(&first.dial_id)));
+    assert!(first.linked_topics.contains(&second.dial_id));
+    for reply in [first, second] {
+        assert_eq!(reply.speaker_id, Some(swank));
+        assert!(reply
+            .result_scripts
+            .iter()
+            .chain(&reply.end_scripts)
+            .any(|script| {
+                scda_calls_function(&script.bytecode, openbryo_world::script::FN_REWARD_XP)
+            }));
+    }
+    let challenge = speech(id("VDialogueBennyBennyTopic022"), 35.);
+    let resolution = speech(id("VDialogueBennyBennyTopic024"), 50.);
+    assert!(challenge.linked_topics.contains(&resolution.dial_id));
+    let quest = esm.find_quest_by_edid("VMQTops").unwrap();
+    let mut search_suite = false;
+    for result in resolution
+        .result_scripts
+        .iter()
+        .chain(&resolution.end_scripts)
+    {
+        effects(result, |op, q, number| {
+            search_suite |=
+                op == FN_SET_OBJECTIVE_DISPLAYED && q == quest.form_id && number == Some(40);
+        });
+    }
+    assert!(search_suite);
+}
+
 pub(super) fn conversation(
     view: &View<'_>,
     plan: &Plan,
@@ -201,13 +256,24 @@ pub(super) fn conversation(
                 return None;
             }
             let mut rank = score(info, view, plan, id)?;
-            // A forced greeter can legitimately open the route even when
-            // the displayed objective points to a different character.
-            if view.esm.quests[&id].edid == "VMQTops"
-                && topic.is_some_and(|t| t.edid == super::GREETER_TOPIC)
-                && view.rpg.skill(crate::Skill::Science) >= 80
-            {
-                rank = 12;
+            // Some of the casino's legitimate opportunities are with people
+            // other than the marked target. Only consider the actual eligible
+            // row selected by the game's dialogue menu for this speaker.
+            if view.esm.quests[&id].edid == "VMQTops" {
+                let edid = topic.map_or("", |t| t.edid.as_str());
+                rank = rank.max(match edid {
+                    super::GREETER_TOPIC if view.rpg.skill(crate::Skill::Science) >= 80 => 12,
+                    "SwankBennyBetrayalSpeech" => 11,
+                    "VMQTopsVMQTopsSwankTopic015" | "VMQTopsVMQTopsSwankTopic018" => 14,
+                    "VMQTopsVMQTopsSwankTopic011" => 12,
+                    "VDialogueBennyBennyTopic022" if view.rpg.skill(crate::Skill::Speech) >= 35 => {
+                        12
+                    }
+                    "VDialogueBennyBennyTopic024" if view.rpg.skill(crate::Skill::Speech) >= 50 => {
+                        14
+                    }
+                    _ => 0,
+                });
             }
             if combat_target {
                 if info
