@@ -5649,6 +5649,9 @@ struct Combatant {
     yaw: f32,
     active: bool,
     target: Option<u32>,
+    /// An explicit order or direct retaliation can recruit allies. A temporary
+    /// target copied from another helper must not create a self-sustaining alarm.
+    direct_target: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -5710,6 +5713,7 @@ pub fn step_actors_ai_rpg(
         active: rt.is_alive_active() && rt.unconscious_timer <= 0.0
             && !rpg.companions.get(actor.form_id).is_some_and(|c| c.is_unconscious()),
         target: rt.combat_target,
+        direct_target: !rt.automatic_target || rt.last_target != rt.combat_target,
     }).collect();
     let n = snap.len();
     let by_ref: HashMap<_, _> = snap.iter().enumerate().map(|(i, s)| (s.id, i)).collect();
@@ -5809,6 +5813,10 @@ pub fn step_actors_ai_rpg(
                 if let Some(enemy) = ally.target {
                     if k != i && ally.active && ally.pos.sub(rt.pos).length_sq() <= detect_max * detect_max
                         && env.assists(i, k)
+                        // Only an independent reason to fight may propagate. Two
+                        // helpers otherwise keep renewing each other's temporary
+                        // player target after the original opponent is gone.
+                        && (enemy != PLAYER_REF_ID || ally.direct_target || env.attacks_player(k))
                     {
                         assisted.insert(enemy);
                     }
@@ -7739,6 +7747,39 @@ mod tests {
         }
         assert_eq!(rts[0].last_known_pos, Vec3::ZERO);
         assert_eq!(rts[0].combat_target, None);
+    }
+
+    #[test]
+    fn helpers_do_not_relay_an_inherited_player_target_forever() {
+        // A and C share no allegiance. B belongs to both of their groups.
+        let esm = ts::esm_with(vec![
+            ts::npc(1, &[101], 0, false, None),
+            ts::npc(2, &[101, 102], 0, false, None),
+            ts::npc(3, &[102], 0, false, None),
+        ]);
+        let actors: Vec<_> = (1..=3).map(|id| {
+            ts::actor(id, Vec3::X.scale(id as f32 * 90.0), None)
+        }).collect();
+        let mut rpg = RpgState::default();
+        let mut rts = ActorRuntime::from_scene_actors(&actors, &rpg);
+        let mut tick = |rts: &mut [ActorRuntime]| {
+            step_actors_ai_rpg(
+                1.0 / 30.0, Vec3::Y.scale(550.0), 0.0, &actors, rts,
+                &SpatialCollider::default(), true, Some(&esm), &mut rpg,
+            );
+        };
+        rts[2].combat_target = Some(PLAYER_REF_ID);
+        for _ in 0..3 { tick(&mut rts); }
+        assert_eq!(rts[1].combat_target, Some(PLAYER_REF_ID), "B helps C");
+        assert_eq!(rts[0].combat_target, None, "A is not C's ally");
+        rts[2].state = ActorAiState::Dead;
+        tick(&mut rts);
+        assert_eq!(rts[1].combat_target, None);
+        assert!(!rts[0].hostile && !rts[1].hostile);
+        // A still responds to a direct attack or order given to B.
+        rts[1].combat_target = Some(PLAYER_REF_ID);
+        tick(&mut rts);
+        assert_eq!(rts[0].combat_target, Some(PLAYER_REF_ID));
     }
 
     #[test]
