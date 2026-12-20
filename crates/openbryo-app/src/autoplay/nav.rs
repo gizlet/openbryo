@@ -43,6 +43,20 @@ pub(super) fn dist(a: Vec3, b: Vec3) -> f32 {
     (a.x - b.x).hypot(a.y - b.y)
 }
 
+/// A scripted lift may have the same geometry and prompt as a room door.
+/// Do not select a floor implicitly while walking past it toward another goal.
+pub(super) fn can_open_on_path(esm: &crate::EsmIndex, base: u32, intended: bool) -> bool {
+    use openbryo_world::script::{scda_calls_function, FN_MOVE_TO, FN_SHOW_MESSAGE};
+    intended
+        || esm
+            .resolve_object_script(base)
+            .and_then(|sid| esm.scripts.get(&sid))
+            .is_none_or(|script| {
+                !scda_calls_function(&script.bytecode, FN_SHOW_MESSAGE)
+                    || !scda_calls_function(&script.bytecode, FN_MOVE_TO)
+            })
+}
+
 // A door or actor on a balcony can have the same map position as the
 // player below. Keep following the stair path until the floors agree.
 fn within_floor(a: Vec3, b: Vec3, indoor: bool) -> bool {
@@ -412,6 +426,7 @@ impl Nav {
             {
                 let door = &s.swing_doors[i];
                 if !door.is_open
+                    && can_open_on_path(view.esm, door.base_id, goal == Goal::SwingDoor(i))
                     && view
                         .rpg
                         .effective_lock(door.refr_form_id, door.lock)
