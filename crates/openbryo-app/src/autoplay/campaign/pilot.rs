@@ -847,7 +847,7 @@ impl Pilot {
         if threat.is_none() && lake_input.is_none() {
             let marker = match (q.edid.as_str(), obj.map(|o| o.index), rid) {
                 _ if debrief::gate(v, q) => Some(debrief::STRIP_GATE),
-                ("VMQ02", Some(15 | 25), _)
+                ("VMQ02", Some(15 | 25 | 55 | 60), _)
                     if !w.scene.is_interior
                         && matches!(
                             w.world_edid.as_str(),
@@ -858,6 +858,9 @@ impl Pilot {
                         ) =>
                 {
                     Some(takeover::FORT)
+                }
+                ("VMQ02", Some(40 | 41), _) if travel::arrived_at_fort(v) => {
+                    Some(debrief::STRIP_GATE)
                 }
                 ("VMQ02", Some(20), _)
                     if recruiting
