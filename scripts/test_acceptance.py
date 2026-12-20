@@ -86,6 +86,11 @@ class AcceptanceTests(unittest.TestCase):
                    'p95_ms=100 p99_ms=100 max_ms=100 over_50ms=10 max_sample=1 '
                    'max_input_frame=321 max_before_draw_ms=70.001 max_draw_ms=29 max_swap_ms=1')
         self.assertEqual(parse_sample(message, 10)['max_input_frame'], 321)
+        breakdown = message + ' max_driver_ms=3 max_stream_ms=2 max_door_ms=65'
+        self.assertEqual(parse_sample(breakdown, 10)['max_door_ms'], 65)
+        for bad in (message + ' max_driver_ms=1', breakdown.replace('max_door_ms=65', 'max_door_ms=66')):
+            with self.assertRaises(ValueError):
+                parse_sample(bad, 10)
         for before, after in [('max_sample=1', 'max_sample=11'), ('max_sample=1', 'max_sample=0'),
                               ('max_swap_ms=1', ''), ('max_draw_ms=29', 'max_draw_ms=70'),
                               ('max_input_frame=321', 'max_input_frame=0')]:

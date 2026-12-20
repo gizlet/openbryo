@@ -8453,6 +8453,8 @@ fn main() {
     while running {
         // This boundary follows the entire preceding tick, including every modal
         // pop and the title-screen `continue`. Only the input adapter is writable.
+        frame_meter.work = frame_meter::FrameWork::default();
+        let input_start = measure_route.then(Instant::now);
         let present = if let Some(driver) = driver.as_mut() {
             let view = || autoplay::View {
                 world: active_world.as_ref(), overlay: &overlay, esm: &esm, rpg: &rpg,
@@ -8469,6 +8471,9 @@ fn main() {
                 }
             }
         } else { true };
+        if let Some(start) = input_start {
+            frame_meter.work.input = start.elapsed();
+        }
         let now = input.now_seconds(&window);
         if let Some(result) = saves.poll() {
             match result {
@@ -16205,6 +16210,7 @@ fn main() {
                                 );
                             }
                             if let Some(dest_target) = &door.dest_target {
+                                let transition_start = (measure_route || args.bench_frames != 0).then(Instant::now);
                                 // Authentic Fallout Loading Screen artwork BEFORE blocking on scene load!
                                 let dest_lbl = if !door.dest_cell_name.is_empty() {
                                     door.dest_cell_name.as_str()
@@ -16356,6 +16362,9 @@ fn main() {
                                         );
                                         world_ambience.reset_for_cell(&mut audio);
                                         interaction_events.merge(dir_door);
+                                        if let Some(start) = transition_start {
+                                            frame_meter.work.door = start.elapsed();
+                                        }
                                         let door_ms = t_door.elapsed().as_secs_f64() * 1000.0;
                                         let discovered_before = rpg.discovered_locations.clone();
                                         if let Some(qt) = rpg.on_entered_scene(&scene.name, &scene.display_name) {
@@ -17299,6 +17308,7 @@ fn main() {
             // Seamless exterior worldspace streaming across Mojave cell boundaries (Raw & Packed v13 1×1 tiles)!
             if !scene.is_interior {
                 if let Some(streamer) = world_streamer.as_mut() {
+                    let stream_start = (measure_route || args.bench_frames != 0).then(Instant::now);
                     let gpu_bytes = renderer.texture_cache_bytes();
                     let stream_res = if streamer.is_packed_mode {
                         if let Some(ds) = packed.as_ref() {
@@ -17375,6 +17385,9 @@ fn main() {
                                 toast_msg = Some((scene.display_name.clone(), now + 2.2));
                             }
                         }
+                    }
+                    if let Some(start) = stream_start {
+                        frame_meter.work.streaming = start.elapsed();
                     }
                 } else if esm.path().is_file() {
                     // Promote packed hybrid exterior into live WorldStreamer if player walks outside loaded grid

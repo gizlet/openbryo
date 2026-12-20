@@ -264,6 +264,11 @@ def parse_sample(text: str, n: int | None) -> dict:
                 'missing or invalid longest sample')
         require(abs(sum(stats[k] for k in phases) - stats['max_ms']) <= 0.007,
                 'longest interval differs from phase times')
+        subphases = ('max_driver_ms', 'max_door_ms', 'max_stream_ms')
+        if any(k in stats for k in subphases):
+            require(all(k in stats for k in subphases)
+                    and sum(stats[k] for k in subphases) <= stats['max_before_draw_ms'] + 0.003,
+                    'partial or impossible pre-draw breakdown')
         if 'max_input_frame' in stats:
             require(stats['max_input_frame'].is_integer() and stats['max_input_frame'] > 0,
                     'invalid input frame for the longest interval')
@@ -365,6 +370,7 @@ def main() -> int:
                     require('[PASS] Conditional QSDT results' in text, 'missing independent quest entry checks')
                     require(text.count('[PASS] Door returned ') >= 2, 'missing normal or holdout inventory transfer')
                     require('[PASS] Three simultaneous GameMode listeners' in text, 'missing message isolation checks')
+                    require('[PASS] Three authored weapon firing scripts' in text, 'missing weapon event checks')
                 if suite == 'engine-b2':
                     require('companion+SaveData OK' in text, 'missing cross-world companion restoration')
                 if suite == 'm7b' and manifest.is_file():
@@ -373,6 +379,7 @@ def main() -> int:
                 require('panicked at' not in text and '[FAIL' not in text, 'failure in component log')
                 return [line for line in text.splitlines() if marker in line or 'skipped' in line.lower()
                         or '[SKIP]' in line or '[PASS] Conditional QSDT results' in line
+                        or '[PASS] Three authored weapon firing scripts' in line
                         or '[PASS] Door returned ' in line or '[PASS] Three simultaneous GameMode listeners' in line
                         or 'synthetic' in line.lower() or 'exact hits' in line]
             check(suite, ['--test-' + suite], verify_component)
