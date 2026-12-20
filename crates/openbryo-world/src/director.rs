@@ -2361,6 +2361,22 @@ impl ScriptDirector {
         self.current_scene_line = None;
         self.scene_queue.clear();
         self.sample_dialogue(rpg, None);
+
+        // XPRM references that are not persistent are recreated when their cell
+        // loads. Their SCPT locals therefore start from the authored defaults.
+        // Keep locals on persistent triggers and every other reference intact.
+        let transient_triggers: HashSet<u32> = scene
+            .triggers
+            .iter()
+            .filter(|t| !esm.persistent_positions.contains_key(&t.form_id))
+            .map(|t| t.form_id)
+            .collect();
+        if !transient_triggers.is_empty() {
+            rpg.script_locals
+                .retain(|(owner, _), _| !transient_triggers.contains(owner));
+            rpg.script_ref_locals
+                .retain(|(owner, _), _| !transient_triggers.contains(owner));
+        }
         self.current_worldspace_id = if scene.is_interior {
             None
         } else {
@@ -8448,6 +8464,47 @@ mod tests {
         assert!(session.back(&esm, &rpg, scene.cell_form_id));
         assert_eq!(session.menu_id, term.base_id);
         assert!(!session.back(&esm, &rpg, scene.cell_form_id));
+    }
+
+    #[test]
+    fn nonpersistent_trigger_locals_reset_on_cell_entry_but_persistent_ones_survive() {
+        let (mut esm, mut scene) = empty_test_world();
+        let transient = 0x7a01;
+        let persistent = 0x7a02;
+        let trigger = |form_id| crate::scene::TriggerVolume {
+            form_id,
+            base_id: 0x7b00,
+            edid: String::new(),
+            base_edid: String::new(),
+            script_id: 0x7c00,
+            pos: Vec3::ZERO,
+            rot: [0.0; 3],
+            half_extents: [64.0; 3],
+            prim_type: 1,
+        };
+        scene.triggers.push(trigger(transient));
+        scene.triggers.push(trigger(persistent));
+        esm.persistent_positions.insert(persistent, [0.0; 3]);
+        let mut rpg = RpgState::default();
+        rpg.script_locals.insert((transient, 1), 1.0);
+        rpg.script_locals.insert((persistent, 1), 1.0);
+        rpg.script_ref_locals.insert((transient, 2), 0x1234);
+        rpg.script_ref_locals.insert((persistent, 2), 0x5678);
+        let mut radiant = RadiantAiState::new(&scene, &esm);
+        let mut runtimes = Vec::new();
+        ScriptDirector::new().on_enter_cell(
+            &scene,
+            &esm,
+            &mut rpg,
+            &mut radiant,
+            &mut runtimes,
+            Vec3::ZERO,
+            12.0,
+        );
+        assert!(!rpg.script_locals.contains_key(&(transient, 1)));
+        assert!(!rpg.script_ref_locals.contains_key(&(transient, 2)));
+        assert_eq!(rpg.script_locals.get(&(persistent, 1)), Some(&1.0));
+        assert_eq!(rpg.script_ref_locals.get(&(persistent, 2)), Some(&0x5678));
     }
 
     #[test]
