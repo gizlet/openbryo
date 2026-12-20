@@ -200,6 +200,9 @@ pub(super) fn objective<'a>(v: &View<'a>, q: &'a QuestRecord) -> Option<&'a Ques
         "VMQ01" => &[60, 50, 45, 40, 36, 34, 30, 20],
         "VMQTops" => &[43, 40, 60, 65, 20, 10, 5],
         "VMS29" => &[90, 75, 70, 51, 50, 41, 40, 10],
+        // The Lucky 38 terminals can also advertise the VIP keycard.
+        // Keep Moore's active assignment when the courier can use Science.
+        "VMQ05" if super::takeover::ncr_access(v, q) => &[45, 40],
         // The chip can unlock the return conversation while the takeover
         // marker is still live. Follow the offered conversation first.
         "VMQYesMan01" => &[15, 10, 36, 50, 60, 70],
