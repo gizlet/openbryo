@@ -12,63 +12,19 @@ use std::time::Instant;
 
 use openbryo_formats::bsa::Vfs;
 use openbryo_formats::esm::EsmIndex;
-use openbryo_formats::math::Vec3;
 use openbryo_pack::runtime::PackedDataset;
 use openbryo_world::cheats;
 use openbryo_world::physics::{
-    PlayerController, PLAYER_RADIUS, PLAYER_STAND_EYE, PLAYER_STAND_HEIGHT, PLAYER_STEP_HEIGHT,
+    PlayerController, PLAYER_RADIUS, PLAYER_STAND_HEIGHT, PLAYER_STEP_HEIGHT,
 };
 use openbryo_world::rpg::{
     collect_hostile_compass_bearings, fire_hitscan_shot, ActorRuntime, DialogueSession, RpgState,
     StimpakOutcome, WaypointTargetKind,
 };
 use openbryo_world::save::{resolve_save_path, SaveData};
-use openbryo_world::scene::{
-    load_door_destination_cached, load_scene_cached, CellTarget, DoorCellTarget, NifCache, Scene,
-};
+use openbryo_world::scene::{CellTarget, NifCache};
 
-use crate::find_clean_actor_spawn;
-
-fn load_scene_any(
-    packed: Option<&PackedDataset>,
-    vfs: &Vfs,
-    esm: &EsmIndex,
-    world_edid: &str,
-    target: &CellTarget,
-    radius: i32,
-    nif_cache: &mut NifCache,
-) -> Result<Scene, String> {
-    if let Some(pack) = packed {
-        if let Some(sc) = pack
-            .try_load_scene(world_edid, target)
-            .map_err(|e| format!("packed scene load error: {e}"))?
-        {
-            return Ok(sc);
-        }
-    }
-    load_scene_cached(vfs, esm, world_edid, target, radius, nif_cache)
-        .map_err(|e| format!("raw scene load error: {e}"))
-}
-
-fn load_door_any(
-    packed: Option<&PackedDataset>,
-    vfs: &Vfs,
-    esm: &EsmIndex,
-    target: &DoorCellTarget,
-    radius: i32,
-    nif_cache: &mut NifCache,
-) -> Result<Scene, String> {
-    if let Some(pack) = packed {
-        if let Some(sc) = pack
-            .try_load_door_destination(target)
-            .map_err(|e| format!("packed door scene load error: {e}"))?
-        {
-            return Ok(sc);
-        }
-    }
-    load_door_destination_cached(vfs, esm, target, radius, nif_cache)
-        .map_err(|e| format!("raw door scene load error: {e}"))
-}
+use crate::{find_clean_actor_spawn, load_door_destination_any, load_scene_any};
 
 pub fn run_test_m5(
     packed: Option<&PackedDataset>,
@@ -102,7 +58,8 @@ pub fn run_test_m5(
         &CellTarget::Name("GSDocMitchellHouse".into()),
         1,
         &mut nif_cache,
-    )?;
+    )
+    .map_err(|e| e.to_string())?;
     let doc_runtimes = ActorRuntime::from_scene_actors(&doc_scene.actors, &rpg);
     let doc_idx = doc_scene
         .actors
@@ -239,7 +196,7 @@ pub fn run_test_m5(
         .first()
         .ok_or("Doc Mitchell Front Door missing")?
         .clone();
-    let gs_scene = load_door_any(
+    let gs_scene = load_door_destination_any(
         packed,
         vfs,
         esm,
@@ -249,7 +206,8 @@ pub fn run_test_m5(
             .ok_or("Front Door dest_target missing")?,
         1,
         &mut nif_cache,
-    )?;
+    )
+    .map_err(|e| e.to_string())?;
     let gs_runtimes = ActorRuntime::from_scene_actors(&gs_scene.actors, &rpg);
     let _exit_toast = rpg.on_entered_scene(&gs_scene.name, &gs_scene.display_name);
     let gs_player = PlayerController::spawn_grounded(
@@ -286,7 +244,7 @@ pub fn run_test_m5(
         .find(|d| openbryo_world::identity::door_targets_saloon(d))
         .ok_or("Prospector Saloon door missing in Goodsprings")?
         .clone();
-    let saloon_scene = load_door_any(
+    let saloon_scene = load_door_destination_any(
         packed,
         vfs,
         esm,
@@ -296,7 +254,8 @@ pub fn run_test_m5(
             .ok_or("Prospector Saloon dest_target missing")?,
         1,
         &mut nif_cache,
-    )?;
+    )
+    .map_err(|e| e.to_string())?;
     let saloon_runtimes = ActorRuntime::from_scene_actors(&saloon_scene.actors, &rpg);
     let wp30_in = rpg.resolve_quest_waypoint(
         esm,
@@ -333,41 +292,25 @@ pub fn run_test_m5(
         wp30_in.format_banner()
     );
 
-    // 7. Goodsprings Source (-16, -5): hostile Gecko compass ticks + combat hitscan kill + XP
-    let src_scene = load_scene_any(
-        packed,
-        vfs,
-        esm,
-        world,
-        &CellTarget::Grid(-16, -5),
-        1,
-        &mut nif_cache,
-    )?;
-    let mut src_runtimes = ActorRuntime::from_scene_actors(&src_scene.actors, &rpg);
-    let gecko_idx = src_scene
-        .actors
-        .iter()
-        .position(|a| {
-            openbryo_world::identity::is_gecko(&a.edid, a.base_id, &a.name)
-                && esm.actor_base_profile(a.base_id).is_some_and(|p| p.aggression >= 1)
-        })
-        .ok_or("hostile Young Gecko missing in Goodsprings Source (-16,-5)")?;
-    let gpos = src_runtimes[gecko_idx].pos;
-    let stand_pos = Vec3::new(gpos.x - 210.0, gpos.y, gpos.z);
-
-    let hostile_ticks = collect_hostile_compass_bearings(stand_pos, 90.0, &src_runtimes, 2600.0);
-    if hostile_ticks.is_empty() {
-        return Err("expected hostile compass ticks near living Geckos".into());
+    // 7. Check the actual first-well opponent's compass tick and combat outcome.
+    let (src_scene, mut src_runtimes, gecko_idx, player) =
+        crate::test_drivers::first_well_encounter(packed, vfs, esm, world, &mut nif_cache, &mut rpg)?;
+    let hostile_ticks = collect_hostile_compass_bearings(player.foot_pos, player.yaw_deg, &src_runtimes, 2600.0);
+    let bearing = openbryo_world::rpg::relative_bearing_deg(
+        player.yaw_deg, player.foot_pos, src_runtimes[gecko_idx].pos,
+    );
+    if !hostile_ticks.iter().any(|tick| (tick - bearing).abs() < 0.01) {
+        return Err("expected the engaged Gecko's bearing on the hostile compass".into());
     }
 
     let xp_before = rpg.xp;
     let level_before = rpg.level;
-    let eye = Vec3::new(stand_pos.x, stand_pos.y, stand_pos.z + PLAYER_STAND_EYE);
+    let eye = player.eye_pos();
     let aim = src_runtimes[gecko_idx].world_aabb.center().sub(eye).normalize_or_z();
     let mut killed = false;
     for _ in 0..10 {
         if let Some(hit) = fire_hitscan_shot(eye, aim, 22.0, 2000.0, &src_scene, &mut src_runtimes, &mut rpg) {
-            if hit.killed {
+            if hit.killed && hit.actor_idx == gecko_idx {
                 killed = true;
                 break;
             }

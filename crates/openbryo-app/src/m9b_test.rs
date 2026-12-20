@@ -87,6 +87,50 @@ fn dummy_actor(form_id: u32, pos: Vec3) -> ActorInstance {
     }
 }
 
+const CREATURE_FAMILIES: [(&str, bool); 9] = [
+    ("nvgecko", false), ("nvsecuritron", true), ("deathclaw", false),
+    ("radscorpion", false), ("ghoul", false), ("smspinebreaker", false),
+    ("dog", false), ("eyebot", true), ("protectron", true),
+];
+
+/// Standalone packs omit the original NIF and KF files. Inspect the actual
+/// decoded motion data separately from the source-only geometry checks.
+fn check_packed_animations(pack: &PackedDataset, esm: &EsmIndex) -> Result<(), String> {
+    let manifest = pack.manifest();
+    if manifest.version < 23 {
+        println!("M9b legacy schema opened (v{}), no v23 clip audit", manifest.version);
+        return Ok(());
+    }
+    if esm.ragdolls.len() != 38 || esm.idle_markers.len() != 211 {
+        return Err("incomplete packed ragdoll or idle marker table".into());
+    }
+    let archive = pack.anims().ok_or("missing packed animation archive")?;
+    let mut motion = [[false; 2]; CREATURE_FAMILIES.len()];
+    let mut count = 0;
+    for (name, clip) in archive.iter() {
+        count += 1;
+        let Some(path) = name.strip_prefix("meshes\\creatures\\") else { continue };
+        let Some((family, file)) = path.split_once('\\') else { continue };
+        if file.contains('\\') || clip.tracks.is_empty() || !clip.duration.is_finite() || clip.duration <= 0.0 {
+            continue;
+        }
+        if let Some(i) = CREATURE_FAMILIES.iter().position(|&(f, _)| f == family) {
+            motion[i][0] |= file == "mtidle.kf";
+            motion[i][1] |= file.contains("attack");
+        }
+    }
+    if count != archive.len() || count != manifest.anim_count {
+        return Err(format!("decoded {count} animations of {} advertised", manifest.anim_count));
+    }
+    for ((family, _), [idle, attack]) in CREATURE_FAMILIES.into_iter().zip(motion) {
+        if !idle || !attack {
+            return Err(format!("packed {family} missing usable motion: idle={idle} attack={attack}"));
+        }
+    }
+    println!("Milestone M9b packed checks PASSED ({} clips, nine families, RGDL and IDLM)", count);
+    Ok(())
+}
+
 pub fn run_test_m9b(
     packed: Option<&PackedDataset>,
     vfs: &Vfs,
@@ -185,7 +229,7 @@ pub fn run_test_m9b(
             esm.ragdolls.len(),
             esm.idle_markers.len()
         );
-        return Ok(());
+        return check_packed_animations(packed.unwrap(), esm);
     }
 
     // 2. KfClip priority, weight, start_time normalization, and NiTextKeyExtraData
@@ -407,18 +451,7 @@ pub fn run_test_m9b(
     println!("[PASS] 5. PlayGroup mappings, Sleep/Work gaze lock, LegateCampTent initially-dead={dead_count}/{}", legate_rts.len());
 
     // 6. Core 8 creature families + ranged detection
-    let families = [
-        ("nvgecko", false),
-        ("nvsecuritron", true),
-        ("deathclaw", false),
-        ("radscorpion", false),
-        ("ghoul", false),
-        ("smspinebreaker", false),
-        ("dog", false),
-        ("eyebot", true),
-        ("protectron", true),
-    ];
-    for (fam, expect_ranged) in families {
+    for (fam, expect_ranged) in CREATURE_FAMILIES {
         let skel_path = format!("meshes\\creatures\\{fam}\\skeleton.nif");
         let skel_bytes = vfs
             .read(&skel_path)
@@ -440,7 +473,12 @@ pub fn run_test_m9b(
         if matching_crea.is_empty() {
             return Err(format!("no CREA in ESM using family {fam}"));
         }
-        let sample = matching_crea.iter().find(|c| !c.model_parts.is_empty()).copied().unwrap_or(matching_crea[0]);
+        // The archive contains dead-only variants and unplaced add-on templates.
+        // Prefer a living, self-contained base and keep selection independent of hash order.
+        let sample = matching_crea.iter().copied()
+            .filter(|c| !c.starts_dead && !c.model_parts.is_empty())
+            .min_by_key(|c| (c.template_id.is_some(), c.form_id))
+            .ok_or_else(|| format!("no living {fam} base with model parts"))?;
         let placed = PlacedActor {
             form_id: 0x0F00_0001,
             is_creature: true,
@@ -457,7 +495,7 @@ pub fn run_test_m9b(
             starts_dead: false,
         };
         let built = build_actor_instances(vfs, esm, &[placed], &terrain);
-        if built.is_empty() {
+        if built.len() != 1 || built[0].triangle_count == 0 || built[0].skin_rig.is_none() {
             return Err(format!("failed to build creature {fam} ({})", sample.edid));
         }
         let idle_k = anim_lib.resolve_for_actor_key(&built[0], ActorAnimKind::Idle, Some(esm), vfs);

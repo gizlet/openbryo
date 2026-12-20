@@ -5,6 +5,7 @@ pub mod facegen;
 pub mod factions;
 pub mod kf;
 pub mod lip;
+pub mod location;
 pub mod lod;
 pub mod math;
 pub mod nif;

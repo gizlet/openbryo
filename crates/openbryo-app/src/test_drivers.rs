@@ -131,6 +131,55 @@ pub(crate) fn run_test_walk_door(
     Ok(())
 }
 
+/// Run the tutorial's real enable script and use its first-well objective to
+/// locate the same actor in raw data and in packs that omit disabled references.
+pub(crate) fn first_well_encounter(
+    packed: Option<&PackedDataset>,
+    vfs: &Vfs,
+    esm: &EsmIndex,
+    world: &str,
+    nif_cache: &mut NifCache,
+    rpg: &mut RpgState,
+) -> Result<(Scene, Vec<ActorRuntime>, usize, PlayerController), String> {
+    let quest = esm.find_quest_by_edid("VCG02").ok_or("missing tutorial quest")?;
+    let target = *quest.objectives.iter().find(|o| o.index == 30)
+        .and_then(|o| o.target_refs.first()).ok_or("missing first-well objective target")?;
+    let home = esm.persistent_actors.get(&target).ok_or("missing first-well actor placement")?;
+    let (gx, gy) = openbryo_world::streaming::world_pos_to_grid(home.home_pos[0], home.home_pos[1]);
+    let stage = openbryo_world::script::run_quest_stage(esm, rpg, quest.form_id, 25);
+    if !stage.enabled_refs.contains(&target) || !rpg.is_ref_enabled(esm, target) {
+        return Err(format!("target practice did not enable the first-well actor {target:08X}"));
+    }
+    let mut scene = load_scene_any_filtered(packed, vfs, esm, world, &CellTarget::Grid(gx, gy), 1, nif_cache, Some(rpg))
+        .map_err(|e| format!("load first well at ({gx},{gy}): {e}"))?;
+    reconcile_scene_actors(
+        &mut scene, esm, rpg, &mut ActorTemplateCache::new(), packed.is_none().then_some(vfs),
+        |id, base| packed.and_then(|p| p.find_actor_instance_in_packed_cells(esm, id, base)),
+    );
+    let idx = scene.actors.iter().position(|a| a.form_id == target && a.base_id == home.base_id
+        && a.is_creature && is_gecko(&a.edid, a.base_id, &a.name))
+        .ok_or_else(|| format!("first-well Gecko {target:08X} missing at ({gx},{gy})"))?;
+    let mut actors = ActorRuntime::from_scene_actors_with_esm(&scene.actors, esm, rpg);
+    if !actors[idx].is_alive_active()
+        || !openbryo_world::combat::CombatEnv::new(Some(esm), rpg, &scene.actors).attacks_player(idx)
+    {
+        return Err(format!("first-well Gecko {target:08X} is inactive or non-hostile"));
+    }
+    let player = find_clean_actor_spawn(&scene, &actors, idx, 220.0, false)
+        .ok_or("no clear grounded firing position near first-well Gecko")?;
+    openbryo_world::rpg::step_actors_ai_rpg(
+        0.05, player.foot_pos, rpg.player_dt(esm), &scene.actors, &mut actors,
+        &scene.collider, true, Some(esm), rpg,
+    );
+    let gecko = &actors[idx];
+    if !gecko.hostile || gecko.combat_target != Some(PLAYER_REF_ID)
+        || !matches!(gecko.state, ActorAiState::Chase | ActorAiState::Attack)
+    {
+        return Err(format!("Gecko {target:08X} failed to engage the nearby player: {:?}", gecko.state));
+    }
+    Ok((scene, actors, idx, player))
+}
+
 /// Automated M3 verification covering:
 /// 1. Doc Mitchell authentic `FalloutNV.esm` dialogue greeting & selectable topics + topic transition.
 /// 2. Loose item pickup, container detection, weapon equip/viewmodel NIF check, firing/reload, Stimpak heal.
@@ -171,40 +220,37 @@ pub(crate) fn run_test_rpg(
 
     // Verify authentic FalloutNV.esm dialogue for Doc Mitchell
     let t_dlg = Instant::now();
-    // Post-clinic state (`VCG01` completed at Stage 200) so Doc Mitchell exposes his standard
-    // Goodsprings dialogue topics rather than his `VCG01 < 115` clinic-exam Goodbye gate!
-    if let Some(vcg01) = esm.find_quest_by_edid("VCG01") {
-        rpg.set_quest_stage(esm, vcg01.form_id, 200);
-        rpg.complete_quest(vcg01.form_id);
+    // The final stage's result script stops the high-priority clinic quest.
+    // Merely marking it complete leaves the exam's Goodbye greeting active.
+    let clinic = esm.find_quest_by_edid("VCG01").ok_or("missing clinic quest")?;
+    openbryo_world::script::run_quest_stage(esm, &mut rpg, clinic.form_id, 200);
+    if !rpg.stopped_quests.contains(&clinic.form_id) {
+        return Err("clinic stage 200 did not stop the examination quest".into());
     }
-    let mut dlg = DialogueSession::start(
-        esm,
-        &rpg,
-        doc_actor.base_id,
-        &doc_actor.name,
-        doc_actor.race_id,
-        doc_actor.is_creature,
-        doc_scene.cell_form_id,
+    let hour = rpg.game_hour;
+    let (mut dlg, _) = DialogueSession::start_interactive(
+        esm, &mut rpg, doc_actor.form_id, doc_actor.base_id, &doc_actor.name,
+        doc_actor.race_id, doc_actor.is_creature, doc_scene.cell_form_id, hour,
     );
     let dlg_ms = t_dlg.elapsed().as_secs_f64() * 1000.0;
     let greeting = dlg.current_text().to_string();
-    let real_topics: Vec<String> = dlg
-        .choices
-        .iter()
-        .filter(|c| !c.is_goodbye)
-        .map(|c| c.prompt.clone())
-        .collect();
-    if greeting.is_empty() || real_topics.is_empty() {
+    let real_topics: Vec<_> = dlg.choices.iter().enumerate().filter_map(|(index, choice)| {
+        Some((index, choice.info_form_id?, choice.prompt.clone()))
+    }).collect();
+    if dlg.current_info_id.is_none() || greeting.is_empty() || real_topics.is_empty() {
         return Err(format!(
             "Doc Mitchell dialogue missing lines: greeting={greeting:?}, topics={}",
             real_topics.len()
         ));
     }
-    // Advance to first real topic and verify non-empty NAM1 reply
-    dlg.selected = 0;
+    while dlg.has_more_pages() {
+        dlg.advance_page();
+    }
+    let (index, reply_id, prompt) = &real_topics[0];
+    dlg.selected = *index;
     let closed = dlg.choose_selected(esm, &rpg);
-    if closed || dlg.current_text().is_empty() {
-        return Err("Selecting Doc Mitchell topic 0 failed to yield response text".into());
+    if closed || dlg.current_info_id != Some(*reply_id) || dlg.current_text().is_empty() {
+        return Err("Selecting Doc Mitchell's first authored topic failed to yield its response".into());
     }
     let topic_reply = dlg.current_text().to_string();
     println!(
@@ -212,7 +258,7 @@ pub(crate) fn run_test_rpg(
         dlg_ms,
         real_topics.len(),
         utf8_preview(&greeting, 40),
-        real_topics[0],
+        prompt,
         utf8_preview(&topic_reply, 40)
     );
 
@@ -430,48 +476,11 @@ pub(crate) fn run_test_rpg(
         dc_nocull, dc_cull, dc_saved_pct, tris_nocull, tris_cull, tris_saved_pct
     );
 
-    // 7. Load Goodsprings Source (-16, -5) and verify hostile Gecko combat, death, XP & looting!
-    let src_scene = load_scene_any(
-        packed,
-        vfs,
-        esm,
-        world,
-        &CellTarget::Grid(-16, -5),
-        1,
-        &mut nif_cache,
-    )
-    .map_err(|e| format!("failed to load GoodspringsSource (-16,-5): {e}"))?;
-
-    let src_env = openbryo_world::combat::CombatEnv::new(Some(esm), &rpg, &src_scene.actors);
-    let gecko_idx = src_scene
-        .actors
-        .iter()
-        .enumerate()
-        .position(|(i, a)| is_gecko(&a.edid, a.base_id, &a.name) && src_env.attacks_player(i))
-        .ok_or("no hostile Gecko found around GoodspringsSource (-16,-5) radius=1")?;
+    // 7. Verify the live first-well encounter, hitscan kill, XP and loot.
+    let (src_scene, mut runtimes, gecko_idx, player) =
+        first_well_encounter(packed, vfs, esm, world, &mut nif_cache, &mut rpg)?;
     let gecko = &src_scene.actors[gecko_idx];
-    let mut runtimes = ActorRuntime::from_scene_actors(&src_scene.actors, &rpg);
-
-    // Place simulated player 220u from Gecko and step AI briefly so it enters Chase!
-    let gpos = runtimes[gecko_idx].pos;
-    let sim_player_foot = Vec3::new(gpos.x - 220.0, gpos.y, gpos.z);
-    let _ai_ev = openbryo_world::rpg::step_actors_ai_rpg(
-        0.05,
-        sim_player_foot,
-        rpg.player_dt(esm),
-        &src_scene.actors,
-        &mut runtimes,
-        &src_scene.collider,
-        true,
-        Some(esm),
-        &mut rpg,
-    );
-    if runtimes[gecko_idx].state == ActorAiState::Idle {
-        return Err("hostile Gecko failed to aggro/chase nearby player".into());
-    }
-
-    // Fire hitscan shots from player eye aimed at Gecko center until dead
-    let eye = Vec3::new(sim_player_foot.x, sim_player_foot.y, sim_player_foot.z + PLAYER_STAND_EYE);
+    let eye = player.eye_pos();
     let target_pt = runtimes[gecko_idx].world_aabb.center();
     let aim_dir = target_pt.sub(eye).normalize_or_z();
     let xp_before = rpg.xp;
@@ -488,7 +497,7 @@ pub(crate) fn run_test_rpg(
             &mut runtimes,
             &mut rpg,
         ) {
-            if hit.killed {
+            if hit.killed && hit.actor_idx == gecko_idx {
                 killed_hit = Some(hit);
                 break;
             }
@@ -498,12 +507,29 @@ pub(crate) fn run_test_rpg(
     if runtimes[gecko_idx].state != ActorAiState::Dead || rpg.xp <= xp_before {
         return Err("Gecko death state or XP award failed".into());
     }
-    let corpse_loot = rpg.ensure_actor_loot_initialized(gecko).clone();
-    if corpse_loot.is_empty() {
-        return Err("dead Gecko has no loot items".into());
+    // Death lists can legitimately roll no items. Check that the newly killed
+    // actor retains all carried stacks, then verify a nonempty authored corpse
+    // inventory independently in the same loaded window.
+    let gecko_loot = rpg.ensure_actor_loot_initialized(gecko);
+    if !gecko.loot_items.iter().all(|&(id, count)| {
+        gecko_loot.iter().any(|item| item.form_id == id && item.count >= count)
+    }) {
+        return Err("Gecko death lost carried inventory".into());
+    }
+    let gecko_stacks = gecko_loot.len();
+    let corpse = src_scene.actors.iter().zip(&runtimes)
+        .find(|(a, rt)| a.initially_dead && rt.state == ActorAiState::Dead
+            && rpg.is_ref_enabled(esm, a.form_id) && !a.loot_items.is_empty())
+        .map(|(actor, _)| actor)
+        .ok_or("no enabled corpse with carried items near the first well")?;
+    let corpse_loot = rpg.ensure_actor_loot_initialized(corpse);
+    if corpse_loot.is_empty() || !corpse.loot_items.iter().all(|&(id, count)| {
+        corpse_loot.iter().any(|item| item.form_id == id && item.count == count && count > 0)
+    }) {
+        return Err("corpse loot does not match the placed inventory".into());
     }
     println!(
-        "[PASS] GoodspringsSource Gecko combat: '{}' ({} tris, hp={:.0}) killed in {} shots (+{} XP, quest={:?}) | corpse loot={} item(s)",
+        "[PASS] GoodspringsSource Gecko combat: '{}' ({} tris, hp={:.0}) killed in {} shots (+{} XP, quest={:?}) | Gecko loot={gecko_stacks} stacks, nearby corpse loot={} stacks",
         gecko.name,
         gecko.triangle_count,
         gecko.max_hp,

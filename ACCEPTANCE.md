@@ -21,7 +21,7 @@ python3 -B scripts/verify_cells.py "$RUNS/packed"
 
 For a translated master, supply `--esm` with its path at pack time. Use `--lang zh` or `--lang en` on the acceptance runner to choose the interface language independently of the master. A zero voice budget selects all matched voices up to the writer's 1.5 GiB limit. Record the actual written counts, missing and undecodable assets and any truncated archives. A larger texture limit cannot restore detail absent from the input. Verify movies and DLC separately with the relevant source files.
 
-The v33 writer records target base IDs, terminal result operands, menu and message conditions, race flags and actor seek directories. v13–32 remain readable. A legacy pack can lack script operands, weapon values or initially disabled models. Rebuild from source for full script and combat checks. Use a runtime that supports the new pack before switching cards. Retain the previous data and saves for rollback.
+The v33 writer records target base IDs, terminal result operands, menu and message conditions, race flags and actor seek directories. New v33 indexes also append an optional `OBEMO01` response table after the race flags. Earlier v33 readers ignore that suffix. Earlier indexes omit it, so the runtime leaves the corresponding emotion queries unavailable. v13–32 remain readable. A legacy pack can lack script operands, weapon values or initially disabled models. Rebuild from source for full script and combat checks. Use a runtime that supports the new pack before switching cards. Retain the previous data and saves for rollback.
 
 ## Controller runs
 
@@ -52,12 +52,16 @@ cargo test --locked --release -p openbryo-world --lib \
   save::persistence_tests::seeded_save_load_1000_disk_cycles -- --ignored --exact
 python3 -B scripts/acceptance.py --binary "$BIN" --data "$RUNS/packed" \
   --group components --out "$RUNS/components"
+OPENBRYO_DATA="$RUNS/packed" cargo test --locked --release -p openbryo-app \
+  --test packed_audio -- --include-ignored --nocapture
 python3 -B scripts/acceptance.py --binary "$BIN" --data "$RUNS/packed" \
   --group frames --tier handheld --frames 3600 --out "$RUNS/frames-handheld"
 python3 -B scripts/acceptance.py --binary "$BIN" --data "$RUNS/packed" \
   --group frames --tier desktop --frames 3600 --out "$RUNS/frames-desktop"
 ```
 
+- The full audio test expects a pack with speech, effects and lip tracks. It decodes each archived clip, checks voice keys against the dialogue database and reads every associated lip track. Review the reported unrecorded responses and voices without lip data separately. This test does not exercise speaker output.
+- A gameplay autosave captures the current frame and writes it in the background. A second autosave, save access, return to the menu or normal shutdown waits for that write. The game confirms the save after the commit. An abrupt power loss can leave the previous generation as the latest valid save.
 - The disk test compares a continuously running control with repeated save and reload, load-order remapping and ten truncated primary generations. Verify v14 migration, v15 recovery, profile isolation and the newest usable slot on removable storage too.
 - The full-world check validates compressed cells and every new seek entry against the global placement directory. The index batch and the slowest sampled exact actor read must each finish in under 50 ms. Check large cells explicitly. The streaming budget accounts for a subset of memory. Record process peak RSS separately.
 - Frame runs discard 60 warm-up intervals. Record resolution, tier, host, frame count, p50, p95, p99, maximum and frames over 50 ms. The hidden desktop window measures local submission throughput. A handheld graphics profile alone provides no physical-device FPS measurement.
