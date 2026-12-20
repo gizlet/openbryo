@@ -358,7 +358,14 @@ pub(super) fn conversation(
             let mut rank = score(info, view, plan, id)?;
             if matches!(
                 view.esm.quests[&id].edid.as_str(),
-                "VMQHouse1" | "VMQHouse2" | "VMQHouse3" | "VMQHouse4" | "VMQHouse5"
+                "VMQHouse1"
+                    | "VMQHouse2"
+                    | "VMQHouse3"
+                    | "VMQHouse4"
+                    | "VMQHouse5"
+                    | "VMQHouse6"
+                    | "VMQHouse7"
+                    | "VMQHouse8"
             ) {
                 rank = rank.max(super::lucky38::priority(
                     view,
