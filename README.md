@@ -42,6 +42,8 @@ cargo zigbuild --target aarch64-unknown-linux-gnu.2.35 --release -p openbryo-app
 
 ## Offline Handheld Asset Packing (`openbryo pack`)
 
+Pack v34 adds NPC and creature death-item links (`INAM` → `LVLI`) to the ESM index. The runtime still reads v13–v33 packs, including v33 with or without dialogue emotions. Those older packs retain carried inventory but lack the death-item links. Repack from the original data to include them.
+
 `openbryo` runs directly on raw Bethesda `Data/` directories with zero preprocessing, OR on pre-baked handheld directories produced by `openbryo pack` (auto-detected via `<data>/.openbryo/pack.json`):
 
 ```bash

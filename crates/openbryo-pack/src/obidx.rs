@@ -1857,6 +1857,13 @@ pub fn encode_esm_index(esm: &EsmIndex) -> Vec<u8> {
         w.write_u32(id);
         w.write_u8(u8::from(esm.race_is_child[&id]));
     }
+    // v34: leave the existing NPC_/CREA and cell layouts intact. Store direct
+    // links, not resolved drops, so template overrides and LVLI remain live.
+    w.write_u32(esm.actor_death_items.len() as u32);
+    for actor in sorted_keys(&esm.actor_death_items) {
+        w.write_u32(actor);
+        w.write_u32(esm.actor_death_items[&actor]);
+    }
     if !dialogue.emotions.is_empty() {
         w.write_bytes(EMOTION_MAGIC);
         w.write_u32(dialogue.emotions.len() as u32);
@@ -5209,6 +5216,7 @@ pub fn decode_esm_index(bytes: &[u8], fallback_esm_path: PathBuf) -> Result<EsmI
     }
 
     let mut race_is_child = HashMap::new();
+    let mut actor_death_items = HashMap::new();
     if version >= 33 {
         let count = r.read_u32()? as usize;
         if count > r.remaining() / 5 {
@@ -5219,6 +5227,21 @@ pub fn decode_esm_index(bytes: &[u8], fallback_esm_path: PathBuf) -> Result<EsmI
             let child = r.read_u8()?;
             if child > 1 || race_is_child.insert(id, child != 0).is_some() {
                 return Err(FormatError::InvalidData("invalid RACE flags".into()));
+            }
+        }
+        if version >= 34 {
+            let count = r.read_u32()? as usize;
+            if count > r.remaining() / 8 || count > npcs.len() + creatures.len() {
+                return Err(FormatError::InvalidData("invalid INAM count".into()));
+            }
+            for _ in 0..count {
+                let actor = r.read_u32()?;
+                let list = r.read_u32()?;
+                if actor == 0 || list == 0 || !(npcs.contains_key(&actor) || creatures.contains_key(&actor))
+                    || actor_death_items.insert(actor, list).is_some()
+                {
+                    return Err(FormatError::InvalidData("invalid actor INAM link".into()));
+                }
             }
         }
         if r.remaining() != 0 {
@@ -5333,6 +5356,7 @@ pub fn decode_esm_index(bytes: &[u8], fallback_esm_path: PathBuf) -> Result<EsmI
     .with_ingredients(ingredients)
     .with_merchant_containers(merchant_containers);
     esm.race_is_child = race_is_child;
+    esm.actor_death_items = actor_death_items;
     Ok(esm)
 }
 
@@ -6373,9 +6397,12 @@ mod tests {
             },
         )]));
 
+        let mut esm = esm;
+        esm.actor_death_items.insert(0x104C78, 0x900);
         let bytes = encode_esm_index(&esm);
         let decoded = decode_esm_index(&bytes, PathBuf::from("FalloutNV.esm")).unwrap();
 
+        assert_eq!(decoded.actor_death_items, esm.actor_death_items);
         assert_eq!(decoded.base_objects.len(), 1);
         assert_eq!(decoded.loading_screens.len(), 1);
         assert_eq!(decoded.loading_screens[0].edid, "EnclaveLoadScreen01");
@@ -6395,8 +6422,24 @@ mod tests {
         let dd = decoded.dialogue();
         assert_eq!(dd.emotions[&(0x1F01, 1)], emotion);
         let end = bytes.len() - EMOTION_MAGIC.len() - 4 - 11;
-        let legacy = decode_esm_index(&bytes[..end], PathBuf::new()).unwrap();
-        assert!(legacy.dialogue().emotions.is_empty());
+        let no_emotions = decode_esm_index(&bytes[..end], PathBuf::new()).unwrap();
+        assert!(no_emotions.dialogue().emotions.is_empty());
+        assert_eq!(no_emotions.actor_death_items, esm.actor_death_items);
+        // v33 predates the count and (actor, list) pair, with or without OBEMO01.
+        let mut legacy_bytes = bytes[..end - 12].to_vec();
+        legacy_bytes[8..12].copy_from_slice(&33u32.to_le_bytes());
+        let legacy = decode_esm_index(&legacy_bytes, PathBuf::new()).unwrap();
+        assert!(legacy.dialogue().emotions.is_empty() && legacy.actor_death_items.is_empty());
+        legacy_bytes.extend_from_slice(&bytes[end..]);
+        let legacy = decode_esm_index(&legacy_bytes, PathBuf::new()).unwrap();
+        assert_eq!(legacy.dialogue().emotions, dd.emotions);
+        assert!(legacy.actor_death_items.is_empty());
+        assert!(decode_esm_index(&bytes[..end - 1], PathBuf::new()).is_err());
+        for (offset, value) in [(12, u32::MAX), (8, 0), (8, 0xdeadbeef), (4, 0)] {
+            let mut bad = bytes.clone();
+            bad[end - offset..end - offset + 4].copy_from_slice(&value.to_le_bytes());
+            assert!(decode_esm_index(&bad, PathBuf::new()).is_err());
+        }
         assert!(decode_esm_index(&bytes[..bytes.len() - 1], PathBuf::new()).is_err());
         for (offset, value) in [(4, 2), (5, 8), (10, 2)] {
             let mut bad = bytes.clone();
