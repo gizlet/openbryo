@@ -2,6 +2,8 @@
 //! while the receptionist and Cachino give more specific directions.
 use super::{active, target, Goal, View};
 
+mod contract;
+
 const RECEPTION: u32 = 0x0012_7954;
 const CACHINO: u32 = 0x0011_118d;
 const ROOM: u32 = 0x0010_f972;
@@ -50,7 +52,7 @@ pub(in super::super) fn offer(v: &View<'_>, speaker: u32, info: u32) -> u8 {
         }
         (CACHINO, 0x115e74 | 0x1164ac | 0x115e75 | 0x115e76) if has_ledger(v) => 24,
         (CACHINO, 0x1164ad | 0x1164aa) if v.rpg.completed_objectives.contains(&(VMS21, 30)) => 18,
-        _ => 0,
+        _ => contract::offer(v, speaker, info),
     }
 }
 
@@ -75,6 +77,8 @@ pub(super) struct Investigation {
     caps: u32,
     task: Option<i32>,
     stage: u16,
+    contract: [u8; 4],
+    stored: usize,
     key: u32,
     open: Option<bool>,
     ledger: u32,
@@ -97,11 +101,17 @@ pub(super) fn observe(
         lessons: openbryo_world::script::get_quest_var(v.esm, v.rpg, VMS46, "NumRecipesTaught")
             .ok_or("Missing VMS46 lesson count")? as u8,
         caps: v.rpg.caps,
-        task: q
-            .objectives
+        task: contract::TASKS
             .iter()
-            .find(|o| active(v, VMS21, o.index))
-            .map(|o| o.index),
+            .map(|&(o, _)| o)
+            .chain(q.objectives.iter().map(|o| o.index))
+            .find(|&i| active(v, VMS21, i)),
+        contract: contract::progress(v)?,
+        stored: v
+            .rpg
+            .container_contents
+            .get(&0x0012_795c)
+            .map_or(0, Vec::len),
         stage: v.rpg.quest_stage(VMS21),
         key: v.rpg.item_count(KEY),
         open: w
@@ -116,7 +126,13 @@ pub(super) fn observe(
             crate::AppOverlay::Dialogue(d)
                 if matches!(
                     d.speaker_ref_id,
-                    super::JACK | 0x117e7a | 0x127956 | RECEPTION | CACHINO | 0x11267c | 0x11267a
+                    super::JACK
+                        | 0x117e7a
+                        | 0x127956
+                        | RECEPTION
+                        | CACHINO
+                        | contract::TROIKE
+                        | contract::SAL
                 ) =>
             {
                 d.current_info_id
@@ -125,7 +141,7 @@ pub(super) fn observe(
         },
     };
     if last.as_ref() != Some(&sample) {
-        println!("[omertas] f={frame} cell={} lessons={} caps={} stage={} task={:?} key={} open={:?} ledger={} note={} info={:X?}", w.current_cell, sample.lessons, sample.caps, sample.stage, sample.task, sample.key, sample.open, sample.ledger, sample.note, sample.dialogue);
+        println!("[omertas] f={frame} cell={} lessons={} caps={} stage={} task={:?} key={} open={:?} ledger={} note={} info={:X?} contract/help,placements,ready,sitting={:?} stored={}", w.current_cell, sample.lessons, sample.caps, sample.stage, sample.task, sample.key, sample.open, sample.ledger, sample.note, sample.dialogue, sample.contract, sample.stored);
         *last = Some(sample);
     }
     Ok(())
@@ -176,7 +192,12 @@ pub(super) fn goal(v: &View<'_>) -> Result<Option<(u32, Goal)>, String> {
         }
         return Ok(approach(ELEVATOR));
     }
-    for (index, who) in [(31, CACHINO), (30, CACHINO), (10, CACHINO), (1, RECEPTION)] {
+    for (index, who) in contract::TASKS.iter().copied().chain([
+        (31, CACHINO),
+        (30, CACHINO),
+        (10, CACHINO),
+        (1, RECEPTION),
+    ]) {
         if !active(v, q.form_id, index) {
             continue;
         }
@@ -185,6 +206,9 @@ pub(super) fn goal(v: &View<'_>) -> Result<Option<(u32, Goal)>, String> {
             .iter()
             .find(|o| o.index == index)
             .ok_or("Missing Gomorrah objective")?;
+        if index == 57 {
+            return contract::storage(v, step);
+        }
         if !v
             .rpg
             .eligible_quest_targets(v.esm, step, w.scene.cell_form_id)
@@ -193,6 +217,9 @@ pub(super) fn goal(v: &View<'_>) -> Result<Option<(u32, Goal)>, String> {
             return Err(format!(
                 "VMS21 task {index} has no eligible marker for {who:08X}"
             ));
+        }
+        if index == 66 {
+            return contract::meeting(v);
         }
         return Ok(approach(who));
     }
@@ -213,6 +240,7 @@ pub(super) fn priority(topic: &str) -> u8 {
 
 #[cfg(test)]
 pub(super) fn check(esm: &crate::EsmIndex) {
+    contract::check(esm);
     let story = esm.find_quest_by_edid("VMQ05").unwrap();
     let side = esm.find_quest_by_edid("VMS21").unwrap();
     assert_eq!(side.form_id, VMS21);

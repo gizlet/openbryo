@@ -396,6 +396,8 @@ pub(super) fn priority(topic: &str) -> u8 {
         | "VFreeformHooverDamVHDColonelMooreTopic062"
         | "VFreeformHooverDamVHDColonelMooreTopic012"
         | "VFreeformHooverDamVHDColonelMooreTopic011"
+        | "VFreeformHooverDamVHDColonelMooreTopic016"
+        | "VFreeformHooverDamVHDColonelMooreTopic058"
         | "PapaKhanCaesar"
         | "VMS45VRRCPapaKhanTopic000"
         | "VMS45VRRCRegisTopic001"
@@ -432,8 +434,9 @@ pub(super) fn check(esm: &crate::EsmIndex) {
     }
     let db = esm.dialogue();
     for id in [
-        0x136dc7, 0x136dd0, 0x136db6, 0x1374a4, 0x144666, 0x144653, 0x14465e, 0x14465f, 0x144668,
-        0x144661, 0x144ea0, 0x14466b, 0x14466f, 0x14464d, 0x14464f, 0x144662, 0x144ea7, 0x14464c,
+        0x136dc7, 0x136dd0, 0x136db6, 0x1374a4, 0x136dc8, 0x157e92, 0x144666, 0x144653, 0x14465e,
+        0x14465f, 0x144668, 0x144661, 0x144ea0, 0x14466b, 0x14466f, 0x14464d, 0x14464f, 0x144662,
+        0x144ea7, 0x14464c,
     ] {
         let reply = db.infos.iter().find(|i| i.form_id == id).unwrap();
         let topic = &db.topics[&reply.dial_id];
