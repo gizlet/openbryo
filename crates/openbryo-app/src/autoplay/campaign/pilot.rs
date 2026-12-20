@@ -304,6 +304,11 @@ fn conversation(
             }
             if c.skill_check.is_some() && rank >= 8 {
                 rank += 1;
+            } else if !plan.route.local()
+                && c.skill_check.is_some_and(|k| k.passed)
+                && !info.follow_up_infos.is_empty()
+            {
+                rank = rank.max(5);
             }
             Some((i, rank))
         })
@@ -662,6 +667,21 @@ impl Pilot {
                     CONTROLLER_BUTTON_LEFTSHOULDER
                 };
                 return Ok(Some(InputFrame::press(button)));
+            }
+            AppOverlay::LevelUp(lu)
+                if !plan.route.local() && lu.step == 0 && lu.points_remaining > 0 =>
+            {
+                // The captive witness has an authored Speech 40 option.
+                // Use earned points, then leave the rest to the ordinary build.
+                let i = Skill::Speech.index();
+                if lu.base_skills[i].saturating_add(lu.added_skills[i]) < 40 {
+                    return Ok(Some(row(
+                        lu.skill_selected,
+                        i,
+                        CONTROLLER_BUTTON_DPAD_RIGHT,
+                    )));
+                }
+                return Ok(None);
             }
             AppOverlay::LevelUp(lu) if !plan.route.local() && lu.step == 1 => {
                 // Prefer a defensive perk if one of the eligible rows offers it.
