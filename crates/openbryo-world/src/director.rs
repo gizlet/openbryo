@@ -2574,6 +2574,13 @@ impl ScriptDirector {
             );
         }
         for (actor, rt) in scene.actors.iter().zip(runtimes) {
+            // An inactive slot may be retained in the previous cell after MoveTo.
+            // Only a live placement supersedes the registry entry sampled above.
+            if rt.state != ActorAiState::Inactive {
+                if let Some(location) = frame.locations.get_mut(&actor.form_id) {
+                    *location = here(rt.pos);
+                }
+            }
             if let Some(a) = frame.actors.get_mut(&actor.form_id) {
                 let (fx, fy) = crate::radiant::actor_forward_xy(rt.yaw_rad, actor.is_creature);
                 if crate::combat::is_player_side(rpg, actor.form_id) {

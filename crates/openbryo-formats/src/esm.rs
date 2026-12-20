@@ -3341,11 +3341,11 @@ fn eval_condition_inner(
         if matches!(id, PLAYER_REF | PLAYER_BASE) {
             return Some(here(ctx.world.loaded.then_some(ctx.world.player_pos)));
         }
-        if let Some(state) = ctx.world.actors.get(&id) {
-            return Some(here(Some(state.pos)));
-        }
         if let Some(&captured) = frame.and_then(|f| f.locations.get(&id)) {
             return Some(captured);
+        }
+        if let Some(state) = ctx.world.actors.get(&id) {
+            return Some(here(Some(state.pos)));
         }
         if let Some(placed) = esm.and_then(|idx| ReferenceLocation::authored(idx, id)) {
             return Some(placed);
@@ -3874,28 +3874,7 @@ fn eval_condition_inner(
             } else {
                 PLAYER_REF
             };
-            let a_in = subj_is_player || ctx.in_scene_refs.contains(&subj_ref);
-            let b_in = other == PLAYER_REF || ctx.in_scene_refs.contains(&other);
-            if ctx.in_scene_refs.is_empty() && !subj_is_player && other != PLAYER_REF {
-                return None;
-            }
-            if a_in && b_in {
-                1.0
-            } else if let Some(idx) = esm {
-                let oa = idx
-                    .persistent_actors
-                    .get(&subj_ref)
-                    .map(|m| m.home_owner)
-                    .or_else(|| idx.door_owners.get(&subj_ref).copied());
-                let ob = idx
-                    .persistent_actors
-                    .get(&other)
-                    .map(|m| m.home_owner)
-                    .or_else(|| idx.door_owners.get(&other).copied());
-                if oa.is_some() && oa == ob { 1.0 } else { 0.0 }
-            } else {
-                0.0
-            }
+            flag(location(subj_ref)?.cell? == location(other)?.cell?)
         }
         CTDA_GET_IS_ID => {
             if subj_base == cond.param1 { 1.0 } else { 0.0 }
@@ -4002,7 +3981,11 @@ fn eval_condition_inner(
             flag(location(who)?.cell? == cond.param1)
         }
         CTDA_IS_IN_INTERIOR => {
-            if ctx.is_interior { 1.0 } else { 0.0 }
+            if subj_is_player {
+                flag(ctx.is_interior)
+            } else {
+                flag(location(subj_ref)?.is_interior()?)
+            }
         }
         // Use the same game platform as SCDA on desktop and handheld.
         CTDA_IS_XBOX | CTDA_IS_PS3 => 0.0,
