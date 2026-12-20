@@ -4681,6 +4681,17 @@ pub struct DialogueInfo {
 }
 
 impl DialogueInfo {
+    /// `speaker_id` is the first indexed subject, not an exhaustive list.
+    /// A later positive GetIsID may name another legitimate speaker. The
+    /// complete CTDA expression still decides whether the reply is available.
+    pub fn allows_speaker(&self, base: u32) -> bool {
+        self.speaker_id.is_none_or(|id| id == base)
+            || (base != 0 && self.conditions.iter().any(|c| {
+                c.func_id == CTDA_GET_IS_ID && c.run_on == 0 && c.operator & 0x06 == 0
+                    && c.cmp_op() == 0 && (c.comp_val - 1.).abs() < 0.01 && c.param1 == base
+            }))
+    }
+
     /// QUST and INFO have separate AND/OR groups. A terminal OR bit on the
     /// quest must never join the first condition of the reply.
     pub fn conditions_pass(&self, ctx: &ConditionContext, esm: &EsmIndex) -> bool {

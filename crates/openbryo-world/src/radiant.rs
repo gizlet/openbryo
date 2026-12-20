@@ -2145,15 +2145,12 @@ pub fn pick_ambient_hello_bark(
             if !info.conditions_pass(&cond_ctx, esm) {
                 continue;
             }
-            let mut matched_id = info.speaker_id == Some(actor.base_id);
+            if !info.allows_speaker(actor.base_id) {
+                continue;
+            }
+            let mut matched_id = info.speaker_id.is_some();
             let mut matched_voice = false;
             let mut matched_faction = false;
-
-            if let Some(spk) = info.speaker_id {
-                if spk != actor.base_id {
-                    continue;
-                }
-            }
 
             let quest_conditions = esm.quests.get(&info.quest_id).into_iter().flat_map(|q| &q.conditions);
             for cond in info.conditions.iter().chain(quest_conditions) {

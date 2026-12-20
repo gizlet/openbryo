@@ -281,9 +281,8 @@ pub(super) fn conversation(
     // Check present and linked replies with the game's read-only context,
     // including any device carrying the current speaker's voice.
     let ctx = s.condition_context(view.esm, view.rpg);
-    let eligible = |i: &DialogueInfo| {
-        i.speaker_id.is_none_or(|id| id == s.speaker_base_id) && i.conditions_pass(&ctx, view.esm)
-    };
+    let eligible =
+        |i: &DialogueInfo| i.allows_speaker(s.speaker_base_id) && i.conditions_pass(&ctx, view.esm);
     let target = objective(view, &view.esm.quests[&id]);
     // A completed objective often leaves the speaker at the top-level menu.
     // Prefer closing it once the next task points elsewhere, while still

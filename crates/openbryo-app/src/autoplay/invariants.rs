@@ -60,7 +60,7 @@ pub(super) fn check_answer(
             let db = view.esm.dialogue();
             if !db.infos.get(idx).is_some_and(|info| {
                 topic_member(view.esm, c.dial_id, idx, c.info_form_id)
-                    && info.speaker_id.is_none_or(|base| base == s.speaker_base_id)
+                    && info.allows_speaker(s.speaker_base_id)
                     && !(info.is_say_once() && view.rpg.said_infos.contains(&info.form_id))
                     && info.conditions_pass(&ctx, view.esm)
             }) {

@@ -4806,12 +4806,7 @@ fn resolve_scene_line(
             if i.is_say_once() && rpg.said_infos.contains(&i.form_id) {
                 return false;
             }
-            if let Some(spk) = i.speaker_id {
-                if spk != speaker_base_id {
-                    return false;
-                }
-            }
-            i.conditions_pass(&cond_ctx, esm)
+            i.allows_speaker(speaker_base_id) && i.conditions_pass(&cond_ctx, esm)
         })?;
 
     // Preserve record order and non-contiguous response numbers. A stage direction may
