@@ -306,6 +306,11 @@ impl Nav {
                 speed * yaw.to_radians().sin()
             };
         }
+        if self.detours && distance > 1000.0 && self.progress.cycling(foot, dt) {
+            return Err(format!(
+                "NavLoop {goal:?} within 600u for 60s at {foot:?} next={waypoint:?}"
+            ));
+        }
         if self.anchor.is_none_or(|a| dist(foot, a) > 10.0) {
             self.anchor = Some(foot);
             self.stationary = 0.0;

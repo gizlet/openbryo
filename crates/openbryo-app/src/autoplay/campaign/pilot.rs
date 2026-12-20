@@ -29,6 +29,9 @@ pub(super) struct Pilot {
     waiting: f32,
     attempts: usize,
     primm_leg: usize,
+    first_exit: Option<Vec3>,
+    returning_to_town: bool,
+    left_exit: bool,
     primm_approach: Option<Vec<(u32, Vec3)>>,
     last_terminal: Option<(u32, u32, usize)>,
     pub(super) goal: Option<(u32, i32, u32)>,
@@ -496,6 +499,9 @@ impl Pilot {
         dt: f32,
     ) -> Result<Option<InputFrame>, String> {
         if !proof.chapter {
+            if let Some(world) = v.world.filter(|w| !w.scene.is_interior) {
+                self.first_exit.get_or_insert(world.player.foot_pos);
+            }
             // After all three wells, the authored alternative to starting the
             // campfire tutorial sends the player back to Trudy. Her greeting
             // completes the same VCG02 quest and opens the actual town scene.
@@ -645,13 +651,15 @@ impl Pilot {
             if q.edid == "VMQ01" && obj.is_some_and(|o| o.index == 30) && !w.scene.is_interior {
                 let legs = self.primm_approach.get_or_insert_with(|| {
                     let mut legs = Vec::new();
-                    if let Some(guard) = v
-                        .esm
-                        .persistent_actors
-                        .values()
-                        .find(|a| a.edid.eq_ignore_ascii_case("PrimmNCRTrooper1REF"))
-                    {
-                        legs.push((guard.ref_id, Vec3::from_array(guard.home_pos)));
+                    for edid in ["PrimmNCRTrooper1REF", "PrimmNCRDeputyRef1"] {
+                        if let Some(guard) = v
+                            .esm
+                            .persistent_actors
+                            .values()
+                            .find(|a| a.edid.eq_ignore_ascii_case(edid))
+                        {
+                            legs.push((guard.ref_id, Vec3::from_array(guard.home_pos)));
+                        }
                     }
                     if let Some(marker) = v.esm.find_map_marker_by_edid_or_name("PrimmMapMarker") {
                         legs.push((marker.form_id, Vec3::from_array(marker.pos)));
@@ -669,7 +677,36 @@ impl Pilot {
             } else {
                 None
             };
-        let candidate = threat.or(road).or_else(|| {
+        // After a second visit to the clinic, take the same walk out to the
+        // main road that worked on leaving the clinic during the tutorial.
+        // Only steer toward that route until clear of the entrance steps.
+        if q.edid == "VMS16"
+            && active(v, id, 50)
+            && v.rpg.completed_objectives.contains(&(id, 45))
+            && !self.left_exit
+            && !w.scene.is_interior
+        {
+            if let Some(origin) = self.first_exit {
+                let d = dist(origin, w.player.foot_pos);
+                if d < 160.0 {
+                    self.returning_to_town = true;
+                }
+                if d > 650.0 && self.returning_to_town {
+                    self.returning_to_town = false;
+                    self.left_exit = true;
+                }
+            }
+        }
+        let town_road = if self.returning_to_town {
+            v.esm
+                .find_quest_by_edid("VCG02")
+                .and_then(|q| q.objectives.iter().find(|o| o.index == 70))
+                .and_then(|o| o.target_refs.first())
+                .and_then(|&rid| target(v, rid, false, false).map(|(goal, _)| (rid, goal)))
+        } else {
+            None
+        };
+        let candidate = threat.or(town_road).or(road).or_else(|| {
             let o = obj?;
             let attack = matches!(
                 (q.edid.as_str(), o.index),
