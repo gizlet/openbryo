@@ -25,13 +25,25 @@ fn caravan(
             .or_else(|| v.esm.persistent_positions.get(&rid).copied())
             .ok_or_else(|| format!("Missing road marker {rid:08X}"))?;
         let mut pos = Vec3::from_array(position);
-        if rid == 0x000e_7d95 {
-            // Use the highway east of the dry lake until clear of the nest.
-            pos.x = v
+        if rid == BOULDER[0] || rid == BOULDER[1] {
+            // Stay west of the hostiles at the station, then east of the
+            // fire ants by the dry lake before turning for the ruins.
+            let service = v
                 .esm
                 .find_map_marker_by_id(BOULDER[0])
                 .ok_or("Missing El Dorado service station")?
                 .pos[0];
+            let lake = v
+                .esm
+                .find_map_marker_by_id(BOULDER[1])
+                .ok_or("Missing El Dorado dry lake")?
+                .pos[0];
+            pos.x = service
+                + if rid == BOULDER[0] {
+                    (lake - service) * 0.23
+                } else {
+                    0.0
+                };
         }
         if dist(w.player.foot_pos, pos) >= radius {
             return Ok(Some((rid, Goal::Reach(pos))));
