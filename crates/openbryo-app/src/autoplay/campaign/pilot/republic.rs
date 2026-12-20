@@ -13,6 +13,7 @@ const DELTA: u32 = 0x0011_24b4;
 const DAM: u32 = 0x0013_5e5f;
 const DECK: u32 = 0x0013_155f;
 const LUCKY_ENTRANCE: u32 = 0x0011_8e76;
+pub(super) const MEETING_SPEECH: u8 = 80;
 const CAMP: u32 = 0x000f_3775;
 const HQ: u32 = 0x0010_43da;
 const GAS: u32 = 0x0015_5a59;
@@ -439,6 +440,16 @@ pub(super) fn check(esm: &crate::EsmIndex) {
             .any(|o| o.index == task && o.target_refs.contains(&id)));
     }
     let db = esm.dialogue();
+    assert!(db.infos.iter().any(|info| info.form_id == 0x11c222
+        && info.conditions.iter().any(|c| {
+            c.func_id == openbryo_formats::esm::CTDA_GET_ACTOR_VALUE
+                && c.param1 == crate::Skill::Speech.av_index()
+                && c.comp_val == f32::from(MEETING_SPEECH)
+        })));
+    assert_eq!(
+        openbryo_world::gameplay::required_science_skill(esm.terminals[&0x1645e2].difficulty),
+        100
+    );
     for id in [
         0x136dc7, 0x136dd0, 0x136db6, 0x1374a4, 0x136dc8, 0x157e92, 0x144666, 0x144653, 0x14465e,
         0x14465f, 0x144668, 0x144661, 0x144ea0, 0x14466b, 0x14466f, 0x14464d, 0x14464f, 0x144662,
