@@ -223,8 +223,8 @@ impl Campaign {
             selected,
             view.world.is_some(),
         )?;
-        let Some(w) = view.world else { return Ok(()) };
         self.pilot.returns.observe(view, frame)?;
+        let Some(w) = view.world else { return Ok(()) };
         let r = view.rpg;
         let done = |id| r.quests.iter().any(|q| q.quest_id == id && q.completed);
         let e = &mut self.evidence;
@@ -276,10 +276,21 @@ impl Campaign {
                     e.checkpoint(route)
                 ));
             }
+            // An offered objective can disappear before its quest becomes the
+            // pilot's next destination. Watch those live quests on replay too.
+            if e.chapter && i > e.index && i + 1 < plan.quests.len() && e.observed(i).is_none() {
+                if let Some(o) = q.objectives.iter().find(|o| active(view, id, o.index)) {
+                    e.record_live(route, i, frame, o.index);
+                    println!("[route] f={frame} concurrent {} objective={}", q.edid, o.index);
+                }
+            }
         }
         if let Some(&id) = plan.quests.get(e.index) {
             let q = &view.esm.quests[&id];
             let completed = done(id);
+            if q.edid == "VMS23" {
+                self.pilot.observe_lake(view, frame, previous)?;
+            }
             if q.edid == "VMS23" && w.current_cell == "NellisMuseum" {
                 // Proximity to a marker alone is not a spoken line. Keep
                 // both observations, including on idle and replay frames.
@@ -376,9 +387,10 @@ impl Campaign {
             if e.chapter && e.index + 1 == plan.quests.len() {
                 e.battle(route, frame, |index| active(view, id, index), completed)?;
             }
-            let seen = e.objective;
+            let seen = e.observed(e.index);
             e.quest(
                 route,
+                frame,
                 Sample {
                     active_objective: objective,
                     completed,
@@ -387,14 +399,14 @@ impl Campaign {
                 },
             )?;
             if completed {
-                let seen = seen.ok_or("Missing observed objective")?;
+                let (seen, objective_frame) = seen.ok_or("Missing observed objective")?;
                 let edid = route.quests()[e.index - 1];
                 let stage = r.quest_stage(id);
                 if !route.local() && e.index == plan.quests.len() {
                     self.battle_frame = Some(frame);
                 }
                 self.checks.push(format!(
-                    r#"{{"edid":"{edid}","objective":{seen},"stage":{stage},"frame":{frame}}}"#
+                    r#"{{"edid":"{edid}","objective":{seen},"objective_frame":{objective_frame},"stage":{stage},"frame":{frame}}}"#
                 ));
             }
         }
@@ -457,6 +469,7 @@ impl Campaign {
             }
         }
         if e.done {
+            self.pilot.returns.finish()?;
             println!(
                 "[route] {name} complete f={frame} quests={:?}",
                 route.quests()
@@ -516,7 +529,7 @@ impl Campaign {
             .join(",");
         format!(
             r#"{{"complete":{},"checkpoint":"{}","quests":[{}],"pending":{pending},"battle_objectives":[{battle}],"ending":{ending},"town":{town}}}"#,
-            self.evidence.done,
+            self.evidence.done && self.pilot.returns.finish().is_ok(),
             self.checkpoint(),
             self.checks.join(",")
         )
@@ -524,6 +537,7 @@ impl Campaign {
 
     pub(super) fn complete(&self, name: &str, view: &View<'_>) -> bool {
         self.evidence.done
+            && self.pilot.returns.finish().is_ok()
             && self.plan.as_ref().is_some_and(|p| {
                 Route::parse(name) == Ok(p.route)
                     && (p.route.local() || matches!(view.overlay, AppOverlay::Ending(_)))

@@ -104,8 +104,11 @@ def validate_campaign(doc: dict, route: str, chapter: int) -> None:
     previous = chapter
     for quest in quests:
         require(type(quest['objective']) is int and type(quest['stage']) is int
-                and quest['stage'] > 0 and previous < quest['frame'] <= doc['frame'],
-                'invalid quest completion')
+                and type(quest['frame']) is int and quest['stage'] > 0
+                and previous < quest['frame'] <= doc['frame'], 'invalid quest completion')
+        seen = quest.get('objective_frame')
+        require(type(seen) is int and chapter <= seen < quest['frame'],
+                'missing earlier live objective for ' + quest['edid'])
         previous = quest['frame']
     battle = campaign['battle_objectives']
     require(len(battle) == len(OBJECTIVES[route]), 'missing battle objectives')

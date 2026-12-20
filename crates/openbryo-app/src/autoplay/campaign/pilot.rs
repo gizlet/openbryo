@@ -11,10 +11,12 @@ use openbryo_gfx::sdl::*;
 use openbryo_world::script::{scda_calls_function, FN_SHOW_BARTER_MENU};
 
 mod dialogue;
+mod kings;
 mod lake;
 mod lucky38;
 mod nellis;
 mod travel;
+mod warning;
 mod weather;
 use dialogue::conversation;
 use travel::objective;
@@ -236,6 +238,9 @@ impl Pilot {
                     nellis::prompt(v, rid, m).or_else(|| lake::prompt(v, rid, m))
                 }));
             }
+            AppOverlay::MessageBox(m) if !plan.route.local() => {
+                return warning::prompt(v.esm, plan.route, proof.index, m);
+            }
             AppOverlay::PipBoy(pb) if self.heal_item.is_some() || self.equip_item.is_some() => {
                 if pb.tab != crate::PipBoyTab::Items {
                     return Ok(Some(InputFrame::press(CONTROLLER_BUTTON_RIGHTSHOULDER)));
@@ -289,6 +294,8 @@ impl Pilot {
                         },
                     ),
                     (Skill::Speech, 100),
+                    (Skill::Science, 100),
+                    (Skill::Guns, 100),
                 ] {
                     let i = skill.index();
                     if lu.base_skills[i].saturating_add(lu.added_skills[i]) < needed {
@@ -460,6 +467,20 @@ impl Pilot {
         if q.edid == "VMS23" && self.nellis.listening(v, dt)? {
             return Ok(Some(InputFrame::default()));
         }
+        if q.edid == "VMS29"
+            && active(v, id, 70)
+            && w.director.current_scene_line.as_ref().is_some_and(|line| {
+                v.esm
+                    .dialogue()
+                    .topics
+                    .get(&line.topic_id)
+                    .is_some_and(|t| t.edid == "VMS29KingAndPacerArgue")
+            })
+        {
+            // Stay out of the way until the King's and Pacer's SayToDone
+            // chain finishes and the game actually changes the objective.
+            return Ok(Some(InputFrame::default()));
+        }
         // After the casino returns the weapons, select one from the ordinary
         // Items tab. Use the pistol or rifle with the most rounds available.
         if v.quest_done("VMQTops")
@@ -618,7 +639,7 @@ impl Pilot {
         }
         if ((q.edid == "VMQ01" && w.scene.is_interior)
             || fort_bound
-            || matches!(q.edid.as_str(), "VMQTops" | "VMS23"))
+            || matches!(q.edid.as_str(), "VMQTops" | "VMS23" | "VMS29" | "VMQ05"))
             && threat.is_none()
             && v.rpg.has_pending_level_up()
             && !w.director.player_controls.pipboy_disabled
@@ -706,9 +727,14 @@ impl Pilot {
                 return Ok(Some(pad));
             }
         }
-        let mut pad = match lake_input {
-            Some(pad) => pad,
-            None => self.nav.approach(v, goal, dt)?,
+        let mut pad = match (lake_input, goal) {
+            (Some(pad), _) => pad,
+            (None, Goal::Reach(point))
+                if fort_bound && travelling && travel::canyon_bend(self.cove_leg) =>
+            {
+                self.nav.follow_bend(v, point, dt)?
+            }
+            _ => self.nav.approach(v, goal, dt)?,
         };
         if matches!(goal, Goal::Shoot(_)) {
             // Town raids and street ambushes can exhaust the player in a few
@@ -887,6 +913,8 @@ pub(super) fn check_route_metadata(esm: &crate::EsmIndex) {
     lucky38::check(esm);
     nellis::check(esm);
     lake::check(esm);
+    kings::check(esm);
+    warning::check(esm);
     travel::check_strip_gates(esm);
     weather::check(esm);
     let graph = CellPortalGraph::from_esm(esm);
