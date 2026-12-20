@@ -3442,6 +3442,16 @@ fn eval_condition_inner(
         1 if ctx.target_base_id == 0 => resolve_ref(target_ref),
         1 => (target_ref, ctx.target_base_id, target_ref == PLAYER_REF || ctx.target_base_id == PLAYER_BASE),
         2 if cond.reference != 0 => resolve_ref(cond.reference),
+        // Some TERM/INFO records leave the run-on reference empty but name
+        // the variable owner in parameter 1. These two queries use that
+        // operand directly. Require a real local, never a guessed zero or
+        // the current speaker's slot. Other selectors still need their ref.
+        2 if matches!(cond.func_id, CTDA_GET_SCRIPT_VARIABLE | CTDA_GET_QUEST_VARIABLE)
+            && cond.param1 != 0 && cond.param2 != 0
+            && u16::try_from(cond.param2).is_ok_and(|slot| ctx.script_locals.contains_key(&(cond.param1, slot))) =>
+        {
+            resolve_ref(cond.param1)
+        }
         3 => {
             let target = ctx.world.actors.get(&ctx.speaker_ref_id)?.combat_target;
             if target == 0 {
@@ -23981,6 +23991,26 @@ mod tests {
         assert_eq!(eval_condition(&target(4), &ctx), Some(false));
         ctx.actor_values.insert(23, f32::NAN);
         assert_eq!(eval_condition(&target(1), &ctx), None);
+    }
+
+    #[test]
+    fn ctda_variable_owner_can_be_explicit_when_the_run_on_reference_is_blank() {
+        let mut ctx = ConditionContext { speaker_ref_id: 91, ..Default::default() };
+        ctx.script_locals.insert((91, 4), 1.0);
+        for func in [CTDA_GET_SCRIPT_VARIABLE, CTDA_GET_QUEST_VARIABLE] {
+            let term = Condition { param2: 4, run_on: 2, reference: 0, ..condition(func, 92, 1.0) };
+            assert_eq!(eval_condition(&term, &ctx), None);
+            assert_eq!(eval_condition(&Condition { comp_val: 0.0, ..term }, &ctx), None);
+            ctx.script_locals.insert((92, 4), 1.0);
+            assert_eq!(eval_condition(&term, &ctx), Some(true));
+            ctx.script_locals.insert((92, 4), 0.0);
+            assert_eq!(eval_condition(&term, &ctx), Some(false));
+            for bad in [Condition { param1: 0, ..term }, Condition { param2: 0x10004, ..term },
+                Condition { run_on: 99, ..term }, Condition { func_id: CTDA_GET_DEAD, ..term }] {
+                assert_eq!(eval_condition(&bad, &ctx), None);
+            }
+            ctx.script_locals.remove(&(92, 4));
+        }
     }
 
     #[test]
