@@ -42,6 +42,8 @@ pub(super) struct Pilot {
     combat: Combat,
     nellis: nellis::Nellis,
     republic: republic::Road,
+    valley: valley::Road,
+    valley_visit: valley::Visit,
     house_investigation: Option<republic::omertas::Investigation>,
     kings: Option<kings::Observation>,
     demo: lucky38::Demonstration,
@@ -183,6 +185,9 @@ impl Pilot {
         if let Some(pad) = weather::prompt(v, &v.esm.quests[&id], self.goal)? {
             return Ok(Some(pad));
         }
+        if let Some(pad) = valley::controls(v, &v.esm.quests[&id], self.goal)? {
+            return Ok(Some(pad));
+        }
         if let Some(pad) = self.control_room_input(v, &v.esm.quests[&id])? {
             return Ok(Some(pad));
         }
@@ -265,6 +270,7 @@ impl Pilot {
                         "VMQHouse1"
                             | "VMQHouse3"
                             | "VMQHouse4"
+                            | "VMQHouse5"
                             | "VMQYesMan01"
                             | "VMQYesMan02"
                             | "VMQ02"
@@ -696,9 +702,11 @@ impl Pilot {
         self.vats_wait -= dt;
         let obj = objective(v, q);
         let fort_bound = travel::to_cove(v, q);
+        let valley_bound = valley::travelling(v, q, obj.map_or(-1, |o| o.index));
         let travelling = !w.scene.is_interior
             && w.world_edid == "WastelandNV"
             && (fort_bound
+                || valley_bound
                 || recruiting
                 || matches!(
                     (q.edid.as_str(), obj.map(|o| o.index)),
@@ -723,7 +731,8 @@ impl Pilot {
         }
         // Once the reactor alarm sounds, head straight for the stairs.
         // Chasing the alarm reinforcements leaves the player exposed in the hall.
-        let evacuating = regulators::evacuating(v, q);
+        let evacuating =
+            regulators::evacuating(v, q) || valley::evacuating(v, q, obj.map_or(-1, |o| o.index));
         let approach_security = takeover::run_to_controls(v, q);
         let crossfire = kings::crossfire(v, q);
         let threat = w
@@ -847,6 +856,7 @@ impl Pilot {
         if threat.is_none() && lake_input.is_none() {
             let marker = match (q.edid.as_str(), obj.map(|o| o.index), rid) {
                 _ if debrief::gate(v, q) => Some(debrief::STRIP_GATE),
+                (_, _, valley::SPRING) if valley_bound && !self.valley.on_bend(rid) => Some(rid),
                 ("VMQ02", Some(15 | 25 | 55 | 60), _)
                     if !w.scene.is_interior
                         && matches!(
@@ -878,6 +888,7 @@ impl Pilot {
                 // actual gate and the southbound Strip doors from there.
                 ("VMS23", Some(30), _)
                 | ("VMQHouse3", Some(45), _)
+                | ("VMQHouse5", Some(64), _)
                 | ("VMS29", Some(70), _)
                 | ("VMQYesMan02", Some(22), _)
                     if !w.scene.is_interior && w.world_edid == "WastelandNV" =>
@@ -900,6 +911,7 @@ impl Pilot {
             }
             (None, Goal::Reach(point))
                 if (fort_bound && travelling && travel::canyon_bend(self.cove_leg))
+                    || (valley_bound && self.valley.on_bend(rid))
                     || fort::on_trail(rid)
                     || republic::on_road(q, rid) =>
             {
@@ -1159,6 +1171,7 @@ pub(super) fn check_route_metadata(esm: &crate::EsmIndex) {
     travel::check_strip_gates(esm);
     regulators::check(esm);
     weather::check(esm);
+    valley::check(esm);
     let graph = CellPortalGraph::from_esm(esm);
     let mut from = PortalNode::Worldspace(esm.default_world().unwrap().form_id);
     for (name, indices) in [

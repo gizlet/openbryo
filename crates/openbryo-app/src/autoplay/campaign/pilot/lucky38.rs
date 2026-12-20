@@ -49,6 +49,8 @@ pub(super) fn priority(v: &View<'_>, speaker: u32, info: u32) -> u8 {
         0x14188f if active(v, 0x147887, 45) => 26,
         0x14ead3 if investigating(v, HOUSE_FOUR) => 26,
         0x14188e if active(v, HOUSE_FOUR, 52) => 26,
+        0x1418aa if v.quest_done("VMQHouse4") && !v.quest_done("VMQHouse5") => 26,
+        0x126d8d if active(v, 0x147889, 64) => 26,
         _ => 0,
     }
 }
@@ -130,8 +132,8 @@ pub(super) enum Floor {
 
 fn house_destination(objective: i32, has_chip: bool) -> Option<Floor> {
     match objective {
-        5 | 45 | 47 | 52 | 53 => Some(Floor::Penthouse),
-        40 | 42 | 50 => Some(Floor::Casino),
+        5 | 45 | 47 | 52 | 53 | 62 | 64 => Some(Floor::Penthouse),
+        40 | 42 | 50 | 60 => Some(Floor::Casino),
         10 | 20 if has_chip => Some(Floor::Penthouse),
         10 | 12 if !has_chip => Some(Floor::Casino),
         _ => None,
@@ -359,6 +361,8 @@ fn the_house_meeting_precedes_chip_recovery_and_return() {
     assert_eq!(house_destination(45, false), Some(Floor::Penthouse));
     assert_eq!(house_destination(50, false), Some(Floor::Casino));
     assert_eq!(house_destination(52, false), Some(Floor::Penthouse));
+    assert_eq!(house_destination(60, false), Some(Floor::Casino));
+    assert_eq!(house_destination(64, false), Some(Floor::Penthouse));
 }
 
 #[test]
