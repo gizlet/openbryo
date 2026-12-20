@@ -14,6 +14,8 @@ const DELTA: u32 = 0x0011_24b4;
 const DAM: u32 = 0x0013_5e5f;
 const DECK: u32 = 0x0013_155f;
 const LUCKY_ENTRANCE: u32 = 0x0011_8e76;
+const CASINO_PORTAL: u32 = 0x0013_bb17;
+const CASINO_EXIT: u32 = 0x0011_2078;
 pub(super) const MEETING_SPEECH: u8 = 80;
 const CAMP: u32 = 0x000f_3775;
 const HQ: u32 = 0x0010_43da;
@@ -323,6 +325,26 @@ impl Road {
             match w.world_edid.as_str() {
                 "WastelandNV" => return Ok(approach(super::debrief::STRIP_GATE)),
                 "FreesideWorld" => return Ok(approach(travel::STRIP_GATE)),
+                // Moore's marker names the moving outer leaf. Walk through
+                // it to the casino XTEL. Nav opens the leaf once on the way.
+                "TheStripWorldNew" if o.index == 40 => {
+                    let entry = w.scene.doors.iter().position(|d| {
+                        d.form_id == CASINO_PORTAL
+                            && d.dest_door_ref_id == CASINO_EXIT
+                            && v.rpg.is_ref_enabled(v.esm, d.form_id)
+                            && v.rpg.effective_lock(d.form_id, d.lock).is_none()
+                    });
+                    if let Some(i) = entry.filter(|_| {
+                        w.scene.swing_doors.iter().any(|d| {
+                            d.refr_form_id == LUCKY_ENTRANCE
+                                && v.rpg.is_ref_enabled(v.esm, d.refr_form_id)
+                                && (d.is_open
+                                    || v.rpg.effective_lock(d.refr_form_id, d.lock).is_none())
+                        })
+                    }) {
+                        return Ok(Some((CASINO_PORTAL, Goal::Door(i))));
+                    }
+                }
                 _ => {}
             }
         }
@@ -506,6 +528,20 @@ pub(super) fn check(esm: &crate::EsmIndex) {
             .iter()
             .any(|o| o.index == task && o.target_refs.contains(&id)));
     }
+    assert!(!esm.door_bases.contains_key(&LUCKY_ENTRANCE));
+    for (from, to) in [(CASINO_PORTAL, CASINO_EXIT), (CASINO_EXIT, CASINO_PORTAL)] {
+        assert!(esm
+            .door_portals
+            .iter()
+            .any(|door| { door.door_ref_id == from && door.dest_door_ref_id == to }));
+    }
+    let entrance = esm
+        .resolve_object_script(esm.door_bases[&CASINO_PORTAL])
+        .unwrap();
+    assert!(super::scda_calls_function(
+        &esm.scripts[&entrance].bytecode,
+        openbryo_world::script::FN_ACTIVATE
+    ));
     let db = esm.dialogue();
     assert!(db.infos.iter().any(|info| info.form_id == 0x11c222
         && info.conditions.iter().any(|c| {
