@@ -32,10 +32,11 @@ pub(crate) fn damage(
         || applied >= profile.health as f32
         || old as usize >= profile.stages.len()
         || previous.is_some_and(|s| s.flags & DestructionStage::DISABLE != 0)
+        // Destroy blocks further hits. Multiple later rows can still have
+        // self-damage without repeating the original Destroy flag.
         || (rpg.destroyed_refs.contains(&id)
-            && !(internal
-                && previous
-                    .is_some_and(|s| s.flags & DestructionStage::DESTROY != 0 && s.self_damage_per_second > 0)))
+            && !(internal && previous.is_some_and(|s| s.self_damage_per_second > 0)
+                && profile.stages[..old as usize].iter().any(|s| s.flags & DestructionStage::DESTROY != 0)))
     {
         return None;
     }
@@ -117,11 +118,7 @@ pub(super) fn loaded_base(id: u32, scene: &Scene, esm: &EsmIndex, runtimes: &[Ac
     {
         return None;
     }
-    scene.collider.raw_triangles().iter().any(|tri| {
-        if tri.refr_form_id != id { return false; }
-        let area = tri.v1.sub(tri.v0).cross(tri.v2.sub(tri.v0)).length();
-        area.is_finite() && area > 1e-6
-    }).then_some(base)
+    scene.collider.has_tagged_triangles(id).then_some(base)
 }
 
 impl ScriptDirector {

@@ -1683,6 +1683,28 @@ mod tests {
     }
 
     #[test]
+    fn tagged_triangles_follow_only_the_assembled_window_even_when_old_tiles_are_cached() {
+        let mut cache = NifCache::new();
+        let tile = |x, y| {
+            let mut chunk = synthetic_chunk(x, y, 3);
+            chunk.collider_tris.push(([Vec3::ZERO, Vec3::X, Vec3::Y], 0, (x + 100) as u32));
+            Ok(Some(chunk))
+        };
+        let (mut streamer, old) = WorldStreamer::open_with_tile_loader(
+            &test_esm(), "Test", 0, 0, 1, &mut cache, 0, tile,
+        ).unwrap();
+        assert!(old.collider.has_tagged_triangles(99) && old.collider.has_tagged_triangles(101));
+        assert!(!old.collider.has_tagged_triangles(102));
+        let (_, shifted) = streamer.update_for_player_with_loader(
+            Vec3::new(1.5 * CELL_SIZE, 0.5 * CELL_SIZE, 0.0), &mut cache, 0, tile,
+        ).unwrap();
+        let new = shifted.unwrap();
+        assert!(new.collider.has_tagged_triangles(101) && new.collider.has_tagged_triangles(102));
+        assert!(!new.collider.has_tagged_triangles(99));
+        assert!(old.collider.has_tagged_triangles(99));
+    }
+
+    #[test]
     fn streaming_memory_budget_evicts_tiles_across_18_steps_and_stays_under_256_mib() {
         let esm = test_esm();
         let mut nif_cache = NifCache::new();

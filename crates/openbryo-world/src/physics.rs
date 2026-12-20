@@ -1,6 +1,7 @@
 //! Walkable first-person physics, spatial-grid triangle + terrain collision, and crosshair raycasting.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::OnceLock;
 
 use openbryo_formats::math::{Aabb, Vec3};
 
@@ -152,6 +153,9 @@ impl SeenTris {
 #[derive(Clone, Debug, Default)]
 pub struct SpatialCollider {
     triangles: Vec<ColliderTri>,
+    /// Lazily indexed triangle owners. A streamed window builds a new collider,
+    /// and cloning the collider copies an independent index if already built.
+    tagged_refs: OnceLock<HashSet<u32>>,
     grid: HashMap<(i32, i32), Vec<u32>>,
     /// Oversized triangles spanning `> 64` grid cells on X or Y (checked alongside grid buckets).
     large_tris: Vec<u32>,
@@ -186,6 +190,31 @@ impl SpatialCollider {
 
     pub fn raw_triangles(&self) -> &[ColliderTri] {
         &self.triangles
+    }
+
+    /// Membership is independent of Enable/Disable. Destroy can switch off
+    /// solid collision while a loaded object still has timed damage stages.
+    pub fn has_tagged_triangles(&self, id: u32) -> bool {
+        if id == 0 {
+            return false;
+        }
+        self.tagged_refs.get_or_init(|| {
+            let mut owners = HashSet::new();
+            let mut previous = 0;
+            for tri in &self.triangles {
+                let id = tri.refr_form_id;
+                if id == 0 || id == previous {
+                    continue;
+                }
+                // The bulk constructors also accept precomputed triangles.
+                let area = tri.v1.sub(tri.v0).cross(tri.v2.sub(tri.v0)).length();
+                if area.is_finite() && area > 1e-6 {
+                    owners.insert(id);
+                    previous = id;
+                }
+            }
+            owners
+        }).contains(&id)
     }
 
     pub fn raw_grid(&self) -> &HashMap<(i32, i32), Vec<u32>> {
@@ -235,6 +264,7 @@ impl SpatialCollider {
         }
         Self {
             triangles,
+            tagged_refs: OnceLock::new(),
             grid,
             large_tris,
             disabled_refs: HashSet::new(),
@@ -280,6 +310,7 @@ impl SpatialCollider {
         }
         Self {
             triangles,
+            tagged_refs: OnceLock::new(),
             grid,
             large_tris,
             disabled_refs: HashSet::new(),
@@ -325,6 +356,13 @@ impl SpatialCollider {
             return;
         }
 
+        // This is the sole in-place append path. Keep an already queried
+        // collider coherent without rescanning on each subsequent append.
+        if refr_form_id != 0 {
+            if let Some(owners) = self.tagged_refs.get_mut() {
+                owners.insert(refr_form_id);
+            }
+        }
         let idx = self.triangles.len() as u32;
         self.min_z = Some(self.min_z.map_or(min_z, |m| m.min(min_z)));
         self.triangles.push(ColliderTri {
@@ -2092,6 +2130,35 @@ mod tests {
 
         let miss = raycast_aabbs(Vec3::new(0.0, 0.0, 100.0), Vec3::X, 180.0, &aabbs, 6.0);
         assert!(miss.is_none());
+    }
+
+    #[test]
+    fn tagged_triangle_cache_tracks_appends_clones_replacements_and_disabled_geometry() {
+        let mut col = SpatialCollider::default();
+        col.add_triangle(Vec3::ZERO, Vec3::X, Vec3::Y);
+        assert!(!col.has_tagged_triangles(0));
+        assert!(col.tagged_refs.get().is_none());
+        assert!(!col.has_tagged_triangles(42));
+        assert!(col.tagged_refs.get().is_some());
+        col.add_triangle_tagged(Vec3::ZERO, Vec3::X, Vec3::X, 0, 42);
+        assert!(!col.has_tagged_triangles(42));
+        col.add_triangle_tagged(Vec3::ZERO, Vec3::X, Vec3::Y, 0, 42);
+        col.set_ref_disabled(42, true);
+        assert!(col.has_tagged_triangles(42));
+        let mut copy = col.clone();
+        copy.add_triangle_tagged(Vec3::ZERO, Vec3::X, Vec3::Y, 0, 43);
+        assert!(copy.has_tagged_triangles(43) && !col.has_tagged_triangles(43));
+        let tris = vec![
+            ColliderTri::from_vertices_tagged(Vec3::ZERO, Vec3::ZERO, Vec3::Y, 0, 42),
+            ColliderTri::from_vertices_tagged(Vec3::ZERO, Vec3::X, Vec3::Y, 0, 44),
+        ];
+        col = SpatialCollider::from_triangles_and_terrain(tris.clone(), TerrainHeightMap::default());
+        copy = SpatialCollider::from_raw(tris, col.raw_grid().clone(), TerrainHeightMap::default());
+        for actual in [col, copy] {
+            assert!(actual.tagged_refs.get().is_none());
+            assert!(actual.has_tagged_triangles(44));
+            assert!(!actual.has_tagged_triangles(42) && !actual.has_tagged_triangles(43));
+        }
     }
 
     #[test]
