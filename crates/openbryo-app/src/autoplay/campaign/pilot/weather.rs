@@ -4,6 +4,8 @@ use super::{active, dist, row, target, AppOverlay, Goal, InputFrame, View};
 use openbryo_formats::esm::QuestRecord;
 use openbryo_gfx::sdl::CONTROLLER_BUTTON_A;
 
+mod defenses;
+
 const HOUSE_TWO: u32 = 0x147886;
 const ARMY: u32 = 0x16a161;
 const CAESAR: u32 = 0x129d14;
@@ -113,6 +115,8 @@ pub(super) fn goal(v: &View<'_>, q: &QuestRecord) -> Result<Option<(u32, Goal)>,
                 } else {
                     MONITOR
                 }
+            } else if let Some(terminal) = defenses::next(v) {
+                terminal
             } else if q.form_id == CAESAR {
                 // Leave the Legion's own objective to its route after the
                 // monitor grants access. Never use the upgrade console here.
@@ -169,6 +173,11 @@ pub(super) fn prompt(
     q: &QuestRecord,
     goal: Option<(u32, i32, u32)>,
 ) -> Result<Option<InputFrame>, String> {
+    if let (AppOverlay::Terminal(term), Some((qid, _, rid))) = (v.overlay, goal) {
+        if qid == q.form_id && entering(v, q) {
+            return defenses::controls(v, rid, term);
+        }
+    }
     let (AppOverlay::MessageBox(m), Some((qid, _, rid))) = (v.overlay, goal) else {
         return Ok(None);
     };
@@ -220,6 +229,7 @@ fn bunker_upgrade_requires_a_live_request_for_the_current_route() {
 
 #[cfg(test)]
 pub(super) fn check(esm: &crate::EsmIndex) {
+    defenses::check(esm);
     let has_target = |quest: u32, index, target| {
         esm.quests[&quest]
             .objectives
