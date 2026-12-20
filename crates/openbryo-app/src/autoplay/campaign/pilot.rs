@@ -479,12 +479,12 @@ impl Pilot {
             }
             AppOverlay::Terminal(term) if term.unlocked => {
                 let page = v.esm.terminals.get(&term.menu_id)
-                    .ok_or_else(|| format!("Unknown page at {}", term.terminal_edid))?;
+                    .ok_or_else(|| format!("Unknown page at {}", term.terminal_name))?;
                 let entry = term.entry_indices.iter().position(|&index| {
                     page.items.get(index).is_some_and(|m| !m.result_script.is_empty() || m.sub_menu_id.is_some())
                 });
                 let Some(entry) = entry else {
-                    return Err(format!("No actionable entry at {}", term.terminal_edid));
+                    return Err(format!("No actionable entry at {}", term.terminal_name));
                 };
                 let key = (term.terminal_ref_id, term.menu_id, term.entry_indices[entry]);
                 if self.last_terminal == Some(key) {
@@ -498,7 +498,7 @@ impl Pilot {
             AppOverlay::Terminal(term) => {
                 return Err(format!(
                     "Quest terminal {} requires access, Science {}/{}",
-                    term.terminal_edid, term.player_science, term.required_science
+                    term.terminal_name, term.player_science, term.required_science
                 ))
             }
             AppOverlay::None => {}
