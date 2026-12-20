@@ -1194,7 +1194,9 @@ impl ScriptDirector {
             let data = esm.package_dialogues.get(&pack_id).filter(|d| !d.say_to)?;
             let topic = crate::radiant::specific_topic(esm, data.topic);
             let delta = player_pos.sub(rt.pos);
-            let (distance, range) = if topic.is_some() {
+            let area = crate::radiant::player_dialogue_area(pack, scene, esm, rpg, player_pos);
+            if area == Some(false) { return None; }
+            let (distance, range) = if topic.is_some() || area.is_some() {
                 if !radiant.at_dialogue_location(pack, rt.pos, scene, esm, rpg, runtimes) { return None; }
                 (delta.length(), crate::radiant::dialogue_range(target.count_or_dist))
             } else {
@@ -1672,7 +1674,9 @@ impl ScriptDirector {
             let Some(data) = esm.package_dialogues.get(&event.pack_id) else { continue };
             let Some(target) = pack.target.filter(|t| t.target_type == 0) else { continue };
             let topic = crate::radiant::specific_topic(esm, data.topic);
-            if data.say_to || topic.is_some() {
+            let area = crate::radiant::player_dialogue_area(pack, scene, esm, rpg, player_pos);
+            if !data.say_to && area == Some(false) { continue; }
+            if data.say_to || topic.is_some() || area.is_some() {
                 if !radiant.at_dialogue_location(pack, rt.pos, scene, esm, rpg, runtimes) { continue; }
             } else if !radiant.is_override(i, id, event.pack_id, rpg) { continue; }
             if target.target_id == PLAYER_REF_ID && !data.say_to {
@@ -6890,6 +6894,48 @@ mod tests {
                 assert!(dir.take_force_greet_dialogue(&scene, &esm, &mut rpg, &mut ai, &mut actors, pos, 12.0).is_some());
             }
         }
+    }
+
+    #[test]
+    fn listener_area_requires_the_specific_live_continuous_trigger() {
+        use crate::radiant::player_dialogue_area;
+        use openbryo_formats::esm::{PackageLocation, PackageRecord, PackageTarget, PACK_TYPE_DIALOGUE};
+        let (mut esm, mut scene) = empty_test_world();
+        let mut rpg = RpgState::default();
+        let mut pack = PackageRecord {
+            form_id: 301, edid: String::new(), package_type: PACK_TYPE_DIALOGUE, flags: 0,
+            schedule: Default::default(), location: Some(PackageLocation { loc_type: 0, loc_id: 401, radius: 0 }),
+            target: Some(PackageTarget { target_type: 0, target_id: PLAYER_REF_ID, count_or_dist: 300 }),
+            conditions: vec![], on_begin_script: None, on_end_script: None, on_change_script: None,
+        };
+        let inside = Vec3::X.scale(120.);
+        scene.triggers.push(TriggerVolume {
+            form_id: 402, base_id: 11, edid: String::new(), base_edid: String::new(), script_id: 601,
+            pos: inside, rot: [0.; 3], half_extents: [40.; 3], prim_type: 1,
+        });
+        let bytecode = event_block(BLOCK_ON_TRIGGER, &[1, 0, b'r', 1, 0], &[]);
+        esm.scripts.insert(601, ScriptRecord {
+            form_id: 601, edid: String::new(), script_type: 0, ref_count: 1,
+            compiled_size: bytecode.len() as u32, var_count: 0, bytecode, vars: vec![], refs: vec![PLAYER_REF_ID],
+        });
+        assert_eq!(player_dialogue_area(&pack, &scene, &esm, &rpg, inside), None);
+        esm.dialogue_target_locations.insert(301, PackageLocation { loc_type: 0, loc_id: 402, radius: 0 });
+        assert_eq!(player_dialogue_area(&pack, &scene, &esm, &rpg, Vec3::ZERO), Some(false));
+        assert_eq!(player_dialogue_area(&pack, &scene, &esm, &rpg, inside), Some(true));
+        rpg.disabled_refs.insert(402);
+        assert_eq!(player_dialogue_area(&pack, &scene, &esm, &rpg, inside), Some(false));
+        rpg.disabled_refs.clear();
+        rpg.destroyed_refs.insert(402);
+        assert_eq!(player_dialogue_area(&pack, &scene, &esm, &rpg, inside), Some(false));
+        rpg.destroyed_refs.clear();
+        pack.target.as_mut().unwrap().target_id = 102;
+        assert_eq!(player_dialogue_area(&pack, &scene, &esm, &rpg, inside), None);
+        pack.target.as_mut().unwrap().target_id = PLAYER_REF_ID;
+        esm.dialogue_target_locations.get_mut(&301).unwrap().radius = 128;
+        assert_eq!(player_dialogue_area(&pack, &scene, &esm, &rpg, inside), None);
+        esm.dialogue_target_locations.get_mut(&301).unwrap().radius = 0;
+        esm.scripts.get_mut(&601).unwrap().bytecode = event_block(BLOCK_ON_TRIGGER_ENTER, &[], &[]);
+        assert_eq!(player_dialogue_area(&pack, &scene, &esm, &rpg, inside), None);
     }
 
     #[test]
