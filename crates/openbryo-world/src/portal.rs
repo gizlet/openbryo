@@ -622,7 +622,8 @@ impl WorldActorRegistry {
 #[derive(Clone, Debug, Default)]
 pub struct ActorTemplateCache {
     by_ref: HashMap<u32, ActorInstance>,
-    by_base: HashMap<u32, ActorInstance>,
+    recent: VecDeque<u32>,
+    geometry_bytes: usize,
 }
 
 impl ActorTemplateCache {
@@ -630,19 +631,64 @@ impl ActorTemplateCache {
         Self::default()
     }
 
-    /// Absorb all actors currently present in `scene` so they remain spawnable in any other cell.
+    // Keep one geometry copy per reference. The active scene and authoritative
+    // placements are independent of this optional cache, so a miss can reload
+    // from the raw or packed source. Bound both the payload and entry overhead.
+    const MAX_GEOMETRY: usize = crate::streaming::MAX_NIF_CACHE_BYTES;
+    const MAX_ENTRIES: usize = 128;
+
+    fn geometry_size(a: &ActorInstance) -> usize {
+        use std::mem::size_of_val;
+        let mut bytes = size_of_val(a);
+        for b in &a.batches {
+            bytes += size_of_val(b) + size_of_val(&b.vertices[..]) + size_of_val(&b.indices[..]);
+        }
+        if let Some(rig) = &a.skin_rig {
+            bytes += size_of_val(&rig.skeleton.nodes[..]);
+            for b in &rig.batch_rigs {
+                bytes += size_of_val(b) + size_of_val(&b.bones[..]) + size_of_val(&b.bone_node_indices[..])
+                    + size_of_val(&b.src_positions[..]) + size_of_val(&b.src_normals[..])
+                    + size_of_val(&b.bone_indices[..]) + size_of_val(&b.bone_weights[..])
+                    + size_of_val(&b.body_part_mask[..]);
+            }
+        }
+        bytes
+    }
+
+    pub fn geometry_bytes(&self) -> usize {
+        self.geometry_bytes
+    }
+
     pub fn absorb_scene(&mut self, scene: &Scene) {
         for a in &scene.actors {
-            self.by_ref.entry(a.form_id).or_insert_with(|| a.clone());
-            self.by_base.entry(a.base_id).or_insert_with(|| a.clone());
+            if self.by_ref.get(&a.form_id).is_some_and(|prev| prev.base_id == a.base_id) {
+                self.recent.retain(|&id| id != a.form_id);
+                self.recent.push_back(a.form_id);
+            } else {
+                self.insert(a.clone());
+            }
         }
     }
 
     pub fn insert(&mut self, actor: ActorInstance) {
-        self.by_base
-            .entry(actor.base_id)
-            .or_insert_with(|| actor.clone());
-        self.by_ref.insert(actor.form_id, actor);
+        let id = actor.form_id;
+        if let Some(old) = self.by_ref.remove(&id) {
+            self.geometry_bytes -= Self::geometry_size(&old);
+            self.recent.retain(|&old_id| old_id != id);
+        }
+        let cost = Self::geometry_size(&actor);
+        if cost > Self::MAX_GEOMETRY {
+            return;
+        }
+        while self.geometry_bytes + cost > Self::MAX_GEOMETRY || self.recent.len() >= Self::MAX_ENTRIES {
+            let Some(old_id) = self.recent.pop_front() else { break };
+            if let Some(old) = self.by_ref.remove(&old_id) {
+                self.geometry_bytes -= Self::geometry_size(&old);
+            }
+        }
+        self.geometry_bytes += cost;
+        self.recent.push_back(id);
+        self.by_ref.insert(id, actor);
     }
 
     pub fn get_for_placement(&self, placement: &ActorWorldPlacement) -> Option<ActorInstance> {
@@ -650,7 +696,9 @@ impl ActorTemplateCache {
             reposition_actor_instance(&mut inst, Vec3::from_array(placement.pos), placement.yaw_rad);
             return Some(inst);
         }
-        if let Some(mut inst) = self.by_base.get(&placement.base_id).cloned() {
+        if let Some(mut inst) = self.recent.iter().rev().filter_map(|id| self.by_ref.get(id))
+            .find(|a| a.base_id == placement.base_id && a.is_creature == placement.is_creature).cloned()
+        {
             inst.form_id = placement.actor_ref_id;
             reposition_actor_instance(&mut inst, Vec3::from_array(placement.pos), placement.yaw_rad);
             return Some(inst);

@@ -2213,6 +2213,39 @@ mod tests {
     }
 
     #[test]
+    fn actor_templates_evict_stale_geometry_and_keep_live_placements() {
+        use crate::portal::{ActorTemplateCache, ActorWorldPlacement};
+        let mut cache = ActorTemplateCache::new();
+        let placement = |id: u32| ActorWorldPlacement {
+            actor_ref_id: id, base_id: id + 500, is_creature: false, edid: String::new(),
+            cell_id: 1, cell_name: String::new(), world_edid: String::new(), pos: [0.0; 3],
+            yaw_rad: 0.0, active_pack_id: None, is_following_player: false, is_dead: false, hp: 1.0,
+        };
+        let actor = |id: u32| make_test_actor(id, id + 500, "A", "A", Vec3::ZERO);
+        cache.insert(actor(1));
+        let one = cache.geometry_bytes();
+        cache.insert(actor(1));
+        assert_eq!(cache.geometry_bytes(), one);
+        for i in 2..=200 {
+            cache.insert(actor(i));
+        }
+        assert!(cache.get_for_placement(&placement(1)).is_none());
+        assert!(cache.get_for_placement(&placement(200)).is_some());
+        assert_eq!(cache.geometry_bytes(), 128 * one);
+        let mut large = actor(201);
+        large.skin_rig = Some(crate::actors::ActorSkinRig::new(
+            String::new(), Default::default(), vec![crate::actors::SkinBatchRig {
+                bones: vec![], bone_node_indices: vec![], src_positions: vec![], src_normals: vec![],
+                bone_indices: vec![], bone_weights: vec![],
+                body_part_mask: vec![0; crate::streaming::MAX_NIF_CACHE_BYTES],
+            }],
+        ));
+        cache.insert(large);
+        assert!(cache.get_for_placement(&placement(201)).is_none());
+        assert!(cache.geometry_bytes() <= crate::streaming::MAX_NIF_CACHE_BYTES);
+    }
+
+    #[test]
     fn sharing_a_skeleton_does_not_share_stats_or_inventory() {
         use crate::actors::{creature_from_geometry, ActorSkinRig};
         use openbryo_formats::esm::CreaRecord;

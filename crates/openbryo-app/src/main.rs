@@ -19715,7 +19715,10 @@ fn main() {
             eprintln!("failed to remove isolated benchmark profile: {e}");
         }
         match frame_meter.report() {
-            Ok(stats) => println!("{stats} peak_rss_mib={:.2}", m7b_test::peak_rss_mib()),
+            Ok(stats) => println!(
+                "{stats} peak_rss_mib={:.2} cached_actor_geometry_mib={:.2}",
+                m7b_test::peak_rss_mib(), actor_templates.geometry_bytes() as f64 / 1048576.0,
+            ),
             Err(e) => {
                 eprintln!("frame benchmark failed: {e}");
                 process::exit(1);
