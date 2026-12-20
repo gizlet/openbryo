@@ -964,12 +964,12 @@ impl Pilot {
                 }
             }
         }
-        // Head south on the highway and east at the road stop. Neither
-        // landmark has an EDID. Use the authored XMRK references so the
+        // Follow the patrol station and highway rest stop before turning
+        // east. The landmarks lack EDIDs. Use the authored XMRK refs so the
         // same walk works with localized marker names and map text.
         let highway =
             if q.edid == "VMQ01" && !w.scene.is_interior && obj.is_some_and(|o| o.index == 40) {
-                const STOPS: [u32; 2] = [0x0015_3403, 0x0015_3942];
+                const STOPS: [u32; 3] = [0x0015_3403, 0x0015_1fed, 0x0015_3942];
                 let mut next = None;
                 while let Some(&reference) = STOPS.get(self.highway_leg) {
                     let marker = v
