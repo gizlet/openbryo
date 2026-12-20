@@ -181,7 +181,15 @@ fn conversation(
     // A completed objective often leaves the speaker at the top-level menu.
     // Prefer closing it once the next task points elsewhere, while still
     // allowing an immediate follow-up that advances the route.
-    let leave = target.is_some_and(|o| !o.target_refs.contains(&s.speaker_ref_id));
+    // Some targets force a greeting even when their quest is to fight them.
+    // Resolve that conversation using only displayed, eligible choices.
+    let combat_target = target.is_some_and(|o| {
+        matches!(
+            (plan.route, o.index),
+            (Route::Powder, 10 | 70) | (Route::Goodsprings, 70)
+        ) && o.target_refs.contains(&s.speaker_ref_id)
+    });
+    let leave = combat_target || target.is_some_and(|o| !o.target_refs.contains(&s.speaker_ref_id));
     let next = s
         .choices
         .iter()
@@ -191,7 +199,16 @@ fn conversation(
                 return Some((i, 100));
             }
             if c.is_goodbye {
-                return Some((i, if leave { 4 } else { 0 }));
+                return Some((
+                    i,
+                    if combat_target {
+                        90
+                    } else if leave {
+                        4
+                    } else {
+                        0
+                    },
+                ));
             }
             if c.is_barter_shortcut || c.skill_check.is_some_and(|k| !k.passed) {
                 return None;
@@ -208,6 +225,25 @@ fn conversation(
                 return None;
             }
             let mut rank = score(info, view, plan, id)?;
+            if combat_target {
+                if info
+                    .result_scripts
+                    .iter()
+                    .chain(&info.end_scripts)
+                    .any(|script| {
+                        scda_calls_function(
+                            &script.bytecode,
+                            openbryo_world::script::FN_START_COMBAT,
+                        )
+                    })
+                {
+                    rank = 80;
+                } else if info.is_goodbye() {
+                    rank = 70;
+                } else if info.linked_topics.is_empty() {
+                    rank = 60;
+                }
+            }
             // Menus can lead to a second topic before any quest result is attached.
             for linked in &info.linked_topics {
                 for &index in dialogue.topic_infos.get(linked).into_iter().flatten() {
@@ -228,8 +264,11 @@ fn conversation(
         .map(|(i, _)| i)
         .ok_or_else(|| {
             format!(
-                "No eligible dialogue choice for {} in {}",
-                s.speaker_edid, view.esm.quests[&id].edid
+                "No eligible dialogue choice for {} in {} INFO={:?}, offered={:?}",
+                s.speaker_edid,
+                view.esm.quests[&id].edid,
+                s.current_info_id,
+                s.choices.iter().map(|c| c.info_form_id).collect::<Vec<_>>()
             )
         })?;
     if next == s.selected {
