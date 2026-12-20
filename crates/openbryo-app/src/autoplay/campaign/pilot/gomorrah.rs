@@ -1,6 +1,6 @@
 //! The casino's XTEL records describe the physical paths, but activation
 //! opens a scripted floor selector. Its row numbers vary by source floor.
-use super::{active, dist, lucky38, republic::omertas, row, Goal, InputFrame, Vec3, View};
+use super::{active, lucky38, republic::omertas, row, walk::Walk, Goal, InputFrame, Vec3, View};
 use openbryo_formats::esm::QuestRecord;
 use openbryo_gfx::sdl::CONTROLLER_BUTTON_A;
 
@@ -22,26 +22,9 @@ const LIFTS: [(u32, u32); 4] = [
 // through the wall next to the upstairs bedroom door. Record the successful
 // approach and steer back through the same doorway and staircase once.
 #[derive(Default)]
-pub(super) struct SuiteWalk(Vec<Vec3>);
+pub(super) struct SuiteWalk(Walk);
 
 impl SuiteWalk {
-    fn record(&mut self, foot: Vec3) {
-        if self.0.last().is_some_and(|&p| p.sub(foot).length() < 18.) {
-            return;
-        }
-        // Remove a detour that returned to the same place. Stacked floors
-        // share XY, so shortcuts must also be close in height.
-        if let Some(i) = self
-            .0
-            .iter()
-            .rposition(|&p| dist(p, foot) < 18. && (p.z - foot.z).abs() < 16.)
-        {
-            self.0.truncate(i + 1);
-        } else {
-            self.0.push(foot);
-        }
-    }
-
     pub(super) fn return_steps(&mut self, v: &View<'_>, rid: u32, goal: Goal) -> Option<Vec<Vec3>> {
         let w = v.world?;
         if w.scene.cell_form_id != Some(SUITES) {
@@ -49,31 +32,15 @@ impl SuiteWalk {
             return None;
         }
         if rid == omertas::DESK && matches!(goal, Goal::Container(_)) && omertas::at_desk(v) {
-            self.record(w.player.foot_pos);
+            self.0.record(w.player.foot_pos);
         } else if owner(v, goal) == Some(rid)
             && active(v, STORY, 30)
             && v.rpg.has_note(v.esm, omertas::LEDGER)
-            && self
-                .0
-                .last()
-                .is_some_and(|&p| p.sub(w.player.foot_pos).length() < 48.)
         {
-            return Some(std::mem::take(&mut self.0));
+            return self.0.take_near(w.player.foot_pos, 48.);
         }
         None
     }
-}
-
-#[test]
-fn suite_trail_discards_loops_on_the_same_floor_only() {
-    let door = Vec3::new(100., 100., 0.);
-    let turn = Vec3::new(100., 200., 0.);
-    let top = Vec3::new(100., 200., 288.);
-    let mut path = SuiteWalk::default();
-    for p in [door, turn, Vec3::new(120., 240., 0.), turn, top, top] {
-        path.record(p);
-    }
-    assert_eq!(path.0, [door, turn, top]);
 }
 
 pub(super) fn lift_door(id: u32) -> bool {

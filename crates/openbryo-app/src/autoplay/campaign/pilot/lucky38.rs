@@ -21,6 +21,9 @@ pub(super) fn lift_door(id: u32) -> bool {
 }
 const CHIP: u32 = 0x0011_64fb;
 const HOUSE_FOUR: u32 = 0x0014_7888;
+const HOUSE_SIX: u32 = 0x0014_788a;
+const HOUSE_SEVEN: u32 = 0x0015_99cd;
+const HOUSE_EIGHT: u32 = 0x0014_788b;
 const INVESTIGATION: u32 = 0x0011_0a63;
 
 // House's assignment also opens the receptionist's lead in How Little We
@@ -49,6 +52,16 @@ pub(super) fn priority(v: &View<'_>, speaker: u32, info: u32) -> u8 {
         0x14188f if active(v, 0x147887, 45) => 26,
         0x14ead3 if investigating(v, HOUSE_FOUR) => 26,
         0x14188e if active(v, HOUSE_FOUR, 52) => 26,
+        0x1418aa if v.quest_done("VMQHouse4") && !v.quest_done("VMQHouse5") => 26,
+        0x126d8d if active(v, 0x147889, 64) => 26,
+        0x1418a1 if v.quest_done("VMQHouse5") && !v.quest_done("VMQHouse6") => 26,
+        0x126d89 if v.quest_done("VMQHouse6") && !v.quest_done("VMQHouse7") => 26,
+        0x15510f | 0x155107 if active(v, HOUSE_SEVEN, 76) => 26,
+        // First ask for time to prepare. This displays the final assignment
+        // before a second conversation can open the commitment warning.
+        0x155105 | 0x155436 | 0x155438 if v.quest_done("VMQHouse7") => 25,
+        0x15eb61 if v.quest_done("VMQHouse7") && !active(v, HOUSE_EIGHT, 80) => 26,
+        0x15eb69 if active(v, HOUSE_EIGHT, 80) => 26,
         _ => 0,
     }
 }
@@ -130,8 +143,8 @@ pub(super) enum Floor {
 
 fn house_destination(objective: i32, has_chip: bool) -> Option<Floor> {
     match objective {
-        5 | 45 | 47 | 52 | 53 => Some(Floor::Penthouse),
-        40 | 42 | 50 => Some(Floor::Casino),
+        5 | 45 | 47 | 52 | 53 | 62 | 64 | 71 | 72 | 78 | 80 => Some(Floor::Penthouse),
+        40 | 42 | 50 | 60 | 70 | 76 => Some(Floor::Casino),
         10 | 20 if has_chip => Some(Floor::Penthouse),
         10 | 12 if !has_chip => Some(Floor::Casino),
         _ => None,
@@ -139,6 +152,28 @@ fn house_destination(objective: i32, has_chip: bool) -> Option<Floor> {
 }
 
 pub(super) fn house_goal(v: &View<'_>, objective: i32) -> Result<Option<(u32, Goal)>, String> {
+    if matches!(objective, 70..=72) {
+        let path = openbryo_world::script::get_quest_var(v.esm, v.rpg, 0x131f08, "bHousePath");
+        if !active(v, HOUSE_SIX, objective) || path != Some(1.) {
+            return Err(format!(
+                "No live protection request for House objective {objective}"
+            ));
+        }
+        if objective == 72
+            && !(v.stage("VMQ03a") == 100
+                && v.quest_done("VMQ03a")
+                && v.rpg.stopped_quests.contains(&0x131f08)
+                && v.rpg.get_global(v.esm, 0x124b1e) == 1.)
+        {
+            return Err("Successful Kimball report unsupported by the actual visit".into());
+        }
+        if objective == 71
+            && openbryo_world::script::get_quest_var(v.esm, v.rpg, 0x131f08, "bVisitCancelled")
+                != Some(1.)
+        {
+            return Err("House cancellation report requires an actual cancellation".into());
+        }
+    }
     let Some(floor) = house_destination(objective, v.rpg.item_count(CHIP) > 0) else {
         return Ok(None);
     };
@@ -320,6 +355,46 @@ pub(super) fn check(esm: &crate::EsmIndex) {
         assert!(objective.target_refs.contains(&PENTHOUSE_LIFT));
     }
     assert!(info(0x14188f).follow_up_infos.contains(&0x1418c2));
+    assert_eq!(
+        esm.find_quest_by_edid("VMQHouse6").unwrap().form_id,
+        HOUSE_SIX
+    );
+    assert_eq!(
+        esm.find_quest_by_edid("VMQHouse7").unwrap().form_id,
+        HOUSE_SEVEN
+    );
+    assert_eq!(
+        esm.find_quest_by_edid("VMQHouse8").unwrap().form_id,
+        HOUSE_EIGHT
+    );
+    for (greeting, response) in [
+        (0x14eade, 0x1418a1),
+        (0x125eb9, 0x126d89),
+        (0x155113, 0x15510f),
+        (0x125ebd, 0x15eb61),
+        (0x125ebd, 0x15eb69),
+    ] {
+        assert!(info(greeting)
+            .linked_topics
+            .contains(&info(response).dial_id));
+    }
+    assert!(info(0x126d89).follow_up_infos.contains(&0x155113));
+    for (line, quest, objective) in [
+        (0x1418a1, HOUSE_SIX, 70),
+        (0x155113, HOUSE_SEVEN, 76),
+        (0x15eb61, HOUSE_EIGHT, 80),
+    ] {
+        let mut found = false;
+        let item = info(line);
+        for script in item.result_scripts.iter().chain(&item.end_scripts) {
+            super::dialogue::effects(script, |op, q, i| {
+                found |= op == openbryo_world::script::FN_SET_OBJECTIVE_DISPLAYED
+                    && q == quest
+                    && i == Some(objective)
+            });
+        }
+        assert!(found, "Missing displayed assignment at {line:08X}");
+    }
     assert!(briefing.linked_topics.contains(&info(0x14ead3).dial_id));
     for info in [0x1564fa, 0x15827c] {
         assert!(dialogue.topic_infos[&DEMONSTRATION].iter().any(|&index| {
@@ -359,6 +434,15 @@ fn the_house_meeting_precedes_chip_recovery_and_return() {
     assert_eq!(house_destination(45, false), Some(Floor::Penthouse));
     assert_eq!(house_destination(50, false), Some(Floor::Casino));
     assert_eq!(house_destination(52, false), Some(Floor::Penthouse));
+    assert_eq!(house_destination(60, false), Some(Floor::Casino));
+    assert_eq!(house_destination(64, false), Some(Floor::Penthouse));
+    for objective in [70, 76] {
+        assert_eq!(house_destination(objective, false), Some(Floor::Casino));
+    }
+    for objective in [71, 72, 78, 80] {
+        assert_eq!(house_destination(objective, false), Some(Floor::Penthouse));
+    }
+    assert_eq!(house_destination(74, false), None);
 }
 
 #[test]

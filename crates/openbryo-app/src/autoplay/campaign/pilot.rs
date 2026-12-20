@@ -20,8 +20,11 @@ mod lucky38;
 mod nellis;
 mod regulators;
 mod republic;
+mod substation;
 mod takeover;
 mod travel;
+mod valley;
+mod walk;
 mod warning;
 mod weather;
 use dialogue::conversation;
@@ -40,6 +43,9 @@ pub(super) struct Pilot {
     combat: Combat,
     nellis: nellis::Nellis,
     republic: republic::Road,
+    valley: valley::Road,
+    valley_visit: valley::Visit,
+    substation: substation::Visit,
     house_investigation: Option<republic::omertas::Investigation>,
     kings: Option<kings::Observation>,
     demo: lucky38::Demonstration,
@@ -69,6 +75,7 @@ pub(super) struct Pilot {
     rescue_cell: Option<u32>,
     rescue_walk: Vec<Vec3>,
     suite_walk: gomorrah::SuiteWalk,
+    penthouse_walk: takeover::PenthouseWalk,
     returning_to_town: bool,
     left_exit: bool,
     primm_approach: Option<Vec<(u32, Vec3)>>,
@@ -180,6 +187,9 @@ impl Pilot {
         if let Some(pad) = weather::prompt(v, &v.esm.quests[&id], self.goal)? {
             return Ok(Some(pad));
         }
+        if let Some(pad) = valley::controls(v, &v.esm.quests[&id], self.goal)? {
+            return Ok(Some(pad));
+        }
         if let Some(pad) = self.control_room_input(v, &v.esm.quests[&id])? {
             return Ok(Some(pad));
         }
@@ -256,12 +266,20 @@ impl Pilot {
             AppOverlay::Dialogue(s) => return conversation(v, plan, id, s).map(Some),
             AppOverlay::MessageBox(m) if !plan.route.local() => {
                 let q = &v.esm.quests[&id];
+                if let Some(pad) = substation::prompt(v, q, self.goal, m)? {
+                    return Ok(Some(pad));
+                }
                 if let Some((_, _, rid)) = self.goal.filter(|(qid, _, _)| *qid == id) {
                     if matches!(
                         q.edid.as_str(),
                         "VMQHouse1"
                             | "VMQHouse3"
                             | "VMQHouse4"
+                            | "VMQHouse5"
+                            | "VMQHouse6"
+                            | "VMQHouse7"
+                            | "VMQHouse8"
+                            | "VMQYesMan03"
                             | "VMQYesMan01"
                             | "VMQYesMan02"
                             | "VMQ02"
@@ -344,7 +362,9 @@ impl Pilot {
                     // the very hard Hidden Valley terminal before maxing Speech.
                     (
                         Skill::Speech,
-                        if q.edid == "VMQ05" {
+                        if q.edid == "VMQ05"
+                            || valley::train(&q.edid, recruiting(v, q), |i| active(v, id, i))
+                        {
                             republic::MEETING_SPEECH
                         } else {
                             100
@@ -695,9 +715,11 @@ impl Pilot {
         self.vats_wait -= dt;
         let obj = objective(v, q);
         let fort_bound = travel::to_cove(v, q);
+        let valley_bound = valley::travelling(v, q, obj.map_or(-1, |o| o.index));
         let travelling = !w.scene.is_interior
             && w.world_edid == "WastelandNV"
             && (fort_bound
+                || valley_bound
                 || recruiting
                 || matches!(
                     (q.edid.as_str(), obj.map(|o| o.index)),
@@ -722,7 +744,8 @@ impl Pilot {
         }
         // Once the reactor alarm sounds, head straight for the stairs.
         // Chasing the alarm reinforcements leaves the player exposed in the hall.
-        let evacuating = regulators::evacuating(v, q);
+        let evacuating =
+            regulators::evacuating(v, q) || valley::evacuating(v, q, obj.map_or(-1, |o| o.index));
         let approach_security = takeover::run_to_controls(v, q);
         let crossfire = kings::crossfire(v, q);
         let threat = w
@@ -752,6 +775,7 @@ impl Pilot {
             || fort_bound
             || (takeover::prepare(v, q) && w.world_edid == "TheStripWorldNew")
             || recruiting
+            || valley::train(&q.edid, recruiting, |i| active(v, id, i))
             || matches!(q.edid.as_str(), "VMQTops" | "VMS23" | "VMS29" | "VMQ05"))
             && threat.is_none()
             && v.rpg.has_pending_level_up()
@@ -807,6 +831,13 @@ impl Pilot {
             self.attempts.clear();
         }
         self.nav.enable_detours();
+        if let Some(steps) = self.penthouse_walk.return_steps(v, q, rid, goal) {
+            println!(
+                "[route] retrace {} observed penthouse points to lift {rid:08X}",
+                steps.len()
+            );
+            self.nav.retrace(steps);
+        }
         if let Some(steps) = self.suite_walk.return_steps(v, rid, goal) {
             println!(
                 "[route] retrace {} observed suite points to lift {rid:08X}",
@@ -843,6 +874,13 @@ impl Pilot {
         if threat.is_none() && lake_input.is_none() {
             let marker = match (q.edid.as_str(), obj.map(|o| o.index), rid) {
                 _ if debrief::gate(v, q) => Some(debrief::STRIP_GATE),
+                (_, _, valley::SPRING) if valley_bound && !self.valley.on_bend(rid) => Some(rid),
+                ("VMQHouse7", Some(76), substation::TRADING_POST)
+                | ("VMQYesMan03", Some(77 | 80), substation::TRADING_POST)
+                    if !self.substation.bend(rid) =>
+                {
+                    Some(rid)
+                }
                 ("VMQ02", Some(15 | 25), _)
                     if !w.scene.is_interior
                         && matches!(
@@ -872,6 +910,9 @@ impl Pilot {
                 // actual gate and the southbound Strip doors from there.
                 ("VMS23", Some(30), _)
                 | ("VMQHouse3", Some(45), _)
+                | ("VMQHouse5", Some(64), _)
+                | ("VMQHouse6", Some(71 | 72), _)
+                | ("VMQHouse7", Some(78), _)
                 | ("VMS29", Some(70), _)
                 | ("VMQYesMan02", Some(22), _)
                     if !w.scene.is_interior && w.world_edid == "WastelandNV" =>
@@ -894,6 +935,8 @@ impl Pilot {
             }
             (None, Goal::Reach(point))
                 if (fort_bound && travelling && travel::canyon_bend(self.cove_leg))
+                    || (valley_bound && self.valley.on_bend(rid))
+                    || self.substation.bend(rid)
                     || fort::on_trail(rid)
                     || republic::on_road(q, rid) =>
             {
@@ -1153,6 +1196,8 @@ pub(super) fn check_route_metadata(esm: &crate::EsmIndex) {
     travel::check_strip_gates(esm);
     regulators::check(esm);
     weather::check(esm);
+    valley::check(esm);
+    substation::check(esm);
     let graph = CellPortalGraph::from_esm(esm);
     let mut from = PortalNode::Worldspace(esm.default_world().unwrap().form_id);
     for (name, indices) in [

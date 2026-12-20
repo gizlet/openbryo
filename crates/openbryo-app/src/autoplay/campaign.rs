@@ -307,6 +307,8 @@ impl Campaign {
             if matches!(q.edid.as_str(), "VMQ05" | "VMQHouse6" | "VMQYesMan03") {
                 self.pilot.observe_protection(view, frame)?;
             }
+            self.pilot.observe_valley(view, q, frame)?;
+            self.pilot.observe_substation(view, q, frame, previous)?;
             let boomer_mission = q.edid == "VMS23" || pilot::recruiting(view, q);
             if boomer_mission {
                 self.pilot.observe_lake(view, frame, previous)?;

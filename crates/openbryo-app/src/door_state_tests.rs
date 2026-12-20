@@ -2,7 +2,7 @@
 //! open supplied save files read-only and never inject quest state.
 use super::*;
 
-fn load_fixture(
+pub(super) fn load_fixture(
     env: &str,
 ) -> (
     PathBuf,
@@ -137,7 +137,7 @@ fn saved_hatch_restores_its_leaf_and_real_collision_on_load_and_reentry() {
 #[test]
 #[ignore = "requires OPENBRYO_DATA and OPENBRYO_LIFT_SAVE in the casino after Victor retires"]
 fn offered_lift_choices_move_from_portal_to_leaf_and_back() {
-    exercise_lift(false);
+    exercise_lift(Lift::Casino);
 }
 
 /// Start from the actual terminal-confirmation save, not a manufactured
@@ -145,15 +145,29 @@ fn offered_lift_choices_move_from_portal_to_leaf_and_back() {
 #[test]
 #[ignore = "requires OPENBRYO_DATA and OPENBRYO_PRIVATE_LIFT_SAVE after the inner terminal"]
 fn private_lift_offers_only_the_opposite_floor_after_the_terminal_unlock() {
-    exercise_lift(true);
+    exercise_lift(Lift::Private);
 }
 
-fn exercise_lift(private: bool) {
-    let key = if private {
-        "OPENBRYO_PRIVATE_LIFT_SAVE"
-    } else {
-        "OPENBRYO_LIFT_SAVE"
+#[test]
+#[ignore = "requires OPENBRYO_DATA and OPENBRYO_GOMORRAH_SAVE on the main casino floor"]
+fn gomorrah_lift_hides_current_floor_and_preserves_original_button_indices() {
+    exercise_lift(Lift::Gomorrah);
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Lift {
+    Casino,
+    Private,
+    Gomorrah,
+}
+
+fn exercise_lift(lift: Lift) {
+    let key = match lift {
+        Lift::Casino => "OPENBRYO_LIFT_SAVE",
+        Lift::Private => "OPENBRYO_PRIVATE_LIFT_SAVE",
+        Lift::Gomorrah => "OPENBRYO_GOMORRAH_SAVE",
     };
+    let private = lift == Lift::Private;
     let (file, before, save, pack, esm, vfs) = load_fixture(key);
     let mut state = save.into_rpg_state(&esm);
     let penthouse = DoorCellTarget::Exterior {
@@ -167,13 +181,27 @@ fn exercise_lift(private: bool) {
     let control = DoorCellTarget::Interior {
         edid: "Lucky38ControlRoom".into(),
     };
-    let (mut target, expected_menu, steps) = if private {
+    let (mut target, expected_menu, steps) = if lift == Lift::Gomorrah {
+        assert_eq!(save.cell_spec, "Gomorrah01");
+        assert!(state.displayed_objectives.contains(&(0x110a63, 1)));
+        let inside = |name: &str| DoorCellTarget::Interior { edid: name.into() };
+        (
+            inside("Gomorrah01"),
+            0x10ddbd,
+            vec![
+                (0x10d6ac, 0x10ddbc, 4, 0x10ddc1, inside("Gomorrah03")),
+                (0x10ddb4, 0x10ddbc, 2, 0x10ddbf, inside("Gomorrah01")),
+                (0x10d6ae, 0x10ddbc, 1, 0x10ddbe, inside("Gomorrah00")),
+                (0x10da76, 0x10ddbc, 2, 0x10ddbf, inside("Gomorrah01")),
+            ],
+        )
+    } else if private {
         assert_eq!(save.world_edid, "Lucky38World");
         assert!(state.unlocked_refs.contains(&0x14b266));
         (
             penthouse.clone(),
             0x14b260,
-            [
+            vec![
                 (0x14b266, 0x14b265, 2, 0x14b25f, control),
                 (0x166664, 0x166663, 1, 0x14b267, penthouse),
             ],
@@ -184,7 +212,7 @@ fn exercise_lift(private: bool) {
         (
             casino.clone(),
             0x116a54,
-            [
+            vec![
                 (0x116a5b, 0x112069, 1, 0x116a55, penthouse),
                 (0x116a56, 0x112069, 4, 0x11206b, casino),
             ],
@@ -262,6 +290,14 @@ fn exercise_lift(private: bool) {
         }
         if private {
             assert_eq!(menu.button_indices, [0, button]);
+        } else if lift == Lift::Gomorrah {
+            let rows = match door {
+                0x10d6ac | 0x10d6ae => [0, 1, 4],
+                0x10ddb4 => [0, 1, 2],
+                0x10da76 => [0, 2, 4],
+                _ => unreachable!(),
+            };
+            assert_eq!(menu.button_indices, rows);
         }
         let row = menu
             .button_indices

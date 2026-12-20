@@ -99,25 +99,22 @@ fn cove_road(v: &View<'_>, leg: &mut usize) -> Result<Option<(u32, Goal)>, Strin
 pub(super) const FERRYMAN: u32 = 0x12fcb4;
 const FORT_REGION: u32 = 0x1375e1;
 
-fn gate_slot(esm: &crate::EsmIndex) -> Option<u16> {
-    let script = esm.resolve_object_script(esm.persistent_actors.get(&FERRYMAN)?.base_id)?;
-    esm.scripts.get(&script)?.find_var_index("iGate")
+// The two docks share a worldspace. Lucullus's iGate records his end of the
+// crossing and stays set when the player leaves by fast travel.
+fn in_fort_region(esm: &crate::EsmIndex, interior: bool, world: &str, pos: [f32; 3]) -> bool {
+    let world = esm.find_world(world).map(|w| w.form_id);
+    openbryo_formats::esm::player_in_region(esm, FORT_REGION, interior, world, pos) == Some(true)
 }
 
-// The dock at the Fort and the dock at Cottonwood share a worldspace. Two
-// routes keep the same objective until the player actually obtains the chip.
 pub(super) fn arrived_at_fort(v: &View<'_>) -> bool {
-    if gate_slot(v.esm).and_then(|slot| v.rpg.script_locals.get(&(FERRYMAN, slot))) == Some(&1.0) {
-        return true;
-    }
-    let Some(w) = v.world else { return false };
-    openbryo_formats::esm::player_in_region(
-        v.esm,
-        FORT_REGION,
-        w.scene.is_interior,
-        v.esm.find_world(&w.world_edid).map(|world| world.form_id),
-        w.player.foot_pos.to_array(),
-    ) == Some(true)
+    v.world.is_some_and(|w| {
+        in_fort_region(
+            v.esm,
+            w.scene.is_interior,
+            &w.world_edid,
+            w.player.foot_pos.to_array(),
+        )
+    })
 }
 
 pub(super) fn seeking_fort(v: &View<'_>, q: &QuestRecord) -> bool {
@@ -209,6 +206,9 @@ pub(super) fn objective<'a>(v: &View<'a>, q: &'a QuestRecord) -> Option<&'a Ques
         "VMQHouse1" => &[12, 20, 25, 26, 27],
         "VMQHouse3" => &[45, 47, 40, 42],
         "VMQHouse4" => &[52, 53, 50],
+        "VMQHouse5" => &[64, 62, 60],
+        "VMQHouse6" => &[72, 71, 70],
+        "VMQHouse7" => &[78, 76],
         "VMQ02" => &[25],
         "VMQYesMan02" => &[22],
         "VHDLegionBattle" => &[41, 40, 30, 20, 10],
@@ -476,10 +476,22 @@ impl Pilot {
         if let Some((rid, goal)) = super::takeover::goal(v, q, obj.map_or(-1, |o| o.index))? {
             return Ok(strip_gate(v, goal).or(Some((rid, goal))));
         }
-        if matches!(q.edid.as_str(), "VMQHouse1" | "VMQHouse3" | "VMQHouse4") {
+        if matches!(
+            q.edid.as_str(),
+            "VMQHouse1"
+                | "VMQHouse3"
+                | "VMQHouse4"
+                | "VMQHouse5"
+                | "VMQHouse6"
+                | "VMQHouse7"
+                | "VMQHouse8"
+        ) {
             if let Some(waypoint) = super::lucky38::house_goal(v, obj.map_or(-1, |o| o.index))? {
                 return Ok(Some(waypoint));
             }
+        }
+        if let Some((rid, goal)) = self.substation.goal(v, q, obj.map_or(-1, |o| o.index))? {
+            return Ok(strip_gate(v, goal).or(Some((rid, goal))));
         }
         if q.edid == "VMQYesMan02" {
             let floor = match obj.map(|o| o.index) {
@@ -499,6 +511,9 @@ impl Pilot {
             }
         }
         if let Some(waypoint) = self.nellis.goal(v, q)? {
+            return Ok(Some(waypoint));
+        }
+        if let Some(waypoint) = self.valley.goal(v, q, obj.map_or(-1, |o| o.index))? {
             return Ok(Some(waypoint));
         }
         if let Some((rid, goal)) = self.republic.goal(v, q, obj)? {
@@ -926,12 +941,21 @@ pub(super) fn check_strip_gates(esm: &crate::EsmIndex) {
         );
     }
     let ferryman = &esm.persistent_actors[&FERRYMAN];
-    assert!(gate_slot(esm).is_some());
-    let world = Some(esm.find_world("WastelandNV").unwrap().form_id);
-    let in_fort =
-        |pos| openbryo_formats::esm::player_in_region(esm, FORT_REGION, false, world, pos);
-    assert_eq!(in_fort(ferryman.home_pos), Some(false));
-    assert_eq!(in_fort(esm.persistent_positions[&0x129539]), Some(true));
+    let in_fort = |pos| in_fort_region(esm, false, "WastelandNV", pos);
+    let landing = esm.persistent_positions[&0x129539];
+    assert!(in_fort(landing));
+    assert!(in_fort(esm.persistent_positions[&0x14113b]));
+    assert!(in_fort(
+        esm.find_map_marker_by_id(super::takeover::FORT)
+            .unwrap()
+            .pos
+    ));
+    assert!(!in_fort(ferryman.home_pos));
+    // The Legion's return from the Fort toward Nellis must end at Freeside.
+    assert!(!in_fort(esm.find_map_marker_by_id(0x13a66a).unwrap().pos));
+    assert!(!in_fort_region(esm, true, "WastelandNV", landing));
+    assert!(!in_fort_region(esm, false, "Lucky38World", landing));
+    assert!(!in_fort_region(esm, false, "", landing));
     let crossing = esm.find_quest_by_edid("vCCmovetothefort").unwrap();
     let db = esm.dialogue();
     for reply in [0x133030, 0x13a675] {
