@@ -20188,6 +20188,8 @@ mod hotel_exit_tests;
 #[cfg(test)]
 mod valley_gate_tests;
 #[cfg(test)]
+mod valley_escort_tests;
+#[cfg(test)]
 mod activation_tests;
 #[cfg(test)]
 mod furniture_event_tests;

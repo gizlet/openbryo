@@ -450,7 +450,7 @@ impl Driver {
             } else if let Some(goal) = goal {
                 let pad = self.nav.approach(view, goal, dt)?;
                 let pad = if matches!(goal, nav::Goal::Shoot(_)) {
-                    self.combat.engage(view, pad, dt)?
+                    self.combat.engage(view, pad, dt, None)?
                 } else {
                     pad
                 };

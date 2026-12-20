@@ -280,6 +280,27 @@ pub(crate) fn specific_topic(esm: &EsmIndex, topic: Option<u32>) -> Option<u32> 
     topic.filter(|id| esm.dialogue().topics.get(id).is_none_or(|t| !t.edid.eq_ignore_ascii_case("GREETING")))
 }
 
+/// A zero-radius listener location can name a scripted volume. An ongoing
+/// OnTrigger block needs the player to stay inside during the handoff.
+/// Unrelated location markers, one-shot entry triggers and older packages
+/// without PLD2 keep their usual approach rules.
+pub(crate) fn player_dialogue_area(
+    pack: &PackageRecord, scene: &Scene, esm: &EsmIndex, rpg: &RpgState, player: Vec3,
+) -> Option<bool> {
+    if !pack.target.is_some_and(|t| t.target_type == 0 && t.target_id == PLAYER_REF_ID) {
+        return None;
+    }
+    let area = esm.dialogue_target_locations.get(&pack.form_id)?;
+    if area.loc_type != 0 || area.loc_id == 0 || area.radius != 0 { return None; }
+    let trigger = scene.triggers.iter().find(|tv| tv.form_id == area.loc_id)?;
+    let program = esm.scripts.get(&trigger.script_id)?;
+    if !crate::script::has_event_block(&program.bytecode, crate::script::BLOCK_ON_TRIGGER) {
+        return None;
+    }
+    Some(rpg.is_ref_enabled(esm, trigger.form_id) && !rpg.destroyed_refs.contains(&trigger.form_id)
+        && trigger.contains_actor(player))
+}
+
 /// Generic ForceGreet event emitted by `PACK_TYPE_DIALOGUE` once an NPC reaches talk range.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ForceGreetEvent {
@@ -961,7 +982,8 @@ impl RadiantAiState {
             // Ordinary greetings retain their existing approach and range.
             let dialogue = chosen_pack.filter(|p| p.package_type == PACK_TYPE_DIALOGUE)
                 .and_then(|p| Some((p, *esm.package_dialogues.get(&p.form_id)?)))
-                .filter(|(_, d)| d.say_to || specific_topic(esm, d.topic).is_some());
+                .filter(|(p, d)| d.say_to || specific_topic(esm, d.topic).is_some()
+                    || player_dialogue_area(p, scene, esm, rpg, player_foot_pos).is_some());
             match pack_type {
                 PACK_TYPE_PATROL => {
                     if let Some(pack) = chosen_pack {
@@ -1584,6 +1606,10 @@ impl RadiantAiState {
                 return;
             }
         } else if pack.location.is_some_and(|l| l.loc_type == 1 && scene.cell_form_id != Some(l.loc_id)) {
+            return;
+        }
+        // The speaker can reach PLDT before the listener reaches PLD2.
+        if !data.say_to && player_dialogue_area(pack, scene, esm, rpg, player) == Some(false) {
             return;
         }
         let delta = listener.sub(rt.pos);

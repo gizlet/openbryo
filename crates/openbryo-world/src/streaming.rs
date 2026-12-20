@@ -17,7 +17,7 @@ use openbryo_formats::{FormatError, Result};
 use crate::actors::{build_actor_instances, ActorInstance};
 use crate::effects::SceneParticleEmitter;
 use crate::gameplay::PlacedExplosive;
-use crate::physics::{ColliderTri, SpatialCollider};
+use crate::physics::{ColliderTri, SpatialCollider, WindowCollider};
 use crate::rpg::{ActorRuntime, RpgState};
 use crate::scene::{
     build_door_instances, build_grass_patches, build_swing_door_instances,
@@ -1258,8 +1258,8 @@ impl WorldStreamer {
 
         let mut tcells: HashMap<(i32, i32), Vec<f32>> = HashMap::new();
         let mut batches = Vec::with_capacity(keys.iter().map(|k| self.chunks[k].batches.len()).sum());
-        let mut collider = SpatialCollider::default();
-        collider.reserve_triangles(keys.iter().map(|k| self.chunks[k].collider_tris.len()).sum());
+        let triangles = keys.iter().map(|k| self.chunks[k].collider_tris.len()).sum();
+        let mut collider = WindowCollider::new(min_x, min_y, max_x - min_x, triangles);
         let mut point_lights = Vec::new();
         let mut doors = Vec::new();
         let mut swing_doors = Vec::new();
@@ -1423,8 +1423,7 @@ impl WorldStreamer {
             stats.nifs_missing_or_failed += ch.nifs_failed;
         }
 
-        let height_map = TerrainHeightMap::from_cells(tcells);
-        collider.set_terrain(height_map);
+        let collider = collider.finish(TerrainHeightMap::from_cells(tcells));
 
         let center_chunk = self.chunks.get(&self.center_grid);
         let label = center_chunk
