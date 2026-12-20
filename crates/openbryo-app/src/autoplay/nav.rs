@@ -78,6 +78,8 @@ pub(super) struct Nav {
     detours: bool,
     bypass: Vec<Vec3>,
     resume: Option<Vec3>,
+    approach: detour::Approach,
+    progress: detour::Progress,
     pub repaths: u32,
     pub recoveries: u32,
 }
@@ -97,6 +99,9 @@ impl Nav {
         let p = &w.player;
         let s = &w.scene;
         let foot = p.foot_pos;
+        if self.detours {
+            self.approach.observe(foot, s.is_interior);
+        }
         let enemy = if let Goal::Shoot(pos) = goal {
             w.runtimes
                 .iter()
@@ -311,7 +316,7 @@ impl Nav {
         {
             self.stationary += dt;
         }
-        if self.stationary > 1.5 {
+        if self.stationary > 1.5 || (self.detours && self.progress.stalled(foot, dt)) {
             self.stationary = 0.0;
             self.last_block = Some(foot);
             self.tries += 1;
@@ -334,7 +339,10 @@ impl Nav {
                             .find(|&p| dist(foot, p) > 300.0)
                             .unwrap_or(target)
                     };
-                    self.bypass = detour::around(&s.collider, foot, dest);
+                    self.bypass = self.approach.reverse(foot);
+                    if self.bypass.is_empty() {
+                        self.bypass = detour::around(&s.collider, foot, dest);
+                    }
                     println!(
                         "[nav] collision detour {} steps towards {dest:?}",
                         self.bypass.len()

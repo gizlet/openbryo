@@ -28,6 +28,8 @@ pub(super) struct Pilot {
     delay: f32,
     waiting: f32,
     attempts: usize,
+    primm_leg: usize,
+    primm_approach: Option<Vec<(u32, Vec3)>>,
     last_terminal: Option<(u32, u32, usize)>,
     pub(super) goal: Option<(u32, i32, u32)>,
 }
@@ -532,15 +534,24 @@ impl Pilot {
                 })));
             }
             AppOverlay::Terminal(term) if term.unlocked => {
-                let page = v.esm.terminals.get(&term.menu_id)
+                let page = v
+                    .esm
+                    .terminals
+                    .get(&term.menu_id)
                     .ok_or_else(|| format!("Unknown page at {}", term.terminal_name))?;
                 let entry = term.entry_indices.iter().position(|&index| {
-                    page.items.get(index).is_some_and(|m| !m.result_script.is_empty() || m.sub_menu_id.is_some())
+                    page.items
+                        .get(index)
+                        .is_some_and(|m| !m.result_script.is_empty() || m.sub_menu_id.is_some())
                 });
                 let Some(entry) = entry else {
                     return Err(format!("No actionable entry at {}", term.terminal_name));
                 };
-                let key = (term.terminal_ref_id, term.menu_id, term.entry_indices[entry]);
+                let key = (
+                    term.terminal_ref_id,
+                    term.menu_id,
+                    term.entry_indices[entry],
+                );
                 if self.last_terminal == Some(key) {
                     return Ok(Some(InputFrame::press(CONTROLLER_BUTTON_B)));
                 }
@@ -589,7 +600,37 @@ impl Pilot {
                 dist(a.pos, w.player.foot_pos).total_cmp(&dist(b.pos, w.player.foot_pos))
             })
             .map(|rt| (rt.form_id, Goal::Shoot(rt.world_aabb.center())));
-        let candidate = threat.or_else(|| {
+        // Approach the first checkpoint on the road side of Primm's walls.
+        // These are named landmarks in the player's data, used only for walking.
+        let road =
+            if q.edid == "VMQ01" && obj.is_some_and(|o| o.index == 30) && !w.scene.is_interior {
+                let legs = self.primm_approach.get_or_insert_with(|| {
+                    let mut legs = Vec::new();
+                    if let Some(guard) = v
+                        .esm
+                        .persistent_actors
+                        .values()
+                        .find(|a| a.edid.eq_ignore_ascii_case("PrimmNCRTrooper1REF"))
+                    {
+                        legs.push((guard.ref_id, Vec3::from_array(guard.home_pos)));
+                    }
+                    if let Some(marker) = v.esm.find_map_marker_by_edid_or_name("PrimmMapMarker") {
+                        legs.push((marker.form_id, Vec3::from_array(marker.pos)));
+                    }
+                    legs
+                });
+                while legs
+                    .get(self.primm_leg)
+                    .is_some_and(|&(_, p)| dist(w.player.foot_pos, p) < 390.)
+                {
+                    self.primm_leg += 1;
+                }
+                legs.get(self.primm_leg)
+                    .map(|&(rid, p)| (rid, Goal::Reach(p)))
+            } else {
+                None
+            };
+        let candidate = threat.or(road).or_else(|| {
             let o = obj?;
             let attack = matches!(
                 (q.edid.as_str(), o.index),

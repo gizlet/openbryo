@@ -149,9 +149,99 @@ pub(super) fn around(scene: &SpatialCollider, start: Vec3, goal: Vec3) -> Vec<Ve
     search(start, goal, |from, x, y| probe(scene, from, x, y))
 }
 
+/// Remember the last few seconds of an exterior approach. When emerging
+/// from the same door, those are known walkable points around its threshold.
+#[derive(Default)]
+pub(super) struct Approach {
+    outside: std::collections::VecDeque<Vec3>,
+    previous: Vec<Vec3>,
+    indoors: bool,
+}
+
+impl Approach {
+    pub(super) fn observe(&mut self, foot: Vec3, indoor: bool) {
+        if indoor && !self.indoors {
+            self.previous = self.outside.drain(..).collect();
+        } else if !indoor && self.outside.back().is_none_or(|&p| dist(foot, p) > 28.0) {
+            if self.outside.len() == 26 {
+                self.outside.pop_front();
+            }
+            self.outside.push_back(foot);
+        }
+        self.indoors = indoor;
+    }
+
+    pub(super) fn reverse(&mut self, foot: Vec3) -> Vec<Vec3> {
+        if self.indoors || self.previous.last().is_none_or(|&p| dist(foot, p) > 480.) {
+            return Vec::new();
+        }
+        let Some((near, _)) = self
+            .previous
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| (foot.z - p.z).abs() < 90.0 && dist(foot, **p) < 130.0)
+            .min_by(|(_, a), (_, b)| dist(foot, **a).total_cmp(&dist(foot, **b)))
+        else {
+            return Vec::new();
+        };
+        self.previous.truncate(near + 1);
+        std::mem::take(&mut self.previous)
+    }
+}
+
+/// Detect cycling around the same small patch even when every frame slides
+/// far enough to keep resetting the normal stationary counter.
+#[derive(Default)]
+pub(super) struct Progress {
+    origin: Option<Vec3>,
+    elapsed: f32,
+}
+impl Progress {
+    pub(super) fn stalled(&mut self, foot: Vec3, dt: f32) -> bool {
+        if self.origin.is_none_or(|p| dist(p, foot) > 180.) {
+            self.origin = Some(foot);
+            self.elapsed = 0.;
+        }
+        self.elapsed += dt;
+        if self.elapsed > 8.0 {
+            self.elapsed = 0.;
+            return true;
+        }
+        false
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reverse_approach_requires_the_same_entrance_and_uses_observed_points() {
+        let mut path = Approach::default();
+        for x in 0..24 {
+            path.observe(Vec3::new(x as f32 * 30., 0., 3.), false);
+        }
+        path.observe(Vec3::ZERO, true);
+        assert!(path.reverse(Vec3::ZERO).is_empty());
+        path.observe(Vec3::new(660., 0., 3.), false);
+        assert!(path.reverse(Vec3::new(650., 0., 300.)).is_empty());
+        let steps = path.reverse(Vec3::new(660., 0., 3.));
+        assert_eq!(steps.len(), 23);
+        assert_eq!(steps.last().unwrap().x, 660.);
+        assert!(path.reverse(Vec3::new(660., 0., 3.)).is_empty());
+    }
+
+    #[test]
+    fn oscillation_is_not_measured_as_forward_progress() {
+        let mut stuck = Progress::default();
+        let mut moving = Progress::default();
+        for i in 0..8 {
+            assert!(!stuck.stalled(Vec3::new((i % 2) as f32 * 120., 0., 0.), 1.));
+            assert!(!moving.stalled(Vec3::new(i as f32 * 120., 0., 0.), 1.));
+        }
+        assert!(stuck.stalled(Vec3::ZERO, 1.));
+        assert!(!moving.stalled(Vec3::new(960., 0., 0.), 1.));
+    }
 
     #[test]
     fn rejoin_keeps_moving_past_an_already_crossed_navmesh_seam() {
