@@ -15,6 +15,7 @@ mod lake;
 mod lucky38;
 mod nellis;
 mod travel;
+mod weather;
 use dialogue::conversation;
 use travel::objective;
 pub(super) use travel::target;
@@ -155,6 +156,9 @@ impl Pilot {
         let Some(w) = v.world else {
             return Err("No world after chapter".into());
         };
+        if let Some(pad) = weather::prompt(v, &v.esm.quests[&id], self.goal)? {
+            return Ok(Some(pad));
+        }
         if let AppOverlay::PipBoy(pb) = v.overlay {
             if let Some(pad) = self.returns.menu(v, pb) {
                 return Ok(Some(pad));
@@ -880,6 +884,7 @@ pub(super) fn check_route_metadata(esm: &crate::EsmIndex) {
     nellis::check(esm);
     lake::check(esm);
     travel::check_strip_gates(esm);
+    weather::check(esm);
     let graph = CellPortalGraph::from_esm(esm);
     let mut from = PortalNode::Worldspace(esm.default_world().unwrap().form_id);
     for (name, indices) in [
