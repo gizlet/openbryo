@@ -1325,6 +1325,89 @@ fn player_overlaps_door_xy(foot_pos: Vec3, radius: f32, door_aabb: &Aabb) -> boo
     dx * dx + dy * dy <= r * r
 }
 
+/// Advance non-XTEL doors, including automatic opening for nearby moving NPCs,
+/// capsule-safe closing, collision thresholds and latch sounds.
+fn advance_swing_doors(
+    scene: &mut Scene,
+    esm: &EsmIndex,
+    rpg: &RpgState,
+    runtimes: &[ActorRuntime],
+    player_foot: Vec3,
+    dt: f32,
+) -> (Vec<f32>, Vec<(String, [f32; 3])>) {
+    let mut swing_door_progress: Vec<f32> = Vec::with_capacity(scene.swing_doors.len());
+    let mut door_sfx_events: Vec<(String, [f32; 3])> = Vec::new();
+    for sd in &mut scene.swing_doors {
+        // Lightweight NPC auto-open
+        let is_unlocked = rpg.effective_lock(sd.refr_form_id, sd.lock).is_none();
+        if !sd.is_open && is_unlocked && rpg.is_ref_enabled(esm, sd.refr_form_id)
+            && !rpg.destroyed_refs.contains(&sd.refr_form_id)
+            && !rpg.disabled_path_links.contains(&sd.refr_form_id)
+            && esm.resolve_object_script(sd.base_id).is_none()
+        {
+            let dcenter = sd.aabb.center();
+            let npc_near = runtimes.iter().any(|rt| {
+                rt.is_alive_active()
+                    && matches!(
+                        rt.state,
+                        ActorAiState::Walk | ActorAiState::Follow | ActorAiState::Chase
+                    )
+                    && (rt.pos.z - sd.aabb.min.z).abs() < 90.0
+                    && (rt.pos.x - dcenter.x).hypot(rt.pos.y - dcenter.y) <= 85.0
+            });
+            if npc_near {
+                // A passing actor can move a leaf in this scene without
+                // changing the last persistent player or script request.
+                sd.is_open = true;
+                if let Some(ref sfx) = sd.open_sound_path {
+                    door_sfx_events.push((sfx.clone(), dcenter.to_array()));
+                }
+            }
+        }
+
+        let target = if sd.is_open { 1.0f32 } else { 0.0f32 };
+        let prev_prog = sd.open_progress;
+        let prev_col_open = sd.open_progress > 0.35;
+        if (sd.open_progress - target).abs() > 1e-4 {
+            let step = dt / sd.open_duration.max(0.25);
+            if sd.open_progress < target {
+                sd.open_progress = (sd.open_progress + step).min(target);
+            } else {
+                let next_prog = (sd.open_progress - step).max(target);
+                if prev_col_open
+                    && next_prog <= 0.38
+                    && (player_overlaps_door_xy(player_foot, PLAYER_RADIUS, &sd.aabb)
+                        || scene.actors.iter().zip(runtimes.iter()).any(|(a, rt)| {
+                            let (radius, _) = actor_capsule_dims(&a.local_aabb, rt.scale_override, a.is_creature);
+                            rt.is_alive_active() && player_overlaps_door_xy(rt.pos, radius, &sd.aabb)
+                        }))
+                {
+                    // Pause closing at 0.38 until the player clears the doorway.
+                    sd.open_progress = 0.38;
+                } else {
+                    sd.open_progress = next_prog;
+                }
+            }
+            let now_col_open = sd.open_progress > 0.35;
+            if now_col_open != prev_col_open {
+                sd.sync_collision(&mut scene.collider, esm, rpg);
+            }
+            if !sd.is_open && prev_prog > 0.06 && sd.open_progress <= 0.06 {
+                if let Some(sfx) = sd
+                    .close_sound_path
+                    .as_deref()
+                    .or(sd.open_sound_path.as_deref())
+                {
+                    door_sfx_events
+                        .push((sfx.to_string(), sd.aabb.center().to_array()));
+                }
+            }
+        }
+        swing_door_progress.push(sd.open_progress);
+    }
+    (swing_door_progress, door_sfx_events)
+}
+
 /// Returns `true` when an equipped firearm ejects physical brass shell casings (excludes energy/melee/explosive).
 fn weapon_ejects_brass(esm: &EsmIndex, weapon_id: Option<u32>) -> bool {
     let Some(w) = weapon_id.and_then(|id| esm.weapons.get(&id)) else {
@@ -3573,6 +3656,16 @@ fn format_period_label(hour: f32, lang: UiLang) -> String {
     } else {
         lang.pick("Night", "深夜").to_string()
     }
+}
+
+// Keep the physical stance and the script-visible furniture reference in sync.
+fn seat_player(
+    player: &mut PlayerController,
+    state: &mut RpgState,
+    seat: &openbryo_world::scene::FurnitureInstance,
+) {
+    player.sit_on(seat.pos, seat.rot_z, seat.aabb);
+    state.player_furniture_ref_id = Some(seat.form_id);
 }
 
 fn build_sleep_wait_ui(sw: &SleepWaitState, location: &str, lang: UiLang) -> SleepWaitUiState {
@@ -16721,11 +16814,9 @@ fn main() {
                         let furn = &scene.furniture[idx];
                         match furn.kind {
                             FurnitureKind::Chair | FurnitureKind::Bench => {
-                                let furn_fid = furn.form_id;
                                 let furn_name = furn.name.clone();
                                 crouch_toggled = false;
-                                player.sit_on(furn.pos, furn.rot_z, furn.aabb);
-                                rpg.player_furniture_ref_id = Some(furn_fid);
+                                seat_player(player, &mut rpg, furn);
                                 if let Some(sfx) = ui_ok_wav.as_deref() {
                                     audio.play_vfs_wav(&vfs, sfx, 0.45);
                                 }
@@ -18931,80 +19022,8 @@ fn main() {
                     streamer.record_index_bytes(ds.manifest().index_bytes as usize);
                 }
             }
-            // Smoothly advance animated non-XTEL swinging/sliding doors:
-            // - Lightweight NPC auto-open within 85u for closed, unlocked doors
-            // - Player-capsule safe-close pause at 0.38 so doors never trap/clip the player
-            // - Latch sound triggered when closing crosses <= 0.06
-            let mut swing_door_progress: Vec<f32> = Vec::with_capacity(scene.swing_doors.len());
-            let mut door_sfx_events: Vec<(String, [f32; 3])> = Vec::new();
-            for sd in &mut scene.swing_doors {
-                // Lightweight NPC auto-open
-                let is_unlocked = rpg.effective_lock(sd.refr_form_id, sd.lock).is_none();
-                if !sd.is_open && is_unlocked && rpg.is_ref_enabled(&esm, sd.refr_form_id)
-                    && !rpg.destroyed_refs.contains(&sd.refr_form_id)
-                    && !rpg.disabled_path_links.contains(&sd.refr_form_id)
-                    && esm.resolve_object_script(sd.base_id).is_none()
-                {
-                    let dcenter = sd.aabb.center();
-                    let npc_near = runtimes.iter().any(|rt| {
-                        rt.is_alive_active()
-                            && matches!(
-                                rt.state,
-                                ActorAiState::Walk | ActorAiState::Follow | ActorAiState::Chase
-                            )
-                            && (rt.pos.z - sd.aabb.min.z).abs() < 90.0
-                            && (rt.pos.x - dcenter.x).hypot(rt.pos.y - dcenter.y) <= 85.0
-                    });
-                    if npc_near {
-                        // A passing actor can move a leaf in this scene without
-                        // changing the last persistent player or script request.
-                        sd.is_open = true;
-                        if let Some(ref sfx) = sd.open_sound_path {
-                            door_sfx_events.push((sfx.clone(), dcenter.to_array()));
-                        }
-                    }
-                }
-
-                let target = if sd.is_open { 1.0f32 } else { 0.0f32 };
-                let prev_prog = sd.open_progress;
-                let prev_col_open = sd.open_progress > 0.35;
-                if (sd.open_progress - target).abs() > 1e-4 {
-                    let step = dt / sd.open_duration.max(0.25);
-                    if sd.open_progress < target {
-                        sd.open_progress = (sd.open_progress + step).min(target);
-                    } else {
-                        let next_prog = (sd.open_progress - step).max(target);
-                        if prev_col_open
-                            && next_prog <= 0.38
-                            && (player_overlaps_door_xy(player.foot_pos, PLAYER_RADIUS, &sd.aabb)
-                                || scene.actors.iter().zip(runtimes.iter()).any(|(a, rt)| {
-                                    let (radius, _) = actor_capsule_dims(&a.local_aabb, rt.scale_override, a.is_creature);
-                                    rt.is_alive_active() && player_overlaps_door_xy(rt.pos, radius, &sd.aabb)
-                                }))
-                        {
-                            // Pause closing at 0.38 until the player clears the doorway.
-                            sd.open_progress = 0.38;
-                        } else {
-                            sd.open_progress = next_prog;
-                        }
-                    }
-                    let now_col_open = sd.open_progress > 0.35;
-                    if now_col_open != prev_col_open {
-                        sd.sync_collision(&mut scene.collider, &esm, &rpg);
-                    }
-                    if !sd.is_open && prev_prog > 0.06 && sd.open_progress <= 0.06 {
-                        if let Some(sfx) = sd
-                            .close_sound_path
-                            .as_deref()
-                            .or(sd.open_sound_path.as_deref())
-                        {
-                            door_sfx_events
-                                .push((sfx.to_string(), sd.aabb.center().to_array()));
-                        }
-                    }
-                }
-                swing_door_progress.push(sd.open_progress);
-            }
+            let (swing_door_progress, door_sfx_events) =
+                advance_swing_doors(scene, &esm, &rpg, runtimes, player.foot_pos, dt);
             for (sfx, pos) in door_sfx_events {
                 play_soun_or_path(
                     &mut audio,
@@ -20157,6 +20176,8 @@ mod door_state_tests;
 mod valley_gate_tests;
 #[cfg(test)]
 mod activation_tests;
+#[cfg(test)]
+mod furniture_event_tests;
 #[cfg(test)]
 mod placed_note_tests;
 #[cfg(test)]
