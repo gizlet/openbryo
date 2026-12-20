@@ -264,7 +264,7 @@ impl Nav {
 }
 
 #[cfg(test)]
-mod focus_tests {
+mod tests {
     use super::*;
 
     #[test]
@@ -280,5 +280,31 @@ mod focus_tests {
             assert!(!goal.matches(LookHit::Door(7)));
             assert!(!goal.matches(LookHit::Container(8)));
         }
+    }
+
+    #[test]
+    fn only_the_visible_intended_index_is_accepted() {
+        assert!(Goal::Door(2).matches(LookHit::Door(2)));
+        assert!(!Goal::Door(2).matches(LookHit::Door(1)));
+        assert!(!Goal::Door(2).matches(LookHit::Activator(2)));
+        assert!(!Goal::Furniture(1).matches(LookHit::None));
+        let actor = LookHit::Actor {
+            index: 3,
+            dist: 220.0,
+        };
+        assert!(Goal::Actor(3).matches(actor));
+        assert!(!Goal::Follow(3).matches(actor));
+        assert!(!Goal::Actor(3).matches(LookHit::Actor {
+            index: 3,
+            dist: 400.0
+        }));
+    }
+    #[test]
+    fn turns_respect_pad_limits_and_dead_zone() {
+        let dt = 1.0 / 30.0;
+        assert_eq!(stick(180.0, 130.0, dt), 1.0);
+        assert_eq!(stick(-180.0, 130.0, dt), -1.0);
+        assert!(stick(0.5, 130.0, dt) >= 0.15);
+        assert_eq!(stick(0.01, 130.0, dt), 0.0);
     }
 }

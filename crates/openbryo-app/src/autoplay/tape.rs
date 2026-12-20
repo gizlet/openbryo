@@ -271,7 +271,9 @@ impl Tape {
         if let Some(path) = &opts.record {
             tape.human = !opts.ch1;
             let mut writer = BufWriter::new(File::create(path).map_err(|e| e.to_string())?);
-            let ver = option_env!("GIT_SHA").unwrap_or("unknown");
+            let ver = option_env!("GIT_SHA")
+                .or(option_env!("GITHUB_SHA"))
+                .unwrap_or("unknown");
             let argv = std::env::args()
                 .skip(1)
                 .map(|s| quote(&s))

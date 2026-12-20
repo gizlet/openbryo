@@ -393,18 +393,22 @@ impl Driver {
                 );
             }
         }
-        self.delay -= dt as f32;
+        self.delay -= dt;
         let next = if self.previous.buttons != 0 {
             InputFrame::default()
         } else if !matches!(view.overlay, AppOverlay::None) {
-            self.ui.select(&view)?
+            self.ui.select(view)?
         } else if view.wakeup {
             InputFrame::press(crate::CONTROLLER_BUTTON_A)
         } else if self.delay > 0.0 || view.dialogue_camera {
             InputFrame::default()
         } else if let Some(w) = view.world {
-            let goal = goals::objective(&view);
-            let track_motion = matches!((goal,self.last_goal),(Some(nav::Goal::Shoot(a)),Some(nav::Goal::Shoot(b)))|(Some(nav::Goal::Reach(a)),Some(nav::Goal::Reach(b))) if nav::dist(a,b)<24.0);
+            let goal = goals::objective(view);
+            let track_motion = matches!(
+                (goal, self.last_goal),
+                (Some(nav::Goal::Shoot(a)), Some(nav::Goal::Shoot(b)))
+                | (Some(nav::Goal::Reach(a)), Some(nav::Goal::Reach(b))) if nav::dist(a,b)<24.0
+            );
             if !track_motion && goal != self.last_goal {
                 println!("[goal] f={} {goal:?} {}", self.frame, view.snapshot());
                 self.last_goal = goal;
@@ -423,9 +427,9 @@ impl Driver {
                     InputFrame::default()
                 }
             } else if let Some(goal) = goal {
-                let pad = self.nav.approach(&view, goal, dt as f32)?;
+                let pad = self.nav.approach(view, goal, dt)?;
                 let pad = if matches!(goal, nav::Goal::Shoot(_)) {
-                    self.combat.engage(&view, pad, dt as f32)?
+                    self.combat.engage(view, pad, dt)?
                 } else {
                     pad
                 };
