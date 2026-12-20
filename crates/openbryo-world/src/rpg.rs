@@ -3299,6 +3299,7 @@ impl RpgState {
             speaker_factions: Vec::new(),
             actor_dispositions: self.actor_dispositions.clone(),
             ref_ownership_overrides: self.ref_ownership_overrides.clone(),
+            vats_camera: None,
             target_ref_id: 0x0000_0014,
             target_base_id: 0x0000_0007,
             linked_ref_id: None,

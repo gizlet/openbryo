@@ -2354,7 +2354,10 @@ impl ScriptDirector {
             let crippled = before.map(|s| {
                 shot.hit && s.limb_conditions[limb.index()] > 0.0 && rt.limb_conditions[limb.index()] <= 0.0
             });
+            let height = rt.world_aabb.max.z - rt.world_aabb.min.z;
             Some(VatsConditionState {
+                target_ref: Some(rt.form_id),
+                target_height: (height.is_finite() && height > 0.0).then_some(height),
                 weapon: Some(rpg.equipped_weapon.unwrap_or(0)),
                 target_base: before.map(|s| s.base_id),
                 distance: Some(rt.pos.sub(player_pos).length()),

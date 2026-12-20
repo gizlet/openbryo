@@ -2467,6 +2467,18 @@ pub struct NavMeshRecord {
     pub door_portals: Vec<NavMeshDoorPortal>,
 }
 
+/// Camera offsets in world units along right, left, back and front of a VATS shot.
+/// The probe horizon is a lower bound for an unobstructed rail, never a wall.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct VatsCameraSpace {
+    pub area_free: [f32; 4],
+    pub target_visible: [f32; 4],
+}
+
+impl VatsCameraSpace {
+    pub const LIMIT: f32 = 512.0;
+}
+
 /// Evaluation context for `CTDA` dialogue/quest/package conditions.
 #[derive(Clone, Debug, Default)]
 pub struct ConditionContext {
@@ -2481,6 +2493,8 @@ pub struct ConditionContext {
     /// Script edits may postdate the last director snapshot.
     pub actor_dispositions: HashMap<u32, i32>,
     pub ref_ownership_overrides: HashMap<u32, Option<u32>>,
+    /// Exists only during selection of a path for the current VATS shot.
+    pub vats_camera: Option<VatsCameraSpace>,
     /// Target (`CTDA run_on == 1`) reference FormID (`0` defaults to Player `0x0000_0014`).
     pub target_ref_id: u32,
     /// Target (`CTDA run_on == 1`) base FormID (`0` resolves the target reference).
@@ -2840,6 +2854,15 @@ pub const CTDA_IS_OWNER: u16 = 278;
 pub const CTDA_EXISTS: u16 = 415;
 pub const CTDA_GET_GROUP_MEMBER_COUNT: u16 = 416;
 pub const CTDA_GET_GROUP_TARGET_COUNT: u16 = 417;
+pub const CTDA_GET_VATS_TARGET_HEIGHT: u16 = 235;
+pub const CTDA_GET_VATS_RIGHT_AREA_FREE: u16 = 518;
+pub const CTDA_GET_VATS_LEFT_AREA_FREE: u16 = 519;
+pub const CTDA_GET_VATS_BACK_AREA_FREE: u16 = 520;
+pub const CTDA_GET_VATS_FRONT_AREA_FREE: u16 = 521;
+pub const CTDA_GET_VATS_RIGHT_TARGET_VISIBLE: u16 = 525;
+pub const CTDA_GET_VATS_LEFT_TARGET_VISIBLE: u16 = 526;
+pub const CTDA_GET_VATS_BACK_TARGET_VISIBLE: u16 = 527;
+pub const CTDA_GET_VATS_FRONT_TARGET_VISIBLE: u16 = 528;
 
 // One bit per u16 (including extender IDs) and a hard cap on actual stderr output.
 static UNIMPLEMENTED_CTDA_LOGGED: [std::sync::atomic::AtomicU64; 1024] =
@@ -3411,6 +3434,33 @@ fn eval_condition_inner(
             flag(weapon()?.is_some_and(|w| list.entries.contains(&w.form_id)))
         }
         CTDA_GET_VATS_VALUE => vats_value(frame?.vats.as_ref()?, esm, cond.param1, cond.param2)?,
+        CTDA_GET_VATS_TARGET_HEIGHT => frame?.vats?.target_height?,
+        CTDA_GET_VATS_RIGHT_AREA_FREE
+        | CTDA_GET_VATS_LEFT_AREA_FREE
+        | CTDA_GET_VATS_BACK_AREA_FREE
+        | CTDA_GET_VATS_FRONT_AREA_FREE
+        | CTDA_GET_VATS_RIGHT_TARGET_VISIBLE
+        | CTDA_GET_VATS_LEFT_TARGET_VISIBLE
+        | CTDA_GET_VATS_BACK_TARGET_VISIBLE
+        | CTDA_GET_VATS_FRONT_TARGET_VISIBLE => {
+            // Only the player-fired camera origin has been measured.
+            if cond.param1 != 0 || !subj_is_player || frame?.vats.is_none() {
+                return None;
+            }
+            let space = ctx.vats_camera?;
+            let distance = if cond.func_id >= CTDA_GET_VATS_RIGHT_TARGET_VISIBLE {
+                space.target_visible[usize::from(cond.func_id - CTDA_GET_VATS_RIGHT_TARGET_VISIBLE)]
+            } else {
+                space.area_free[usize::from(cond.func_id - CTDA_GET_VATS_RIGHT_AREA_FREE)]
+            };
+            if distance >= VatsCameraSpace::LIMIT {
+                let rhs = if cond.use_global() { resolve_global(cond.comp_val.to_bits())? } else { cond.comp_val };
+                if rhs >= VatsCameraSpace::LIMIT - 1e-3 {
+                    return None;
+                }
+            }
+            distance
+        }
         CTDA_GET_DESTROYED => flag(
             ctx.destroyed_refs.contains(&subj_ref)
                 || ctx.script_locals.get(&(subj_ref, 0xFF02)).is_some_and(|v| *v > 0.5),
@@ -9497,6 +9547,14 @@ impl FormIdRemapper {
             | CTDA_GET_HEADING_ANGLE
             | CTDA_IS_OWNER
             | CTDA_EXISTS
+            | CTDA_GET_VATS_RIGHT_AREA_FREE
+            | CTDA_GET_VATS_LEFT_AREA_FREE
+            | CTDA_GET_VATS_BACK_AREA_FREE
+            | CTDA_GET_VATS_FRONT_AREA_FREE
+            | CTDA_GET_VATS_RIGHT_TARGET_VISIBLE
+            | CTDA_GET_VATS_LEFT_TARGET_VISIBLE
+            | CTDA_GET_VATS_BACK_TARGET_VISIBLE
+            | CTDA_GET_VATS_FRONT_TARGET_VISIBLE
             | CTDA_GET_IN_CELL_PARAM
             | CTDA_IS_CURRENT_FURNITURE_REF
             | CTDA_IS_CURRENT_FURNITURE_OBJ
@@ -23228,7 +23286,7 @@ mod tests {
         assert!(flags[&0x0300_0801]);
         read_child_flags(&race(false), Some(&remap), &mut flags).unwrap();
         assert!(!flags[&0x0300_0801]);
-        for id in [76, 99, 278, 415, 612] {
+        for id in [76, 99, 278, 415, 518, 519, 520, 521, 525, 526, 527, 528, 612] {
             assert_eq!(remap.remap_condition(condition(id, 0x0100_0801, 1.0)).param1, 0x0300_0801);
         }
         let c = Condition { param2: 0x0100_0801, ..condition(408, 0, 1.0) };

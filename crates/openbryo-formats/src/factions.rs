@@ -103,6 +103,8 @@ pub struct ActiveConditionEffect {
 pub struct VatsConditionState {
     pub weapon: Option<u32>,
     pub target_base: Option<u32>,
+    pub target_ref: Option<u32>,
+    pub target_height: Option<f32>,
     pub distance: Option<f32>,
     pub target_part_av: Option<u32>,
     pub action: Option<u32>,

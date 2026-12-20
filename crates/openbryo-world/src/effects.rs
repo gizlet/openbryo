@@ -6,7 +6,8 @@
 use std::collections::HashMap;
 
 use openbryo_formats::esm::{
-    havok_material_to_impact_index, CamsRecord, EsmIndex, IMPACT_MAT_DIRT, IMPACT_MAT_GRASS,
+    eval_conditions_with_esm, havok_material_to_impact_index, CamsRecord, ConditionContext, EsmIndex,
+    VatsCameraSpace, IMPACT_MAT_DIRT, IMPACT_MAT_GRASS,
     IMPACT_MAT_METAL, IMPACT_MAT_ORGANIC, IMPACT_MAT_ORGANIC_BUG, IMPACT_MAT_ORGANIC_GLOW,
     IMPACT_MAT_STONE, IMPACT_MAT_WATER,
 };
@@ -1538,6 +1539,51 @@ struct ActiveKillCam {
     target_pct: f32,
 }
 
+const CAMERA_RADIUS: f32 = 10.0;
+
+/// Measure the horizontal camera rails in the shooter's eye-to-impact frame.
+/// A wall may leave the rail itself free but occlude the hit point from it.
+/// Sample that second segment independently up to the first occlusion and
+/// refine the boundary. Do this once per lethal shot, never per path or frame.
+fn vats_camera_space(collider: &SpatialCollider, eye: Vec3, target: Vec3) -> Option<VatsCameraSpace> {
+    if (collider.triangle_count() == 0 && collider.terrain().is_empty())
+        || !eye.to_array().into_iter().chain(target.to_array()).all(f32::is_finite)
+    {
+        return None;
+    }
+    let axis = Vec3::new(target.x - eye.x, target.y - eye.y, 0.0);
+    if axis.length_sq() <= 1e-4 || !axis.length_sq().is_finite() {
+        return None;
+    }
+    let forward = axis.normalize_or_z();
+    let right = forward.cross(Vec3::Z);
+    let mut space = VatsCameraSpace { area_free: [0.0; 4], target_visible: [0.0; 4] };
+    let clear_origin = crate::combat::has_los(collider, eye, target);
+    for (i, dir) in [right, right.scale(-1.0), forward.scale(-1.0), forward].into_iter().enumerate() {
+        let free = collider.sphere_sweep(eye, dir, VatsCameraSpace::LIMIT, CAMERA_RADIUS)
+            .map_or(VatsCameraSpace::LIMIT, |(_, _, t)| t);
+        space.area_free[i] = free;
+        if !clear_origin {
+            continue;
+        }
+        let visible = |offset| crate::combat::has_los(collider, eye.add(dir.scale(offset)), target);
+        let mut last = 0.0;
+        while last < free {
+            let mut next = (last + CAMERA_RADIUS).min(free);
+            if !visible(next) {
+                for _ in 0..14 {
+                    let mid = (last + next) * 0.5;
+                    if visible(mid) { last = mid; } else { next = mid; }
+                }
+                break;
+            }
+            last = next;
+        }
+        space.target_visible[i] = last;
+    }
+    Some(space)
+}
+
 /// Manages authentic Bethesda `CPTH`/`CAMS` slow-motion kill-cam playback with wall-sweep clamping
 /// and immediate cancel-on-input.
 #[derive(Clone, Debug, Default)]
@@ -1572,7 +1618,37 @@ impl KillCamController {
         self.active = None;
     }
 
-    /// Select a matching `CPTH -> CAMS` camera shot from `esm` and activate cinematic slow-motion.
+    /// Evaluate the path's CTDA list against just this resolved shot. A camera
+    /// rejection must not change the shot, inventory, RNG state or current camera.
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_trigger_vats(
+        &mut self,
+        esm: &EsmIndex,
+        kind: KillCamKind,
+        attacker_eye: Vec3,
+        target_anchor: Vec3,
+        seed: u32,
+        collider: &SpatialCollider,
+        rpg: &crate::rpg::RpgState,
+    ) -> bool {
+        let Some(shot) = rpg.world_snapshot.condition_frame().and_then(|f| f.vats) else {
+            return false;
+        };
+        if !rpg.world_snapshot.loaded || shot.fatal != Some(true) {
+            return false;
+        }
+        let Some(target) = shot.target_ref.filter(|id| *id != 0) else { return false };
+        let Some(distance) = shot.distance.filter(|d| d.is_finite() && *d >= 0.0) else { return false };
+        let mut ctx = rpg.build_condition_context(crate::polish::PLAYER_BASE_ID, None, false, None);
+        ctx.distance_to_player = Some(distance);
+        ctx.target_ref_id = target;
+        ctx.target_base_id = shot.target_base.unwrap_or(0);
+        ctx.vats_camera = vats_camera_space(collider, attacker_eye, target_anchor);
+        let selected = select_cams_shot_inner(esm, kind, seed, Some(&mut ctx));
+        self.start(esm, kind, attacker_eye, target_anchor, seed, selected)
+    }
+
+    /// With no live VATS action, only unconditional paths are eligible.
     #[allow(clippy::too_many_arguments)]
     pub fn try_trigger(
         &mut self,
@@ -1583,7 +1659,23 @@ impl KillCamController {
         seed: u32,
     ) -> bool {
         let shot = select_cams_shot(esm, kind, seed);
+        self.start(esm, kind, attacker_eye, target_anchor, seed, shot)
+    }
+
+    fn start(
+        &mut self,
+        esm: &EsmIndex,
+        kind: KillCamKind,
+        attacker_eye: Vec3,
+        target_anchor: Vec3,
+        seed: u32,
+        shot: Option<&CamsRecord>,
+    ) -> bool {
+        if !attacker_eye.to_array().into_iter().chain(target_anchor.to_array()).all(f32::is_finite) {
+            return false;
+        }
         let (shot_id, shot_edid, style, time_mult, duration, target_pct) = match shot {
+            None if !esm.camera_paths.is_empty() => return false,
             Some(c) => {
                 let style = if c.location == 1 {
                     KillCamStyle::ProjectileChase
@@ -1713,7 +1805,7 @@ impl KillCamController {
         let sweep_len = sweep_delta.length();
         let safe_eye = if sweep_len > 4.0 {
             let sweep_dir = sweep_delta.scale(1.0 / sweep_len);
-            let safe_dist = match collider.sphere_sweep(look_at, sweep_dir, sweep_len, 10.0) {
+            let safe_dist = match collider.sphere_sweep(look_at, sweep_dir, sweep_len, CAMERA_RADIUS) {
                 Some((_pt, _n, center_t)) => (center_t - 4.0).clamp(sweep_len * 0.18, sweep_len),
                 None => sweep_len,
             };
@@ -1745,17 +1837,31 @@ impl KillCamController {
     }
 }
 
-/// Choose a real `CAMS` camera shot via `CPTH::shot_ids` (matching melee vs ranged/V.A.T.S.),
-/// falling back cleanly to `esm.camera_shots`.
+/// Without a live action, conditional CPTH records cannot supply camera shots.
 pub fn select_cams_shot<'a>(
     esm: &'a EsmIndex,
     kind: KillCamKind,
     seed: u32,
 ) -> Option<&'a CamsRecord> {
-    let mut candidates: Vec<&CamsRecord> = Vec::new();
+    select_cams_shot_inner(esm, kind, seed, None)
+}
 
-    // 1. Prefer CAMS referenced by CPTH camera paths whose EDID/action fits `kind`.
+fn select_cams_shot_inner<'a>(
+    esm: &'a EsmIndex,
+    kind: KillCamKind,
+    seed: u32,
+    mut context: Option<&mut ConditionContext>,
+) -> Option<&'a CamsRecord> {
+    let mut candidates: Vec<&CamsRecord> = Vec::new();
     for cpth in esm.camera_paths.values() {
+        if !cpth.conditions.is_empty() {
+            let Some(ctx) = context.as_deref_mut() else { continue };
+            // Deterministic per-path roll independent of HashMap iteration and combat RNG.
+            ctx.random_percent = Some((hash_u32(seed ^ cpth.form_id) % 100) as f32);
+            if !eval_conditions_with_esm(&cpth.conditions, ctx, esm) {
+                continue;
+            }
+        }
         for &sid in &cpth.shot_ids {
             let Some(cams) = esm.camera_shots.get(&sid) else {
                 continue;
@@ -1774,8 +1880,9 @@ pub fn select_cams_shot<'a>(
         }
     }
 
-    // 2. Broaden to all CAMS records if CPTH filtering yielded none.
-    if candidates.is_empty() {
+    // Older tables can contain CAMS alone. Never resurrect a rejected CPTH
+    // by considering all its shots individually.
+    if esm.camera_paths.is_empty() {
         candidates.extend(esm.camera_shots.values());
     }
     if candidates.is_empty() {
@@ -1942,8 +2049,7 @@ mod tests {
         assert!(!add_batches.is_empty());
     }
 
-    #[test]
-    fn kill_cam_selects_cams_clamps_wall_and_cancels() {
+    fn camera_fixture() -> EsmIndex {
         let mut esm = empty_esm();
         esm.camera_shots.insert(
             0x700,
@@ -1972,6 +2078,95 @@ mod tests {
                 shot_ids: vec![0x700],
             },
         );
+        esm
+    }
+
+    #[test]
+    fn ctda_vats_camera_clearance_and_los_gate_the_path_without_replaying_the_shot() {
+        use openbryo_formats::esm::{Condition, WorldSnapshot};
+        use openbryo_formats::factions::VatsConditionState;
+        let mut esm = camera_fixture();
+        let eye = Vec3::new(0.0, 0.0, 80.0);
+        let hit = Vec3::new(0.0, 200.0, 80.0);
+        let mut collider = SpatialCollider::default();
+        assert_eq!(vats_camera_space(&collider, eye, hit), None);
+        // Back wall 50 units behind the shooter. The camera needs 10 units of clearance.
+        let mut wall = |x, y, width| {
+            let a = Vec3::new(x, y, 0.0);
+            let b = Vec3::new(x + width, y, 0.0);
+            let c = a.add(Vec3::Z.scale(160.0));
+            let d = b.add(Vec3::Z.scale(160.0));
+            collider.add_triangle(a, b, c);
+            collider.add_triangle(c, b, d);
+        };
+        wall(-120.0, -50.0, 240.0);
+        // Off-axis wall half way to the hit: only the right rail loses LOS at 40.
+        wall(20.0, 100.0, 300.0);
+        let space = vats_camera_space(&collider, eye, hit).unwrap();
+        assert!((space.area_free[2] - 40.0).abs() < 0.01);
+        assert!(space.area_free[0] >= 60.0);
+        assert!((space.target_visible[0] - 40.0).abs() < 0.01);
+        assert!(space.target_visible[1] >= 60.0);
+        assert_eq!(vats_camera_space(&collider, eye, eye), None);
+        assert_eq!(vats_camera_space(&collider, eye, Vec3::new(f32::NAN, 0.0, 0.0)), None);
+
+        let mut rpg = crate::rpg::RpgState::default();
+        let kind = KillCamKind::VatsLethal;
+        let mut kc = KillCamController::new();
+        let cond = |func_id, comp_val| Condition {
+            func_id,
+            comp_val,
+            operator: 3 << 5,
+            param1: 0,
+            param2: 0,
+            reference: 0,
+            run_on: 0,
+        };
+        let mut world = WorldSnapshot { loaded: true, ..Default::default() };
+        let shot = VatsConditionState {
+            fatal: Some(true),
+            target_ref: Some(34),
+            target_height: Some(118.0),
+            distance: Some(200.0),
+            ..Default::default()
+        };
+        let rejected = cond(525, 60.0);
+        esm.camera_paths.get_mut(&0x701).unwrap().conditions = vec![rejected];
+        assert!(!kc.try_trigger(&esm, kind, eye, hit, 1));
+        assert!(!kc.try_trigger_vats(&esm, kind, eye, hit, 1, &collider, &rpg));
+        world.condition_frame_mut().vats = Some(shot);
+        rpg.world_snapshot = std::sync::Arc::new(world);
+        assert!(!kc.try_trigger_vats(&esm, kind, eye, hit, 1, &collider, &rpg));
+        assert!(!kc.is_active());
+        assert_eq!(rpg.world_snapshot.condition_frame().unwrap().vats, Some(shot));
+        let ok = [
+            cond(518, 60.0), cond(519, 60.0), cond(520, 40.0), cond(521, 60.0),
+            cond(526, 60.0), cond(527, 30.0), cond(528, 60.0), cond(235, 118.0),
+            Condition { param1: 11, ..cond(408, 1.0) },
+        ];
+        esm.camera_paths.get_mut(&0x701).unwrap().conditions = ok.to_vec();
+        assert!(kc.try_trigger_vats(&esm, kind, eye, hit, 1, &collider, &rpg));
+        assert_eq!(kc.shot_id(), Some(0x700));
+        for unknown in [
+            Condition { param1: 44, ..cond(518, 0.0) },
+            Condition { operator: 0, ..cond(525, 0.0) },
+            cond(518, 1000.0),
+        ] {
+            esm.camera_paths.get_mut(&0x701).unwrap().conditions = vec![unknown];
+            let empty = SpatialCollider::default();
+            let geometry = if unknown.func_id == 525 { &empty } else { &collider };
+            assert!(!kc.try_trigger_vats(&esm, kind, eye, hit, 2, geometry, &rpg));
+            assert_eq!(kc.shot_id(), Some(0x700));
+        }
+        kc.cancel();
+        esm.camera_paths.clear();
+        assert!(kc.try_trigger(&esm, kind, eye, hit, 2));
+        assert_eq!(kc.shot_id(), Some(0x700));
+    }
+
+    #[test]
+    fn kill_cam_selects_cams_clamps_wall_and_cancels() {
+        let esm = camera_fixture();
         let mut kc = KillCamController::new();
         assert!(kc.try_trigger(
             &esm,
