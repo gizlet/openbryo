@@ -8396,7 +8396,12 @@ fn main() {
     if automated { input.sim_time = Some(0.0); }
     let mut last_time = input.now_seconds(&window);
     let start_time = last_time;
-    let mut frame_meter = frame_meter::FrameMeter::new(args.bench_frames);
+    let measure_route = hidden_run && args.autoplay.present == 1;
+    let mut frame_meter = if measure_route {
+        frame_meter::FrameMeter::for_route()
+    } else {
+        frame_meter::FrameMeter::new(args.bench_frames)
+    };
     let mut current_fps = 0.0f64;
     let mut toast_msg: Option<(String, f64)> = None;
     let mut corner_notifs: Vec<(String, f64)> = Vec::new();
@@ -10040,6 +10045,7 @@ fn main() {
                 hour,
                 &rpg,
             )
+            .with_live_actors(scene, runtimes, &esm)
             .with_metadata(
                 SaveSlotId::Quicksave.label_en(),
                 scene.display_name.clone(),
@@ -11517,6 +11523,7 @@ fn main() {
                                             hour,
                                             &rpg,
                                         )
+                                        .with_live_actors(scene, runtimes, &esm)
                                         .with_metadata(
                                             SaveSlotId::Quicksave.label_en(),
                                             scene.display_name.clone(),
@@ -12506,12 +12513,14 @@ fn main() {
                                     } else {
                                         KillCamKind::VatsLethal
                                     };
-                                    if kill_cam.try_trigger(
+                                    if kill_cam.try_trigger_vats(
                                         &esm,
                                         kind,
                                         player.eye_pos(),
                                         hit_pt,
                                         decal_seed,
+                                        &scene.collider,
+                                        &rpg,
                                     ) {
                                         kill_cam_target_idx = Some(shot.actor_idx);
                                     }
@@ -13048,6 +13057,7 @@ fn main() {
                                     hour,
                                     &rpg,
                                 )
+                                .with_live_actors(scene, runtimes, &esm)
                                 .with_metadata(
                                     SaveSlotId::Quicksave.label_en(),
                                     scene.display_name.clone(),
@@ -13442,6 +13452,7 @@ fn main() {
                                             hour,
                                             &rpg,
                                         )
+                                        .with_live_actors(scene, runtimes, &esm)
                                         .with_metadata(
                                             sel.slot.label_en(),
                                             scene.display_name.clone(),
@@ -18630,7 +18641,7 @@ fn main() {
         decal_ring.enforce_cap(max_decals);
         decal_ring.step(dt_sim);
 
-        // Fast non-blocking Autosave (< 5 ms JSON write) after door transitions, Fast Travel & quest progress
+        // Commit the autosave and previous valid generation after door transitions, Fast Travel & quest progress
         if trigger_autosave && !return_to_main_menu && rpg.hp > 0.0 {
             let (qtitle, _) = rpg.active_quest_objective_text(&esm);
             let sd = SaveData::from_runtime(
@@ -18643,6 +18654,7 @@ fn main() {
                 hour,
                 &rpg,
             )
+            .with_live_actors(scene, runtimes, &esm)
             .with_metadata(
                 SaveSlotId::Autosave.label_en(),
                 scene.display_name.clone(),
@@ -19769,6 +19781,13 @@ fn main() {
                 eprintln!("frame benchmark failed: {e}");
                 process::exit(1);
             }
+        }
+    }
+    if measure_route {
+        match frame_meter.report() {
+            Ok(stats) => println!("{stats} peak_rss_mib={:.2} cached_actor_geometry_mib={:.2}",
+                m7b_test::peak_rss_mib(), actor_templates.geometry_bytes() as f64 / 1048576.0),
+            Err(e) => eprintln!("Route frame sample unavailable: {e}"),
         }
     }
     if let Some(code) = autoplay_exit { process::exit(code); }

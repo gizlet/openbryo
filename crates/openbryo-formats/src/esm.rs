@@ -2467,6 +2467,18 @@ pub struct NavMeshRecord {
     pub door_portals: Vec<NavMeshDoorPortal>,
 }
 
+/// Camera offsets in world units along right, left, back and front of a VATS shot.
+/// The probe horizon is a lower bound for an unobstructed rail, never a wall.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct VatsCameraSpace {
+    pub area_free: [f32; 4],
+    pub target_visible: [f32; 4],
+}
+
+impl VatsCameraSpace {
+    pub const LIMIT: f32 = 512.0;
+}
+
 /// Evaluation context for `CTDA` dialogue/quest/package conditions.
 #[derive(Clone, Debug, Default)]
 pub struct ConditionContext {
@@ -2478,6 +2490,11 @@ pub struct ConditionContext {
     pub player_is_female: bool,
     pub speaker_voice_type_id: Option<u32>,
     pub speaker_factions: Vec<u32>,
+    /// Script edits may postdate the last director snapshot.
+    pub actor_dispositions: HashMap<u32, i32>,
+    pub ref_ownership_overrides: HashMap<u32, Option<u32>>,
+    /// Exists only during selection of a path for the current VATS shot.
+    pub vats_camera: Option<VatsCameraSpace>,
     /// Target (`CTDA run_on == 1`) reference FormID (`0` defaults to Player `0x0000_0014`).
     pub target_ref_id: u32,
     /// Target (`CTDA run_on == 1`) base FormID (`0` resolves the target reference).
@@ -2830,6 +2847,24 @@ pub const CTDA_GET_IS_CURRENT_PACKAGE: u16 = 161;
 pub const CTDA_IS_SNEAKING: u16 = 286;
 pub const CTDA_GET_IS_CREATURE_TYPE: u16 = 438;
 pub const CTDA_GET_FACTION_RELATION: u16 = 450;
+pub const CTDA_GET_SCALE: u16 = 24;
+pub const CTDA_GET_DISPOSITION: u16 = 76;
+pub const CTDA_GET_HEADING_ANGLE: u16 = 99;
+pub const CTDA_IS_FACING_UP: u16 = 106;
+pub const CTDA_IS_LEFT_UP: u16 = 285;
+pub const CTDA_IS_OWNER: u16 = 278;
+pub const CTDA_EXISTS: u16 = 415;
+pub const CTDA_GET_GROUP_MEMBER_COUNT: u16 = 416;
+pub const CTDA_GET_GROUP_TARGET_COUNT: u16 = 417;
+pub const CTDA_GET_VATS_TARGET_HEIGHT: u16 = 235;
+pub const CTDA_GET_VATS_RIGHT_AREA_FREE: u16 = 518;
+pub const CTDA_GET_VATS_LEFT_AREA_FREE: u16 = 519;
+pub const CTDA_GET_VATS_BACK_AREA_FREE: u16 = 520;
+pub const CTDA_GET_VATS_FRONT_AREA_FREE: u16 = 521;
+pub const CTDA_GET_VATS_RIGHT_TARGET_VISIBLE: u16 = 525;
+pub const CTDA_GET_VATS_LEFT_TARGET_VISIBLE: u16 = 526;
+pub const CTDA_GET_VATS_BACK_TARGET_VISIBLE: u16 = 527;
+pub const CTDA_GET_VATS_FRONT_TARGET_VISIBLE: u16 = 528;
 
 // One bit per u16 (including extender IDs) and a hard cap on actual stderr output.
 static UNIMPLEMENTED_CTDA_LOGGED: [std::sync::atomic::AtomicU64; 1024] =
@@ -3077,6 +3112,71 @@ fn vats_value(
     })
 }
 
+/// The live AI records individual combat targets. A group is one side of the
+/// current engagement. Allied combatants join through a common opponent, so a
+/// second fight involving the same faction elsewhere in the scene stays separate.
+/// Incoming attacks count too (the player has no AI target). Only run the graph
+/// walk on demand, never during ordinary scene sampling or AI ticks.
+fn combat_group_counts(ctx: &ConditionContext, esm: Option<&EsmIndex>, subject: u32) -> Option<(usize, usize)> {
+    use crate::factions::{REACTION_ALLY, REACTION_FRIEND};
+    const PLAYER: u32 = 0x14;
+    let world = &ctx.world;
+    let active = |id| {
+        !ctx.disabled_refs.contains(&id) && !ctx.dead_actors.contains(&id)
+            && (id == PLAYER || world.actors.get(&id).is_some_and(|a| !a.dead && !a.unconscious))
+    };
+    if !world.loaded || !active(subject) {
+        return None;
+    }
+    let mut encounters: HashMap<u32, Vec<u32>> = HashMap::new();
+    for (&id, actor) in &world.actors {
+        if !actor.in_combat || !active(id) {
+            continue;
+        }
+        let target = actor.combat_target;
+        if target == id || target == 0 || !active(target) {
+            if id == subject {
+                return None;
+            }
+            continue;
+        }
+        encounters.entry(id).or_default().push(target);
+        encounters.entry(target).or_default().push(id);
+    }
+    let player_side = |id| id == PLAYER || world.condition_frame().is_some_and(|f| f.player_allies.contains(&id));
+    let ally = |id| {
+        if player_side(subject) && player_side(id) {
+            return true;
+        }
+        let (Some(a), Some(b)) = (world.actors.get(&subject), world.actors.get(&id)) else {
+            return false;
+        };
+        matches!(ctx.faction_runtime.reaction_between(esm, &a.factions, &b.factions), REACTION_ALLY | REACTION_FRIEND)
+    };
+    let mut members = HashSet::from([subject]);
+    let mut opponents = HashSet::new();
+    let mut pending = vec![subject];
+    while let Some(member) = pending.pop() {
+        for &enemy in encounters.get(&member)? {
+            if members.contains(&enemy) {
+                return None; // conflicting combat orders within one side
+            }
+            if opponents.insert(enemy) {
+                for &other in encounters.get(&enemy)? {
+                    if !members.contains(&other) && ally(other) {
+                        if opponents.contains(&other) {
+                            return None;
+                        }
+                        members.insert(other);
+                        pending.push(other);
+                    }
+                }
+            }
+        }
+    }
+    Some((members.len(), opponents.len()))
+}
+
 fn eval_condition_inner(
     cond: &Condition,
     ctx: &ConditionContext,
@@ -3198,6 +3298,95 @@ fn eval_condition_inner(
                 _ => return None,
             }
         }
+        CTDA_GET_GROUP_MEMBER_COUNT | CTDA_GET_GROUP_TARGET_COUNT => {
+            let (members, targets) = combat_group_counts(ctx, esm, subj_ref)?;
+            if cond.func_id == CTDA_GET_GROUP_MEMBER_COUNT { members as f32 } else { targets as f32 }
+        }
+        CTDA_EXISTS => {
+            // A missing operand uses the actual calling reference. A default context
+            // has no caller. Unloaded records cannot prove that a reference was deleted.
+            if cond.param1 == 0 && eff_run_on == 0 && ctx.speaker_ref_id == 0 {
+                return None;
+            }
+            let id = if cond.param1 == 0 { subj_ref } else { cond.param1 };
+            let known = (id == PLAYER_REF && ctx.world.loaded)
+                || ctx.world.actors.contains_key(&id)
+                || ctx.in_scene_refs.contains(&id)
+                || ctx.world.locks.contains_key(&id)
+                || frame.is_some_and(|f| f.owners.contains_key(&id) || f.other_refs.contains(&id))
+                || esm.is_some_and(|e| {
+                    e.persistent_actors.contains_key(&id)
+                        || e.door_owners.contains_key(&id)
+                        || e.persistent_positions.contains_key(&id)
+                });
+            if id == 0 || !known {
+                return None;
+            }
+            1.0
+        }
+        CTDA_IS_OWNER => {
+            if cond.param1 == 0 {
+                return None;
+            }
+            let owner = ctx.ref_ownership_overrides.get(&subj_ref)
+                .or_else(|| frame?.owners.get(&subj_ref))?;
+            // SetOwnership without an argument stores PlayerRef, XOWN uses the base.
+            let owner_base = |id| if id == PLAYER_REF { PLAYER_BASE } else { id };
+            flag(owner.is_some_and(|id| owner_base(id) == owner_base(cond.param1)))
+        }
+        CTDA_GET_DISPOSITION => {
+            // SetDisposition currently stores one value per actor, toward the player.
+            // Do not apply that override to a different pair of actors.
+            let other = if cond.param1 == 0 { target_ref } else { cond.param1 };
+            if !matches!(other, PLAYER_REF | PLAYER_BASE) || subj_is_player {
+                return None;
+            }
+            if let Some(&value) = ctx.actor_dispositions.get(&subj_ref) {
+                value.clamp(0, 100) as f32
+            } else {
+                let stats = subj_profile()?.stats;
+                if !stats.parsed {
+                    return None;
+                }
+                let player = ref_factions(PLAYER_REF);
+                let mut modifier = None;
+                for (from, _) in subj_factions() {
+                    for &(to, _) in &player {
+                        let value = ctx.faction_runtime.modifier(esm, from, to);
+                        if value != 0 {
+                            // Multiple conflicting XNAM modifiers need a stacking rule.
+                            if modifier.is_some_and(|old| old != value) {
+                                return None;
+                            }
+                            modifier = Some(value);
+                        }
+                    }
+                }
+                i32::from(stats.disposition_base).saturating_add(modifier.unwrap_or(0)).clamp(0, 100) as f32
+            }
+        }
+        CTDA_GET_SCALE => activity?.scale.filter(|s| *s > 0.0)?,
+        CTDA_GET_HEADING_ANGLE => {
+            let [fx, fy] = activity?.forward_xy?;
+            let position = |id| {
+                if id == PLAYER_REF && ctx.world.loaded {
+                    Some(ctx.world.player_pos)
+                } else {
+                    ctx.world.actors.get(&id).map(|actor| actor.pos)
+                }
+            };
+            let from = position(subj_ref)?;
+            let to = position(cond.param1)?;
+            let (dx, dy) = (to[0] - from[0], to[1] - from[1]);
+            if (dx == 0.0 && dy == 0.0) || (fx == 0.0 && fy == 0.0) {
+                return None;
+            }
+            // Clockwise from forward. Match the engine's (-180, 180] wrap.
+            let angle = (dx * fy - dy * fx).atan2(dx * fx + dy * fy).to_degrees();
+            if angle <= -180.0 { 180.0 } else { angle }
+        }
+        CTDA_IS_FACING_UP => flag(activity?.facing_up?),
+        CTDA_IS_LEFT_UP => flag(activity?.left_up?),
         CTDA_IS_MOVING => flag(activity?.moving?),
         CTDA_IS_PC_1ST_PERSON => flag(frame?.first_person?),
         CTDA_GET_HIT_LOCATION => activity?.hit_location? as f32,
@@ -3249,6 +3438,33 @@ fn eval_condition_inner(
             flag(weapon()?.is_some_and(|w| list.entries.contains(&w.form_id)))
         }
         CTDA_GET_VATS_VALUE => vats_value(frame?.vats.as_ref()?, esm, cond.param1, cond.param2)?,
+        CTDA_GET_VATS_TARGET_HEIGHT => frame?.vats?.target_height?,
+        CTDA_GET_VATS_RIGHT_AREA_FREE
+        | CTDA_GET_VATS_LEFT_AREA_FREE
+        | CTDA_GET_VATS_BACK_AREA_FREE
+        | CTDA_GET_VATS_FRONT_AREA_FREE
+        | CTDA_GET_VATS_RIGHT_TARGET_VISIBLE
+        | CTDA_GET_VATS_LEFT_TARGET_VISIBLE
+        | CTDA_GET_VATS_BACK_TARGET_VISIBLE
+        | CTDA_GET_VATS_FRONT_TARGET_VISIBLE => {
+            // Only the player-fired camera origin has been measured.
+            if cond.param1 != 0 || !subj_is_player || frame?.vats.is_none() {
+                return None;
+            }
+            let space = ctx.vats_camera?;
+            let distance = if cond.func_id >= CTDA_GET_VATS_RIGHT_TARGET_VISIBLE {
+                space.target_visible[usize::from(cond.func_id - CTDA_GET_VATS_RIGHT_TARGET_VISIBLE)]
+            } else {
+                space.area_free[usize::from(cond.func_id - CTDA_GET_VATS_RIGHT_AREA_FREE)]
+            };
+            if distance >= VatsCameraSpace::LIMIT {
+                let rhs = if cond.use_global() { resolve_global(cond.comp_val.to_bits())? } else { cond.comp_val };
+                if rhs >= VatsCameraSpace::LIMIT - 1e-3 {
+                    return None;
+                }
+            }
+            distance
+        }
         CTDA_GET_DESTROYED => flag(
             ctx.destroyed_refs.contains(&subj_ref)
                 || ctx.script_locals.get(&(subj_ref, 0xFF02)).is_some_and(|v| *v > 0.5),
@@ -9331,6 +9547,18 @@ impl FormIdRemapper {
     fn remap_condition(&self, mut c: Condition) -> Condition {
         match c.func_id {
             CTDA_GET_DISTANCE
+            | CTDA_GET_DISPOSITION
+            | CTDA_GET_HEADING_ANGLE
+            | CTDA_IS_OWNER
+            | CTDA_EXISTS
+            | CTDA_GET_VATS_RIGHT_AREA_FREE
+            | CTDA_GET_VATS_LEFT_AREA_FREE
+            | CTDA_GET_VATS_BACK_AREA_FREE
+            | CTDA_GET_VATS_FRONT_AREA_FREE
+            | CTDA_GET_VATS_RIGHT_TARGET_VISIBLE
+            | CTDA_GET_VATS_LEFT_TARGET_VISIBLE
+            | CTDA_GET_VATS_BACK_TARGET_VISIBLE
+            | CTDA_GET_VATS_FRONT_TARGET_VISIBLE
             | CTDA_GET_IN_CELL_PARAM
             | CTDA_IS_CURRENT_FURNITURE_REF
             | CTDA_IS_CURRENT_FURNITURE_OBJ
@@ -20913,7 +21141,15 @@ fn parse_micn_single(form_id: u32, body: &[u8]) -> MicnRecord {
             b"ICON" => {
                 let s = read_cstr(sub_data);
                 if !s.is_empty() {
-                    icon = ensure_textures_prefix(&s);
+                    let path = normalize_vfs_path(&s);
+                    // MICN accepts TypeIcons relative to Interface/Icons as well
+                    // as fully qualified texture paths. The VFS key is shared
+                    // by the raw renderer and the offline packer.
+                    icon = if path.starts_with("typeicons\\") {
+                        format!("textures\\interface\\icons\\{path}")
+                    } else {
+                        ensure_textures_prefix(&path)
+                    };
                 }
             }
             _ => {}
@@ -22961,6 +23197,40 @@ mod tests {
     }
 
     #[test]
+    fn ctda_groups_follow_live_engagements_and_distinct_opponents() {
+        let mut ctx = ConditionContext { speaker_ref_id: 91, speaker_base_id: 191, ..Default::default() };
+        let world = std::sync::Arc::make_mut(&mut ctx.world);
+        world.loaded = true;
+        let player = 0x14;
+        // 91 and 92 fight the player. 93 attacks 92 in support of the player.
+        // 94 and 95 are fighting a different battle. 96 is unrelated to 91.
+        for (id, faction, target) in [
+            (91, 1, player), (92, 2, player), (93, 3, 92), (94, 1, 95), (95, 3, 94),
+            (96, 4, player), (97, 1, 0), (98, 1, player), (99, 1, player),
+        ] {
+            world.actors.insert(id, ActorConditionState {
+                in_combat: target != 0,
+                combat_target: target,
+                dead: id == 98,
+                unconscious: id == 99,
+                factions: vec![(faction, 0)],
+                ..Default::default()
+            });
+        }
+        world.condition_frame_mut().player_allies.insert(93);
+        let count = |id, run_on, expected| Condition { run_on, ..condition(id, 0, expected) };
+        assert!(eval_conditions(&[count(416, 0, 1.0), count(417, 0, 1.0)], &ctx));
+        ctx.faction_runtime.set_ally(1, 2, false, false);
+        assert!(eval_conditions(&[count(416, 0, 2.0), count(417, 0, 2.0)], &ctx));
+        assert!(eval_conditions(&[count(416, 3, 2.0), count(417, 3, 3.0)], &ctx));
+        ctx.disabled_refs.insert(92);
+        assert!(eval_conditions(&[count(416, 0, 1.0), count(417, 0, 1.0)], &ctx));
+        for id in [97, 98, 99, 100] {
+            assert_eq!(eval_condition(&Condition { reference: id, ..count(416, 2, 0.0) }, &ctx), None);
+        }
+    }
+
+    #[test]
     fn ctda_uses_combat_targets_explicit_refs_and_live_procedures() {
         let mut ctx = ConditionContext { speaker_ref_id: 101, speaker_base_id: 201, ..Default::default() };
         let world = std::sync::Arc::make_mut(&mut ctx.world);
@@ -23028,7 +23298,9 @@ mod tests {
         assert!(flags[&0x0300_0801]);
         read_child_flags(&race(false), Some(&remap), &mut flags).unwrap();
         assert!(!flags[&0x0300_0801]);
-        assert_eq!(remap.remap_condition(condition(612, 0x0100_0801, 1.0)).param1, 0x0300_0801);
+        for id in [76, 99, 278, 415, 518, 519, 520, 521, 525, 526, 527, 528, 612] {
+            assert_eq!(remap.remap_condition(condition(id, 0x0100_0801, 1.0)).param1, 0x0300_0801);
+        }
         let c = Condition { param2: 0x0100_0801, ..condition(408, 0, 1.0) };
         assert_eq!(remap.remap_condition(c).param2, 0x0300_0801);
         assert_eq!(remap.remap_condition(Condition { param1: 15, ..c }).param2, c.param2);
@@ -23146,6 +23418,18 @@ mod tests {
         assert_eq!(persist[0].base_id, 0x300);
 
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn menu_icon_resolves_relative_and_qualified_paths_once() {
+        for (src, expected) in [
+            ("TypeIcons/Example.dds", "textures/interface/icons/typeicons/example.dds"),
+            ("Interface/Icons/Other.dds", "textures/interface/icons/other.dds"),
+            ("Textures/Mods/Example.dds", "textures/mods/example.dds"),
+        ] {
+            let record = parse_micn_single(5, &sub(b"ICON", src.as_bytes()));
+            assert_eq!(record.icon, normalize_vfs_path(expected));
+        }
     }
 
     #[test]

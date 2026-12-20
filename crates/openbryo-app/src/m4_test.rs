@@ -576,7 +576,15 @@ pub fn run_test_m4(
         ));
     }
 
-    // Verify Save/Load v2 persists globals + unlocked_refs + caps!
+    // Treatment ran GameMode at 14:00. Its daytime global must survive a reload
+    // along with every other script change, including a non-default nighttime value.
+    if rpg.get_global(esm, vnight_glob.form_id) != vnight_day {
+        return Err("expected active daytime GameMode to restore VNight".into());
+    }
+    ScriptVm::execute_script_record(night_scpt, esm, &mut rpg, ScriptContext {
+        owner_id: night_scpt.form_id, current_hour: 22.5, block_filter: Some(BLOCK_GAME_MODE),
+        ..Default::default()
+    });
     let save_file = resolve_save_path(save_override);
     let sd = SaveData::from_runtime(
         "GSProspectorSaloonInterior",
@@ -593,12 +601,15 @@ pub fn run_test_m4(
     let loaded_rpg = loaded_sd.into_rpg_state(esm);
     if !loaded_rpg.unlocked_refs.contains(&lock_ref_id)
         || loaded_rpg.get_global(esm, vnight_glob.form_id) != 1.0
+        || loaded_rpg.globals != rpg.globals
+        || loaded_rpg.unlocked_refs != rpg.unlocked_refs
         || loaded_rpg.caps != rpg.caps
     {
-        return Err("Save/Load v2 failed to persist unlocked_refs / globals / caps".into());
+        return Err(format!("Save/Load mismatch for lock {lock_ref_id:08x}, VNight={}, caps={}",
+            loaded_rpg.get_global(esm, vnight_glob.form_id), loaded_rpg.caps));
     }
     println!(
-        "[PASS] Lockpick (XLOC) & Save v2: picked '{}' (0x{:08x}, {} lvl={}) -> unlocked & persisted across Save/Load ({} unlocked_refs, {} globals)",
+        "[PASS] Lockpick (XLOC) & Save: picked '{}' (0x{:08x}, {} lvl={}) -> unlocked & persisted across Save/Load ({} unlocked_refs, {} globals)",
         lock_name,
         lock_ref_id,
         lock_data.difficulty_label(),

@@ -64,12 +64,25 @@ pub struct ConditionFrame {
     pub destruction_stages: HashMap<u32, u8>,
     pub casino_stages: HashMap<u32, u8>,
     pub linked_refs: HashMap<u32, u32>,
+    /// An entry with no owner is distinct from an unsampled reference.
+    pub owners: HashMap<u32, Option<u32>>,
+    /// Scene and spawned references outside the actor, lock and ownership tables.
+    pub other_refs: HashSet<u32>,
+    /// Companions, teammates and followers as identified by the combat system.
+    pub player_allies: HashSet<u32>,
     pub vats: Option<VatsConditionState>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct ActorActivity {
     pub moving: Option<bool>,
+    /// World-space facing, including the skeleton's local forward axis.
+    pub forward_xy: Option<[f32; 2]>,
+    /// Signs of the actor root's forward/left projections on world up.
+    /// Absent if no tipped pose has been sampled or the axis is horizontal.
+    pub facing_up: Option<bool>,
+    pub left_up: Option<bool>,
+    pub scale: Option<f32>,
     pub fleeing: bool,
     pub finished_package: Option<u32>,
     pub idle_playing: bool,
@@ -94,6 +107,8 @@ pub struct ActiveConditionEffect {
 pub struct VatsConditionState {
     pub weapon: Option<u32>,
     pub target_base: Option<u32>,
+    pub target_ref: Option<u32>,
+    pub target_height: Option<f32>,
     pub distance: Option<f32>,
     pub target_part_av: Option<u32>,
     pub action: Option<u32>,

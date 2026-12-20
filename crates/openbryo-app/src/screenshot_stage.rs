@@ -3665,6 +3665,7 @@ pub(crate) fn run_scene_screenshot<F>(
                     terminal_name: lang.pick("RobCo Terminal", "罗科终端").into(),
                     difficulty: 1,
                     required_science: 25,
+                    unlock_xp: 0,
                     player_science: 50,
                     linked_ref_id: Some(0x2),
                     attempts_left: 4,

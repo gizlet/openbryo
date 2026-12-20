@@ -908,7 +908,7 @@ pub struct ScriptDirector {
     /// Active quest FormIDs whose `QUST::SCRI` `Begin GameMode` runs at 4 Hz.
     active_quest_ids: Vec<u32>,
     /// Actors currently tracked as in-combat to detect `OnStartCombat` / `OnCombatEnd` transitions.
-    in_combat_actors: HashSet<u32>,
+    in_combat_actors: HashMap<u32, (u32, Option<u32>)>,
     /// Internal recursion guard for script-triggered `Activate` / `EnterTrigger` / item lifecycle calls.
     activate_recursion_depth: u8,
     // Diagnostic telemetry
@@ -1714,6 +1714,7 @@ impl ScriptDirector {
         player_pos: Vec3,
         hour: f32,
     ) -> DirectorTickOutput {
+        let (opponent, base) = self.in_combat_actors.remove(&actor_ref_id).unwrap_or((0, None));
         let mut out = DirectorTickOutput::default();
         if let Some(sid) = esm.resolve_object_script(actor_base_id) {
             if let Some(sc) = esm.scripts.get(&sid) {
@@ -1731,9 +1732,9 @@ impl ScriptDirector {
                     hour,
                     0.0,
                     Some(BLOCK_ON_COMBAT_END),
-                    Some(PLAYER_REF_ID),
-                    None,
-                    PLAYER_REF_ID,
+                    Some(opponent),
+                    base,
+                    opponent,
                     None,
                 );
                 let rep = ScriptVm::execute_script_record(sc, esm, rpg, ctx);
@@ -2354,7 +2355,10 @@ impl ScriptDirector {
             let crippled = before.map(|s| {
                 shot.hit && s.limb_conditions[limb.index()] > 0.0 && rt.limb_conditions[limb.index()] <= 0.0
             });
+            let height = rt.world_aabb.max.z - rt.world_aabb.min.z;
             Some(VatsConditionState {
+                target_ref: Some(rt.form_id),
+                target_height: (height.is_finite() && height > 0.0).then_some(height),
                 weapon: Some(rpg.equipped_weapon.unwrap_or(0)),
                 target_base: before.map(|s| s.base_id),
                 distance: Some(rt.pos.sub(player_pos).length()),
@@ -2416,6 +2420,19 @@ impl ScriptDirector {
         frame.casino_stages.extend(esm.casinos.keys().map(|&id| (id, rpg.casino_winnings_level(esm, id))));
         frame.linked_refs.extend(scene.markers.iter().filter_map(|m| Some((m.form_id, m.linked_ref_id?))));
 
+        let owned = scene.doors.iter().map(|d| (d.form_id, d.owner_id))
+            .chain(scene.swing_doors.iter().map(|d| (d.refr_form_id, d.owner_id)))
+            .chain(scene.world_items.iter().map(|i| (i.form_id, i.owner_id)))
+            .chain(scene.containers.iter().map(|c| (c.form_id, c.owner_id)))
+            .chain(scene.furniture.iter().map(|f| (f.form_id, f.owner_id)));
+        frame.owners.extend(owned.map(|(id, owner)| {
+            (id, crate::polish::resolve_effective_owner(id, owner, scene, rpg))
+        }));
+        frame.other_refs.extend(rpg.spawned_refs.keys().copied());
+        frame.other_refs.extend(scene.markers.iter().map(|m| m.form_id));
+        frame.other_refs.extend(scene.activators.iter().map(|a| a.form_id));
+        frame.other_refs.extend(scene.triggers.iter().map(|t| t.form_id));
+
         // Keep transient animation and hit history only for references still in this scene.
         let mut sample =
             |id: u32, position: [f32; 3], furniture: Option<u32>, idle: Option<&str>, fleeing| {
@@ -2452,6 +2469,7 @@ impl ScriptDirector {
                         last_idle,
                         hit_location: prior.map_or(Some(-1), |a| a.hit_location),
                         friend_hits: prior.map_or(0, |a| a.friend_hits),
+                        ..Default::default()
                     },
                 );
             };
@@ -2464,6 +2482,30 @@ impl ScriptDirector {
                 rt.active_idle_edid.as_deref(),
                 rt.flee_timer > 0.0,
             );
+        }
+        for (actor, rt) in scene.actors.iter().zip(runtimes) {
+            if let Some(a) = frame.actors.get_mut(&actor.form_id) {
+                let (fx, fy) = crate::radiant::actor_forward_xy(rt.yaw_rad, actor.is_creature);
+                if crate::combat::is_player_side(rpg, actor.form_id) {
+                    frame.player_allies.insert(actor.form_id);
+                }
+                a.forward_xy = Some([fx, fy]);
+                a.scale = Some(actor.transform.scale * rt.scale_override.clamp(0.1, 10.0));
+                if rt.knocked_state() != 0 || rt.state == ActorAiState::Dead {
+                    let rotation = rt.body_rotation();
+                    let (forward, left) = if actor.is_creature {
+                        (Vec3::Y, Vec3::X.scale(-1.0))
+                    } else {
+                        (Vec3::X.scale(-1.0), Vec3::Y.scale(-1.0))
+                    };
+                    let above = |axis| {
+                        let z = rotation.mul_vec3(axis).z;
+                        (z.is_finite() && z.abs() > 1e-4).then_some(z > 0.0)
+                    };
+                    a.facing_up = above(forward);
+                    a.left_up = above(left);
+                }
+            }
         }
         rpg.world_snapshot = std::sync::Arc::new(snap);
     }
@@ -3283,25 +3325,32 @@ impl ScriptDirector {
         runtimes: &mut [ActorRuntime],
         out: &mut DirectorTickOutput,
     ) {
-        let mut now_in_combat: HashSet<u32> = HashSet::new();
-        let mut started: Vec<(u32, u32, [f32; 3])> = Vec::new();
-        let mut ended: Vec<(u32, u32)> = Vec::new();
-
+        let mut now_in_combat = HashMap::new();
+        let mut started = Vec::new();
+        let mut ended = Vec::new();
         for (a, rt) in scene.actors.iter().zip(runtimes.iter()) {
-            let active_combat = rt.is_alive_active()
-                && (rt.hostile || matches!(rt.state, ActorAiState::Chase | ActorAiState::Attack));
-            if active_combat {
-                now_in_combat.insert(a.form_id);
-                if !self.in_combat_actors.contains(&a.form_id) {
-                    started.push((a.form_id, a.base_id, rt.pos.to_array()));
+            // A faction can be hostile without the actor having engaged anyone.
+            // Only an acquired opponent gives OnStartCombat a valid event target.
+            let target = rt.combat_target.filter(|&other| rt.is_alive_active()
+                && rt.unconscious_timer <= 0.0 && other != 0 && other != a.form_id);
+            if let Some(opponent) = target {
+                let base = if opponent == PLAYER_REF_ID {
+                    Some(crate::polish::PLAYER_BASE_ID)
+                } else {
+                    scene.actors.iter().find(|a| a.form_id == opponent).map(|a| a.base_id)
+                        .or_else(|| rpg.world_actors.get(opponent).map(|p| p.base_id))
+                        .or_else(|| esm.persistent_actors.get(&opponent).map(|a| a.base_id))
+                };
+                now_in_combat.insert(a.form_id, (opponent, base));
+                if !self.in_combat_actors.contains_key(&a.form_id) {
+                    started.push((a.form_id, a.base_id, rt.pos.to_array(), opponent, base));
                 }
-            } else if self.in_combat_actors.contains(&a.form_id) {
+            } else if self.in_combat_actors.contains_key(&a.form_id) {
                 ended.push((a.form_id, a.base_id));
             }
         }
-        self.in_combat_actors = now_in_combat;
 
-        for (ref_id, base_id, pos) in started {
+        for (ref_id, base_id, pos, opponent, base) in started {
             if let Some(sid) = esm.resolve_object_script(base_id) {
                 if let Some(sc) = esm.scripts.get(&sid) {
                     let ctx = self.build_context(
@@ -3315,9 +3364,9 @@ impl ScriptDirector {
                         hour,
                         0.0,
                         Some(BLOCK_ON_START_COMBAT),
-                        Some(PLAYER_REF_ID),
-                        None,
-                        PLAYER_REF_ID,
+                        Some(opponent),
+                        base,
+                        opponent,
                         None,
                     );
                     let rep = ScriptVm::execute_script_record(sc, esm, rpg, ctx);
@@ -3345,6 +3394,7 @@ impl ScriptDirector {
             );
             out.merge(sub);
         }
+        self.in_combat_actors = now_in_combat;
     }
 
     fn refresh_active_quests(&mut self, esm: &EsmIndex, rpg: &RpgState) {
@@ -3461,7 +3511,7 @@ impl ScriptDirector {
                 && rt.unconscious_timer <= 0.0
                 && matches!(rt.state, ActorAiState::Attack | ActorAiState::Chase)
             {
-                if let Some(target) = rt.combat_target.or(rt.hostile.then_some(PLAYER_REF_ID)) {
+                if let Some(target) = rt.combat_target {
                     combat_refs.push((a.form_id, target));
                     alerted_refs.push(a.form_id);
                 }

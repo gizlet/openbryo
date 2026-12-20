@@ -492,18 +492,29 @@ impl WorldActorRegistry {
     /// Keep explicit transfers into other worlds and interiors authoritative, even if
     /// the departing scene still contains a copy of the reference for this frame.
     pub fn capture_exterior_walkers(&mut self, scene: &Scene, runtimes: &[ActorRuntime], esm: &EsmIndex) {
-        use crate::streaming::world_pos_to_grid;
-        if scene.is_interior {
-            return;
+        if !scene.is_interior {
+            self.capture_actor_positions(scene, runtimes, esm, false);
         }
-        let Some(world) = scene.cell_form_id.and_then(|id| esm.world_for_cell_id(id)) else {
-            return;
+    }
+
+    /// Saving also captures actors still walking inside their home cells and
+    /// tracked interior actors between door transitions. Work on the save copy.
+    pub(crate) fn capture_actor_positions(
+        &mut self, scene: &Scene, runtimes: &[ActorRuntime], esm: &EsmIndex, saving: bool,
+    ) {
+        use crate::streaming::world_pos_to_grid;
+        let Some(node) = scene.cell_form_id.and_then(|id| PortalNode::from_cell_id(esm, id)) else { return };
+        let owner = match node {
+            PortalNode::Worldspace(id) if !scene.is_interior => {
+                let Some(world_idx) = esm.worlds.iter().position(|w| w.form_id == id) else { return };
+                DoorOwner::World { world_idx }
+            }
+            PortalNode::InteriorCell(id) if scene.is_interior && saving => {
+                let Some(cell_idx) = esm.interior_cells.iter().position(|c| c.form_id == id) else { return };
+                DoorOwner::Interior { cell_idx }
+            }
+            _ => return,
         };
-        let Some(world_idx) = esm.worlds.iter().position(|w| w.form_id == world.form_id) else {
-            return;
-        };
-        let owner = DoorOwner::World { world_idx };
-        let node = Some(PortalNode::Worldspace(world.form_id));
         for (a, rt) in scene.actors.iter().zip(runtimes) {
             let pos = rt.pos.to_array();
             if a.form_id == 0 || rt.form_id != a.form_id || !rt.is_alive_active()
@@ -513,18 +524,19 @@ impl WorldActorRegistry {
             }
             let active_pack_id = if let Some(old) = self.get(a.form_id) {
                 if old.is_dead || old.base_id != a.base_id
-                    || PortalNode::from_cell_id(esm, old.cell_id) != node
+                    || PortalNode::from_cell_id(esm, old.cell_id) != Some(node)
                 {
                     continue;
                 }
                 old.active_pack_id
             } else {
-                // Add native persistent actors only once they leave their original tile.
+                // During streaming keep native actors only after crossing a tile boundary.
                 // Untracked followers may also have a non-persistent home reference.
                 if !rt.following_player {
                     let Some(meta) = esm.persistent_actors.get(&a.form_id) else { continue };
-                    if meta.base_id != a.base_id || PortalNode::from_owner(esm, meta.home_owner) != node
-                        || world_pos_to_grid(meta.home_pos[0], meta.home_pos[1]) == world_pos_to_grid(pos[0], pos[1])
+                    if meta.base_id != a.base_id || PortalNode::from_owner(esm, meta.home_owner) != Some(node)
+                        || (!saving && world_pos_to_grid(meta.home_pos[0], meta.home_pos[1]) == world_pos_to_grid(pos[0], pos[1]))
+                        || (saving && rt.hp == rt.max_hp && rt.pos == a.transform.translation)
                     {
                         continue;
                     }
@@ -1548,10 +1560,9 @@ pub fn simulate_scheduled_portal_transitions(
             .get(aid)
             .map(|p| p.hp)
             .unwrap_or_else(|| {
-                esm.npcs
-                    .get(&meta.base_id)
-                    .map(|n| (n.base_health as f32).clamp(25.0, 500.0))
-                    .unwrap_or(80.0)
+                esm.actor_base_profile(meta.base_id)
+                    .map(|p| crate::combat::actor_max_health(Some(esm), &p, rpg.level))
+                    .unwrap_or(0.0) // unknown means use the built instance's health
             });
         rpg.world_actors.record(ActorWorldPlacement {
             actor_ref_id: aid,

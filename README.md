@@ -2,6 +2,10 @@
 
 Clean-room, pure-Rust reimplementation of the Bethesda Gamebryo (2006–2010) 3D RPG engine, targeting Gizlet ARM64 handhelds (RK3326 / H700 / A133P with OpenGL ES 3.0 + KMSDRM via Gizlet OS Runtime 1) and macOS desktop (OpenGL 3.3 Core).
 
+OpenBryo is in development. Campaign compatibility and physical handheld performance are still under test. On Gizlet OS, the separate [OpenBryo NV launcher](https://github.com/gizlet/openbryo-nv) installs this shared ARM64 runtime. Supply your own data on TF1 or TF2 and keep a separate save profile for testing.
+
+See the [acceptance guide](ACCEPTANCE.md) for controller recordings, independent replay, local data validation and device checks.
+
 ## Clean-Room & IP Policy
 
 - **100% pure Rust clean-room implementation**: no Win32 compatibility layers, no Direct3D 9 COM shims, no binary recompilation, and no proprietary game code.
@@ -25,7 +29,7 @@ Install SDL2 (`brew install sdl2`), then:
 
 ```bash
 cargo test --workspace
-cargo run --release -p openbryo-app -- --data /path/to/FalloutNewVegas/Data --cell GSDocMitchellHouse
+cargo run --release -p openbryo-app -- --data /path/to/FalloutNewVegas/Data --title-screen
 ```
 
 ### Linux AArch64 (Gizlet OS Runtime 1)
@@ -33,7 +37,7 @@ cargo run --release -p openbryo-app -- --data /path/to/FalloutNewVegas/Data --ce
 Linux builds load `libSDL2-2.0.so.0` dynamically at runtime via `dlopen`, requiring zero Linux SDL2 development headers or link-time `.so` files (and zero native C audio libraries):
 
 ```bash
-cargo zigbuild --target aarch64-unknown-linux-gnu.2.38 --release -p openbryo-app
+cargo zigbuild --target aarch64-unknown-linux-gnu.2.35 --release -p openbryo-app
 ```
 
 ## Offline Handheld Asset Packing (`openbryo pack`)
@@ -54,7 +58,7 @@ openbryo pack \
 openbryo pack --input /path/to/FalloutNewVegas/Data --output /path/to/PackedData
 
 # Run normally — .openbryo/pack.json is detected automatically
-openbryo --data /path/to/PackedData --cell Goodsprings
+openbryo --data /path/to/PackedData --title-screen
 
 # Head-to-head benchmark (works on both raw and packed directories)
 openbryo --data /path/to/PackedData --bench-pack
@@ -67,7 +71,7 @@ openbryo --data <DIR> [OPTIONS]
 openbryo pack --input <RAW_DATA_DIR> --output <PACKED_DATA_DIR> [PACK OPTIONS]
 
   --data <DIR>            Path to raw or packed game Data/ directory (required)
-  --cell <NAME|X,Y>       Interior cell EDID or exterior cell name/grid (default: GSDocMitchellHouse)
+  --cell <NAME|X,Y>       Interior EDID or exterior grid for --quick-start. New Game uses the ESM opening marker.
   --world <EDID>          Worldspace EDID for exterior cells (default: WastelandNV)
   --radius <N>            Exterior cell grid radius around center cell (default: 1 -> 3x3)
   --hour <0.0..24.0>      Time of day in hours (default: 15.5 Mojave afternoon)
@@ -107,10 +111,12 @@ openbryo pack --input <RAW_DATA_DIR> --output <PACKED_DATA_DIR> [PACK OPTIONS]
 | `L1` / `Shift` | Sprint (1.6× speed; Menus: Previous Tab / Pane) |
 | `L3` / `C`, `Ctrl` | Crouch / Sneak toggle |
 | `D-Pad Up` / `3` | Quick-Use Stimpak |
-| `D-Pad Left` / `Right` (`1` / `2`) | Quick-Cycle Equipped Weapon |
-| `D-Pad Down` | Show active Quest Objective & Controls Hint |
+| `R3` / `F` | Toggle first-person and third-person view |
+| `D-Pad Left` / `Right` | Previous or next weapon. Keyboard `1` cycles forward. |
+| `D-Pad Down` | Cycle compatible ammunition for a drawn weapon, or show the objective hint. Keyboard `2` cycles ammunition. |
 | `Start` / `Esc` | Pause Menu (Resume, Quick Save/Load, Controls Guide, Debug Free-Fly, Quit) |
-| `Select` / `H` | Toggle Compact Telemetry Bar (`Select`) / Full HUD (`H`) |
+| `Select` | Open the Pip-Boy quest page |
+| `H` | Toggle the HUD |
 | `Select + Start` | Instant Quit to Gizlet OS |
 | `F5` / `F9` | Quick Save / Quick Load |
 | `[` / `]` | Scrub Mojave time of day backward / forward |

@@ -192,6 +192,21 @@ fn valid_plugin_table(plugins: &[String]) -> bool {
 }
 
 impl SaveData {
+    /// Merge the live actor poses into this snapshot only. Saving must leave
+    /// the running simulation and its package schedule unchanged.
+    pub fn with_live_actors(
+        mut self, scene: &crate::scene::Scene, runtimes: &[crate::rpg::ActorRuntime], esm: &EsmIndex,
+    ) -> Self {
+        let mut registry = WorldActorRegistry::new();
+        for placement in self.world_actors.drain(..) {
+            registry.record(placement);
+        }
+        registry.capture_actor_positions(scene, runtimes, esm, true);
+        self.world_actors.extend(registry.placements.into_values());
+        self.world_actors.sort_unstable_by_key(|p| p.actor_ref_id);
+        self
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn from_runtime(
         cell_spec: &str,

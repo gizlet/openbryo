@@ -3,7 +3,7 @@
 //!    `GSVictorsShack` -> `GSShackVictorInt`, `Goodsprings`, `GoodspringsSource`) + Fast Travel rows.
 //! 2. Chapter 1 voices for Ringo & Joe Cobb + Phase B SFX (explosion, glass shatter, terminal hack)
 //!    load and decode real PCM samples (`> 0` samples).
-//! 3. Computer Terminal Hacking (`TERM`) in `GSSchoolHouse`: `Likeness = N/M`, unlock (`+25 XP`),
+//! 3. Computer Terminal Hacking (`TERM`) in `GSSchoolHouse`: `Likeness = N/M`, unlock (difficulty XP),
 //!    persisted in `rpg.hacked_terminals`, and unlocks linked Schoolhouse Safe (`XLKR`).
 //! 4. Direct dialogue and shots at three scripted targets with authored hit handlers.
 //! 5. Forageable Herbs (`BrocFlower` / `XanderRoot`) + Campfire Crafting (`Healing Powder` +
@@ -45,18 +45,32 @@ pub(crate) fn prepare_raid(
     let mut radiant = openbryo_world::radiant::RadiantAiState::new(gs_scene, esm);
     // This component setup has no prior saloon encounter. Run the authored INFO
     // that enables the actors, then consume all stage script movement requests.
-    let enable_info = esm.dialogue().infos.iter().find(|i| i.form_id == 0x0015_f8b6)
-        .ok_or("missing saloon encounter INFO")?;
     let mut templates = openbryo_world::portal::ActorTemplateCache::new();
     templates.absorb_scene(saloon_scene);
-    for script in enable_info.result_scripts.iter().chain(&enable_info.end_scripts) {
-        let report = openbryo_world::script::ScriptVm::execute_compiled(script, esm, rpg,
-            &openbryo_world::script::ScriptContext {
-                owner_id: enable_info.form_id, self_ref_id: sunny.form_id, self_base_id: sunny.base_id,
-                ..Default::default()
-            });
-        director.ingest_external_report(report, gs_scene, esm, rpg, &mut radiant,
-            gs_runtimes, Vec3::ZERO, 12.0);
+    let trudy = saloon_scene.actors.iter().find(|a|
+        openbryo_world::identity::is_trudy(&a.edid, a.base_id, &a.name)
+    ).ok_or("missing shopkeeper for encounter fixture")?;
+    let quest = esm.find_quest_by_edid("VMS16").ok_or("missing raid quest")?;
+    // The five defender transfers only run for the recruited branch. Reuse
+    // the dialogue result scripts from the controller run to build this fixture.
+    for (id, speaker) in [(0x0015_f8b6, sunny), (0x0010_4e74, sunny), (0x0010_b966, sunny), (0x0015_d4eb, trudy)] {
+        let info = esm.dialogue().infos.iter().find(|i| i.form_id == id)
+            .ok_or_else(|| format!("missing encounter INFO {id:08x}"))?;
+        if speaker.form_id == trudy.form_id && !rpg.displayed_objectives.contains(&(quest.form_id, 20)) {
+            return Err("recruitment objective did not open before the defender offer".into());
+        }
+        for script in info.result_scripts.iter().chain(&info.end_scripts) {
+            let report = openbryo_world::script::ScriptVm::execute_compiled(script, esm, rpg,
+                &openbryo_world::script::ScriptContext {
+                    owner_id: info.form_id, self_ref_id: speaker.form_id, self_base_id: speaker.base_id,
+                    ..Default::default()
+                });
+            director.ingest_external_report(report, gs_scene, esm, rpg, &mut radiant,
+                gs_runtimes, Vec3::ZERO, 12.0);
+        }
+    }
+    if !rpg.completed_objectives.contains(&(quest.form_id, 20)) {
+        return Err("defender offer did not complete the recruitment objective".into());
     }
     let raid = cheats::debug_run_quest_stage(esm, rpg, "VMS16", 70)
         .ok_or("missing VMS16 raid stage")?;
@@ -280,13 +294,12 @@ pub fn run_test_phase_b(
     };
     term_sess.selected = term_sess.password_idx;
     let ok_out = term_sess.submit_guess(&mut rpg);
+    let expected_xp = esm.gmst_int("iXPRewardHackComputerEasy", esm.gmst_int("iXPRewardHackComputer", 20)).max(0) as u32;
     match ok_out {
-        TerminalGuessOutcome::Unlocked {
-            xp_awarded: 25,
-        } => {}
+        TerminalGuessOutcome::Unlocked { xp_awarded } if xp_awarded == expected_xp => {}
         other => {
             return Err(format!(
-                "expected Unlocked(+25 XP), got {other:?}"
+                "expected Unlocked(+{expected_xp} XP), got {other:?}"
             ))
         }
     }
@@ -305,7 +318,7 @@ pub fn run_test_phase_b(
         return Err("terminal hack or linked safe unlock not persisted in RpgState".into());
     }
     println!(
-        "[PASS 3/9] Schoolhouse TERM '{}' hacked: wrong guess likeness={}/{} -> password '{}' unlocked (+25 XP) & linked Safe 0x{:08x} unlocked!",
+        "[PASS 3/9] Schoolhouse TERM '{}' hacked: wrong guess likeness={}/{} -> password '{}' unlocked (+{expected_xp} XP) & linked Safe 0x{:08x} unlocked!",
         term_inst.name,
         wrong_likeness,
         term_sess.password().len(),
