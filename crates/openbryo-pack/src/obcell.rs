@@ -2003,7 +2003,7 @@ fn decode_cell(
         stats.collider_triangles = collider.triangle_count();
     }
 
-    let scene = Scene {
+    let mut scene = Scene {
         name,
         display_name,
         cell_form_id,
@@ -2057,6 +2057,7 @@ fn decode_cell(
         };
         return Ok(DecodedCell::Chunk(Box::new(chunk)));
     }
+    scene.validate_interior_water();
     Ok(DecodedCell::Full(Box::new(scene)))
 }
 
@@ -3559,6 +3560,30 @@ mod tests {
         invalid_len[4] ^= 1;
         assert!(decode_scene_actors(&invalid_len).is_err());
         assert!(decode_scene_actors(&bytes[..bytes.len() / 2]).is_err());
+    }
+
+    #[test]
+    fn stale_interior_height_requires_room_geometry_and_preserves_local_water() {
+        let mut room = fixture_scene();
+        room.is_interior = true;
+        let plane = WaterPlane {height: 10000., min_x: -50., max_x: 50., min_y: -50., max_y: 50., water_id: Some(91)};
+        room.water = Some(plane);
+        room.extra_water_planes = vec![WaterPlane { height: 16., ..plane }];
+        assert!(!room.navmeshes.is_empty());
+        let decoded = decode_scene(&encode_scene(&room)).unwrap();
+        assert!(decoded.water.is_none());
+        assert_eq!(decoded.water_at(10., 10.).unwrap().height, 16.);
+        room.is_interior = false;
+        room.validate_interior_water();
+        assert_eq!(room.water.unwrap().height, 10000.);
+        room.is_interior = true;
+        let navmeshes = std::mem::take(&mut room.navmeshes);
+        room.validate_interior_water();
+        assert!(room.water.is_some());
+        room.navmeshes = navmeshes;
+        room.water = Some(WaterPlane { height: 70., ..plane });
+        room.validate_interior_water();
+        assert_eq!(room.water_at(10., 10.).unwrap().height, 70.);
     }
 
     #[test]
