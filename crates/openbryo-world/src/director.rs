@@ -2102,6 +2102,18 @@ impl ScriptDirector {
             .map(|l| (l.speaker_name.as_str(), l.text.as_str()))
     }
 
+    /// A small class of unparented ACTIs starts disabled and uses its own
+    /// GameMode code to become available. Runtime Disable / MarkForDelete
+    /// overrides are final here. OnLoad may set Destroyed until that gate opens.
+    fn awaiting_self_enable(esm: &EsmIndex, rpg: &RpgState, id: u32, base: u32) -> bool {
+        esm.initially_disabled_refs.contains(&id)
+            && !esm.enable_parents.contains_key(&id)
+            && !rpg.disabled_refs.contains(&id)
+            && esm.base_objects.get(&base).is_some_and(|b| &b.sig == b"ACTI")
+            && esm.resolve_object_script(base).and_then(|sid| esm.scripts.get(&sid))
+                .is_some_and(|sc| sc.self_enables_in_game_mode())
+    }
+
     /// Reset per-cell trigger/load state when entering a new cell, fire `Begin OnLoad` on scripted
     /// cell refs, and run an immediate generic `XPRM` `TriggerVolume` containment check (so entry
     /// triggers like `GSJoeCobbTriggerRef` in Prospector Saloon fire naturally with zero special-casing!).
@@ -2157,7 +2169,9 @@ impl ScriptDirector {
             }
         }
         for act in &scene.activators {
-            if !rpg.is_ref_enabled(esm, act.form_id) {
+            if !rpg.is_ref_enabled(esm, act.form_id)
+                && !Self::awaiting_self_enable(esm, rpg, act.form_id, act.base_id)
+            {
                 continue;
             }
             if let Some(sid) = esm.resolve_object_script(act.base_id) {
@@ -2318,7 +2332,9 @@ impl ScriptDirector {
                 }
             }
             for act in &scene.activators {
-                if rpg.is_ref_enabled(esm, act.form_id) {
+                if rpg.is_ref_enabled(esm, act.form_id)
+                    || Self::awaiting_self_enable(esm, rpg, act.form_id, act.base_id)
+                {
                     if let Some(sid) = esm.resolve_object_script(act.base_id) {
                         ref_scripts.push((act.form_id, act.base_id, sid, act.pos.to_array()));
                     }
@@ -2339,12 +2355,28 @@ impl ScriptDirector {
                 }
             }
             for (ref_id, base_id, script_id, pos) in ref_scripts {
-                if !rpg.is_ref_enabled(esm, ref_id) {
-                    continue;
-                }
                 let Some(sc) = esm.scripts.get(&script_id) else {
                     continue;
                 };
+                if !rpg.is_ref_enabled(esm, ref_id) {
+                    if !Self::awaiting_self_enable(esm, rpg, ref_id, base_id)
+                        || !scene.activators.iter().any(|a| a.form_id == ref_id)
+                    {
+                        continue;
+                    }
+                    // Walking into a new exterior tile does not re-enter the cell.
+                    // Initialize just this new placement before its first tick.
+                    if self.fired_onload.insert(ref_id) {
+                        let ctx = self.build_context(ref_id, ref_id, base_id, pos, player_pos,
+                            scene, runtimes, hour, 0.0, Some(BLOCK_ON_LOAD), None, None,
+                            PLAYER_REF_ID, None);
+                        let rep = ScriptVm::execute_script_record(sc, esm, rpg, ctx);
+                        self.apply_report(rep, scene, esm, rpg, radiant, runtimes, player_pos, hour, &mut out);
+                        if rpg.disabled_refs.contains(&ref_id) {
+                            continue;
+                        }
+                    }
+                }
                 let ctx = self.build_context(
                     ref_id,
                     ref_id,
@@ -2691,6 +2723,29 @@ impl ScriptDirector {
     /// Dispatch `Begin OnActivate` on a scripted object/actor/activator reference.
     #[allow(clippy::too_many_arguments)]
     pub fn on_activate(
+        &mut self,
+        ref_id: u32,
+        base_id: u32,
+        activator_id: u32,
+        scene: &Scene,
+        esm: &EsmIndex,
+        rpg: &mut RpgState,
+        radiant: &mut RadiantAiState,
+        runtimes: &mut [ActorRuntime],
+        player_pos: Vec3,
+        hour: f32,
+    ) -> DirectorTickOutput {
+        if esm.base_objects.get(&base_id).is_some_and(|b| &b.sig == b"ACTI")
+            && (!rpg.is_ref_enabled(esm, ref_id) || rpg.destroyed_refs.contains(&ref_id))
+        {
+            return DirectorTickOutput { activation_consumed: true, ..Default::default() };
+        }
+        self.dispatch_activation(ref_id, base_id, activator_id, scene, esm, rpg, radiant,
+            runtimes, player_pos, hour)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_activation(
         &mut self,
         ref_id: u32,
         base_id: u32,
@@ -4316,6 +4371,27 @@ impl ScriptDirector {
                     } else {
                         rpg.record_item_use(activator_ref, tact.base_id, true);
                         self.queue_talking_activator(target_ref, tact.base_id, activator_ref, esm, rpg);
+                    }
+                    continue;
+                }
+                // A bare Activate requests the native action. Only Activate actor 1
+                // may dispatch OnActivate on an initially hidden script target. Do
+                // not bypass parent control, destruction or a runtime Disable.
+                if let Some(act) = device.filter(|a| {
+                    esm.base_objects.get(&a.base_id).is_some_and(|b| &b.sig == b"ACTI")
+                }) {
+                    let enabled = rpg.is_ref_enabled(esm, target_ref);
+                    let dormant = esm.initially_disabled_refs.contains(&target_ref)
+                        && !esm.enable_parents.contains_key(&target_ref)
+                        && !rpg.disabled_refs.contains(&target_ref);
+                    if rpg.destroyed_refs.contains(&target_ref) || (!enabled && !(scripted && dormant)) {
+                        continue;
+                    }
+                    if scripted {
+                        out.merge(self.dispatch_activation(target_ref, act.base_id, activator_ref,
+                            scene, esm, rpg, radiant, runtimes, player_pos, hour));
+                    } else {
+                        rpg.record_item_use(activator_ref, act.base_id, true);
                     }
                     continue;
                 }

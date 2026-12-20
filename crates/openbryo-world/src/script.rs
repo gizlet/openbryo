@@ -1173,16 +1173,8 @@ impl ArgVal {
 }
 
 /// Walk instruction boundaries, including statements inside Begin blocks.
-/// OP_REF has a two-byte operand in place of the usual payload length.
-fn statements(mut code: &[u8]) -> impl Iterator<Item = (u16, &[u8])> {
-    std::iter::from_fn(move || {
-        let header = code.get(..4)?;
-        let op = u16_le(header, 0);
-        let size = if op == OP_REF { 0 } else { u16_le(header, 2) as usize };
-        let payload = code.get(4..4 + size)?;
-        code = &code[4 + size..];
-        Some((op, payload))
-    })
+fn statements(code: &[u8]) -> impl Iterator<Item = (u16, &[u8])> {
+    openbryo_formats::esm::scda_statements(code).map(|(op, _, args)| (op, args))
 }
 
 /// `true` when a compiled `SCDA` stream contains a statement-level call to function `op`.

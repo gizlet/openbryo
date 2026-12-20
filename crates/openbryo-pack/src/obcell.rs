@@ -1578,6 +1578,19 @@ fn decode_cell(
                     ".obcell v17 contains static mesh instances but statics.obstm is absent".into(),
                 )
             })?;
+            // A scripted, initially hidden ACTI and its linked placement must
+            // remain independently drawable when GameMode changes visibility.
+            let mut script_refs: HashSet<u32> = activators.iter().filter_map(|a| {
+                static_instances.iter().any(|i| i.initially_disabled && i.refr_form_id == a.form_id)
+                    .then_some(a.form_id)
+            }).collect();
+            for a in &activators {
+                if script_refs.contains(&a.form_id) {
+                    if let Some(link) = markers.iter().find(|m| m.form_id == a.form_id).and_then(|m| m.linked_ref_id) {
+                        script_refs.insert(link);
+                    }
+                }
+            }
             let inst_active = |inst: &StaticMeshInstance| -> bool {
                 if let Some(pred) = is_enabled {
                     inst.refr_form_id == 0 || pred(inst.refr_form_id)
@@ -1645,7 +1658,10 @@ fn decode_cell(
             }
 
             for inst in &static_instances {
-                if !inst_active(inst) {
+                let visibility_ref = if inst.initially_disabled && script_refs.contains(&inst.refr_form_id) {
+                    inst.refr_form_id
+                } else { 0 };
+                if visibility_ref == 0 && !inst_active(inst) {
                     continue;
                 }
                 let mesh = sp.get(inst.mesh_id)?;
@@ -1805,6 +1821,7 @@ fn decode_cell(
                         sb.layer,
                     );
                     let mut material_key = sb.material.key();
+                    material_key.visibility_ref = visibility_ref;
                     if let Some(target) = &mut material_key.texture_target {
                         target.reference = inst.refr_form_id;
                     }
@@ -1831,6 +1848,7 @@ fn decode_cell(
                         max_draw_dist,
                         material: {
                             let mut material = sb.material.clone();
+                            material.visibility_ref = visibility_ref;
                             if let Some(target) = &mut material.texture_target {
                                 target.reference = inst.refr_form_id;
                             }
@@ -1894,7 +1912,13 @@ fn decode_cell(
             sort_rebatched(&mut out);
             out
         };
-        let collider = SpatialCollider::from_triangles_and_terrain(collider_tris, terrain);
+        let mut collider = SpatialCollider::from_triangles_and_terrain(collider_tris, terrain);
+        for batch in &batches {
+            let id = batch.material.visibility_ref;
+            if id != 0 && !is_enabled.is_some_and(|pred| pred(id)) {
+                collider.set_ref_disabled(id, true);
+            }
+        }
         (batches, collider)
     } else {
         (unique_batches, legacy_collider.unwrap_or_default())
@@ -2763,6 +2787,7 @@ pub(crate) fn read_mesh_batches_quantized(r: &mut BinReader<'_>) -> Result<Vec<M
         let max_draw_dist = r.read_f32()?;
         let material = if has_material {
             MaterialProps {
+                visibility_ref: 0,
                 texture_target: None,
                 normal_map: r.read_opt_str()?,
                 glow_map: r.read_opt_str()?,
