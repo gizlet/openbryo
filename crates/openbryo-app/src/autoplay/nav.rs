@@ -134,12 +134,32 @@ impl Nav {
                     return Ok(InputFrame::default());
                 }
                 Goal::Shoot(_) => {
-                    self.anchor = None;
-                    pad.lt = 1.0;
-                    if yaw.abs() < 0.5 && pitch.abs() < 0.5 {
-                        pad.rt = 1.0;
+                    let eye = p.eye_pos();
+                    let delta = target.sub(eye);
+                    let length = delta.length();
+                    let dir = delta.normalize_or_z();
+                    let blocked = s
+                        .collider
+                        .raycast_distance(eye, dir, (length - 5.0).max(0.0))
+                        .is_some()
+                        || w.runtimes.iter().any(|rt| {
+                            rt.is_alive_active()
+                                && dist(rt.world_aabb.center(), target) > 1.0
+                                && rt
+                                    .world_aabb
+                                    .expanded(4.0)
+                                    .intersects_ray(eye, dir, length)
+                                    .is_some()
+                        });
+                    if !blocked {
+                        self.anchor = None;
+                        pad.lt = 1.0;
+                        if yaw.abs() < 0.5 && pitch.abs() < 0.5 {
+                            pad.rt = 1.0;
+                        }
+                        return Ok(pad);
                     }
-                    return Ok(pad);
+                    close = distance < 100.0;
                 }
                 _ => {
                     if yaw.abs() > 3.0 || pitch.abs() > 3.0 {

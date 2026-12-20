@@ -309,7 +309,7 @@ impl Driver {
     }
 
     fn decide(&mut self, view: &View<'_>, dt: f32) -> Result<InputFrame, String> {
-        let elapsed = self.frame as f64 * dt as f64;
+        let elapsed = self.frame as f32 * dt;
         if let Some(w) = view.world {
             if self.last_cell != w.current_cell {
                 self.last_cell = w.current_cell.clone();
@@ -386,7 +386,7 @@ impl Driver {
                     })
                     .collect();
                 println!(
-                    "[tutorial] t={elapsed} {active:?} {vars:?} targets={} hp={} ammo={:?}",
+                    "[tutorial] t={elapsed:.2} {active:?} {vars:?} targets={} hp={} ammo={:?}",
                     w.scene.target_bottles.len(),
                     view.rpg.hp,
                     view.rpg.equipped_weapon_ammo_status(view.esm)
@@ -394,87 +394,51 @@ impl Driver {
             }
         }
         self.delay -= dt as f32;
-        let next =
-            if self.previous.buttons != 0 {
+        let next = if self.previous.buttons != 0 {
+            InputFrame::default()
+        } else if !matches!(view.overlay, AppOverlay::None) {
+            self.ui.select(&view)?
+        } else if view.wakeup {
+            InputFrame::press(crate::CONTROLLER_BUTTON_A)
+        } else if self.delay > 0.0 || view.dialogue_camera {
+            InputFrame::default()
+        } else if let Some(w) = view.world {
+            let goal = goals::objective(&view);
+            let track_motion = matches!((goal,self.last_goal),(Some(nav::Goal::Shoot(a)),Some(nav::Goal::Shoot(b)))|(Some(nav::Goal::Reach(a)),Some(nav::Goal::Reach(b))) if nav::dist(a,b)<24.0);
+            if !track_motion && goal != self.last_goal {
+                println!("[goal] f={} {goal:?} {}", self.frame, view.snapshot());
+                self.last_goal = goal;
+            }
+            if w.director.player_controls.movement_disabled {
                 InputFrame::default()
-            } else if !matches!(view.overlay, AppOverlay::None) {
-                self.ui.select(&view)?
-            } else if view.wakeup {
-                InputFrame::press(crate::CONTROLLER_BUTTON_A)
-            } else if self.delay > 0.0 || view.dialogue_camera {
-                InputFrame::default()
-            } else if let Some(w) = view.world {
-                let goal = goals::objective(&view);
-                if goal != self.last_goal {
-                    println!("[goal] f={} {goal:?} {}", self.frame, view.snapshot());
-                    self.last_goal = goal;
-                    if !w.scene.is_interior && view.stage("VCG02") >= 10 {
-                        for b in &w.scene.target_bottles {
-                            println!(
-                                "[bottle] {} {:?} enabled={} destroyed={}",
-                                b.form_id,
-                                b.aabb.center(),
-                                view.rpg.is_ref_enabled(view.esm, b.form_id),
-                                view.rpg.destroyed_refs.contains(&b.form_id)
-                            );
-                        }
-                        for t in w.scene.triggers.iter().filter(|t| {
-                            t.base_edid.starts_with("VCG02") || t.edid.starts_with("VCG02")
-                        }) {
-                            println!(
-                                "[trigger] {} {} {:?} {:?}",
-                                t.edid, t.base_edid, t.pos, t.half_extents
-                            );
-                        }
-                    }
-                    if w.scene.is_interior {
-                        for (i, d) in w.scene.doors.iter().enumerate() {
-                            println!(
-                                "[door {i}] {} {:?} {:?} lock={:?}",
-                                d.name, d.aabb, d.dest_target, d.lock
-                            );
-                        }
-                    }
-                    for (i, a) in w
-                        .scene
-                        .actors
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, a)| a.edid.to_ascii_lowercase().contains("sunny"))
-                    {
-                        println!(
-                            "[actor {i}] {} {:?} {:?}",
-                            a.edid,
-                            w.runtimes[i].pos,
-                            w.radiant.actor_snapshot(i)
-                        );
-                    }
-                }
-                if w.director.player_controls.movement_disabled {
-                    InputFrame::default()
-                } else if w.player.is_seated {
-                    if view.rpg.char_created {
-                        InputFrame::press(crate::CONTROLLER_BUTTON_A)
-                    } else {
-                        InputFrame::default()
-                    }
-                } else if let Some(goal) = goal {
-                    let pad = self.nav.approach(&view, goal, dt as f32)?;
-                    let pad = if matches!(goal, nav::Goal::Shoot(_)) {
-                        self.combat.engage(&view, pad, dt as f32)?
-                    } else {
-                        pad
-                    };
-                    if pad.held(crate::CONTROLLER_BUTTON_A) {
-                        self.delay = 0.65;
-                    }
-                    pad
+            } else if (35..50).contains(&view.stage("VCG02"))
+                && !w.player.crouching
+                && !w.director.player_controls.sneaking_disabled
+            {
+                InputFrame::press(crate::CONTROLLER_BUTTON_LEFTSTICK)
+            } else if w.player.is_seated {
+                if view.rpg.char_created {
+                    InputFrame::press(crate::CONTROLLER_BUTTON_A)
                 } else {
                     InputFrame::default()
                 }
+            } else if let Some(goal) = goal {
+                let pad = self.nav.approach(&view, goal, dt as f32)?;
+                let pad = if matches!(goal, nav::Goal::Shoot(_)) {
+                    self.combat.engage(&view, pad, dt as f32)?
+                } else {
+                    pad
+                };
+                if pad.held(crate::CONTROLLER_BUTTON_A) {
+                    self.delay = 0.65;
+                }
+                pad
             } else {
-                return Err("No active world or menu".into());
-            };
+                InputFrame::default()
+            }
+        } else {
+            return Err("No active world or menu".into());
+        };
         Ok(next)
     }
 }
