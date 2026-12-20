@@ -12,17 +12,51 @@ pub(super) const STRIP_GATE: u32 = 0x0011_6425;
 const SUITE_INTERCOM: u32 = 0x0012_9556;
 pub(super) const SWANK: u32 = 0x0011_5f07;
 
-// Walk the previously visited road south through the rest stop, 188 and
-// El Dorado, then approach the cove from the west via Ranger Station Echo.
-const COVE_ROAD: [u32; 7] = [
-    FREESIDE[1],
-    FREESIDE[0],
-    BOULDER[1],
-    BOULDER[0],
-    0x155952,
-    0x1132cb,
-    0x12b3c7,
+// Rejoin the travelled highway south of the wind farm's Cazador nest. The
+// east face of Ranger Station Echo drops off sharply. Follow the shallow
+// pass north of Coyote Mines and the wash to the north edge of the cove.
+// Offsets from map landmarks aim the stick along bends between markers.
+pub(super) const HIGHWAYMAN: u32 = 0x15492c;
+const SNYDER: u32 = 0x1549d3;
+const MINES: u32 = 0x154cf0;
+const ECHO: u32 = 0x1132cb;
+const COVE: u32 = 0x12b3c7;
+const COVE_ROAD: [(u32, f32, f32); 10] = [
+    (HIGHWAYMAN, 0., 0.),
+    (HIGHWAYMAN, 730., -1710.),
+    (SNYDER, -3120., -1070.),
+    (SNYDER, 2130., -5810.),
+    (MINES, 1870., 4560.),
+    (MINES, 4820., 340.),
+    (MINES, 6220., -690.),
+    (ECHO, 210., -8680.),
+    (COVE, -2200., 9360.),
+    (COVE, 0., 0.),
 ];
+
+fn cove_road(v: &View<'_>, leg: &mut usize) -> Result<Option<(u32, Goal)>, String> {
+    let foot = v
+        .world
+        .ok_or("Missing world on the approach to the cove")?
+        .player
+        .foot_pos;
+    while let Some(&(id, dx, dy)) = COVE_ROAD.get(*leg) {
+        let marker = v
+            .esm
+            .find_map_marker_by_id(id)
+            .ok_or_else(|| format!("Missing southern road marker {id:08X}"))?;
+        let bend = Vec3::new(marker.pos[0] + dx, marker.pos[1] + dy, foot.z);
+        if dist(foot, bend) > 320. {
+            return Ok(Some((id, Goal::Reach(bend))));
+        }
+        println!(
+            "[route] southern road leg={} marker={id:08X} foot={foot:?}",
+            *leg
+        );
+        *leg += 1;
+    }
+    Ok(None)
+}
 
 pub(super) const FERRYMAN: u32 = 0x12fcb4;
 const FORT_REGION: u32 = 0x1375e1;
@@ -352,7 +386,7 @@ impl Pilot {
         }
         if to_cove(v, q) && !w.scene.is_interior {
             if w.world_edid == "WastelandNV" {
-                if let Some(stop) = caravan(v, &COVE_ROAD, &mut self.cove_leg, 1800.0)? {
+                if let Some(stop) = cove_road(v, &mut self.cove_leg)? {
                     return Ok(Some(stop));
                 }
                 // On the first trip the ferryman starts the crossing quest.
@@ -762,7 +796,7 @@ fn strip_gate(v: &View<'_>, goal: Goal) -> Option<(u32, Goal)> {
 
 #[cfg(test)]
 pub(super) fn check_strip_gates(esm: &crate::EsmIndex) {
-    for marker in COVE_ROAD {
+    for (marker, _, _) in COVE_ROAD {
         assert!(
             esm.find_map_marker_by_id(marker).is_some(),
             "missing road marker {marker:08x}"

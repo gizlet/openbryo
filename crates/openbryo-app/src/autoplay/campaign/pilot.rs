@@ -673,6 +673,18 @@ impl Pilot {
         } else {
             None
         };
+        if fort_bound
+            && travelling
+            && threat.is_none()
+            && self.cove_leg == 0
+            && rid == travel::HIGHWAYMAN
+        {
+            // A previous visit on the Novac road is required by both the
+            // controller and replay. Walk if the Data action is unavailable.
+            if let Some(pad) = self.returns.request(v, rid) {
+                return Ok(Some(pad));
+            }
+        }
         if q.edid == "VMS23" && threat.is_none() && lake_input.is_none() {
             let marker = match (obj.map(|o| o.index), rid) {
                 (Some(10), lake::REST_STOP) => Some(rid),
