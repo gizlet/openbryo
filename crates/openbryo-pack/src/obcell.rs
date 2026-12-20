@@ -4065,6 +4065,31 @@ mod tests {
         assert!(all_on.stats.total_triangles > unfiltered.stats.total_triangles);
         assert!(unfiltered.stats.total_triangles > only_first.stats.total_triangles);
 
+        // A dormant ACTI and its XLKR keep separate geometry and collision
+        // state even when both reference the same shared mesh. An unrelated
+        // disabled instance must still be omitted by the normal filter.
+        let mut scripted = v17_scene.clone();
+        for inst in &mut gated { inst.initially_disabled = true; }
+        let device = gated[0].refr_form_id;
+        let linked = gated[1].refr_form_id;
+        scripted.activators.push(ActivatorInstance {
+            form_id: device, base_id: 11, edid: String::new(), name: "Relay".into(),
+            pos: Vec3::from_array(gated[0].pos), aabb: local_aabb, is_radio: false, radio_starts_on: false,
+        });
+        scripted.markers.push(SceneMarker {
+            form_id: device, edid: String::new(), pos: Vec3::from_array(gated[0].pos), rot_z: 0.,
+            is_furniture: false, furniture_kind: FurnitureKind::Other, linked_ref_id: Some(linked),
+            is_patrol_point: false, patrol_idle_secs: None,
+        });
+        let bytes = encode_scene_with_statics(&scripted, &gated, Some(&item_refs), &[]);
+        let off = decode_scene_with_statics_filtered(&bytes, Some(&pack), |_| false).unwrap();
+        let refs: HashSet<_> = off.batches.iter().map(|b| b.material.visibility_ref).collect();
+        assert_eq!(refs, HashSet::from([device, linked]));
+        assert_eq!(off.markers[0].linked_ref_id, Some(linked));
+        assert!(off.collider.is_ref_disabled(device) && off.collider.is_ref_disabled(linked));
+        let on = decode_scene_with_statics_filtered(&bytes, Some(&pack), |id| id == linked).unwrap();
+        assert!(on.collider.is_ref_disabled(device) && !on.collider.is_ref_disabled(linked));
+
         let _ = fs::remove_file(&obstm_path);
     }
 }
