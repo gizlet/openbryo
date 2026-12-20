@@ -822,13 +822,16 @@ impl Pilot {
         let mut pad = self.nav.approach(v, goal, dt)?;
         if matches!(goal, Goal::Shoot(_)) {
             if q.edid == "VMQ01"
-                && !w.scene.is_interior
+                && self.primm_leg > 0
                 && self.vats_wait <= 0.0
                 && v.rpg.ap >= openbryo_world::gameplay::weapon_vats_ap_cost(v.esm, v.rpg)
                 && !v.rpg.weapon_holstered
                 && pad.lt > 0.35
-                && w.runtimes.iter().any(|a| {
-                    a.form_id == rid && a.hostile && dist(a.pos, w.player.foot_pos) < 980.0
+                && w.runtimes.iter().zip(&w.scene.actors).any(|(a, actor)| {
+                    a.form_id == rid
+                        && !actor.is_creature
+                        && a.hostile
+                        && dist(a.pos, w.player.foot_pos) < 980.0
                 })
             {
                 self.vats_wait = 3.0;
