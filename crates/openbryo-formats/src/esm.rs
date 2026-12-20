@@ -3442,6 +3442,16 @@ fn eval_condition_inner(
         1 if ctx.target_base_id == 0 => resolve_ref(target_ref),
         1 => (target_ref, ctx.target_base_id, target_ref == PLAYER_REF || ctx.target_base_id == PLAYER_BASE),
         2 if cond.reference != 0 => resolve_ref(cond.reference),
+        // Some TERM/INFO records leave the run-on reference empty but name
+        // the variable owner in parameter 1. These two queries use that
+        // operand directly. Require a real local, never a guessed zero or
+        // the current speaker's slot. Other selectors still need their ref.
+        2 if matches!(cond.func_id, CTDA_GET_SCRIPT_VARIABLE | CTDA_GET_QUEST_VARIABLE)
+            && cond.param1 != 0 && cond.param2 != 0
+            && u16::try_from(cond.param2).is_ok_and(|slot| ctx.script_locals.contains_key(&(cond.param1, slot))) =>
+        {
+            resolve_ref(cond.param1)
+        }
         3 => {
             let target = ctx.world.actors.get(&ctx.speaker_ref_id)?.combat_target;
             if target == 0 {
@@ -4466,13 +4476,11 @@ fn eval_condition_inner(
             flag(idx.talking_activators.contains_key(&subj_base) || proxy
                 || ctx.talking_refs.proxy_speech.is_some_and(|(_, actor)| actor == subj_ref))
         }
-        CTDA_GET_HAS_NOTE => {
-            if ctx.player_notes.contains(&cond.param1) {
-                1.0
-            } else {
-                0.0
-            }
-        }
+        // GetHasNote always asks about the player, including a dialogue
+        // condition whose subject is the speaker. Inventory ownership is live.
+        CTDA_GET_HAS_NOTE => flag(cond.param1 != 0 && (ctx.player_notes.contains(&cond.param1)
+            || (esm.is_some_and(|index| index.is_note(cond.param1))
+                && ctx.item_counts.get(&cond.param1).is_some_and(|&count| count > 0)))),
         CTDA_HAS_PERK => {
             if subj_is_player {
                 if ctx.player_perks.contains(&cond.param1) {
@@ -8396,6 +8404,12 @@ impl EsmIndex {
             .map(|(&fid, _)| fid)
     }
 
+    /// A NOTE form may be directly carried, even if it has no world model or SCRI.
+    pub fn is_note(&self, id: u32) -> bool {
+        id != 0 && (self.notes.contains_key(&id)
+            || self.base_objects.get(&id).is_some_and(|base| &base.sig == b"NOTE"))
+    }
+
     /// Resolve a possibly leveled item (`LVLI`) FormID to a concrete inventory item FormID.
     pub fn resolve_leveled_item(&self, item_id: u32, depth: u8) -> Option<u32> {
         if self.weapons.contains_key(&item_id)
@@ -8404,6 +8418,7 @@ impl EsmIndex {
             || self.ammos.contains_key(&item_id)
             || self.miscs.contains_key(&item_id)
             || self.ingredients.contains_key(&item_id)
+            || self.is_note(item_id)
         {
             return Some(item_id);
         }
@@ -8453,6 +8468,7 @@ impl EsmIndex {
             || self.ammos.contains_key(&item_id)
             || self.miscs.contains_key(&item_id)
             || self.ingredients.contains_key(&item_id)
+            || self.notes.contains_key(&item_id)
             || self.base_objects.get(&item_id).is_some_and(|b| &b.sig == b"KEYM" || &b.sig == b"NOTE" || &b.sig == b"BOOK")
         {
             if let Some(e) = out.iter_mut().find(|(id, _)| *id == item_id) {
@@ -8524,6 +8540,7 @@ impl EsmIndex {
             || self.ammos.contains_key(&item_id)
             || self.miscs.contains_key(&item_id)
             || self.ingredients.contains_key(&item_id)
+            || self.is_note(item_id)
         {
             return Some(item_id);
         }
@@ -8743,6 +8760,9 @@ impl EsmIndex {
             } else {
                 im.edid.clone()
             };
+        }
+        if let Some(note) = self.notes.get(&form_id) {
+            return if !note.full_name.is_empty() { note.full_name.clone() } else { note.edid.clone() };
         }
         if let Some(b) = self.base_objects.get(&form_id) {
             return if !b.full_name.is_empty() {
@@ -23981,6 +24001,26 @@ mod tests {
         assert_eq!(eval_condition(&target(4), &ctx), Some(false));
         ctx.actor_values.insert(23, f32::NAN);
         assert_eq!(eval_condition(&target(1), &ctx), None);
+    }
+
+    #[test]
+    fn ctda_variable_owner_can_be_explicit_when_the_run_on_reference_is_blank() {
+        let mut ctx = ConditionContext { speaker_ref_id: 91, ..Default::default() };
+        ctx.script_locals.insert((91, 4), 1.0);
+        for func in [CTDA_GET_SCRIPT_VARIABLE, CTDA_GET_QUEST_VARIABLE] {
+            let term = Condition { param2: 4, run_on: 2, reference: 0, ..condition(func, 92, 1.0) };
+            assert_eq!(eval_condition(&term, &ctx), None);
+            assert_eq!(eval_condition(&Condition { comp_val: 0.0, ..term }, &ctx), None);
+            ctx.script_locals.insert((92, 4), 1.0);
+            assert_eq!(eval_condition(&term, &ctx), Some(true));
+            ctx.script_locals.insert((92, 4), 0.0);
+            assert_eq!(eval_condition(&term, &ctx), Some(false));
+            for bad in [Condition { param1: 0, ..term }, Condition { param2: 0x10004, ..term },
+                Condition { run_on: 99, ..term }, Condition { func_id: CTDA_GET_DEAD, ..term }] {
+                assert_eq!(eval_condition(&bad, &ctx), None);
+            }
+            ctx.script_locals.remove(&(92, 4));
+        }
     }
 
     #[test]

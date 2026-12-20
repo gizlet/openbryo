@@ -5,6 +5,7 @@ use openbryo_formats::esm::{QuestObjective, QuestRecord};
 
 mod omertas;
 mod visits;
+pub(super) use omertas::{counteroffer, offer};
 use visits::{GOODSPRINGS, MEMORIAL};
 
 const CITY: u32 = travel::BOULDER[2];
@@ -112,6 +113,7 @@ pub(super) struct Road {
     west: Option<usize>,
     assignment: Option<i32>,
     discussion: Option<Discussion>,
+    investigation: Option<omertas::Investigation>,
     visits: visits::Visits,
     room: Option<(u32, bool)>,
     dose: Option<u32>,
@@ -157,6 +159,7 @@ impl super::Pilot {
         v: &View<'_>,
         frame: u64,
     ) -> Result<(), String> {
+        omertas::observe(v, frame, &mut self.republic.investigation)?;
         let side = v
             .esm
             .find_quest_by_edid("VMS45")
@@ -348,7 +351,18 @@ impl Road {
     }
 }
 
+pub(super) fn journal(rid: u32) -> Option<u32> {
+    match rid {
+        LOCKER => Some(JOURNAL),
+        omertas::DESK => Some(omertas::LEDGER),
+        _ => None,
+    }
+}
+
 pub(super) fn looking_for_journal(v: &View<'_>, q: &QuestRecord) -> bool {
+    if q.edid == "VMQ05" && active(v, q.form_id, 30) {
+        return omertas::at_desk(v);
+    }
     q.edid == "VMQ05"
         && active(v, q.form_id, 20)
         && v.rpg.item_count(JOURNAL) == 0

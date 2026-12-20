@@ -2382,6 +2382,7 @@ pub(crate) fn try_build_container(
     let mut initial_items: Vec<(u32, u32)> = Vec::new();
     let eczn_lvl = crate::rpg::effective_encounter_level(esm, refr.encounter_zone_id, 1);
     for (idx, &(item_id, count)) in cont.items.iter().enumerate() {
+        if count <= 0 && esm.is_note(item_id) { continue; }
         let Some(concrete) = esm.resolve_leveled_item_for_level(
             item_id,
             eczn_lvl,

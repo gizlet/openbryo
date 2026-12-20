@@ -5046,20 +5046,20 @@ fn exec_builtin_call(
             0.0
         }
         FN_ADD_NOTE => {
-            if let Some(nid) = args.first().map(|a| a.as_u32()) {
+            if let Some(nid) = args.first().map(|a| a.as_u32()).filter(|&id| id != 0) {
                 rpg.notes.insert(nid);
             }
             0.0
         }
         FN_REMOVE_NOTE => {
             if let Some(nid) = args.first().map(|a| a.as_u32()) {
-                rpg.notes.remove(&nid);
+                rpg.remove_note(esm, nid);
             }
             0.0
         }
         FN_GET_HAS_NOTE => {
             let nid = args.first().map(|a| a.as_u32()).unwrap_or(0);
-            if rpg.notes.contains(&nid) { 1.0 } else { 0.0 }
+            if rpg.has_note(esm, nid) { 1.0 } else { 0.0 }
         }
 
         // ---- Engine Stage 1: Real Transforms, Physics/Knockdown, Animation, Ownership, Persistence & Noise ----

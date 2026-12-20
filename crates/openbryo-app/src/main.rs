@@ -3786,7 +3786,7 @@ fn build_weapon_mod_ui(
 fn collect_pipboy_notes(esm: &EsmIndex, rpg: &RpgState, lang: UiLang) -> Vec<PipBoyNoteRow> {
     let mut ids: HashSet<u32> = rpg.notes.iter().copied().collect();
     for it in &rpg.inventory {
-        if esm.notes.contains_key(&it.form_id) {
+        if it.count > 0 && esm.is_note(it.form_id) {
             ids.insert(it.form_id);
         }
     }
