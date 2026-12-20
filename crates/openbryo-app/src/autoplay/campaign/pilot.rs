@@ -22,6 +22,7 @@ mod regulators;
 mod republic;
 mod takeover;
 mod travel;
+mod valley;
 mod warning;
 mod weather;
 use dialogue::conversation;
@@ -340,7 +341,9 @@ impl Pilot {
                     // the very hard Hidden Valley terminal before maxing Speech.
                     (
                         Skill::Speech,
-                        if q.edid == "VMQ05" {
+                        if q.edid == "VMQ05"
+                            || valley::train(&q.edid, recruiting(v, q), |i| active(v, id, i))
+                        {
                             republic::MEETING_SPEECH
                         } else {
                             100
@@ -747,6 +750,7 @@ impl Pilot {
             || fort_bound
             || (takeover::prepare(v, q) && w.world_edid == "TheStripWorldNew")
             || recruiting
+            || valley::train(&q.edid, recruiting, |i| active(v, id, i))
             || matches!(q.edid.as_str(), "VMQTops" | "VMS23" | "VMS29" | "VMQ05"))
             && threat.is_none()
             && v.rpg.has_pending_level_up()
