@@ -201,7 +201,7 @@ use openbryo_world::minigames::{
     CaravanSession, CaravanSide, CaravanTarget, CardRank, CardSuit, CasinoGame, CasinoSession,
     RouletteBetKind,
 };
-use openbryo_world::streaming::{world_pos_to_grid, CellChunk, WorldStreamer};
+use openbryo_world::streaming::{world_pos_to_grid, WorldStreamer};
 use openbryo_world::worldmap::{
     check_map_marker_proximity_discovery, reveal_all_map_markers, reveal_map_marker,
     validate_fast_travel_from_world, FastTravelDestination, WorldMapData,
@@ -17330,11 +17330,9 @@ fn main() {
                                 &mut nif_cache,
                                 gpu_bytes,
                                 |tx, ty| {
-                                    Ok(ds
-                                        .load_exterior_tile_filtered(&w_edid, tx, ty, |rid| {
-                                            rpg.is_ref_enabled(&esm, rid)
-                                        })?
-                                        .map(|sc| CellChunk::from_tile_scene((tx, ty), sc)))
+                                    ds.load_exterior_chunk_filtered(&w_edid, tx, ty, |rid| {
+                                        rpg.is_ref_enabled(&esm, rid)
+                                    })
                                 },
                             )
                         } else {

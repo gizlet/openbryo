@@ -17,7 +17,7 @@ use openbryo_formats::{FormatError, Result};
 use crate::actors::{build_actor_instances, ActorInstance};
 use crate::effects::SceneParticleEmitter;
 use crate::gameplay::PlacedExplosive;
-use crate::physics::SpatialCollider;
+use crate::physics::{ColliderTri, SpatialCollider};
 use crate::rpg::{ActorRuntime, RpgState};
 use crate::scene::{
     build_door_instances, build_grass_patches, build_swing_door_instances,
@@ -250,12 +250,21 @@ pub struct CellChunk {
 
 impl CellChunk {
     /// Convert a pre-baked 1×1 exterior `.obcell` `Scene` into a streamable `CellChunk`.
-    pub fn from_tile_scene(grid: (i32, i32), scene: Scene) -> Self {
-        let terrain_heights = scene.collider.terrain().cells().get(&grid).cloned();
-        let collider_tris: Vec<([Vec3; 3], u8, u32)> = scene
-            .collider
-            .raw_triangles()
-            .iter()
+    pub fn from_tile_scene(grid: (i32, i32), mut scene: Scene) -> Self {
+        let collider = std::mem::take(&mut scene.collider);
+        Self::from_tile_parts(grid, scene, collider.terrain(), collider.raw_triangles())
+    }
+
+    /// Streamed tiles keep source triangles until the active window is assembled.
+    /// The supplied terrain and triangles replace any collision data in `scene`.
+    pub fn from_tile_parts(
+        grid: (i32, i32),
+        scene: Scene,
+        terrain: &TerrainHeightMap,
+        triangles: &[ColliderTri],
+    ) -> Self {
+        let terrain_heights = terrain.cells().get(&grid).cloned();
+        let collider_tris = triangles.iter()
             .map(|t| ([t.v0, t.v1, t.v2], t.havok_material, t.refr_form_id))
             .collect();
         let label = strip_grid_suffix(&scene.display_name);
