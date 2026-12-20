@@ -30,6 +30,7 @@ use crate::stage2::{
 };
 
 pub(crate) mod breath;
+mod doors;
 mod waypoint;
 
 pub const BOBBY_PIN_FORM_ID: u32 = 0x0000_000A;
