@@ -20184,6 +20184,8 @@ mod autoplay_guard_tests;
 #[cfg(test)]
 mod door_state_tests;
 #[cfg(test)]
+mod hotel_exit_tests;
+#[cfg(test)]
 mod valley_gate_tests;
 #[cfg(test)]
 mod activation_tests;

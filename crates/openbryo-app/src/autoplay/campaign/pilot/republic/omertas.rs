@@ -2,6 +2,7 @@
 //! while the receptionist and Cachino give more specific directions.
 use super::{active, target, Goal, View};
 
+mod checkroom;
 mod contract;
 
 const RECEPTION: u32 = 0x0012_7954;
@@ -73,11 +74,23 @@ pub(in super::super) fn counteroffer(
         && v.rpg.said_infos.contains(&0x115e75)
 }
 
-#[derive(PartialEq)]
+#[derive(Default)]
 pub(in super::super) struct Investigation {
+    last: Option<Sample>,
+    checkroom: checkroom::Checkroom,
+}
+
+impl Investigation {
+    pub(super) fn waiting_for_fee(&self) -> bool {
+        self.last.as_ref().is_some_and(|i| i.fee_due.is_some())
+    }
+}
+
+#[derive(PartialEq)]
+struct Sample {
     lessons: u8,
     caps: u32,
-    pub(super) fee_due: Option<u32>,
+    fee_due: Option<u32>,
     task: Option<i32>,
     stage: u16,
     contract: [u8; 4],
@@ -112,9 +125,10 @@ fn a_second_lesson_waits_for_the_actual_fee() {
 pub(in super::super) fn observe(
     v: &View<'_>,
     frame: u64,
-    last: &mut Option<Investigation>,
+    visit: &mut Investigation,
 ) -> Result<(), String> {
     let Some(w) = v.world else { return Ok(()) };
+    let last = &mut visit.last;
     let q = v
         .esm
         .quests
@@ -139,7 +153,7 @@ pub(in super::super) fn observe(
         }
         _ => None,
     };
-    let sample = Investigation {
+    let sample = Sample {
         lessons,
         fee_due: lesson_fee(
             last.as_ref().and_then(|old| old.fee_due),
@@ -154,11 +168,7 @@ pub(in super::super) fn observe(
             .chain(q.objectives.iter().map(|o| o.index))
             .find(|&i| active(v, VMS21, i)),
         contract: contract::progress(v)?,
-        stored: v
-            .rpg
-            .container_contents
-            .get(&0x0012_795c)
-            .map_or(0, Vec::len),
+        stored: visit.checkroom.observe(v, frame)?,
         stage: v.rpg.quest_stage(VMS21),
         key: v.rpg.item_count(KEY),
         open: w
