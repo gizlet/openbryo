@@ -12,6 +12,7 @@ pub(crate) struct FrameMeter {
     warm_up: usize,
     limit: usize,
     samples: Vec<Duration>,
+    route: bool,
 }
 
 impl FrameMeter {
@@ -23,7 +24,12 @@ impl FrameMeter {
             warm_up: WARM_UP,
             limit,
             samples: Vec::with_capacity(limit),
+            route: false,
         }
+    }
+
+    pub(crate) fn for_route() -> Self {
+        Self { route: true, ..Self::new(0) }
     }
 
     /// Exclude title/menu time from the first interval after reentering the world.
@@ -38,7 +44,7 @@ impl FrameMeter {
         let delta = now.duration_since(last);
         if self.warm_up != 0 {
             self.warm_up -= 1;
-        } else if self.samples.len() < self.limit {
+        } else if self.samples.len() < self.limit || (self.route && self.samples.len() <= 1_000_000) {
             self.samples.push(delta);
         }
         self.frames += 1;
@@ -57,7 +63,11 @@ impl FrameMeter {
     }
 
     pub(crate) fn report(&mut self) -> Result<String, String> {
-        if !self.done() {
+        if self.route {
+            if self.samples.is_empty() || self.samples.len() > 1_000_000 {
+                return Err("route frame count out of range".into());
+            }
+        } else if !self.done() {
             return Err(format!(
                 "incomplete frame sample ({}/{})",
                 self.samples.len(),
@@ -69,9 +79,10 @@ impl FrameMeter {
         if seconds == 0.0 {
             return Err("empty frame interval".into());
         }
-        let fps = self.limit as f64 / seconds;
+        let count = self.samples.len();
+        let fps = count as f64 / seconds;
         let ms = |percent: usize| {
-            self.samples[(self.limit * percent).div_ceil(100) - 1].as_secs_f64() * 1000.0
+            self.samples[(count * percent).div_ceil(100) - 1].as_secs_f64() * 1000.0
         };
         let slow = self
             .samples
@@ -80,7 +91,7 @@ impl FrameMeter {
             .count();
         Ok(format!(
             "FRAME_SAMPLE frames={} warmup={WARM_UP} seconds={seconds:.3} fps={fps:.2} p50_ms={:.2} p95_ms={:.2} p99_ms={:.2} max_ms={:.2} over_50ms={slow}",
-            self.limit, ms(50), ms(95), ms(99), ms(100),
+            count, ms(50), ms(95), ms(99), ms(100),
         ))
     }
 }
@@ -108,6 +119,21 @@ mod tests {
         let report = meter.report().unwrap();
         assert!(report.contains("fps=80.00"));
         assert!(report.contains("p99_ms=10.00 max_ms=260.00 over_50ms=1"));
+    }
+
+    #[test]
+    fn route_ends_only_when_the_driver_stops_and_keeps_loading_spikes() {
+        let mut meter = FrameMeter::for_route();
+        let start = Instant::now();
+        assert!(meter.report().is_err());
+        for i in 0..=WARM_UP + 3 {
+            meter.presented(start + Duration::from_millis(i as u64 * 10));
+        }
+        assert!(!meter.done());
+        meter.presented(start + Duration::from_millis(1000));
+        let sample = meter.report().unwrap();
+        assert!(sample.contains("frames=4 "));
+        assert!(sample.contains("max_ms=370.00 over_50ms=1"));
     }
 
     #[test]
