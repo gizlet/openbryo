@@ -93,14 +93,37 @@ impl Pilot {
                 }
             }
             if let AppOverlay::CharGen(cg) = v.overlay {
-                if plan.route == Route::Goodsprings
+                // The four main routes need Speech in Primm and Science at
+                // the Strip. Spend the same forty points as a human player.
+                if !plan.route.local()
+                    && matches!(cg.hook_mode, Some(CharGenHookRequest::Special { .. }))
+                {
+                    let build = [4, 3, 7, 7, 10, 6, 3];
+                    let pad = if let Some(i) = (0..7).find(|&i| cg.special[i] > build[i]) {
+                        row(cg.special_selected, i, CONTROLLER_BUTTON_DPAD_LEFT)
+                    } else if let Some(i) = (0..7).find(|&i| cg.special[i] < build[i]) {
+                        row(cg.special_selected, i, CONTROLLER_BUTTON_DPAD_RIGHT)
+                    } else {
+                        InputFrame::press(CONTROLLER_BUTTON_A)
+                    };
+                    return Ok(Some(pad));
+                }
+                if plan.route != Route::Powder
                     && matches!(cg.hook_mode, Some(CharGenHookRequest::TagSkills { .. }))
                 {
-                    let wanted = [
-                        Skill::Explosives.index(),
-                        Skill::Barter.index(),
-                        Skill::Speech.index(),
-                    ];
+                    let wanted = if plan.route == Route::Goodsprings {
+                        [
+                            Skill::Explosives.index(),
+                            Skill::Barter.index(),
+                            Skill::Speech.index(),
+                        ]
+                    } else {
+                        [
+                            Skill::Guns.index(),
+                            Skill::Science.index(),
+                            Skill::Speech.index(),
+                        ]
+                    };
                     let next = (0..Skill::COUNT)
                         .find(|i| cg.tag_skills[*i] && !wanted.contains(i))
                         .or_else(|| wanted.into_iter().find(|&i| !cg.tag_skills[i]));
@@ -204,15 +227,21 @@ impl Pilot {
             AppOverlay::LevelUp(lu)
                 if !plan.route.local() && lu.step == 0 && lu.points_remaining > 0 =>
             {
-                // The captive witness has an authored Speech 40 option.
-                // Use earned points, then leave the rest to the ordinary build.
-                let i = Skill::Speech.index();
-                if lu.base_skills[i].saturating_add(lu.added_skills[i]) < 40 {
-                    return Ok(Some(row(
-                        lu.skill_selected,
-                        i,
-                        CONTROLLER_BUTTON_DPAD_RIGHT,
-                    )));
+                // Prioritize the Deputy's Speech reply and the Strip greeter's
+                // Science check using only points visible in the level-up menu.
+                for (skill, needed) in [
+                    (Skill::Speech, 40),
+                    (Skill::Science, 80),
+                    (Skill::Speech, 100),
+                ] {
+                    let i = skill.index();
+                    if lu.base_skills[i].saturating_add(lu.added_skills[i]) < needed {
+                        return Ok(Some(row(
+                            lu.skill_selected,
+                            i,
+                            CONTROLLER_BUTTON_DPAD_RIGHT,
+                        )));
+                    }
                 }
                 return Ok(None);
             }
@@ -424,8 +453,12 @@ impl Pilot {
         }
         self.vats_wait -= dt;
         let obj = objective(v, q);
-        let travelling =
-            q.edid == "VMQ01" && !w.scene.is_interior && obj.is_some_and(|o| o.index == 40);
+        let travelling = !w.scene.is_interior
+            && w.world_edid == "WastelandNV"
+            && matches!(
+                (q.edid.as_str(), obj.map(|o| o.index)),
+                ("VMQ01", Some(40 | 50)) | ("VMQTops", Some(10))
+            );
         self.last_meal -= dt;
         if travelling
             && v.rpg.hp < v.rpg.max_hp * 0.75
@@ -460,8 +493,10 @@ impl Pilot {
                 dist(a.pos, w.player.foot_pos).total_cmp(&dist(b.pos, w.player.foot_pos))
             })
             .map(|rt| (rt.form_id, Goal::Shoot(rt.world_aabb.center())));
-        if q.edid == "VMQ01"
-            && w.scene.is_interior
+        if !v.rpg.has_pending_level_up() {
+            self.level_menu_attempts = 0;
+        }
+        if ((q.edid == "VMQ01" && w.scene.is_interior) || q.edid == "VMQTops")
             && threat.is_none()
             && v.rpg.has_pending_level_up()
             && !w.director.player_controls.pipboy_disabled
@@ -471,8 +506,11 @@ impl Pilot {
             }
             self.level_menu_attempts += 1;
             println!(
-                "[route] Pip-Boy level {} points={}",
-                v.rpg.level, v.rpg.pending_skill_points
+                "[route] Pip-Boy level {} points={} speech={} science={}",
+                v.rpg.level,
+                v.rpg.pending_skill_points,
+                v.rpg.skill(Skill::Speech),
+                v.rpg.skill(Skill::Science)
             );
             return Ok(Some(InputFrame::press(CONTROLLER_BUTTON_B)));
         }

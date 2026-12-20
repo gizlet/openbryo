@@ -6,7 +6,7 @@ use openbryo_world::{portal::PortalNode, rpg::ActorAiState};
 // Follow the caravan approach and motel parking lot, then the highways via
 // El Dorado and the 188 Trading Post. A direct walk crosses a Cazador nest.
 pub(super) const MOTEL: [u32; 2] = [0x0016_50b0, 0x000b_af5e];
-pub(super) const BOULDER: [u32; 2] = [0x0015_5953, 0x000c_df06];
+pub(super) const BOULDER: [u32; 3] = [0x0015_5953, 0x000e_7d95, 0x000c_df06];
 pub(super) const FREESIDE: [u32; 2] = [0x000e_7795, 0x000f_4cbd];
 
 fn caravan(
@@ -23,7 +23,15 @@ fn caravan(
             .map(|m| m.pos)
             .or_else(|| v.esm.persistent_positions.get(&rid).copied())
             .ok_or_else(|| format!("Missing road marker {rid:08X}"))?;
-        let pos = Vec3::from_array(position);
+        let mut pos = Vec3::from_array(position);
+        if rid == 0x000e_7d95 {
+            // Use the highway east of the dry lake until clear of the nest.
+            pos.x = v
+                .esm
+                .find_map_marker_by_id(BOULDER[0])
+                .ok_or("Missing El Dorado service station")?
+                .pos[0];
+        }
         if dist(w.player.foot_pos, pos) >= radius {
             return Ok(Some((rid, Goal::Reach(pos))));
         }
@@ -411,6 +419,16 @@ impl Pilot {
                 if let Some((door @ Goal::Door(_), _)) = target(v, marker.form_id, false, false) {
                     landmark = Some((marker.form_id, door));
                 }
+            }
+        }
+        if q.edid == "VMQTops" && !w.scene.is_interior && w.world_edid == "FreesideWorld" {
+            // The Strip entrance has a greeter. Speak to him before trying
+            // the locked gate or walking into the armed exclusion area.
+            if w.scene.doors.iter().any(|d| {
+                d.form_id == 0x0011_6425 && v.rpg.effective_lock(d.form_id, d.lock).is_some()
+            }) {
+                let greeter = 0x0011_9793;
+                landmark = target(v, greeter, false, false).map(|(goal, _)| (greeter, goal));
             }
         }
         let candidate = landmark
