@@ -210,12 +210,11 @@ pub fn run_test_living_world(
         return Err("Sunny Smiles ESM dialogue returned empty greeting".into());
     }
 
-    // M13: Easy Pete's dynamite comes from his real VMS16 dialogue result script; the legacy
-    // `recruit_test_townsfolk` helper was retired with the recruitment booleans in M12.
-    println!("[M13-PENDING] Easy Pete recruitment/dynamite grant via VMS16 dialogue");
+    // Pete equips settlers. Sunny later grants sticks to the player.
+    println!("[fixture] Recruitment and dynamite grants untested here. See --autoplay goodsprings.");
     rpg.has_pipboy = true;
     println!(
-        "[PASS 2/5] Authentic Zero-Cheat New Game (0 weapons, 0 caps, no Pip-Boy) + real ESM dialogue"
+        "[PASS 2/5] New Game inventory (0 weapons, 0 caps, no Pip-Boy) and dialogue fixtures"
     );
 
     // -------------------------------------------------------------------------

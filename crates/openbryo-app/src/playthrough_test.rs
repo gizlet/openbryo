@@ -1,20 +1,9 @@
-//! M6 Zero-Glue Autonomous Playthrough & GECK Semantic Verification (`--test-playthrough`).
+//! M6 script and scene checks (`--test-playthrough`, legacy CLI name).
 //!
-//! Runs strictly on real `FalloutNV.esm` (Raw EN/ZH or Packed v19/v20) with ZERO hardcoded
-//! quest/story glue:
-//!   1. Real-ESM GECK semantic & CTDA invariants (`run_on == 2` `reference`, `USE_GLOBAL`,
-//!      non-zero `GLOB` default fallback, `QSDT` Complete/Fail flags, `GetReputationThreshold`
-//!      4×4 matrix, `GetDead` on reference, `GetButtonPressed` back-to-back modal guard,
-//!      `ScriptDirector` reset across loads).
-//!   2. Chapter 1 full zero-glue autonomous playthrough (`VCG00` -> `VCG01` -> `VCG01Test`
-//!      Rorschach -> Farewell `TCFU` -> `XTEL` exit to `Goodsprings` -> Prospector Saloon
-//!      `VCG02` Sunny Smiles) with strict per-tick deadlock/blackout/control-lock invariants,
-//!      plus `VMS16` (Good) & `VMS16b` (Evil) branch verification.
-//!   3. Main-story 4-faction quest-chain simulation (Shared Spine + NCR + Caesar's Legion +
-//!      Mr. House + Yes Man + `VEnding`/`VEndingBinks`) through real `SetStage` result scripts
-//!      and `ScriptDirector` ticks under `catch_unwind`.
-//!   4. Multi-world Mojave U-route scene, `RadiantAiState`, `ScriptDirector`, and interactive
-//!      dialogue cruise (all stops on Raw `Data/`; skips cells absent from lite packs cleanly).
+//! Exercises GECK conditions, director ticks, dialogue, stage scripts and cell
+//! loading in isolation. The clinic fixture moves the player directly. Both
+//! Goodsprings branches and the faction checks force stages on cloned states.
+//! Only the controller runner can measure continuous New Game progression.
 
 use std::collections::HashSet;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -441,7 +430,7 @@ fn run_dialogue_to_close(
     turns
 }
 
-fn run_chapter1_playthrough(
+fn run_chapter1_fixture(
     packed: Option<&PackedDataset>,
     vfs: &Vfs,
     esm: &EsmIndex,
@@ -855,7 +844,7 @@ fn run_chapter1_playthrough(
     let (e_stages, e_done, _) = run_branch("VMS16b")?;
 
     println!(
-        "[PASS] 2. Chapter 1 autonomous playthrough: {} ticks | hooks={hooks_seen:?} | rorschach={rorschach_turns}t farewell={farewell_turns}t sunny={sunny_turns}t | VCG01={} VCG02={} inv={} | maxOpaqueImad={:.2}s maxIdleMoveLock={:.2}s modals={} | VMS16={}st(done={g_done}) VMS16b={}st(done={e_done})",
+        "[PASS] 2. Chapter 1 scripted fixture (direct interaction, forced branch stages): {} ticks | hooks={hooks_seen:?} | rorschach={rorschach_turns}t farewell={farewell_turns}t sunny={sunny_turns}t | VCG01={} VCG02={} inv={} | maxOpaqueImad={:.2}s maxIdleMoveLock={:.2}s modals={} | VMS16={}st(done={g_done}) VMS16b={}st(done={e_done})",
         inv.ticks,
         q_stage(esm, &rpg, "VCG01"),
         q_stage(esm, &rpg, "VCG02"),
@@ -931,7 +920,7 @@ fn run_main_story_factions(esm: &EsmIndex, base_rpg: &RpgState) -> Result<(), St
     }
 
     println!(
-        "[PASS] 3. Main-story 4-faction chains: {total_stages} stages executed, {total_binks} PlayBink refs, 0 panics, 0 unknown opcodes | {}",
+        "[PASS] 3. Faction script coverage (forced stages): {total_stages} stages executed, {total_binks} PlayBink refs, 0 panics, 0 unknown opcodes | {}",
         summaries.join(" | ")
     );
     Ok(())
@@ -1035,7 +1024,7 @@ fn run_mojave_u_route_cruise(
     }
 
     println!(
-        "[PASS] 4. Mojave U-route cruise: visited={visited} skipped={skipped} | actors={total_actors} doors={total_doors} dialogues={dialogues_tested} | 0 panics, 0 deadlocks | {}",
+        "[PASS] 4. Mojave scene smoke test: loaded={visited} skipped={skipped} | actors={total_actors} doors={total_doors} dialogues={dialogues_tested} | 0 panics, 0 deadlocks | {}",
         labels.join(", ")
     );
     Ok(())
@@ -1048,17 +1037,17 @@ pub fn run_test_playthrough(
     world: &str,
 ) -> Result<(), String> {
     let mode = if packed.is_some() { "PACKED" } else { "RAW" };
-    println!("=== openbryo M6 Zero-Glue Autonomous Playthrough (--test-playthrough, {mode}) ===");
+    println!("=== openbryo M6 script and scene fixtures, forced progression (--test-playthrough, {mode}) ===");
     let t0 = Instant::now();
     let mut nif_cache = NifCache::new();
 
     check_real_esm_semantics(esm, packed)?;
-    let post_ch1 = run_chapter1_playthrough(packed, vfs, esm, world, &mut nif_cache)?;
+    let post_ch1 = run_chapter1_fixture(packed, vfs, esm, world, &mut nif_cache)?;
     run_main_story_factions(esm, &post_ch1)?;
     run_mojave_u_route_cruise(packed, vfs, esm, &post_ch1, &mut nif_cache)?;
 
     println!(
-        "=== ALL M6 PLAYTHROUGH CHECKS PASSED (4/4, {mode}) in {:.2}s ===",
+        "=== M6 FIXTURE CHECKS PASSED ({mode}) in {:.2}s ===",
         t0.elapsed().as_secs_f32()
     );
     Ok(())

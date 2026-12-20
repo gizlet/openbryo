@@ -880,11 +880,11 @@ fn print_usage() {
            --test-phase-a          Run automated Phase A Vigor Tester, Skills, Voice, Radio & CJK Font tests\n\
            --test-phase-b          Run automated Phase B Goodsprings Coverage, Terminal, Stealth, Campfire & Ghost Town Gunfight tests\n\
            --test-frontend         Run automated Front-End MainMenu, Intro, LSCR, Multi-Slot Saves & Settings tests\n\
-          --test-ch1-complete     Run automated Chapter 1 Complete E2E verification\n\
+          --test-ch1-complete     Check Chapter 1 component fixtures with a forced raid stage\n\
           --test-living-world     Run automated Living World NAVM, Radiant AI, MESG & Progression tests\n\
           --test-script-director  Run automated PR #13 Script Director, XPRM, SayTo, REPU & Evil Route tests\n\
           --test-authentic-polish Run automated PR #14 Bed Wake-Up, Local Map, XOWN Stealing, FURN & Obvid tests\n\
-          --test-route-a-phase1   Run automated Route A Phase 1 zero-glue VCG00/VCG01/VCG01Test E2E verification\n\
+          --test-route-a-phase1   Check clinic scripts and staged quest waypoints\n\
           --test-route-a-phase4   Run automated Route A Phase 4 Mojave World Map, Per-Tile Streaming & Companion Wheel tests\n\
           --test-engine-stage1    Run automated Generic Engine Stage 1 SCDA Opcodes, Light+Noise+Witness Stealth & Pickpocket tests\n\
           --test-engine-stage2    Run automated Generic Engine Stage 2 Weapon Mods (IMOD), Special Ammo (AMEF), Disguises & Hardcore tests\n\
@@ -893,7 +893,7 @@ fn print_usage() {
           --test-engine-b1        Run automated Engine Phase B.1 Shared Static Mesh Instancing, LRU Cache & Populated-Tile tests\n\
           --test-engine-b2        Run automated Engine Phase B.2 Multi-WRLD Worldspaces, Cross-World Portals, LOD & Pure Spawner tests\n\
           --test-engine-b3        Run automated Engine Phase B.3 XESP, Cell Respawn, Strip Fixes & .gzla Split-Pack tests\n\
-          --test-playthrough      Run automated M6 GECK Semantic Audit, Chapter 1 & 4-Faction Main-Story Playthrough tests\n\
+          --test-playthrough      Run M6 script and scene fixtures with forced quest stages\n\
           --audit-esm             Audit all WRLDs, CELLs, QUSTs, SCDA opcodes, XTEL doors, XESP chains, respawn flags & MAP markers\n\
           --audit-nifs            (With --audit-esm) parallel-parse every .nif in the VFS and verify 0 panics\n\
           split-assets            Subcommand: split packed Data/ into Gizlet OS Schema 4 .gzla archives + assets-manifest.json\n\
@@ -7321,7 +7321,7 @@ fn main() {
             args.save_dir.as_deref(),
             args.save_path.as_deref(),
         ) {
-            eprintln!("Chapter 1 Complete E2E verification FAILED: {e}");
+            eprintln!("Chapter 1 component checks FAILED: {e}");
             process::exit(1);
         }
         return;
@@ -7387,7 +7387,7 @@ fn main() {
             &esm,
             &args.world,
         ) {
-            eprintln!("Route A Phase 1 zero-glue VCG00/VCG01/VCG01Test E2E verification FAILED: {e}");
+            eprintln!("Route A Phase 1 clinic and waypoint fixtures FAILED: {e}");
             process::exit(1);
         }
         return;
@@ -7618,7 +7618,7 @@ fn main() {
             &esm,
             &args.world,
         ) {
-            eprintln!("M6 Playthrough verification FAILED: {e}");
+            eprintln!("M6 script and scene checks FAILED: {e}");
             process::exit(1);
         }
         return;

@@ -5,15 +5,13 @@
 //!    load and decode real PCM samples (`> 0` samples).
 //! 3. Computer Terminal Hacking (`TERM`) in `GSSchoolHouse`: `Likeness = N/M`, unlock (`+25 XP`),
 //!    persisted in `rpg.hacked_terminals`, and unlocks linked Schoolhouse Safe (`XLKR`).
-//! 4. Sunny Smiles Follow-Along (`ActorAiState::Follow`) + 3 Shootable Sunset Sarsaparilla target
+//! 4. Direct Sunny conversation and shots at 3 Sunset Sarsaparilla target
 //!    bottles behind Prospector Saloon (`3/3 +35 XP`).
 //! 5. Forageable Herbs (`BrocFlower` / `XanderRoot`) + Campfire Crafting (`Healing Powder` +
 //!    `Gecko Steak`) completing *By a Campfire on the Trail* (`VCG03`, `+50 XP`).
 //! 6. Stealth / Sneak detection (`Hidden` / `Caution` / `Danger`) + `2.0×` Sneak Attack Critical.
-//! 7. Full Townsfolk Recruitment (Easy Pete `[Explosives 25]` 4× Dynamite, Chet `[Barter 25]`,
-//!    Doc Mitchell `[Medicine 25]`, Trudy `[Speech 25]`) + Throwable Dynamite ballistic arc & AOE!
-//! 8. Full *Ghost Town Gunfight* (`Stage 50 -> 60 -> 70 -> 80`): Ranged Gunfire AI tracers from
-//!    Goodsprings allies & Powder Gangers, defeating Joe Cobb + 3 raiders -> Chapter 1 Victory!
+//! 7. Forced raid stage and throwable dynamite ballistic arc and area damage.
+//! 8. Combat fixture with ranged gunfire tracers and direct shots.
 //! 9. Save v2 JSON round-trip preserves all Phase B RPG fields cleanly.
 
 use std::path::Path;
@@ -288,7 +286,7 @@ pub fn run_test_phase_b(
     }
     // M13: Sunny Smiles following the player must come from VCG02's real Follow package
     // (the legacy `sunny_following` / `CompanionFollower` raid-role glue was retired in M12).
-    println!("[M13-PENDING] Sunny companion-follow check retired with the raid-role glue");
+    println!("[fixture] Sunny follow untested here. See --autoplay ch1.");
     let mut gs_runtimes = ActorRuntime::from_scene_actors(&gs_scene.actors, &rpg);
 
     if gs_scene.target_bottles.len() < 3 {
@@ -322,7 +320,7 @@ pub fn run_test_phase_b(
         return Err(format!("bottle tutorial did not complete cleanly: shattered={}", shattered_ids.len()));
     }
     println!(
-        "[PASS 4/9] 3/3 Sunset Sarsaparilla target bottles shattered (Sunny follow check -> M13)"
+        "[PASS 4/9] 3/3 Sunset Sarsaparilla target bottles shattered by direct shots"
     );
 
     // 5. Forageable Herbs & Campfire Crafting (natively placed by FalloutNV.esm around GoodspringsSource)
@@ -418,7 +416,7 @@ pub fn run_test_phase_b(
     let _ = cheats::debug_run_quest_stage(esm, &mut rpg, "VMS16", 70);
     openbryo_world::rpg::sync_actor_list_enable_states(&gs_scene.actors, esm, &rpg, &mut gs_runtimes);
     println!(
-        "[PASS 6/9] Ringo ESM Dialogue OK; VMS16 stage 70 script applied (recruitment flags retired -> M13)"
+        "[PASS 6/9] Ringo dialogue fixture, forced VMS16 stage 70 (recruitment untested)"
     );
 
     // 7. Stealth [HIDDEN] / [DANGER] + 2x Sneak Attack Critical on Joe Cobb!
@@ -589,7 +587,7 @@ pub fn run_test_phase_b(
         ));
     }
     println!(
-        "[PASS 8/9] Ghost Town Gunfight Climax! Ally tracers={}, Raider tracers={}, Dynamite AOE hits={} -> {} hostile actors defeated!",
+        "[PASS 8/9] Forced-stage combat fixture. Ally tracers={}, Raider tracers={}, Dynamite AOE hits={} -> {} hostile actors defeated!",
         ally_tracers, raider_tracers, total_dyn_hits, raiders_dead
     );
 
