@@ -648,6 +648,8 @@ mod tests {
         assert_eq!(esm.door_bases.len(), esm.door_portals.len());
         assert_eq!(esm.door_bases.get(&0x12858d), Some(&0x1287e7));
         assert_eq!(esm.door_bases.get(&0x116a5b), Some(&0x112069));
+        assert_eq!(esm.door_bases.get(&0x13bb17), Some(&0x119fbd));
+        assert!(!esm.door_bases.contains_key(&0x118e76)); // NCR's exterior swing leaf
         for id in [0x10d6ac, 0x10d6ae, 0x10da76, 0x10ddb4] {
             assert_eq!(esm.door_bases.get(&id), Some(&0x10ddbc));
         }
