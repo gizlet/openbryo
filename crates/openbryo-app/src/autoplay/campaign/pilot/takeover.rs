@@ -105,10 +105,21 @@ pub(super) fn goal(
     };
     let finished = v.rpg.completed_objectives.contains(&(q.form_id, task))
         && v.rpg.get_global(v.esm, HOUSE_STATE) > 0.;
-    let report = matches!(
-        (q.edid.as_str(), objective),
-        ("VMQ02", 15) | ("VMQ05", 45) | ("VMQYesMan01", 36)
-    ) && active(v, q.form_id, objective);
+    // A previous visit with the chip can already have completed 36. In
+    // that case the robot's takeover conversation still requires a return,
+    // even though displaying 36 again does not undo its completion.
+    let handoff = q.edid == "VMQYesMan01"
+        && finished
+        && v.rpg.completed_objectives.contains(&(q.form_id, 36))
+        && !v.rpg.displayed_objectives.contains(&(q.form_id, 60))
+        && !v.rpg.displayed_objectives.contains(&(q.form_id, 70))
+        && v.rpg.item_count(0x1164fb) > 0
+        && get_quest_var(v.esm, v.rpg, q.form_id, "YesManL38") == Some(0.);
+    let report = handoff
+        || (matches!(
+            (q.edid.as_str(), objective),
+            ("VMQ02", 15) | ("VMQ05", 45) | ("VMQYesMan01", 36)
+        ) && active(v, q.form_id, objective));
     let meeting = q.edid == "VMQYesMan01"
         && finished
         && active(v, q.form_id, 60)
@@ -121,6 +132,8 @@ pub(super) fn goal(
         return lucky38::elevator(v, lucky38::Floor::Casino);
     } else if finished && report && w.scene.cell_form_id == Some(CASINO) {
         CASINO_EXIT
+    } else if handoff {
+        return Ok(target(v, 0x1164fa, false, false).map(|(goal, _)| (0x1164fa, goal)));
     } else if !requested(v, q, objective) {
         return Ok(None);
     } else if w.scene.cell_form_id == Some(CASINO) {
@@ -363,6 +376,8 @@ pub(super) fn check(esm: &crate::EsmIndex) {
     for base in [0x14b265, 0x166663] {
         let script = esm.resolve_object_script(base).unwrap();
         assert!(esm.scripts[&script].refs.contains(&INNER_MENU));
+        assert!(!crate::autoplay::nav::can_open_on_path(esm, base, false));
+        assert!(crate::autoplay::nav::can_open_on_path(esm, base, true));
     }
     assert!(super::super::variable(esm, TIMER, "open").is_ok());
     for rid in [WALL, INNER, PANEL] {

@@ -470,8 +470,8 @@ impl Pilot {
         if let Some(waypoint) = super::regulators::goal(v, q)? {
             return Ok(Some(waypoint));
         }
-        if let Some(waypoint) = super::takeover::goal(v, q, obj.map_or(-1, |o| o.index))? {
-            return Ok(Some(waypoint));
+        if let Some((rid, goal)) = super::takeover::goal(v, q, obj.map_or(-1, |o| o.index))? {
+            return Ok(strip_gate(v, goal).or(Some((rid, goal))));
         }
         if matches!(q.edid.as_str(), "VMQHouse1" | "VMQHouse3" | "VMQHouse4") {
             if let Some(waypoint) = super::lucky38::house_goal(v, obj.map_or(-1, |o| o.index))? {

@@ -106,6 +106,7 @@ pub const FN_GET_STAGE: u16 = 0x103A;
 pub const FN_GET_STAGE_DONE: u16 = 0x103B;
 pub const FN_GET_SHOULD_ATTACK: u16 = 0x1042;
 pub const FN_GET_IN_CELL: u16 = 0x1043;
+pub const FN_GET_IN_CELL_PARAM: u16 = 0x10E6;
 pub const FN_GET_IS_SEX: u16 = 0x1046;
 pub const FN_GET_IN_FACTION: u16 = 0x1047;
 pub const FN_GET_IS_CLASS: u16 = 0x1044;
@@ -4736,12 +4737,20 @@ fn exec_builtin_call(
                 0.0
             }
         }
-        FN_GET_IN_CELL | FN_GET_IN_WORLDSPACE => {
+        FN_GET_IN_CELL | FN_GET_IN_CELL_PARAM | FN_GET_IN_WORLDSPACE => {
             let Some(id) = args.first().map(|a| a.as_u32()).filter(|&id| id != 0) else {
                 return f64::NAN;
             };
-            let result = script_location(effective_target, ctx, esm, rpg).and_then(|p| {
-                if func_op == FN_GET_IN_CELL { p.cell.map(|cell| cell == id) } else { p.in_world(id) }
+            let who = if func_op == FN_GET_IN_CELL_PARAM {
+                let Some(reference) = args.get(1) else { return f64::NAN };
+                reference.as_u32()
+            } else {
+                effective_target
+            };
+            let result = script_location(who, ctx, esm, rpg).and_then(|p| match func_op {
+                FN_GET_IN_CELL => p.in_cell(Some(esm), id),
+                FN_GET_IN_CELL_PARAM => p.in_cell_param(Some(esm), id),
+                _ => p.in_world(id),
             });
             result.map_or(f64::NAN, |hit| u8::from(hit) as f64)
         }
@@ -5835,6 +5844,7 @@ pub fn is_opcode_implemented(op: u16) -> bool {
             | FN_GET_LOCK_LEVEL
             | FN_GET_SHOULD_ATTACK
             | FN_GET_IN_CELL
+            | FN_GET_IN_CELL_PARAM
             | FN_GET_IS_SEX
             | FN_GET_IN_FACTION
             | FN_GET_IS_CLASS
@@ -6834,6 +6844,96 @@ mod tests {
         assert!(!catalog.addresses("screen:1"));
         assert_eq!(swap_texture_path("Data/Textures/PANEL.DDS").as_deref(), Some(r"textures\panel.dds"));
         assert!(swap_texture_path("../other").is_none());
+    }
+
+    #[test]
+    fn cell_prefix_tests_use_editor_ids_and_the_selected_references_actual_grid() {
+        use openbryo_formats::esm::{eval_condition_with_esm, Condition, CTDA_GET_IN_CELL,
+            CTDA_GET_IN_CELL_PARAM, CTDA_GET_IN_SAME_CELL};
+        let mut esm = crate::portal::make_two_interior_esm();
+        let cluster = esm.interior_cells[0].form_id;
+        let hall = esm.interior_cells[1].form_id;
+        esm.interior_cells[0].edid = "hAll".into();
+        esm.interior_cells[0].full_name = "Other".into();
+        esm.interior_cells[1].edid = "HallOffice".into();
+        esm.interior_cells[1].full_name = "Second".into();
+        let mut unrelated = esm.interior_cells[1].clone();
+        unrelated.form_id = 998;
+        unrelated.edid = "GreatHall".into();
+        unrelated.full_name = "hAll".into();
+        esm.interior_cells.push(unrelated);
+        let w = &mut esm.worlds[0];
+        let world = w.form_id;
+        let tile = w.cells[0].form_id;
+        w.cells[0].edid = "HALLgarden".into();
+        let mut blank = w.cells[0].clone();
+        blank.form_id = 988;
+        blank.edid.clear();
+        blank.grid = Some((-17, 0));
+        w.grid_index.insert((-17, 0), w.cells.len());
+        w.cells.push(blank);
+        let (actor, unknown) = (111, 112);
+        let mut rpg = RpgState::default();
+        let mut ctx = ScriptContext { owner_id: actor, self_ref_id: actor, current_cell_id: Some(hall),
+            is_interior: true, ..Default::default() };
+        let run = |ctx: &ScriptContext, op, who, args: &[u8], refs: &[u32]| {
+            exec_builtin_call(op, args, Some(who), refs, &esm, &mut RpgState::default(), ctx,
+                &mut ScriptExecReport::default(), &mut 0)
+        };
+        let call = |ctx: &ScriptContext, who, id| run(ctx, FN_GET_IN_CELL, who, &[1,0,b'r',1,0], &[id]);
+        assert_eq!(call(&ctx, PLAYER_REF_ID, cluster), 1.0);
+        assert_eq!(call(&ctx, PLAYER_REF_ID, hall), 1.0);
+        assert!(call(&ctx, PLAYER_REF_ID, 0).is_nan());
+        assert!(call(&ctx, PLAYER_REF_ID, 999).is_nan());
+        assert!(call(&ctx, unknown, cluster).is_nan());
+        ctx.current_cell_id = Some(cluster);
+        assert_eq!(call(&ctx, PLAYER_REF_ID, hall), 0.0, "prefix direction");
+        ctx.current_cell_id = Some(998);
+        assert_eq!(call(&ctx, PLAYER_REF_ID, cluster), 0.0, "FULL and substrings are irrelevant");
+        ctx.is_interior = false;
+        ctx.current_cell_id = Some(988);
+        ctx.current_worldspace_id = Some(world);
+        ctx.player_pos = [-72500.,100.,300.];
+        ctx.actor_positions.push((actor, [-69000., 100., 300.]));
+        assert_eq!(call(&ctx, PLAYER_REF_ID, cluster), 1.0);
+        assert_eq!(call(&ctx, PLAYER_REF_ID, 988), 0.0, "blank prefix");
+        assert_eq!(call(&ctx, actor, cluster), 0.0, "different actual tile");
+        assert_eq!(call(&ctx, actor, 988), 1.0, "exact unnamed cell");
+        let param = |id, other| run(&ctx, FN_GET_IN_CELL_PARAM, actor, &[2,0,b'r',1,0,b'r',2,0], &[id, other]);
+        assert_eq!(param(cluster, PLAYER_REF_ID), 0.0);
+        assert_eq!(param(tile, PLAYER_REF_ID), 1.0);
+        assert_eq!(param(tile, actor), 0.0);
+        assert!(param(tile, unknown).is_nan());
+        assert!(param(tile, 0).is_nan());
+        assert!(run(&ctx, FN_GET_IN_CELL_PARAM, actor, &[1,0,b'r',1,0], &[tile]).is_nan());
+        let snapshot = std::sync::Arc::make_mut(&mut rpg.world_snapshot);
+        snapshot.loaded = true;
+        snapshot.player_pos = ctx.player_pos;
+        snapshot.worldspace_id = Some(world);
+        snapshot.actors.insert(actor, openbryo_formats::esm::ActorConditionState {
+            base_id: 222, pos: ctx.actor_positions[0].1, ..Default::default()
+        });
+        let mut cond = rpg.build_condition_context(222, None, false, Some(988));
+        cond.speaker_ref_id = actor;
+        let check = |op, first, second, run_on, reference| {
+            let c = Condition { operator: 0, comp_val: 1.0, func_id: op, param1: first, param2: second,
+                run_on, reference };
+            eval_condition_with_esm(&c, &cond, &esm)
+        };
+        assert_eq!(check(CTDA_GET_IN_CELL, cluster, 0, 0, 0), Some(false));
+        assert_eq!(check(CTDA_GET_IN_CELL, cluster, 0, 1, 0), Some(true));
+        assert_eq!(check(CTDA_GET_IN_CELL, cluster, 0, 2, PLAYER_REF_ID), Some(true));
+        assert_eq!(check(CTDA_GET_IN_CELL_PARAM, cluster, 0, 2, PLAYER_REF_ID), Some(false));
+        assert_eq!(check(CTDA_GET_IN_CELL_PARAM, tile, 0, 2, PLAYER_REF_ID), Some(true));
+        assert_eq!(check(CTDA_GET_IN_CELL_PARAM, 988, actor, 2, PLAYER_REF_ID), Some(true));
+        assert_eq!(check(CTDA_GET_IN_CELL_PARAM, tile, unknown, 2, PLAYER_REF_ID), None);
+        assert_eq!(check(CTDA_GET_IN_SAME_CELL, PLAYER_REF_ID, 0, 0, 0), Some(false));
+        for id in [0, 999, world] {
+            assert_eq!(check(CTDA_GET_IN_CELL, id, 0, 1, 0), None);
+            assert_eq!(check(CTDA_GET_IN_CELL_PARAM, id, actor, 1, 0), None);
+        }
+        ctx.player_pos = [1e5, 0.0, 0.0];
+        assert!(call(&ctx, PLAYER_REF_ID, cluster).is_nan(), "missing grid is unavailable");
     }
 
     #[test]

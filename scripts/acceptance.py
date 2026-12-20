@@ -117,6 +117,25 @@ def validate_campaign(doc: dict, route: str, chapter: int) -> None:
         seen = quest.get('objective_frame')
         require(type(seen) is int and chapter <= seen < quest['frame'],
                 'missing earlier live objective for ' + quest['edid'])
+        # Older reports have only the last objective. Never infer an alliance
+        # from that field or from the parallel optional hostile marker.
+        first = quest.get('first_objective_frame', seen)
+        if 'first_objective' in quest or 'first_objective_frame' in quest:
+            require(type(quest.get('first_objective')) is int
+                    and type(quest.get('first_objective_frame')) is int
+                    and chapter <= first <= seen
+                    and (first != seen or quest['first_objective'] == quest['objective']),
+                    'invalid first live objective for ' + quest['edid'])
+        pledge = {'VMS23': 30, 'VMQHouse3': 45, 'VMQ02': 25, 'VMQYesMan02': 22}.get(quest['edid'])
+        if ('pledge_frame' in quest or 'pledge_objective' in quest
+                or (quest['edid'] == 'VMQHouse3' and quest['stage'] == 100)):
+            at = quest.get('pledge_frame')
+            require(pledge is not None and type(quest.get('pledge_objective')) is int
+                    and quest['pledge_objective'] == pledge and type(at) is int
+                    and 'first_objective_frame' in quest and first <= at <= seen
+                    and (at != first or quest['first_objective'] == pledge)
+                    and (at != seen or quest['objective'] == pledge),
+                    'missing or invalid live pledge for ' + quest['edid'])
         previous = quest['frame']
     battle = campaign['battle_objectives']
     require(len(battle) == len(OBJECTIVES[route]), 'missing battle objectives')

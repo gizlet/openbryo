@@ -1,5 +1,34 @@
 //! Spatial queries for placed references. Two interiors have unrelated local coordinates.
 use crate::esm::{DoorOwner, EsmIndex};
+use std::collections::HashMap;
+
+/// Most exterior cells are unnamed. Keep just their sorted IDs to distinguish
+/// a known unnamed CELL from an unresolved form without a full scan per query.
+pub(crate) struct CellEdids {
+    named: HashMap<u32, Box<str>>,
+    unnamed: Vec<u32>,
+}
+
+impl EsmIndex {
+    fn cell_edid(&self, id: u32) -> Option<&str> {
+        let index = self.cell_edids.get_or_init(|| {
+            let mut named = HashMap::new();
+            let mut unnamed = Vec::new();
+            let exterior = self.worlds.iter().flat_map(|w| &w.cells);
+            for cell in self.interior_cells.iter().chain(exterior) {
+                if cell.edid.is_empty() {
+                    unnamed.push(cell.form_id);
+                } else {
+                    named.insert(cell.form_id, Box::from(cell.edid.as_str()));
+                }
+            }
+            unnamed.sort_unstable();
+            CellEdids { named, unnamed }
+        });
+        index.named.get(&id).map(Box::as_ref)
+            .or_else(|| index.unnamed.binary_search(&id).is_ok().then_some(""))
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ReferenceLocation {
@@ -65,6 +94,33 @@ impl ReferenceLocation {
 
     pub fn is_interior(self) -> Option<bool> {
         (self.cell.is_some() || self.world.is_some()).then_some(self.world.is_none())
+    }
+
+    /// GetInCell takes a CELL whose EDID is a case-insensitive prefix of
+    /// the actual cell's EDID. This includes named exterior grid tiles. An
+    /// empty EDID can match its own FormID only, never a whole worldspace.
+    pub fn in_cell(self, esm: Option<&EsmIndex>, requested: u32) -> Option<bool> {
+        let current = self.cell.filter(|&id| id != 0)?;
+        if requested == 0 { return None; }
+        if current == requested { return Some(true); }
+        let index = esm?;
+        let prefix = index.cell_edid(requested)?;
+        let actual = index.cell_edid(current)?;
+        Some(!prefix.is_empty() && actual.as_bytes().get(..prefix.len())
+            .is_some_and(|start| start.eq_ignore_ascii_case(prefix.as_bytes())))
+    }
+
+    /// GetInCellParam compares the selected reference's exact cell. Preserve
+    /// unknown results for missing cells so `== 0` cannot pass accidentally.
+    pub fn in_cell_param(self, esm: Option<&EsmIndex>, requested: u32) -> Option<bool> {
+        let current = self.cell.filter(|&id| id != 0)?;
+        if requested == 0 { return None; }
+        if current == requested { return Some(true); }
+        if let Some(index) = esm {
+            index.cell_edid(requested)?;
+            index.cell_edid(current)?;
+        }
+        Some(false)
     }
 
     pub fn in_world(self, world: u32) -> Option<bool> {
