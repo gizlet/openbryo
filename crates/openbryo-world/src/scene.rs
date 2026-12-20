@@ -1323,8 +1323,17 @@ fn load_interior_scene(
             static_sink.as_deref_mut(),
         );
         if !init_enabled {
-            if let Some(act) = refr_aabb.and_then(|aabb| try_build_activator(esm, refr, aabb)) {
-                activators.push(act);
+            // Keep disabled containers in the interaction index so an authentic
+            // Enable from a later quest script can expose the same authored ref.
+            // The interaction ray still filters them through is_ref_enabled, while
+            // the original mesh/collider remains available for the room.
+            if let Some(aabb) = refr_aabb {
+                if let Some(cont) = try_build_container(vfs, esm, refr, cell.owner_id, aabb) {
+                    containers.push(cont);
+                }
+                if let Some(act) = try_build_activator(esm, refr, aabb) {
+                    activators.push(act);
+                }
             }
             continue;
         }
@@ -1797,8 +1806,13 @@ fn load_exterior_scene(
             static_sink.as_deref_mut(),
         );
         if !init_enabled {
-            if let Some(act) = refr_aabb.and_then(|aabb| try_build_activator(esm, refr, aabb)) {
-                activators.push(act);
+            if let Some(aabb) = refr_aabb {
+                if let Some(cont) = try_build_container(vfs, esm, refr, None, aabb) {
+                    containers.push(cont);
+                }
+                if let Some(act) = try_build_activator(esm, refr, aabb) {
+                    activators.push(act);
+                }
             }
             if refr_aabb.is_some() {
                 try_promote_scripted_target_bottle(

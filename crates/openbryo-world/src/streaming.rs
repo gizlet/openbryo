@@ -1128,8 +1128,13 @@ impl WorldStreamer {
                 None,
             );
             if !init_enabled {
-                if let Some(act) = refr_aabb.and_then(|aabb| try_build_activator(esm, refr, aabb)) {
-                    activators.push(act);
+                if let Some(aabb) = refr_aabb {
+                    if let Some(cont) = try_build_container(vfs, esm, refr, None, aabb) {
+                        containers.push(cont);
+                    }
+                    if let Some(act) = try_build_activator(esm, refr, aabb) {
+                        activators.push(act);
+                    }
                 }
                 if refr_aabb.is_some() {
                     try_promote_scripted_target_bottle(

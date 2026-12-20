@@ -23,7 +23,17 @@ struct Room<'a> {
 
 impl<'a> Room<'a> {
     fn enter(esm: &'a EsmIndex, scene: Scene, state: &mut RpgState, pos: Vec3, hour: f32) -> Self {
-        let mut dir = ScriptDirector::new();
+        Self::transfer(ScriptDirector::new(), esm, scene, state, pos, hour)
+    }
+
+    fn transfer(
+        mut dir: ScriptDirector,
+        esm: &'a EsmIndex,
+        scene: Scene,
+        state: &mut RpgState,
+        pos: Vec3,
+        hour: f32,
+    ) -> Self {
         let mut ai = RadiantAiState::new(&scene, esm);
         let mut actors = ActorRuntime::from_scene_actors_with_esm(&scene.actors, esm, state);
         dir.on_enter_cell(&scene, esm, state, &mut ai, &mut actors, pos, hour);
@@ -103,8 +113,27 @@ impl<'a> Room<'a> {
         replies: &[u32],
     ) {
         assert_eq!(menu.current_info_id, Some(first));
+        let mut follow = 0;
         for id in replies.iter().copied().map(Some).chain([None]) {
             while menu.advance_page() {}
+            while let Some(i) = menu.choices.iter().position(|c| c.is_continue_followup) {
+                follow += 1;
+                assert!(follow <= 8);
+                menu.selected = i;
+                let turn = menu.choose_selected_with_scripts(self.esm, state, self.hour);
+                assert!(!turn.closed && turn.script_report.unknown_opcodes.is_empty());
+                self.dir.ingest_external_report(
+                    turn.script_report,
+                    &self.scene,
+                    self.esm,
+                    state,
+                    &mut self.ai,
+                    &mut self.actors,
+                    pos,
+                    self.hour,
+                );
+                while menu.advance_page() {}
+            }
             menu.selected = menu
                 .choices
                 .iter()
@@ -170,6 +199,11 @@ fn escort_waits_for_the_player_area_and_finishes_the_second_fade() {
         Vec3::from_array(save.pos),
         save.hour,
     );
+    assert!(
+        foyer.scene.containers.iter().any(|c| c.form_id == STASH),
+        "initially-disabled stash container must remain in the scene index"
+    );
+    assert!(!state.is_ref_enabled(&esm, STASH));
     let contact = foyer
         .scene
         .triggers
@@ -217,7 +251,7 @@ fn escort_waits_for_the_player_area_and_finishes_the_second_fade() {
         .find_map(|_| foyer.tick(&mut state, contact).player_teleport)
         .expect("first escort did not move the player");
     let hall = load(&where_to, &state);
-    let mut room = Room::enter(&esm, hall, &mut state, arrival, save.hour);
+    let mut room = Room::transfer(foyer.dir, &esm, hall, &mut state, arrival, save.hour);
     assert_eq!(room.scene.cell_form_id, Some(0xd7506));
     let area = room
         .scene
@@ -308,6 +342,114 @@ fn escort_waits_for_the_player_area_and_finishes_the_second_fade() {
     println!(
         "Ramos waited outside, retried inside, original transfer at tick {frame}, {} stacks held",
         held.len()
+    );
+    let command = load(&movement.0, &state);
+    let mut briefing = Room::transfer(room.dir, &esm, command, &mut state, movement.1, save.hour);
+    let pos = Vec3::new(2256.9, -2683.2, 15618.1);
+    briefing.tick(&mut state, pos);
+    let leader = briefing
+        .scene
+        .actors
+        .iter()
+        .find(|a| a.form_id == 0xe2f87)
+        .unwrap();
+    let (intro, begin) = DialogueSession::start_interactive(
+        &esm,
+        &mut state,
+        leader.form_id,
+        leader.base_id,
+        &leader.name,
+        leader.race_id,
+        leader.is_creature,
+        briefing.scene.cell_form_id,
+        save.hour,
+    );
+    briefing.dir.ingest_external_report(
+        begin,
+        &briefing.scene,
+        &esm,
+        &mut state,
+        &mut briefing.ai,
+        &mut briefing.actors,
+        pos,
+        save.hour,
+    );
+    briefing.accept(&mut state, pos, intro, 0xe2f71, &[0xacc65, 0xacc0b]);
+    assert_eq!(state.quest_stage(SIDE), 10);
+    assert!(state.displayed_objectives.contains(&(SIDE, 5)) && !state.fast_travel_enabled);
+    assert!(briefing.dir.player_controls.movement_disabled);
+    let (where_to, landing, ..) = (1..=120)
+        .find_map(|_| briefing.tick(&mut state, pos).player_teleport)
+        .expect("no original return to foyer");
+    let returning = load(&where_to, &state);
+    let mut entrance = Room::transfer(
+        briefing.dir,
+        &esm,
+        returning,
+        &mut state,
+        landing,
+        save.hour,
+    );
+    assert_eq!(entrance.scene.cell_form_id, Some(0xd7504));
+    assert!(
+        entrance.scene.containers.iter().any(|c| c.form_id == STASH),
+        "enabled stash container must survive the return load"
+    );
+    assert!(state.is_ref_enabled(&esm, STASH));
+    const DEVICE: u32 = 0xe27fc;
+    const LEAF: u32 = 0xda1c6;
+    assert!(state.is_ref_enabled(&esm, DEVICE) && !state.destroyed_refs.contains(&DEVICE));
+    assert!(entrance.dir.player_controls.movement_disabled);
+    let leaf = &esm.scripts[&esm.resolve_object_script(0xe3666).unwrap()];
+    let flag = |s: &RpgState, k| {
+        s.script_locals
+            .get(&(LEAF, leaf.find_var_index(k).unwrap()))
+            .copied()
+    };
+    assert_eq!(flag(&state, "PushScene"), Some(1.));
+    let mut call = None;
+    for tick in 1..=180 {
+        entrance.tick(&mut state, landing);
+        if let Some((menu, events)) = entrance.dir.take_talking_activator_dialogue(
+            &entrance.scene,
+            &esm,
+            &mut state,
+            save.hour,
+        ) {
+            assert!(events.unknown_opcodes.is_empty());
+            entrance.dir.ingest_external_report(
+                events,
+                &entrance.scene,
+                &esm,
+                &mut state,
+                &mut entrance.ai,
+                &mut entrance.actors,
+                landing,
+                save.hour,
+            );
+            call = Some((tick, menu));
+            break;
+        }
+    }
+    let (tick, menu) = call.unwrap_or_else(|| {
+        panic!(
+            "no intercom greeting, push={:?} timer={:?} actor={:X?}",
+            flag(&state, "PushScene"),
+            flag(&state, "PushSceneTimer"),
+            state.talking_activator_actor(DEVICE)
+        )
+    });
+    assert!(tick >= 45);
+    assert_eq!(flag(&state, "PushScene"), Some(2.));
+    assert_eq!(menu.talking_activator_ref, Some(DEVICE));
+    assert_eq!(menu.speaker_ref_id, RAMOS);
+    entrance.accept(&mut state, landing, menu, 0xe3664, &[]);
+    assert!(!entrance.dir.player_controls.movement_disabled && !state.fast_travel_enabled);
+    assert_eq!(state.quest_stage(SIDE), 10);
+    assert!(!state.completed_objectives.contains(&(SIDE, 5)));
+    assert_eq!(held.len(), state.container_contents[&STASH].len());
+    println!(
+        "original intercom greeting at tick {tick}, movement restored and travel still disabled"
     );
     assert_eq!(std::fs::read(&file).unwrap(), original);
 }

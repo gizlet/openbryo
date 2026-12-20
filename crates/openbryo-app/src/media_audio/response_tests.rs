@@ -198,3 +198,131 @@ fn raw_and_legacy_packed_sound_replies_resolve_to_authored_audio() {
     }
     assert!(checked > 0, "fixture lacks original empty Vorbis replies");
 }
+
+/// Compare the response keys in the original voice archive and installed
+/// speech pack. A SOUN is a separately authored effect, never a voice or lip.
+#[test]
+#[ignore = "requires OPENBRYO_SOURCE_DATA and OPENBRYO_DATA containing a full standalone voice and sound pack"]
+fn unrecorded_responses_keep_their_original_sound_fallbacks() {
+    let raw = Vfs::open(std::env::var_os("OPENBRYO_SOURCE_DATA").unwrap()).unwrap();
+    let data = PathBuf::from(std::env::var_os("OPENBRYO_DATA").unwrap());
+    let ds = PackedDataset::try_open(&data).unwrap().unwrap();
+    let esm = ds.load_esm_index().unwrap();
+    let mut packed = Vfs::open(&data).unwrap();
+    ds.attach_to_vfs(&mut packed);
+    let folders: HashSet<_> = raw
+        .list_with_prefix("sound\\voice\\", "")
+        .iter()
+        .filter_map(|p| p.split('\\').nth(3).map(str::to_owned))
+        .collect();
+    let source = raw.build_voice_lookup_map(&folders);
+    assert!(!source.is_empty());
+    let mut slots: HashMap<_, _> = esm
+        .loaded_plugins
+        .iter()
+        .enumerate()
+        .map(|(i, p)| (p.to_ascii_lowercase(), i as u32))
+        .collect();
+    slots.entry("falloutnv.esm".into()).or_insert(0);
+    let keys: HashSet<_> = source
+        .keys()
+        .filter_map(|(plugin, _, id, number)| Some(((*slots.get(plugin)? << 24) | id, *number)))
+        .collect();
+    let voices = ds.voices().unwrap();
+    let recorded: HashSet<_> = voices
+        .keys()
+        .map(|key| {
+            let (_, rest) = key.split_once(':').unwrap();
+            let (id, n) = rest.split_once(':').unwrap();
+            (
+                u32::from_str_radix(id, 16).unwrap(),
+                n.parse::<u8>().unwrap(),
+            )
+        })
+        .collect();
+    let mut checked = HashSet::new();
+    let mut sound_ids = HashSet::new();
+    let mut source_missing = HashSet::new();
+    let mut with_sound = 0;
+    let mut unresolved = 0;
+    let mut playable = 0;
+    let mut mismatches = Vec::new();
+    for info in &esm.dialogue().infos {
+        for page in 0..info.responses.len() {
+            let n = info
+                .response_numbers
+                .get(page)
+                .copied()
+                .filter(|n| *n != 0)
+                .unwrap_or((page + 1).min(255) as u8);
+            let key = (info.form_id, n);
+            if !checked.insert(key) {
+                continue;
+            }
+            if keys.contains(&key) {
+                assert!(recorded.contains(&key), "lost source response {key:X?}");
+                continue;
+            }
+            assert!(!recorded.contains(&key), "unexpected voice {key:X?}");
+            let Some((number, sound)) = response_sound(info) else {
+                continue;
+            };
+            assert_eq!(number, n);
+            with_sound += 1;
+            sound_ids.insert(sound);
+            let available = |ds: Option<&PackedDataset>, vfs: &Vfs| {
+                resolve_response_audio(
+                    &esm,
+                    ds,
+                    vfs,
+                    &mut AudioEngine::disabled(),
+                    None,
+                    info.form_id,
+                    n,
+                    None,
+                    None,
+                    None,
+                    true,
+                )
+                .is_some_and(|(clip, lip)| {
+                    assert!(lip.is_none());
+                    !clip.samples.is_empty()
+                })
+            };
+            let original = available(None, &raw);
+            let installed = available(Some(&ds), &packed);
+            if installed != original {
+                let spec = esm
+                    .sounds
+                    .get(&sound)
+                    .map(|s| s.filename.as_str())
+                    .unwrap_or("");
+                let raw_paths = raw.sound_variants(spec, usize::MAX);
+                let packed_paths = packed.sound_variants(spec, usize::MAX);
+                println!(
+                    "MISMATCH SOUN {sound:08X} {spec:?} at {key:X?} raw={original} packed={installed}\n  raw paths={raw_paths:?}\n  packed paths={packed_paths:?}"
+                );
+                mismatches.push((key, sound, original, installed, raw_paths, packed_paths));
+            }
+            if original {
+                playable += 1;
+            } else {
+                unresolved += 1;
+                source_missing.insert(sound);
+            }
+        }
+    }
+    let unrecorded = checked.difference(&keys).count();
+    println!(
+        "unrecorded={unrecorded} single_page_sounds={with_sound} distinct_sounds={} playable={playable} unavailable={unresolved} missing_ids={:X?} mismatches={}",
+        sound_ids.len(),
+        source_missing,
+        mismatches.len()
+    );
+    assert!(!sound_ids.is_empty() && playable > 0);
+    assert_eq!(recorded.len() + unrecorded, checked.len());
+    assert!(
+        mismatches.is_empty(),
+        "all raw/packed SOUN mismatches: {mismatches:?}"
+    );
+}

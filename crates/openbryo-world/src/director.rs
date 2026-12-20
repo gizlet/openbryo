@@ -23,6 +23,7 @@ use crate::script::{
     ScriptExecReport, ScriptVm, ScriptWeaponFire, SwapTextureEvent, BLOCK_GAME_MODE,
     BLOCK_MENU_MODE, BLOCK_ON_ACTIVATE,
     BLOCK_ON_ACTOR_EQUIP, BLOCK_ON_ADD, BLOCK_ON_COMBAT_END, BLOCK_ON_DEATH,
+    FN_ACTIVATE, FN_SET_TALKING_ACTIVATOR_ACTOR,
     BLOCK_ON_DESTRUCTION_STAGE_CHANGE, BLOCK_ON_DROP, BLOCK_ON_EQUIP, BLOCK_ON_HIT,
     BLOCK_ON_HIT_WITH, BLOCK_ON_LOAD, BLOCK_ON_PACKAGE_CHANGE, BLOCK_ON_PACKAGE_DONE,
     BLOCK_ON_PACKAGE_END, BLOCK_ON_PACKAGE_START, BLOCK_ON_START_COMBAT, BLOCK_ON_TRIGGER,
@@ -3462,6 +3463,82 @@ impl ScriptDirector {
         }
     }
 
+    /// A script can address a TACT directly with `StartConversation Player GREETING`.
+    /// In the original game this invokes the device's own `OnActivate` handler first.
+    /// Only recognize the narrow self-binding pattern used by those intercoms. The
+    /// handler still runs through the normal VM and activation path, so its conditions,
+    /// binding target and native action remain authoritative.
+    #[allow(clippy::too_many_arguments)]
+    fn enqueue_script_talking_activator(
+        &mut self,
+        req: &SayRequest,
+        scene: &Scene,
+        esm: &EsmIndex,
+        rpg: &mut RpgState,
+        radiant: &mut RadiantAiState,
+        runtimes: &mut [ActorRuntime],
+        player_pos: Vec3,
+        hour: f32,
+        out: &mut DirectorTickOutput,
+    ) -> bool {
+        if req.kind != SayKind::StartConversation
+            || req.target_ref_id != Some(PLAYER_REF_ID)
+            || !esm
+                .dialogue()
+                .topics
+                .get(&req.topic_id)
+                .is_some_and(|t| t.edid.eq_ignore_ascii_case("GREETING"))
+        {
+            return false;
+        }
+        let Some(device) = scene
+            .activators
+            .iter()
+            .find(|a| a.form_id == req.speaker_ref_id
+                && esm.talking_activators.contains_key(&a.base_id))
+        else {
+            return false;
+        };
+        // A prior SetTalkingActivatorActor is handled by the existing queue path.
+        if rpg.talking_activator_actor(device.form_id).is_some() {
+            return false;
+        }
+        let Some(script_id) = esm.resolve_object_script(device.base_id) else {
+            return false;
+        };
+        let Some(script) = esm.scripts.get(&script_id) else {
+            return false;
+        };
+        if !script.calls_on_self(BLOCK_ON_ACTIVATE, FN_SET_TALKING_ACTIVATOR_ACTOR)
+            || !script.calls_on_self(BLOCK_ON_ACTIVATE, FN_ACTIVATE)
+        {
+            return false;
+        }
+        // This request is recognized as the device's native activation even when
+        // the current script conditions reject it. Do not fall through to a
+        // synthetic direct dialogue line.
+        if self.pending_talking_activator.is_some()
+            || !rpg.is_ref_enabled(esm, device.form_id)
+            || rpg.destroyed_refs.contains(&device.form_id)
+        {
+            return true;
+        }
+        let activation = self.on_activate(
+            device.form_id,
+            device.base_id,
+            PLAYER_REF_ID,
+            scene,
+            esm,
+            rpg,
+            radiant,
+            runtimes,
+            player_pos,
+            hour,
+        );
+        out.merge(activation);
+        true
+    }
+
     /// Immediately advance/start the next queued `Say`/`SayTo` scene line (useful in tests & live tick).
     #[allow(clippy::too_many_arguments)]
     fn step_scene_dialogue(
@@ -4755,7 +4832,11 @@ impl ScriptDirector {
             let _ = self.enqueue_script_effects_for_form(target_ref, base_id, spell_id, esm, rpg);
         }
         for req in rep.say_requests {
-            self.enqueue_say_request(req, scene, esm, rpg);
+            if !self.enqueue_script_talking_activator(
+                &req, scene, esm, rpg, radiant, runtimes, player_pos, hour, out,
+            ) {
+                self.enqueue_say_request(req, scene, esm, rpg);
+            }
         }
         for delta in rep.reputation_changes {
             let banner = build_reputation_banner(esm, &delta);
@@ -7910,9 +7991,45 @@ mod tests {
         assert_eq!(session.choices[0].info_form_id, Some(711));
         assert!(dir.take_talking_activator_dialogue(&scene, &esm, &mut rpg, 12.).is_none());
         dir.sample_dialogue(&mut rpg, None);
-        // Physical activation that calls Activate on self passes through once.
+        // A direct script StartConversation on an unbound TACT first runs the
+        // device's own self-binding OnActivate handler. The resulting menu still
+        // resolves the remote actor through the normal GREETING conditions.
         esm.scripts.get_mut(&600).unwrap().bytecode = event_block(BLOCK_ON_ACTIVATE, &[],
             &[bind, statement(FN_ACTIVATE, &[])].concat());
+        let mut scripted_dir = ScriptDirector::new();
+        let mut scripted_ai = RadiantAiState::default();
+        let mut scripted_rpg = RpgState::default();
+        let direct = ScriptVm::execute(
+            &statement(crate::script::FN_START_CONVERSATION, &[2, 0, b'r', 1, 0, b'r', 2, 0]),
+            &[PLAYER_REF_ID, 700], &esm, &mut scripted_rpg,
+            &ScriptContext { self_ref_id: DEVICE, self_base_id: BASE, owner_id: DEVICE, ..Default::default() },
+        );
+        scripted_dir.ingest_external_report(
+            direct, &scene, &esm, &mut scripted_rpg, &mut scripted_ai, &mut [], Vec3::ZERO, 12.0,
+        );
+        assert_eq!(scripted_rpg.talking_activator_actor(DEVICE), Some(SPEAKER));
+        assert_eq!(scripted_dir.pending_talking_activator, Some(DEVICE));
+        let (remote, _) = scripted_dir
+            .take_talking_activator_dialogue(&scene, &esm, &mut scripted_rpg, 12.0)
+            .unwrap();
+        assert_eq!(remote.talking_activator_ref, Some(DEVICE));
+        assert_eq!(remote.speaker_ref_id, SPEAKER);
+        let mut disabled = RpgState::default();
+        disabled.disabled_refs.insert(DEVICE);
+        let mut disabled_dir = ScriptDirector::new();
+        let disabled_report = ScriptVm::execute(
+            &statement(crate::script::FN_START_CONVERSATION, &[2, 0, b'r', 1, 0, b'r', 2, 0]),
+            &[PLAYER_REF_ID, 700], &esm, &mut disabled,
+            &ScriptContext { self_ref_id: DEVICE, self_base_id: BASE, owner_id: DEVICE, ..Default::default() },
+        );
+        disabled_dir.ingest_external_report(
+            disabled_report, &scene, &esm, &mut disabled, &mut RadiantAiState::default(),
+            &mut [], Vec3::ZERO, 12.0,
+        );
+        assert_eq!(disabled_dir.pending_talking_activator, None);
+        assert_eq!(disabled.talking_activator_actor(DEVICE), None);
+
+        // Physical activation that calls Activate on self passes through once.
         let event = activate(&mut dir, &mut ai, &mut rpg, &esm);
         assert!(!event.activation_consumed);
         assert_eq!(event.blocks_executed, 1);

@@ -1606,6 +1606,10 @@ fn decode_cell(
                 static_instances.iter().any(|i| i.initially_disabled && i.refr_form_id == a.form_id)
                     .then_some(a.form_id)
             }).collect();
+            script_refs.extend(containers.iter().filter_map(|c| {
+                static_instances.iter().any(|i| i.initially_disabled && i.refr_form_id == c.form_id)
+                    .then_some(c.form_id)
+            }));
             for a in &activators {
                 if script_refs.contains(&a.form_id) {
                     if let Some(link) = markers.iter().find(|m| m.form_id == a.form_id).and_then(|m| m.linked_ref_id) {

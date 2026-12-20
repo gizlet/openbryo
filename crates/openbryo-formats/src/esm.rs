@@ -460,7 +460,9 @@ impl ScriptRecord {
         self.calls_on_self(0x15, 0x1013) && self.calls_on_self(0, 0x1013)
     }
 
-    fn calls_on_self(&self, event: u16, command: u16) -> bool {
+    /// Return whether an unqualified command occurs inside the requested `Begin` block.
+    /// A preceding `OP_REF` qualifies the next command and therefore excludes it.
+    pub fn calls_on_self(&self, event: u16, command: u16) -> bool {
         let mut inside = false;
         let mut qualified = false;
         for (op, _, args) in scda_statements(&self.bytecode) {
@@ -20070,6 +20072,13 @@ fn retain_scripted_placements(
         // A quest or dialogue result can enable a persistent loose NOTE even
         // when the item has no script of its own. Keep the disabled placement.
         if &base.sig == b"NOTE" {
+            kept.insert(id);
+            continue;
+        }
+        // Containers can be enabled later by a quest without owning an object
+        // script. Preserve every authored disabled CONT with a model so the
+        // reference, mesh and initial inventory survive until that Enable runs.
+        if &base.sig == b"CONT" {
             kept.insert(id);
             continue;
         }

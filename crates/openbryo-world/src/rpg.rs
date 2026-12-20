@@ -4328,7 +4328,11 @@ impl DialogueSession {
                         || prompt.starts_with("VCG")
                         || prompt.starts_with("VFreeform")
                         || prompt.starts_with("VMS")
-                        || prompt.starts_with('<')
+                        || (prompt.starts_with('<')
+                            && prompt
+                                .find('>')
+                                .map(|end| prompt[end + 1..].trim().is_empty())
+                                .unwrap_or(true))
                     {
                         continue;
                     }
@@ -7004,7 +7008,7 @@ mod tests {
             db.topic_infos.insert(id, vec![idx]);
             db.infos.push(DialogueInfo {
                 form_id: id + 100, dial_id: id, quest_id: 0, flags: 0, prev_info_id: None,
-                prompt_override: None, responses: vec!["Answer".into()], response_numbers: vec![1],
+                prompt_override: (idx == 1).then(|| "<Lie> Use these bullets".into()), responses: vec!["Answer".into()], response_numbers: vec![1],
                 response_sound_id: None, conditions: vec![], linked_topics: vec![],
                 follow_up_infos: vec![], add_topics: vec![], speaker_id: Some(speaker),
                 result_scripts: vec![], end_scripts: vec![],
@@ -7113,7 +7117,7 @@ mod tests {
             });
             db.infos.push(DialogueInfo {
                 form_id: id + 10, dial_id: id, quest_id: 777, flags: 0, prev_info_id: None,
-                prompt_override: None, responses: vec!["Answer".into()], response_numbers: vec![1],
+                prompt_override: (idx == 1).then(|| "<Lie> Use these bullets".into()), responses: vec!["Answer".into()], response_numbers: vec![1],
                 response_sound_id: None, conditions: vec![Condition { operator: 0, ..speaker_gate }],
                 linked_topics: vec![], follow_up_infos: vec![], add_topics: vec![],
                 speaker_id: Some(speaker), result_scripts: vec![], end_scripts: vec![],
@@ -7139,6 +7143,7 @@ mod tests {
         let mut dlg = start(&rpg);
         assert_eq!(dlg.current_info_id, Some(710));
         dlg.selected = dlg.choices.iter().position(|c| c.dial_id == 701).unwrap();
+        assert_eq!(dlg.choices.iter().find(|c| c.dial_id == 701).unwrap().prompt, "<Lie> Use these bullets");
         rpg.displayed_objectives.clear();
         dlg.choose_selected_with_scripts(&esm, &mut rpg, 12.0);
         assert_eq!(dlg.current_info_id, Some(710));
