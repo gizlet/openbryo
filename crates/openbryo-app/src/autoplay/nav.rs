@@ -77,6 +77,7 @@ pub(super) struct Nav {
     escape: f32,
     detours: bool,
     bypass: Vec<Vec3>,
+    resume: Option<Vec3>,
     pub repaths: u32,
     pub recoveries: u32,
 }
@@ -237,11 +238,22 @@ impl Nav {
             self.planned = None;
             self.anchor = None;
         }
+        // Finish a local detour against a fresh path. Retaining the old first
+        // waypoint takes the player straight back into the original obstacle.
+        while self.bypass.last().is_some_and(|&p| dist(foot, p) < 14.0) {
+            self.bypass.pop();
+            if self.bypass.is_empty() {
+                self.planned = None;
+            }
+        }
         self.age += dt;
         if self.age > 1.25 || self.planned.is_none_or(|g| dist(g, target) > 48.0) {
             self.path = self.graph.find_path(foot, target);
             self.index = if self.detours && !s.is_interior && self.recoveries > 0 {
-                detour::rejoin(foot, &self.path)
+                let previous = self
+                    .resume
+                    .filter(|_| self.planned.is_some_and(|g| dist(g, target) < 48.0));
+                detour::rejoin(foot, &self.path, previous)
             } else {
                 0
             };
@@ -262,9 +274,7 @@ impl Nav {
         if self.detours && self.bypass.last().is_some_and(|&p| dist(foot, p) > 120.0) {
             self.bypass.clear();
         }
-        while self.bypass.last().is_some_and(|&p| dist(foot, p) < 14.0) {
-            self.bypass.pop();
-        }
+        self.resume = self.path.get(self.index).copied();
         let waypoint = if let Some(&next) = self.bypass.last() {
             next
         } else if distance < reach {
@@ -295,7 +305,10 @@ impl Nav {
                 self.tries = 0;
                 self.last_block = None;
             }
-        } else if pad.ly.abs() > 0.35 || pad.lx.abs() > 0.35 {
+        } else if pad.ly.abs() > 0.35
+            || pad.lx.abs() > 0.35
+            || (self.detours && pad.rx.abs() > 0.35)
+        {
             self.stationary += dt;
         }
         if self.stationary > 1.5 {

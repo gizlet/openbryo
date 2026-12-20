@@ -112,7 +112,7 @@ fn search(
 /// A refreshed tile graph can start at a seam already behind the player.
 /// Rejoin the nearby forward segment after a detour. Limit the search to
 /// the next few corners to avoid cutting straight across a winding route.
-pub(super) fn rejoin(foot: Vec3, path: &[Vec3]) -> usize {
+pub(super) fn rejoin(foot: Vec3, path: &[Vec3], previous: Option<Vec3>) -> usize {
     let Some(&first) = path.first() else { return 0 };
     let mut best = dist(foot, first);
     let mut index = 0;
@@ -130,7 +130,13 @@ pub(super) fn rejoin(foot: Vec3, path: &[Vec3]) -> usize {
         }
         let projection = a.add(ab.scale(t));
         let side = dist(foot, projection);
-        if side < 160.0 && (foot.z - projection.z).abs() < PLAYER_STAND_HEIGHT && side + 64.0 < best
+        // Hysteresis avoids alternating opposite headings at the edge of
+        // the corridor after a tile or path refresh.
+        let retained = previous.is_some_and(|p| dist(p, b) < SPACING);
+        let corridor = if retained { 384.0 } else { 240.0 };
+        if side < corridor
+            && (foot.z - projection.z).abs() < PLAYER_STAND_HEIGHT
+            && side + 24.0 < best
         {
             best = side;
             index = i + 1;
@@ -154,10 +160,18 @@ mod tests {
             Vec3::new(80., 0., 0.),
             Vec3::new(80., -3000., 0.),
         ];
-        assert_eq!(rejoin(Vec3::new(-15., -512., -96.), &path), 2);
-        assert_eq!(rejoin(Vec3::new(80., -512., -400.), &path), 0);
-        assert_eq!(rejoin(Vec3::new(-15., 190., 0.), &path), 0);
-        assert_eq!(rejoin(Vec3::ZERO, &[]), 0);
+        assert_eq!(rejoin(Vec3::new(-15., -512., -96.), &path, None), 2);
+        assert_eq!(rejoin(Vec3::new(80., -512., -400.), &path, None), 0);
+        assert_eq!(rejoin(Vec3::new(-15., 190., 0.), &path, None), 0);
+        assert_eq!(rejoin(Vec3::ZERO, &[], None), 0);
+    }
+
+    #[test]
+    fn minor_drift_keeps_forward_heading_but_a_new_goal_replans() {
+        let path = [Vec3::new(0., 0., 0.), Vec3::new(0., -2000., 0.)];
+        let foot = Vec3::new(-260., -510., -50.);
+        assert_eq!(rejoin(foot, &path, Some(path[1])), 1);
+        assert_eq!(rejoin(foot, &path, None), 0);
     }
 
     #[test]
