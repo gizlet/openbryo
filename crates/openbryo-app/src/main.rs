@@ -179,8 +179,8 @@ use openbryo_world::rpg::{
 };
 use openbryo_world::script::{CharGenHookRequest, PipBoyRadioCommand, PLAYER_REF_ID};
 use openbryo_world::save::{
-    now_unix_secs, resolve_save_dir, resolve_save_path, SaveData, SaveManager, SaveSlotId,
-    UserSettings,
+    now_unix_secs, resolve_quick_load_path, resolve_save_dir, resolve_save_path, SaveData,
+    SaveManager, SaveSlotId, UserSettings,
 };
 use openbryo_world::scene::{
     load_door_destination_cached, load_scene_cached, CellTarget, DoorCellTarget, NifCache, Scene,
@@ -6946,7 +6946,7 @@ fn main() {
         || (!args.quick_start && args.cam_override.is_none() && args.aim_actor.is_none());
 
     let save_dir = resolve_save_dir(args.save_dir.as_deref(), args.save_path.as_deref());
-    let save_path = resolve_save_path(args.save_path.as_deref());
+    let save_path = resolve_quick_load_path(args.save_dir.as_deref(), args.save_path.as_deref());
     let mut settings = UserSettings::load_from_dir(&save_dir);
     let mut lang = if args.lang_explicit {
         args.lang
@@ -9030,7 +9030,9 @@ fn main() {
                         } else if nav_accept {
                             sl.confirm_delete = false;
                             if let Some(sel) = sl.selected_slot().cloned() {
-                                if sel.occupied {
+                                if sel.is_unreadable() {
+                                    sl.status = lang.pick("Unreadable save", "存档无法读取").into();
+                                } else if sel.occupied {
                                     if let Some(sfx) = ui_ok_wav.as_deref() {
                                         audio.play_vfs_wav(&vfs, sfx, 0.68);
                                     }
@@ -9314,7 +9316,9 @@ fn main() {
                     }
                 }
             } else if let Some(slot_id) = load_slot_now {
-                match SaveManager::load_from_slot(&save_dir, slot_id) {
+                match SaveManager::load_from_slot(&save_dir, slot_id)
+                    .and_then(|sd| sd.for_load_order(&esm.loaded_plugins))
+                {
                     Ok(sd) => {
                         let dest_lbl = if !sd.location_name.is_empty() {
                             sd.location_name.as_str()
@@ -9992,10 +9996,7 @@ fn main() {
                 now_unix_secs(),
             )
             .with_loaded_plugins(&esm.loaded_plugins);
-            let res = SaveManager::save_to_slot(&save_dir, SaveSlotId::Quicksave, &sd);
-            if args.save_path.is_some() {
-                let _ = sd.write_to_file(&save_path);
-            }
+            let res = SaveManager::quicksave(&save_dir, args.save_path.as_deref(), &sd);
             match res {
                 Ok(_) => {
                     toast_msg = Some((
@@ -11463,14 +11464,11 @@ fn main() {
                                             now_unix_secs(),
                                         )
                                         .with_loaded_plugins(&esm.loaded_plugins);
-                                        let res = SaveManager::save_to_slot(
+                                        let res = SaveManager::quicksave(
                                             &save_dir,
-                                            SaveSlotId::Quicksave,
+                                            args.save_path.as_deref(),
                                             &sd,
                                         );
-                                        if args.save_path.is_some() {
-                                            let _ = sd.write_to_file(&save_path);
-                                        }
                                         match res {
                                             Ok(_) => {
                                                 toast_msg = Some((
@@ -11491,7 +11489,7 @@ fn main() {
                                         if let Some(latest) = SaveManager::latest_slot(&save_dir) {
                                             pending_load_slot = Some(latest.slot);
                                             close_overlay = true;
-                                        } else if save_path.is_file() {
+                                        } else if SaveData::read_from_file(&save_path).is_ok() {
                                             pending_quick_load = true;
                                             close_overlay = true;
                                         } else {
@@ -13006,14 +13004,11 @@ fn main() {
                                     now_unix_secs(),
                                 )
                                 .with_loaded_plugins(&esm.loaded_plugins);
-                                let res = SaveManager::save_to_slot(
+                                let res = SaveManager::quicksave(
                                     &save_dir,
-                                    SaveSlotId::Quicksave,
+                                    args.save_path.as_deref(),
                                     &sd,
                                 );
-                                if args.save_path.is_some() {
-                                    let _ = sd.write_to_file(&save_path);
-                                }
                                 match res {
                                     Ok(_) => {
                                         pm.status = lang
@@ -13372,6 +13367,9 @@ fn main() {
                         sl.confirm_delete = false;
                         if let Some(sel) = sl.selected_slot().cloned() {
                             match sl.mode {
+                                _ if sel.is_unreadable() => {
+                                    sl.status = lang.pick("Unreadable save", "存档无法读取").into();
+                                }
                                 SaveLoadMode::Save => {
                                     if !sel.slot.is_manual_writable() {
                                         sl.status = lang
@@ -14332,7 +14330,9 @@ fn main() {
 
         // Handle Multi-Slot Load OR Quick Load (F9)
         let load_data_opt: Option<(SaveData, String)> = if let Some(slot_id) = pending_load_slot {
-            match SaveManager::load_from_slot(&save_dir, slot_id) {
+            match SaveManager::load_from_slot(&save_dir, slot_id)
+                .and_then(|sd| sd.for_load_order(&esm.loaded_plugins))
+            {
                 Ok(sd) => {
                     let lbl = match lang {
                         UiLang::En => slot_id.label_en(),
@@ -14359,17 +14359,19 @@ fn main() {
             }
         } else if pending_quick_load {
             let loaded = SaveManager::load_from_slot(&save_dir, SaveSlotId::Quicksave)
-                .or_else(|_| SaveData::read_from_file(&save_path));
+                .or_else(|slot_err| {
+                    // A committed legacy backup can outlive its primary file.
+                    SaveData::read_from_file(&save_path).map_err(|_| slot_err)
+                })
+                .and_then(|sd| sd.for_load_order(&esm.loaded_plugins));
             match loaded {
                 Ok(sd) => Some((sd, lang.pick("Quick Loaded", "已读取快速存档").into())),
-                Err(_) => {
+                Err(e) => {
+                    let message = format!("{}: {e}", lang.pick("Load Failed", "读档失败"));
                     if let AppOverlay::Pause(pm) = &mut overlay {
-                        pm.status = lang.pick("No Save Found", "未找到可用存档").to_string();
+                        pm.status = message.clone();
                     }
-                    toast_msg = Some((
-                        lang.pick("No Save Found", "未找到可用存档").into(),
-                        now + 2.2,
-                    ));
+                    toast_msg = Some((message, now + 2.2));
                     None
                 }
             }
@@ -14377,10 +14379,7 @@ fn main() {
             None
         };
 
-        if let Some((mut sd, loaded_toast)) = load_data_opt {
-            for w in sd.remap_form_ids_for_load_order(&esm.loaded_plugins) {
-                eprintln!("[SaveData v14] load-order warning: {w}");
-            }
+        if let Some((sd, loaded_toast)) = load_data_opt {
             let dest_lbl = if !sd.location_name.is_empty() {
                 sd.location_name.as_str()
             } else {

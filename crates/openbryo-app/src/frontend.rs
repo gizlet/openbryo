@@ -198,10 +198,14 @@ pub fn summary_to_ui_row(s: &SaveSlotSummary, lang: UiLang) -> SaveSlotUiRow {
             UiLang::Zh => s.slot.label_zh().to_string(),
         },
         occupied: s.occupied,
-        writable: s.slot.is_manual_writable(),
+        writable: s.slot.is_manual_writable() && !s.is_unreadable(),
         courier_name: s.courier_name.clone(),
         traits: s.traits.clone(),
-        location_name: localized_location_name(&s.location_name, lang),
+        location_name: if s.is_unreadable() {
+            lang.pick("Unreadable save", "存档无法读取").into()
+        } else {
+            localized_location_name(&s.location_name, lang)
+        },
         quest_title: localized_quest_title(&s.quest_title, lang),
         level: s.level,
         hp: s.hp,
@@ -654,7 +658,7 @@ pub struct SaveLoadOverlayState {
 
 impl SaveLoadOverlayState {
     pub fn open(mode: SaveLoadMode, origin: OverlayOrigin, save_dir: &Path) -> Self {
-        let slots = SaveManager::list_slots(save_dir);
+        let (slots, latest) = SaveManager::scan_slots(save_dir);
         let selected = match mode {
             SaveLoadMode::Save => {
                 // Default to first empty manual slot, or Slot 1 (`index 2`)
@@ -664,12 +668,7 @@ impl SaveLoadOverlayState {
                     .or_else(|| slots.iter().position(|s| s.slot == SaveSlotId::Manual(1)))
                     .unwrap_or(1)
             }
-            SaveLoadMode::Load => {
-                // Default to most recently saved occupied slot, or index 0
-                SaveManager::latest_slot(save_dir)
-                    .and_then(|latest| slots.iter().position(|s| s.slot == latest.slot))
-                    .unwrap_or(0)
-            }
+            SaveLoadMode::Load => latest.unwrap_or(0),
         };
         Self {
             mode,
@@ -1138,6 +1137,26 @@ mod tests {
 
         let sl_save = SaveLoadOverlayState::open(SaveLoadMode::Save, OverlayOrigin::Pause, &dir);
         assert_eq!(sl_save.selected_slot().unwrap().slot, SaveSlotId::Manual(1));
+
+        // A damaged file can be deleted, but is neither a free slot nor a Continue target.
+        let bad = SaveManager::slot_path(&dir, SaveSlotId::Manual(1));
+        std::fs::write(&bad, "{}").unwrap();
+        let save = SaveLoadOverlayState::open(SaveLoadMode::Save, OverlayOrigin::Pause, &dir);
+        assert_eq!(save.selected_slot().unwrap().slot, SaveSlotId::Manual(2));
+        let row = summary_to_ui_row(&save.slots[2], UiLang::En);
+        assert!(row.occupied && !row.writable);
+        assert_eq!(row.location_name, "Unreadable save");
+        assert_eq!(MainMenuState::open(&dir).latest_save.unwrap().slot, SaveSlotId::Autosave);
+        SaveManager::delete_slot(&dir, SaveSlotId::Manual(1)).unwrap();
+
+        // A legacy --save copy may have only a backup after an interrupted replacement.
+        let explicit = dir.join("explicit.json");
+        sd.write_to_file(&explicit).unwrap();
+        let mut newer = sd.clone();
+        newer.caps += 5;
+        newer.write_to_file(&explicit).unwrap();
+        std::fs::remove_file(&explicit).unwrap();
+        assert_eq!(SaveData::read_from_file(&explicit).unwrap(), sd);
 
         // LoadingScreenPicker cycles tips and picks LSCR records when available
         let esm = EsmIndex::from_parts(
