@@ -612,6 +612,25 @@ mod tests {
     fn verify_source_tables(esm: &EsmIndex) {
         assert_eq!(esm.door_bases.len(), esm.door_portals.len());
         assert_eq!(esm.door_bases.get(&0x12858d), Some(&0x1287e7));
+        assert_eq!(esm.package_dialogues[&0x156420].topic, Some(0x1563ed));
+        let dialogue = esm.dialogue();
+        assert!(dialogue.shared_infos()[&0x11a0ec].iter().any(|entry| entry.info_id == 0x120f26));
+        let index = dialogue.topic_infos[&0x11a0ec][0];
+        assert_eq!(dialogue.infos[index].form_id, 0x120f26);
+        assert_eq!(dialogue.infos[index].dial_id, 0xc8);
+        use super::super::invariants::topic_member;
+        for (topic, id) in [(0x14ea7e, 0x11d0c5), (0x11a0ec, 0x120f26)] {
+            let idx = dialogue.topic_infos[&topic].iter().copied()
+                .find(|&i| dialogue.infos[i].form_id == id).unwrap();
+            let owner = dialogue.infos[idx].dial_id;
+            assert_ne!(topic, owner);
+            assert!(topic_member(esm, owner, idx, Some(id)));
+            assert!(topic_member(esm, topic, idx, Some(id)));
+            assert!(!topic_member(esm, 0, idx, Some(id)));
+            assert!(!topic_member(esm, topic, idx, Some(id + 1)));
+            assert!(!topic_member(esm, topic, usize::MAX, Some(id)));
+            assert!(!topic_member(esm, topic, idx, None));
+        }
         assert_eq!(esm.patrol.repeatable.get(&0x107db9), Some(&false));
         for (marker, topic) in [
             (0x107daf, 0x107470),

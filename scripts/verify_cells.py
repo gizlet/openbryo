@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import collections
 import json
+import math
 from pathlib import Path
 import struct
 import zlib
@@ -26,6 +27,67 @@ def read_door_index(data):
         check(ref > previous and base != 0, 'invalid placed door or base')
         previous = ref
     return count
+
+
+def read_patrol_index(data):
+    # Checksums also cover fields from OBIDX and are verified by the runtime.
+    check(len(data) >= 24 and data[:8] == b'OBPAT01\0', 'invalid patrol header')
+    pos = 8
+    end = len(data) - 4
+
+    def take(length):
+        nonlocal pos
+        check(length <= end - pos, 'truncated patrol table')
+        pos += length
+        return memoryview(data)[pos - length:pos]
+
+    def count():
+        return struct.unpack('<I', take(4))[0]
+
+    for fmt, label in (('<IB', 'repeat'), ('<II', 'link')):
+        records = take(count() * struct.calcsize(fmt))
+        previous = 0
+        for owner, value in struct.iter_unpack(fmt, records):
+            check(owner > previous and (value <= 1 if label == 'repeat' else value > 0),
+                  'invalid patrol ' + label)
+            previous = owner
+    actions = count()
+    previous = 0
+    for _ in range(actions):
+        marker, idle, topic, length = struct.unpack('<4I', take(16))
+        check(marker > previous and (idle or topic or length), 'invalid patrol action')
+        previous = marker
+        if length:
+            take(length)
+            take(count() * 4)
+    check(pos == end, 'extra patrol bytes')
+    return actions
+
+
+def read_dialogue_table(data, packages):
+    magic, fmt = (b'OBPKD01\0', '<IfIII') if packages else (b'OBINF01\0', '<IIIi')
+    check(len(data) >= 16 and data[:8] == magic, 'invalid dialogue table header')
+    count, = struct.unpack_from('<I', data, 8)
+    check(len(data) == 16 + count * struct.calcsize(fmt), 'incorrect dialogue table length')
+    previous = 0
+    for row in struct.iter_unpack(fmt, memoryview(data)[12:-4]):
+        if packages:
+            key, fov, _, _, say_to = row
+            check(key > previous and math.isfinite(fov) and 0 <= fov <= 360 and say_to <= 1,
+                  'invalid dialogue package')
+        else:
+            key, quest, info, _ = row
+            check(key >= previous and key and quest and info, 'invalid shared dialogue membership')
+        previous = key
+    return count
+
+
+def campaign_tables(root):
+    readers = {'door_bases.bin': read_door_index, 'patrol.bin': read_patrol_index,
+               'package_dialogue.bin': lambda data: read_dialogue_table(data, True),
+               'shared_infos.bin': lambda data: read_dialogue_table(data, False)}
+    return {name: reader((root / name).read_bytes()) if (root / name).is_file() else None
+            for name, reader in readers.items()}
 
 
 def read_global_index(data):
@@ -128,8 +190,7 @@ def inspect(data):
     check(index_file.stat().st_size == manifest['index_bytes'], 'index size mismatch')
     with index_file.open('rb') as stream:
         check(stream.read(12) == struct.pack('<8sI', b'OBIDX01\0', version), 'index schema mismatch')
-    doors = root / 'door_bases.bin'
-    door_count = read_door_index(doors.read_bytes()) if doors.exists() else None
+    tables = campaign_tables(root)
     counts = archive_headers(root, manifest)
     index = read_global_index((root / 'actor_cells.bin').read_bytes())
     seen = set()
@@ -147,7 +208,8 @@ def inspect(data):
     check(index.keys() <= seen and seen and index, 'orphaned or missing actor entries')
     return {'version': version, 'cells': len(seen), 'worlds': len(manifest['worlds']),
             'actor_cells': len(index), 'placements': sum(map(len, index.values())),
-            'seek_directories': directories, 'door_bases': door_count, 'archives': counts}
+            'seek_directories': directories, 'door_bases': tables['door_bases.bin'],
+            'campaign_tables': tables, 'archives': counts}
 
 
 if __name__ == '__main__':

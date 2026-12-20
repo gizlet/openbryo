@@ -812,6 +812,9 @@ impl PackedDataset {
         let idx_path = self.resolve_pack_file("index.obidx");
         let fallback_esm = self.data_dir.join(&self.manifest.source_plugin);
         let mut esm = read_esm_index_file(&idx_path, fallback_esm)?;
+        if let Some(path) = self.pack_file_map.get(crate::shared_infos::FILE_NAME) {
+            crate::shared_infos::load(&mut esm, path)?;
+        }
         if let Some(path) = self.pack_file_map.get(crate::door_bases::FILE_NAME) {
             crate::door_bases::load(&mut esm, path)?;
         }

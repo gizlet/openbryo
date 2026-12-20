@@ -5909,6 +5909,7 @@ fn read_dialogue_db(r: &mut BinReader<'_>, version: u32) -> Result<DialogueDatab
     }
 
     Ok(DialogueDatabase {
+        shared: Default::default(),
         emotions: Default::default(),
         topics,
         infos,
