@@ -11,7 +11,7 @@ use flate2::read::ZlibDecoder;
 use crate::{normalize_vfs_path, FormatError, Result};
 
 mod destruction;
-pub use destruction::{DestructionPlacement, DestructionProfile, DestructionStage};
+pub use destruction::{DestructionPlacement, DestructionProfile, DestructionStage, DestructionStatic};
 
 pub const REC_FLAG_MASTER: u32 = 0x0000_0001;
 pub const REC_FLAG_DELETED: u32 = 0x0000_0020;
@@ -6033,6 +6033,8 @@ pub struct EsmIndex {
     pub destruction: HashMap<u32, DestructionProfile>,
     /// Placed persistent objects targeted by DamageObject and GetDestructionStage.
     pub destruction_refs: HashMap<u32, DestructionPlacement>,
+    /// Temporary REFR::NAME placements usable only with the owning scene's collision.
+    pub destruction_statics: HashMap<u32, DestructionStatic>,
     pub armors: HashMap<u32, ArmorRecord>,
     pub weapons: HashMap<u32, WeaponRecord>,
     pub alchs: HashMap<u32, AlchRecord>,
@@ -6497,6 +6499,13 @@ impl EsmIndex {
                     let data = reader.read_span(pos + 24, group_size - 24)?;
                     parse_base_objects_buf(&data, &mut base_objects)?;
                     destruction::index_profiles(&data, None, &mut destruction)?;
+                    // MSTT precedes CELL/WRLD in a master. Retain only its small
+                    // set of IDs during the existing temporary-reference scan.
+                    if &label == b"MSTT" {
+                        enable_idx.static_bases.extend(base_objects.iter().filter_map(|(&id, obj)| {
+                            (obj.sig == label && destruction.contains_key(&id)).then_some(id)
+                        }));
+                    }
                     match &label {
                         b"LIGH" => parse_lights_buf(&data, &mut lights)?,
                         b"ARMO" => parse_armors_buf(&data, &mut armors)?,
@@ -6917,7 +6926,7 @@ impl EsmIndex {
             .and_then(|n| n.to_str())
             .unwrap_or("FalloutNV.esm")
             .to_string();
-        Ok(Self {
+        let mut index = Self {
             plugin_paths: vec![path],
             plugin_memory_blobs: vec![None],
             plugin_remappers: vec![FormIdRemapper::identity()],
@@ -6931,6 +6940,7 @@ impl EsmIndex {
             actor_death_items,
             destruction,
             destruction_refs,
+            destruction_statics: enable_idx.destruction_statics,
             armors,
             weapons,
             alchs,
@@ -7034,7 +7044,9 @@ impl EsmIndex {
             loaded_plugins: vec![master_name],
             dial_grup,
             dialogue_cache: OnceLock::new(),
-        })
+        };
+        index.retain_destruction_statics();
+        Ok(index)
     }
 
     pub fn path(&self) -> &Path {
@@ -7216,6 +7228,7 @@ impl EsmIndex {
             actor_death_items: HashMap::new(),
             destruction: HashMap::new(),
             destruction_refs: HashMap::new(),
+            destruction_statics: HashMap::new(),
             armors,
             weapons,
             alchs,
@@ -9951,6 +9964,7 @@ impl EsmIndex {
         }
 
         self.destruction_refs.retain(|_, r| self.destruction.contains_key(&r.base_id));
+        self.retain_destruction_statics();
         retain_scripted_placements(&mut self.scripted_disabled_refs, &self.base_objects, &self.scripts);
         if !self
             .loaded_plugins
@@ -13222,6 +13236,7 @@ fn index_plugin_cell_children_buf(
     world_form_id: Option<u32>,
     world_edid: Option<&str>,
     in_persistent: bool,
+    cell_id: Option<u32>,
     remapper: &FormIdRemapper,
     esm: &mut EsmIndex,
     mut persistent_grid_counts: Option<&mut HashMap<(i32, i32), u32>>,
@@ -13244,6 +13259,7 @@ fn index_plugin_cell_children_buf(
                 world_form_id,
                 world_edid,
                 child_persistent,
+                cell_id.filter(|&id| gtype == 9 && remapper.remap(u32_le(&buf[pos + 8..])) == id),
                 remapper,
                 esm,
                 persistent_grid_counts.as_deref_mut(),
@@ -13262,10 +13278,11 @@ fn index_plugin_cell_children_buf(
             let form_id = remapper.remap(raw_id);
             esm.patrol.actions.remove(&form_id);
             esm.patrol.actor_links.remove(&form_id);
+            esm.destruction_statics.remove(&form_id);
+            esm.destruction_refs.remove(&form_id);
             if (flags & REC_FLAG_DELETED) != 0 {
                 esm.door_portals.retain(|d| d.door_ref_id != form_id);
                 esm.door_bases.remove(&form_id);
-                esm.destruction_refs.remove(&form_id);
                 esm.map_markers.retain(|m| m.form_id != form_id);
                 esm.radio_transmitters.retain(|r| r.refr_id != form_id);
                 esm.persistent_actors.remove(&form_id);
@@ -13383,11 +13400,12 @@ fn index_plugin_cell_children_buf(
                     }
                 }
 
-                if !is_actor && base_id != 0 {
+                if &sig == b"REFR" && base_id != 0 {
                     if in_persistent {
                         esm.destruction_refs.insert(form_id, DestructionPlacement { base_id, linked_ref_id });
-                    } else {
-                        esm.destruction_refs.remove(&form_id);
+                    } else if let Some(cell_id) = cell_id.filter(|_| ref_pos.is_some()
+                        && esm.destruction_static_model(form_id, base_id).is_some()) {
+                        esm.destruction_statics.insert(form_id, DestructionStatic { base_id, cell_id });
                     }
                 }
                 if in_persistent || xtel.is_some() || is_map_marker || xrdo.is_some() {
@@ -13602,6 +13620,7 @@ fn apply_cells_plugin(
                                     None,
                                     None,
                                     false,
+                                    esm.interior_cells.get(ci).map(|c| c.form_id),
                                     remapper,
                                     esm,
                                     None,
@@ -13631,6 +13650,7 @@ fn apply_cells_plugin(
                                     Some(wid),
                                     Some(&wedid),
                                     false,
+                                    esm.worlds.get(wi).and_then(|w| w.cells.get(ci)).map(|c| c.form_id),
                                     remapper,
                                     esm,
                                     None,
@@ -13845,6 +13865,7 @@ fn apply_world_children_plugin(
                             Some(wid),
                             Some(&wedid),
                             true,
+                            None,
                             remapper,
                             esm,
                             Some(persistent_grid_counts),
@@ -13864,6 +13885,7 @@ fn apply_world_children_plugin(
                             Some(wid),
                             Some(&wedid),
                             false,
+                            esm.worlds.get(world_idx).and_then(|w| w.cells.get(ci)).map(|c| c.form_id),
                             remapper,
                             esm,
                             None,
@@ -14148,6 +14170,8 @@ impl BufferedCursor {
 
 #[derive(Default)]
 struct RefEnableIndex {
+    static_bases: HashSet<u32>,
+    destruction_statics: HashMap<u32, DestructionStatic>,
     patrol: PatrolData,
     enable_parents: HashMap<u32, (u32, bool)>,
     initially_disabled: HashSet<u32>,
@@ -14202,14 +14226,16 @@ fn index_patrol_action(
     }
 }
 
-/// Reuse the temporary-reference XESP scan for patrol data in the same buffer.
+/// Reuse the temporary-reference XESP scan for patrol data and MSTT placements.
 fn index_temp_ref(
     flags: u32, raw: &[u8], form_id: u32, is_actor: bool, patrol: &mut PatrolData,
+    object_base: &mut Option<u32>,
 ) -> Option<(u32, bool)> {
     let body = maybe_decompress(flags, raw).ok()?;
     let mut parent = None;
     for (sig, data) in SubrecordIter::new(&body) {
         match &sig {
+            b"NAME" if !is_actor && data.len() == 4 => *object_base = Some(u32_le(data)),
             b"XPPA" => index_patrol_action(patrol, form_id, &body, None),
             b"XLKR" if is_actor && data.len() >= 4 => {
                 if let Some(link) = remap_opt_nz(u32_le(data), None) {
@@ -14328,6 +14354,7 @@ fn index_cell_group(
                                 reader,
                                 span,
                                 DoorOwner::World { world_idx: wi },
+                                None,
                                 world_form_id,
                                 world_edid,
                                 persistent_grid_counts.as_deref_mut(),
@@ -14349,6 +14376,7 @@ fn index_cell_group(
                                 reader,
                                 span,
                                 DoorOwner::Interior { cell_idx },
+                                Some(out_cells[cell_idx].form_id),
                                 None,
                                 None,
                                 None,
@@ -14361,7 +14389,7 @@ fn index_cell_group(
                             )?;
                         } else {
                             out_cells[cell_idx].ref_count =
-                                count_refs_in_child_grup(reader, span, enable_idx)?;
+                                count_refs_in_child_grup(reader, span, Some(out_cells[cell_idx].form_id), enable_idx)?;
                         }
                     }
                     last_cell_was_persistent = false;
@@ -14399,6 +14427,7 @@ fn index_cell_group(
 fn count_refs_in_child_grup(
     reader: &mut BufferedCursor,
     span: ByteSpan,
+    cell_id: Option<u32>,
     enable_idx: &mut RefEnableIndex,
 ) -> Result<u32> {
     let mut pos = span.offset;
@@ -14419,6 +14448,7 @@ fn count_refs_in_child_grup(
                     offset: pos + 24,
                     len: size - 24,
                 },
+                cell_id.filter(|&id| u32_le(&hdr[12..]) == 9 && u32_le(&hdr[8..]) == id),
                 enable_idx,
             )?);
             pos += size;
@@ -14443,8 +14473,15 @@ fn count_refs_in_child_grup(
                         .is_ok()
                 {
                     let is_actor = &sig != b"REFR";
-                    if let Some(link) = index_temp_ref(flags, &enable_idx.scratch, form_id, is_actor, &mut enable_idx.patrol) {
+                    let mut base = None;
+                    if let Some(link) = index_temp_ref(flags, &enable_idx.scratch, form_id, is_actor,
+                        &mut enable_idx.patrol, &mut base) {
                         enable_idx.enable_parents.insert(form_id, link);
+                    }
+                    if let (Some(base_id), Some(cell_id)) = (base, cell_id) {
+                        if enable_idx.static_bases.contains(&base_id) {
+                            enable_idx.destruction_statics.insert(form_id, DestructionStatic { base_id, cell_id });
+                        }
                     }
                 }
             }
@@ -14462,6 +14499,7 @@ fn index_persistent_refrs_in_child_grup(
     reader: &mut BufferedCursor,
     span: ByteSpan,
     owner: DoorOwner,
+    cell_id: Option<u32>,
     world_form_id: Option<u32>,
     world_edid: Option<&str>,
     mut persistent_grid_counts: Option<&mut HashMap<(i32, i32), u32>>,
@@ -14507,6 +14545,7 @@ fn index_persistent_refrs_in_child_grup(
                         offset: pos + 24,
                         len: size - 24,
                     },
+                    cell_id.filter(|&id| gtype == 9 && u32_le(&hdr[8..]) == id),
                     enable_idx,
                 )?);
             }
@@ -23728,6 +23767,49 @@ mod tests {
     }
 
     #[test]
+    fn destruction_statics_follow_temporary_cell_and_remapped_name_overrides() {
+        let base = |id, script| {
+            let mut body = [sub(b"MODL", b"Fixture.nif\0"), sub(b"DEST", &[10, 0, 0, 0, 1, 0, 0, 0]),
+                sub(b"DSTD", &[0; 20]), sub(b"DSTF", &[])].concat();
+            if script { body.extend(sub(b"SCRI", &300u32.to_le_bytes())); }
+            rec(b"MSTT", 0, id, &body)
+        };
+        let placed = |id, flags, name: u32| rec(b"REFR", flags, id, &[
+            sub(b"NAME", &name.to_le_bytes()), sub(b"DATA", &[0; 24]),
+        ].concat());
+        let cell = |id: u32, group: u32, refs: Vec<u8>| {
+            let children = grup(&group.to_le_bytes(), 9, &refs);
+            [rec(b"CELL", 0, id, &sub(b"DATA", &[1])), grup(&id.to_le_bytes(), 6, &children)].concat()
+        };
+        let tmp = std::env::temp_dir().join(format!("openbryo_mstt_{}.esm", std::process::id()));
+        std::fs::write(&tmp, [rec(b"TES4", 0, 0, &[]),
+            grup(b"MSTT", 0, &[base(101, false), base(102, true)].concat()),
+            grup(b"CELL", 0, &[cell(501, 501, [placed(201, REC_FLAG_COMPRESSED, 101),
+                placed(202, 0, 102), placed(203, REC_FLAG_DELETED, 101)].concat()),
+                cell(502, 501, placed(204, 0, 101))].concat()),
+        ].concat()).unwrap();
+        let mut esm = EsmIndex::open(&tmp).unwrap();
+        std::fs::remove_file(tmp).unwrap();
+        assert!(esm.destruction_refs.is_empty());
+        assert_eq!(esm.destruction_statics, HashMap::from([(201, DestructionStatic { base_id: 101, cell_id: 501 })]));
+        let master = rec(b"TES4", 0, 0, &sub(b"MAST", format!("{}\0", esm.loaded_plugins[0]).as_bytes()));
+        let patch = |esm: &mut EsmIndex, name: &str, groups: Vec<Vec<u8>>| {
+            esm.merge_plugin_bytes(name, &[master.clone(), groups.concat()].concat()).unwrap();
+        };
+        patch(&mut esm, "Text.esp", vec![grup(b"MSTT", 0, &rec(b"MSTT", 0, 101, &sub(b"FULL", b"Text\0")))]);
+        assert_eq!(esm.destruction_statics.len(), 1);
+        patch(&mut esm, "Move.esp", vec![grup(b"MSTT", 0, &base(0x0100_0067, false)),
+            grup(b"CELL", 0, &cell(502, 502, placed(201, 0, 0x0100_0067)))]);
+        assert_eq!(esm.destruction_statics[&201], DestructionStatic { base_id: 0x0200_0067, cell_id: 502 });
+        patch(&mut esm, "Replace.esp", vec![grup(b"CELL", 0, &cell(502, 502, placed(201, 0, 102)))]);
+        assert!(esm.destruction_statics.is_empty());
+        patch(&mut esm, "Restore.esp", vec![grup(b"CELL", 0, &cell(501, 501, placed(201, 0, 101)))]);
+        assert_eq!(esm.destruction_statics.len(), 1);
+        patch(&mut esm, "Delete.esp", vec![grup(b"CELL", 0, &cell(501, 501, placed(201, REC_FLAG_DELETED, 101)))]);
+        assert!(esm.destruction_statics.is_empty());
+    }
+
+    #[test]
     fn death_items_follow_actor_traits_and_remapped_plugin_records() {
         let actor = |id, sig, list: u32, template: u32, traits: u16| {
             let mut acbs = [0; 24];
@@ -24498,7 +24580,7 @@ mod tests {
         let replace = |esm: &mut EsmIndex, flags, refs: Vec<Vec<u8>>| {
             let body = rec(b"REFR", flags, 0x801, &refs.concat());
             index_plugin_cell_children_buf(&body, DoorOwner::Interior { cell_idx: 0 }, None,
-                None, true, &remapper, esm, None, &mut PluginApplyReport::default());
+                None, true, None, &remapper, esm, None, &mut PluginApplyReport::default());
         };
         let name = sub(b"NAME", &0x0100_1002u32.to_le_bytes());
         let data = sub(b"DATA", &pos_bytes(10.0, 20.0, 30.0));
@@ -25474,7 +25556,7 @@ mod tests {
                 rec(b"ACHR", flags, 0x0100_1000, &sub(b"XLKR", &0x0100_1042u32.to_le_bytes())),
             ].concat();
             index_plugin_cell_children_buf(&refs, DoorOwner::Interior { cell_idx: 0 }, None, None,
-                true, &remapper, esm, None, &mut PluginApplyReport::default());
+                true, None, &remapper, esm, None, &mut PluginApplyReport::default());
         };
         let result = vec![sub(b"XPPA", &[]), sub(b"SCDA", &[1, 2]),
             sub(b"SCRO", &0x0100_1234u32.to_le_bytes()), sub(b"SCRV", &1u32.to_le_bytes()),

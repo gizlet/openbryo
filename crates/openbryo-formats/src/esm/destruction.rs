@@ -62,7 +62,37 @@ pub struct DestructionPlacement {
     pub linked_ref_id: Option<u32>,
 }
 
+/// A non-persistent, scriptless MSTT must also have collision in the loaded
+/// scene. This table never supplies a remote DamageObject / script owner.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DestructionStatic {
+    pub base_id: u32,
+    pub cell_id: u32,
+}
+
 impl EsmIndex {
+    /// A mesh can be shared by breakable and unbreakable bases. Only accept
+    /// the exact NAME, and never use a temporary placement to find a script.
+    pub fn destruction_static_model(&self, id: u32, base: u32) -> Option<&str> {
+        let object = self.base_objects.get(&base)?;
+        if id == 0 || base == 0 || object.form_id != base || object.sig != *b"MSTT"
+            || self.resolve_object_script(base).is_some() || self.door_owners.contains_key(&id)
+            || self.persistent_actors.contains_key(&id) || self.base_objects.contains_key(&id)
+        {
+            return None;
+        }
+        object.model.as_deref().filter(|m| !m.is_empty())
+    }
+
+    pub(super) fn retain_destruction_statics(&mut self) {
+        let mut placements = std::mem::take(&mut self.destruction_statics);
+        placements.retain(|&id, r| {
+            r.cell_id != 0 && self.destruction_static_model(id, r.base_id).is_some()
+                && self.destruction_profile(r.base_id).is_some()
+        });
+        self.destruction_statics = placements;
+    }
+
     /// Resolve model/animation inheritance only. A leveled template needs an
     /// actual resolved actor, so a missing or cyclic template stays unknown.
     pub fn destruction_profile(&self, mut base_id: u32) -> Option<&DestructionProfile> {
@@ -72,9 +102,9 @@ impl EsmIndex {
                 .get(&base_id)
                 .map(|n| (n.stats.template_flags, n.template_id))
                 .or_else(|| self.creatures.get(&base_id).map(|c| (c.stats.template_flags, c.template_id)));
-            if let Some((flags, Some(id))) = parent {
+            if let Some((flags, id)) = parent {
                 if flags & TPLT_USE_MODEL_ANIM != 0 {
-                    base_id = id;
+                    base_id = id?;
                     continue;
                 }
             }

@@ -1441,6 +1441,56 @@ mod tests {
     }
 
     #[test]
+    fn destruction_statics_bind_cells_and_models_without_widening_persistent_lookups() {
+        use crate::destruction::{apply, encode};
+        use openbryo_formats::esm::{BaseObject, CellMeta, DestructionProfile, DestructionStage, DestructionStatic, DoorOwner};
+        let mut esm = empty_index();
+        esm.interior_cells.push(CellMeta {
+            form_id: 1, edid: "Room".into(), full_name: String::new(), is_interior: true, flags: 1,
+            water_height: None, grid: None, lighting: None, world_form_id: None, child_grup: None,
+            overlay_child_grups: vec![], owner_id: None, owner_rank: None, music_type_id: None,
+            lighting_template_id: None, inherit_flags: 0, water_id: None, region_ids: vec![],
+            image_space_id: None, encounter_zone_id: None, acoustic_space_id: None, ref_count: 1,
+        });
+        esm.base_objects.insert(101, BaseObject {
+            form_id: 101, sig: *b"MSTT", edid: String::new(), full_name: String::new(), desc: String::new(),
+            model: Some("fixture.nif".into()), alt_textures: vec![], open_sound_id: None, close_sound_id: None,
+            script_id: None, furn_marker_flags: 0,
+        });
+        esm.destruction.insert(101, DestructionProfile { health: 10, flags: 0, stages: vec![
+            DestructionStage { health_percent: 90, self_damage_per_second: 2, ..Default::default() },
+            DestructionStage { index: 1, flags: DestructionStage::DESTROY, ..Default::default() },
+        ] });
+        let row = DestructionStatic { base_id: 101, cell_id: 1 };
+        let legacy = encode(&esm).unwrap();
+        esm.destruction_statics.insert(201, row);
+        let bytes = encode(&esm).unwrap();
+        assert_eq!(bytes.len(), legacy.len() + 16);
+        apply(&mut esm, &legacy).unwrap();
+        assert!(esm.destruction_statics.is_empty());
+        for offset in [bytes.len()-20, bytes.len()-16, bytes.len()-12, bytes.len()-8] {
+            let mut bad = bytes.clone();
+            bad[offset..offset+4].copy_from_slice(&u32::MAX.to_le_bytes());
+            assert!(apply(&mut esm, &bad).is_err());
+            assert!(esm.destruction_statics.is_empty());
+        }
+        esm.base_objects.get_mut(&101).unwrap().model = Some("other.nif".into());
+        assert!(apply(&mut esm, &bytes).is_err());
+        esm.base_objects.get_mut(&101).unwrap().model = Some("fixture.nif".into());
+        esm.interior_cells[0].form_id = 2;
+        assert!(apply(&mut esm, &bytes).is_err());
+        esm.interior_cells[0].form_id = 1;
+        esm.door_owners.insert(201, DoorOwner::Interior { cell_idx: 0 });
+        assert!(apply(&mut esm, &bytes).is_err());
+        esm.door_owners.remove(&201);
+        assert!(esm.destruction_statics.is_empty());
+        apply(&mut esm, &bytes).unwrap();
+        assert_eq!(esm.destruction_statics[&201], row);
+        assert!(esm.destruction_refs.is_empty());
+        assert_eq!(bytes, encode(&esm).unwrap());
+    }
+
+    #[test]
     fn package_dialogue_sidecar_checks_target_identity_and_bounds_before_install() {
         use openbryo_formats::esm::{PackageDialogue, PackageRecord, PackageTarget, PACK_TYPE_DIALOGUE};
         let mut esm = empty_index();

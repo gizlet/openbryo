@@ -4044,6 +4044,8 @@ fn exec_builtin_call(
             0.0
         }
         FN_DAMAGE_OBJECT => {
+            // A script has no proof of a temporary static's loaded collision.
+            if esm.destruction_statics.contains_key(&effective_target) { return 0.0; }
             let Some(amount) = args.first().map(|v| v.as_f32()) else { return 0.0 };
             let base = esm.destruction_refs.get(&effective_target).map(|r| r.base_id)
                 .or_else(|| rpg.spawned_refs.get(&effective_target).copied())
@@ -4068,6 +4070,7 @@ fn exec_builtin_call(
             if esm.destruction_profile(base).is_some() { 0.0 } else { f64::NAN }
         }
         FN_CLEAR_DESTRUCTION => {
+            if esm.destruction_statics.contains_key(&effective_target) { return 0.0; }
             let base = esm.destruction_refs.get(&effective_target).map_or(target_base_id, |r| r.base_id);
             if let Some((_, stage)) = rpg.destruction_stages.remove(&effective_target) {
                 if stage.checked_sub(1).and_then(|i| esm.destruction_profile(base)?.stages.get(i as usize))
