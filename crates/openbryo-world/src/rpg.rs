@@ -32,6 +32,8 @@ use crate::stage2::{
 pub(crate) mod breath;
 mod doors;
 mod waypoint;
+#[cfg(test)]
+mod weapon_order_tests;
 
 pub const BOBBY_PIN_FORM_ID: u32 = 0x0000_000A;
 
@@ -4995,6 +4997,8 @@ pub struct ActorRuntime {
     pub flee_timer: f32,
     /// Milestone M12: rounds fired since the last reload (`WEAP::DATA` clip size).
     pub shots_fired: u16,
+    /// Scene-local UseWeapon order. Never replace the actor's StartCombat target.
+    pub(crate) weapon_order: Option<crate::script::ScriptWeaponFire>,
     /// Scene-local perception and search memory, cleared on actor reconstruction.
     pub(crate) observation: Option<Observation>,
     pub(crate) search_secs: f32,
@@ -5356,6 +5360,7 @@ impl ActorRuntime {
                     combat_target: None,
                     flee_timer: 0.0,
                     shots_fired: 0,
+                    weapon_order: None,
                     observation: None,
                     search_secs: 0.0,
                     last_target: None,
@@ -5474,6 +5479,8 @@ pub struct TracerEvent {
     pub color: [f32; 3],
     pub shooter_idx: usize,
     pub hit_player: bool,
+    /// Explicit weapon for a scripted shot whose sound is tied to its actual discharge.
+    pub ordered_weapon: Option<u32>,
 }
 
 /// One NPC hit landed on the player (damage already DT-mitigated).
@@ -5682,6 +5689,7 @@ pub fn step_actors_ai_rpg(
             }
         }
 
+        if !snap[i].active || rt.knocked_timer > 0.0 { rt.weapon_order = None; }
         if rt.state == ActorAiState::Inactive {
             continue;
         }
@@ -5850,7 +5858,24 @@ pub fn step_actors_ai_rpg(
         }
 
         let (cap_r, cap_h) = actor_capsule_dims(&actor.local_aabb, rt.scale_override, actor.is_creature);
-        let Some(target) = target else {
+        // UseWeapon is a brief aimed attack, independent of a longer-running
+        // combat order. Revalidate on each shot so an unequip, death or an
+        // unloaded target cannot redirect a burst to another actor or weapon.
+        let directed = rt.weapon_order.and_then(|order| {
+            let esm = esm?;
+            let j = idx_of(order.target_ref_id?)?;
+            let weapon = esm.weapons.get(&order.weapon_id)?;
+            let enabled = |id| rpg.is_ref_enabled(esm, id) && !rpg.dead_actors.contains(&id)
+                && !rpg.destroyed_refs.contains(&id);
+            (j != i && snap[j].active && order.shooter_ref_id == actor.form_id
+                && enabled(actor.form_id) && enabled(snap[j].id)
+                && order.num_shots > 0 && profile.weapon_id == Some(order.weapon_id)
+                && !weapon.is_melee() && !weapon.is_explosive() && !crate::combat::is_thrown(weapon)
+                && !crate::combat::is_scripted_device(esm, weapon)
+                && actor_visible(j)).then_some(AiTarget::Actor(j))
+        });
+        if directed.is_none() { rt.weapon_order = None; }
+        let Some(target) = directed.or(target) else {
             if rt.following_player && !waiting {
                 if steer_followers {
                     let follow_spacing = companion.map_or(185.0, |c| c.follow_distance_units());
@@ -5893,7 +5918,11 @@ pub fn step_actors_ai_rpg(
                 None,
             ),
         };
-        if visible || heard.is_some() || rt.last_target != rt.combat_target {
+        let directed = directed.is_some();
+        if directed {
+            // Preserve the regular opponent's search memory during this order.
+            rt.cover_goal = None;
+        } else if visible || heard.is_some() || rt.last_target != rt.combat_target {
             rt.last_known_pos = if visible {
                 actual_pos
             } else {
@@ -5910,8 +5939,8 @@ pub fn step_actors_ai_rpg(
                 continue;
             }
         }
-        rt.last_target = rt.combat_target;
-        let target_pos = rt.last_known_pos;
+        if !directed { rt.last_target = rt.combat_target; }
+        let target_pos = if directed { actual_pos } else { rt.last_known_pos };
         let to_target = target_pos.sub(rt.pos);
         let horiz_dist = (to_target.x * to_target.x + to_target.y * to_target.y).sqrt();
         let target_dist = to_target.length();
@@ -6006,7 +6035,13 @@ pub fn step_actors_ai_rpg(
             let has_los = has_los(collider, eye, muzzle) && has_los(collider, muzzle, aim_pt);
 
             let mut move_dir = Vec3::ZERO;
-            if horiz_dist > max_range || !has_los {
+            if directed {
+                if !has_los || target_dist > fire_range {
+                    rt.weapon_order = None;
+                    continue;
+                }
+                rt.state = ActorAiState::Attack;
+            } else if horiz_dist > max_range || !has_los {
                 if horiz_dist > 1e-3 {
                     move_dir = Vec3::new(to_target.x / horiz_dist, to_target.y / horiz_dist, 0.0);
                 }
@@ -6030,6 +6065,11 @@ pub fn step_actors_ai_rpg(
 
             if has_los && target_dist <= fire_range && rt.attack_cooldown <= 0.0 {
                 rt.state = ActorAiState::Attack;
+                if let Some(order) = rt.weapon_order.as_mut() {
+                    order.num_shots -= 1;
+                    if order.num_shots == 0 { rt.weapon_order = None; }
+                    rpg.push_noise_event(muzzle, actor.form_id, 80., 3.);
+                }
                 if let Some(index) = esm.filter(|index| crate::script::has_fire_event(index, weap.form_id)) {
                     events.scripted_shots.push((actor.form_id, weap.form_id));
                     if crate::combat::is_scripted_device(index, weap) {
@@ -6097,6 +6137,7 @@ pub fn step_actors_ai_rpg(
                     color: if profile.is_teammate { [1.0, 0.88, 0.38] } else { [1.0, 0.36, 0.16] },
                     shooter_idx: i,
                     hit_player: any_hit && matches!(target, AiTarget::Player),
+                    ordered_weapon: directed.then_some(weap.form_id),
                 });
                 let cost = crate::combat::rounds_per_attack(weap) as u16;
                 rt.shots_fired = rt.shots_fired.saturating_add(cost);
@@ -7847,7 +7888,7 @@ mod tests {
         assert!(cam.npc_yaw_rad.abs() < 1e-3);
     }
 
-    fn combat_scene(actors: Vec<ActorInstance>) -> Scene {
+    pub(super) fn combat_scene(actors: Vec<ActorInstance>) -> Scene {
         use crate::scene::{CameraSpawn, SceneStats};
         Scene {
             name: "GS".into(),

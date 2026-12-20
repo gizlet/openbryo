@@ -937,6 +937,10 @@ pub struct ScriptExecReport {
     pub set_angles: Vec<(u32, u8, f32)>,
     pub set_scales: Vec<(u32, f32)>,
     pub knockbacks: Vec<KnockbackEvent>,
+    /// Current health assigned by a script, forwarded once to its live actor.
+    pub actor_health_sets: Vec<(u32, f32)>,
+    /// Actor-origin UseWeapon is resolved by combat on the next world update.
+    pub actor_weapon_orders: Vec<ScriptWeaponFire>,
     pub weapon_fires: Vec<ScriptWeaponFire>,
     pub detonate_placed_explosives: Vec<u32>,
     pub ash_piles: Vec<(u32, u8)>,
@@ -1059,6 +1063,8 @@ impl ScriptExecReport {
         self.set_angles.extend(other.set_angles);
         self.set_scales.extend(other.set_scales);
         self.knockbacks.extend(other.knockbacks);
+        self.actor_health_sets.extend(other.actor_health_sets);
+        self.actor_weapon_orders.extend(other.actor_weapon_orders);
         self.weapon_fires.extend(other.weapon_fires);
         self.detonate_placed_explosives
             .extend(other.detonate_placed_explosives);
@@ -3775,6 +3781,19 @@ fn exec_builtin_call(
             let val = args.get(1).map(|a| a.as_f32()).unwrap_or(0.0);
             if is_player {
                 set_player_actor_value(rpg, av, val);
+            } else if av == 16 && func_op == FN_SET_ACTOR_VALUE {
+                // Expose the assignment to subsequent GetAV/conditions in this
+                // script. A persistent override would mask all subsequent hits.
+                if effective_target != 0 && val.is_finite() && val > 0.0
+                    && rpg.is_ref_enabled(esm, effective_target)
+                    && !rpg.dead_actors.contains(&effective_target) && !rpg.destroyed_refs.contains(&effective_target)
+                {
+                    if let Some(st) = std::sync::Arc::make_mut(&mut rpg.world_snapshot).actors.get_mut(&effective_target) {
+                        if st.dead { return 0.0; }
+                        st.health = val.min(st.max_health);
+                    }
+                    report.actor_health_sets.push((effective_target, val));
+                }
             } else {
                 rpg.script_locals
                     .insert((effective_target, 0x8000 | (av as u16 & 0x7FFF)), val);
@@ -5180,18 +5199,30 @@ fn exec_builtin_call(
             0.0
         }
         FN_USE_WEAPON => {
-            let weapon_id = args.first().map(|a| a.as_u32()).unwrap_or(0);
-            let tgt = args.get(2).map(|a| a.as_u32()).filter(|&id| id != 0);
-            let num_shots = args
-                .get(3)
-                .map(|a| a.as_i32().clamp(1, 12) as u32)
-                .unwrap_or(1);
-            report.weapon_fires.push(ScriptWeaponFire {
-                shooter_ref_id: effective_target,
-                weapon_id,
-                target_ref_id: tgt,
-                num_shots,
-            });
+            let [weapon, source, target, rest @ ..] = args.as_slice() else { return 0.0 };
+            if args.len() != usize::from(u16_le(params, 0)) { return 0.0; }
+            let (weapon_id, source, target) = (weapon.as_u32(), source.as_u32(), target.as_u32());
+            let count = rest.first().map_or(1, ArgVal::as_i32);
+            if count <= 0 || source == 0 || effective_target == 0 || target == 0
+                || target == effective_target || !esm.weapons.contains_key(&weapon_id)
+            {
+                return 0.0;
+            }
+            let fire = ScriptWeaponFire {
+                shooter_ref_id: effective_target, weapon_id, target_ref_id: Some(target),
+                num_shots: count.min(12) as u32,
+            };
+            // The second operand can instead be a separate firing marker.
+            // Keep those effects and non-actor artillery on their existing path.
+            if source == effective_target && source != PLAYER_REF_ID && target != PLAYER_REF_ID
+                && (esm.persistent_actors.contains_key(&source)
+                    || rpg.world_snapshot.actors.contains_key(&source)
+                    || ctx.actor_positions.iter().any(|(id, _)| *id == source))
+            {
+                report.actor_weapon_orders.push(fire);
+                return 0.0;
+            }
+            report.weapon_fires.push(fire);
             let pos = lookup_ref_pos(effective_target, ctx).unwrap_or(ctx.self_pos);
             let ev = DetectionNoiseEvent {
                 pos: openbryo_formats::math::Vec3::from_array(pos),
