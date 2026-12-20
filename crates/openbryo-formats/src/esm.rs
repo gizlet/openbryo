@@ -2850,6 +2850,8 @@ pub const CTDA_GET_FACTION_RELATION: u16 = 450;
 pub const CTDA_GET_SCALE: u16 = 24;
 pub const CTDA_GET_DISPOSITION: u16 = 76;
 pub const CTDA_GET_HEADING_ANGLE: u16 = 99;
+pub const CTDA_IS_FACING_UP: u16 = 106;
+pub const CTDA_IS_LEFT_UP: u16 = 285;
 pub const CTDA_IS_OWNER: u16 = 278;
 pub const CTDA_EXISTS: u16 = 415;
 pub const CTDA_GET_GROUP_MEMBER_COUNT: u16 = 416;
@@ -3383,6 +3385,8 @@ fn eval_condition_inner(
             let angle = (dx * fy - dy * fx).atan2(dx * fx + dy * fy).to_degrees();
             if angle <= -180.0 { 180.0 } else { angle }
         }
+        CTDA_IS_FACING_UP => flag(activity?.facing_up?),
+        CTDA_IS_LEFT_UP => flag(activity?.left_up?),
         CTDA_IS_MOVING => flag(activity?.moving?),
         CTDA_IS_PC_1ST_PERSON => flag(frame?.first_person?),
         CTDA_GET_HIT_LOCATION => activity?.hit_location? as f32,

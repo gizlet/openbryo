@@ -2490,6 +2490,20 @@ impl ScriptDirector {
                 }
                 a.forward_xy = Some([fx, fy]);
                 a.scale = Some(actor.transform.scale * rt.scale_override.clamp(0.1, 10.0));
+                if rt.knocked_state() != 0 || rt.state == ActorAiState::Dead {
+                    let rotation = rt.body_rotation();
+                    let (forward, left) = if actor.is_creature {
+                        (Vec3::Y, Vec3::X.scale(-1.0))
+                    } else {
+                        (Vec3::X.scale(-1.0), Vec3::Y.scale(-1.0))
+                    };
+                    let above = |axis| {
+                        let z = rotation.mul_vec3(axis).z;
+                        (z.is_finite() && z.abs() > 1e-4).then_some(z > 0.0)
+                    };
+                    a.facing_up = above(forward);
+                    a.left_up = above(left);
+                }
             }
         }
         rpg.world_snapshot = std::sync::Arc::new(snap);

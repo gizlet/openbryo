@@ -5520,12 +5520,16 @@ impl ActorRuntime {
         self.update_aabb(actor);
     }
 
-    fn update_aabb(&mut self, actor: &ActorInstance) {
-        let rot = Mat3::from_refr_euler(
+    pub(crate) fn body_rotation(&self) -> Mat3 {
+        Mat3::from_refr_euler(
             self.death_pitch + self.pitch_rad + self.knocked_pitch,
             self.roll_rad + self.knocked_roll + self.death_roll,
             self.yaw_rad,
-        );
+        )
+    }
+
+    fn update_aabb(&mut self, actor: &ActorInstance) {
+        let rot = self.body_rotation();
         let xf = Transform {
             translation: self.pos,
             rotation: rot,
@@ -7510,6 +7514,52 @@ mod tests {
         rpg.actor_dispositions.insert(201, 77);
         assert_eq!(query(&rpg, &esm, 76, PLAYER_REF_ID, 0, 77.0), Some(true));
         assert_eq!(query(&rpg, &esm, 76, 303, 0, 77.0), None);
+    }
+
+    #[test]
+    fn ctda_knockdown_uses_the_transformed_body_axes() {
+        use crate::director::ScriptDirector;
+        use crate::radiant::RadiantAiState;
+        use openbryo_formats::esm::{eval_condition, Condition};
+        let esm = ts::esm_with(Vec::new());
+        let mut creature = ts::actor(202, Vec3::Y, None);
+        creature.is_creature = true;
+        let scene = combat_scene(vec![ts::actor(201, Vec3::ZERO, None), creature]);
+        let mut rpg = RpgState::default();
+        let radiant = RadiantAiState::new(&scene, &esm);
+        let mut actors = ActorRuntime::from_scene_actors(&scene.actors, &rpg);
+        let dir = ScriptDirector::new();
+        let sample = |rpg: &mut RpgState, actors: &[ActorRuntime]| {
+            dir.refresh_world_snapshot(&scene, &esm, rpg, &radiant, actors, Vec3::ZERO, false);
+            rpg.build_condition_context(201, None, false, None)
+        };
+        let check = |ctx: &ConditionContext, id, func_id, expected| {
+            let c = Condition {
+                operator: 0, func_id, param1: 0, param2: 0, comp_val: 1.0, run_on: 2, reference: id,
+            };
+            assert_eq!(eval_condition(&c, ctx), expected);
+        };
+        let ctx = sample(&mut rpg, &actors);
+        check(&ctx, 201, 106, None);
+        check(&ctx, 202, 285, None);
+        for rt in &mut actors {
+            rt.knocked_timer = 1.0;
+            rt.knocked_roll = -0.9;
+            rt.knocked_pitch = 0.6;
+            rt.yaw_rad = 0.0;
+        }
+        let ctx = sample(&mut rpg, &actors);
+        // Humanoid local forward/left = -X/-Y, creature = +Y/-X.
+        check(&ctx, 201, 106, Some(true));
+        check(&ctx, 201, 285, Some(true));
+        check(&ctx, 202, 106, Some(false));
+        check(&ctx, 202, 285, Some(true));
+        actors[0].yaw_rad = std::f32::consts::PI;
+        actors[1].knocked_roll = f32::NAN;
+        let ctx = sample(&mut rpg, &actors);
+        check(&ctx, 201, 106, Some(false));
+        check(&ctx, 201, 285, Some(false));
+        check(&ctx, 202, 285, None);
     }
 
     fn test_weapon() -> (EsmIndex, RpgState) {
