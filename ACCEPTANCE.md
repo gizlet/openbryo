@@ -80,6 +80,15 @@ OPENBRYO_SOURCE_DATA="$DATA" OPENBRYO_DATA="$RUNS/packed" \
   -- --ignored --nocapture --test-threads=1
 ```
 
+To replay the school fight, set `KINGS_BEFORE` to the VMS29 objective 70 arrival save and `KINGS_AFTER` to the historical save where the singer killed the King and the NCR captain killed Pacer. The check uses the latter as a read-only record of the faction changes. It starts the encounter from the former, takes the offered Hsu reply and follows the five-line argument. It checks the resulting targets and hits in both data sets with the player standing still.
+
+```sh
+OPENBRYO_SOURCE_DATA="$DATA" OPENBRYO_DATA="$RUNS/packed" \
+  OPENBRYO_KINGS_BEFORE="$KINGS_BEFORE" OPENBRYO_KINGS_AFTER="$KINGS_AFTER" \
+  cargo test --locked --release -p openbryo-app --test faction_assist \
+  -- --ignored --nocapture --test-threads=1
+```
+
 The patrol check compares source and installed actions, linked references and repeat flags, then waits through four stops and nine recorded lines in each format. The breathing check exercises the reward, equipment changes, two 75-second dives and removal of the effect. The streaming check compares triangle placement, collision buckets, terrain, actor references and geometry with full per-tile decoding.
 
 ## Controller runs
