@@ -2224,6 +2224,38 @@ mod tests {
     }
 
     #[test]
+    fn enabled_persistent_actor_materializes_only_in_its_home_tile() {
+        use crate::portal::{reconcile_scene_actors, ActorTemplateCache};
+        use crate::terrain::TerrainHeightMap;
+        use openbryo_formats::esm::{DoorOwner, PersistentActorMeta};
+        let mut esm = crate::portal::tests::make_two_interior_esm();
+        let mut rpg = RpgState::default();
+        let mut scene = make_test_scene("outside", vec![], vec![]);
+        scene.is_interior = false;
+        scene.cell_form_id = Some(esm.worlds[0].cells[0].form_id);
+        let mut terrain = TerrainHeightMap::default();
+        terrain.insert(-18, 0, vec![0.0; 33 * 33]);
+        scene.collider.set_terrain(terrain);
+        let mut templates = ActorTemplateCache::new();
+        for (id, y) in [(51, 10.0), (52, 20.0), (53, 6100.0)] {
+            esm.initially_disabled_refs.insert(id);
+            esm.persistent_actors.insert(id, PersistentActorMeta {
+                ref_id: id, base_id: 80, is_creature: false, edid: String::new(),
+                home_owner: DoorOwner::World { world_idx: 0 },
+                home_pos: [-72000.0, y, 0.0], home_rot_z: 0.0,
+            });
+        }
+        let build = |id, base| Some(make_test_actor(id, base, "Wanderer", "Wanderer", Vec3::ZERO));
+        assert_eq!(reconcile_scene_actors(&mut scene, &esm, &rpg, &mut templates, None, build), (0, 0));
+        rpg.enabled_refs.extend([53, 52, 51]);
+        assert_eq!(reconcile_scene_actors(&mut scene, &esm, &rpg, &mut templates, None, build), (0, 2));
+        assert_eq!(scene.actors.iter().map(|a| a.form_id).collect::<Vec<_>>(), vec![51, 52]);
+        assert_eq!(scene.actors[0].transform.translation.y, 10.0);
+        assert_eq!(scene.actors[1].transform.translation.y, 20.0);
+        assert_eq!(reconcile_scene_actors(&mut scene, &esm, &rpg, &mut templates, None, build), (0, 0));
+    }
+
+    #[test]
     fn distant_travel_uses_only_same_world_finite_marker_coordinates() {
         use openbryo_formats::esm::{DoorOwner, WorldMeta};
         let mut esm = crate::portal::tests::make_two_interior_esm();
