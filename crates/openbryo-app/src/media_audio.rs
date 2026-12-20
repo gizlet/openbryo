@@ -178,11 +178,14 @@ pub fn footstep_sfx_for_state(
             format!("sound\\fx\\fst\\{m}\\"),
         ];
         for c in &candidates {
-            if vfs.find_first_with_prefix(c, ".wav").is_some() {
+            if !vfs.sound_variants(c, 1).is_empty() {
                 return c.clone();
             }
         }
-        if m == "grass" && vfs.find_first_with_prefix("sound\\fx\\fst\\dirt\\walk\\", ".wav").is_some()
+        if m == "grass"
+            && !vfs
+                .sound_variants("sound\\fx\\fst\\dirt\\walk\\", 1)
+                .is_empty()
         {
             return "sound\\fx\\fst\\dirt\\walk\\".to_string();
         }
@@ -205,10 +208,10 @@ pub fn start_obvid_audio(
 ) {
     if vid.pause_audio || vid.mute_audio {
         audio.stop_music();
+        audio.stop_voice();
     }
     audio.set_radio_mode(false);
     if vid.mute_audio {
-        audio.stop_voice();
         return;
     }
     match vid.audio_kind() {
@@ -227,19 +230,11 @@ pub fn start_obvid_audio(
                     return;
                 }
             }
-            if let Some(bytes) = vid.read_embedded_audio() {
-                if let Ok(clip) = decode_audio_bytes_auto(&bytes) {
-                    audio.play_voice_clip(clip, 0.85);
-                }
-            }
+            play_embedded_clip(vid, audio);
         }
         ObvidAudioKind::EmbeddedWav => {
             audio.stop_music();
-            if let Some(bytes) = vid.read_embedded_audio() {
-                if let Ok(clip) = decode_audio_bytes_auto(&bytes) {
-                    audio.play_voice_clip(clip, 0.85);
-                }
-            }
+            play_embedded_clip(vid, audio);
         }
         ObvidAudioKind::ExternalPath => {
             let rel = vid.audio_path().replace('\\', "/");
@@ -253,6 +248,22 @@ pub fn start_obvid_audio(
             if let Some(p) = fallback_music {
                 audio.start_music_file(p, 0.42);
             }
+        }
+    }
+}
+
+fn play_embedded_clip(vid: &mut IntroVideoState, audio: &mut AudioEngine) {
+    match vid
+        .read_embedded_audio()
+        .and_then(|bytes| decode_audio_bytes_auto(&bytes).ok())
+    {
+        Some(clip) if !clip.samples.is_empty() => audio.play_voice_clip(clip, 0.85),
+        _ => {
+            audio.stop_voice();
+            eprintln!(
+                "[video] unreadable embedded audio in {}",
+                vid.file_path().display()
+            );
         }
     }
 }
@@ -290,13 +301,22 @@ pub fn resolve_cutscene_video_path(
         return Some(found);
     }
     if matches!(stem.as_str(), "fnvintro" | "intro" | "falloutintrovgo") {
-        if let Some(found) = find_file_case_insensitive(&roots, ".openbryo/intro.obvid") {
-            return Some(found);
+        for rel in [
+            ".openbryo/intro.obvid",
+            "Video/FNVIntro.obvid",
+            "Video/Intro.obvid",
+            "Video/FalloutIntroVGO.obvid",
+        ] {
+            if let Some(found) = find_file_case_insensitive(&roots, rel) {
+                return Some(found);
+            }
         }
     }
     if logged_missing.insert(stem.clone()) {
-        let rel_bik = format!("Video/{stem}.bik");
-        if let Some(raw_bik) = find_file_case_insensitive(&roots, &rel_bik) {
+        let raw = ["bik", "bk2"]
+            .iter()
+            .find_map(|ext| find_file_case_insensitive(&roots, &format!("Video/{stem}.{ext}")));
+        if let Some(raw_bik) = raw {
             println!(
                 "[VIDEO] raw {} found without .obvid; run `openbryo pack --include-videos all` to transcode (skipping cleanly)",
                 raw_bik.display()
@@ -372,7 +392,7 @@ pub fn build_scene_speech_hint(esm: &EsmIndex, ev: &SceneSpeechStartEvent) -> Op
         .filter(|s| !s.is_empty())?;
     let plugin = esm
         .loaded_plugins
-        .first()
+        .get((ev.info_form_id >> 24) as usize)
         .map(String::as_str)
         .unwrap_or("falloutnv.esm");
     Some(fnv_voice_rel_path(
@@ -380,7 +400,7 @@ pub fn build_scene_speech_hint(esm: &EsmIndex, ev: &SceneSpeechStartEvent) -> Op
         vt,
         &ev.quest_edid,
         topic_edid,
-        ev.info_form_id,
+        ev.info_form_id & 0x00ff_ffff,
         ev.response_num,
     ))
 }
@@ -398,8 +418,10 @@ pub fn read_voice_multi_plugin(
     extra_hint: Option<&str>,
 ) -> Option<(Vec<u8>, Option<String>)> {
     if let Some(vpack) = packed.and_then(PackedDataset::voices) {
-        if let Ok(Some((_, bytes))) = vpack.read_voice(vt, info_id, resp_num) {
-            return Some((bytes, None));
+        match vpack.read_voice(vt, info_id, resp_num) {
+            Ok(Some((_, bytes))) if !bytes.is_empty() => return Some((bytes, None)),
+            Ok(None) => {}
+            _ => eprintln!("[voice] unreadable packed key {vt}:{info_id:08x}:{resp_num}"),
         }
     }
     if let (Some(q), Some(t)) = (quest_edid.filter(|s| !s.is_empty()), topic_edid.filter(|s| !s.is_empty())) {

@@ -1,23 +1,8 @@
-//! Full End-to-End Chapter 1 Walkthrough Verification (`--test-ch1-complete`):
-//! Walks the ENTIRE *Fallout: New Vegas* Chapter 1 journey from Main Title boot to
-//! *Ghost Town Gunfight* Victory on BOTH Raw `Data/` and Standalone `PackedData` (0 BSAs, 0 ESMs!):
-//!   1. Main Title Screen (`MainTitle.mp3`, `main_background.dds`) -> Start New Game -> all 5 Intro
-//!      slides (`mus_endgameslideshow.mp3`).
-//!   2. `GSDocMitchellHouse` (holstered, Doc Mitchell voice decoded!) -> complete 3-step `CharGen`
-//!      (40 SPECIAL + 3 Tag Skills + Courier Name + 2 Traits `WildWasteland` + `TriggerDiscipline`)
-//!      -> Doc Mitchell dialogue completes Stage 10 -> 20.
-//!   3. Front Door `XTEL` exit -> Autosave written -> `Goodsprings` (`Stage 20 -> 30`) ->
-//!      `GSProspectorSaloonInterior` -> Sunny Smiles dialogue (`Stage 30 -> 40`).
-//!   4. Shoot 3/3 backyard Sunset Sarsaparilla bottles (`+35 XP`), travel to `GoodspringsSource`,
-//!      craft Healing Powder at Campfire (`+50 XP`), defeat Young Geckos (`+100 XP`, `Stage 40 -> 50`).
-//!   5. `GSSchoolHouse`: hack ROBCO `TERM` terminal (unlocks linked Safe via `XLKR`).
-//!   6. `GSGasStation`: talk to Ringo (`Stage 50 -> 60`), recruit all 4 townsfolk (`Easy Pete`,
-//!      `Chet`, `Doc Mitchell`, `Trudy`) with real skill checks.
-//!   7. *Ghost Town Gunfight* (`Stage 70`): confirm EVERY Powder Ganger & Joe Cobb wears real
-//!      dressed armor (`has_dressed_armor_mesh()`), verify combat/flinch/death `.kf` clips evaluate
-//!      `> 0` bones, throw Dynamite + fire shots + execute V.A.T.S., defeat Joe Cobb & all raiders
-//!      -> Chapter 1 Victory (`Stage 80`, `+250 XP`, `+150 Caps`), Autosave persisted & round-tripped
-//!      preserving Courier Name and Traits!
+//! Chapter 1 component fixtures (`--test-ch1-complete`).
+//!
+//! Loads cells directly, supplies character and inventory state, calls dialogue,
+//! combat and crafting APIs, forces the raid stage and round-trips a save. The
+//! controller runner checks actual travel, recruitment and quest completion.
 
 use std::path::Path;
 use std::time::Instant;
@@ -131,7 +116,7 @@ pub fn run_test_ch1_complete(
     save_override: Option<&Path>,
 ) -> Result<(), String> {
     let mode_tag = if packed.is_some() { "PACKED" } else { "RAW" };
-    println!("=== openbryo Chapter 1 Complete E2E --test-ch1-complete ({mode_tag}) ===");
+    println!("=== openbryo Chapter 1 component fixtures --test-ch1-complete ({mode_tag}) ===");
     let t_all = Instant::now();
     let mut nif_cache = NifCache::new();
 
@@ -284,7 +269,7 @@ pub fn run_test_ch1_complete(
         .find(|d| d.dest_target.is_some())
         .ok_or("GSDocMitchellHouse has no XTEL exit door")?;
     let dest_target = front_door.dest_target.as_ref().unwrap();
-    let gs_scene = if let Some(pack) = packed {
+    let mut gs_scene = if let Some(pack) = packed {
         let target = match dest_target {
             openbryo_world::scene::DoorCellTarget::Interior { edid } => {
                 CellTarget::Name(edid.clone())
@@ -537,14 +522,14 @@ pub fn run_test_ch1_complete(
     // M13: townsfolk recruitment must be earned through the real VMS16 dialogue (`AddToFaction
     // GoodspringsRingoAlliesFaction` in stage scripts); the legacy `recruit_test_townsfolk`
     // booleans were retired in M12 and are no longer verified here.
-    println!("[PASS 6/7] GSGasStation Ringo ESM Dialogue (recruitment flags retired -> M13 earns them via VMS16)");
+    println!("[PASS 6/7] GSGasStation Ringo dialogue fixture (recruitment untested)");
 
     // -------------------------------------------------------------------------
     // STEP 7: Ghost Town Gunfight via the real VMS16 stage 70 script (SetEnemy/SetAlly/Enable):
     // -------------------------------------------------------------------------
-    let _ = cheats::debug_run_quest_stage(esm, &mut rpg, "VMS16", 70);
     let mut raid_runtimes = ActorRuntime::from_scene_actors(&gs_scene.actors, &rpg);
-    openbryo_world::rpg::sync_actor_list_enable_states(&gs_scene.actors, esm, &rpg, &mut raid_runtimes);
+    crate::phase_b_test::prepare_raid(packed, vfs, esm, &mut rpg,
+        &saloon_scene, &mut gs_scene, &mut raid_runtimes)?;
     let (attackers, _allies) = cheats::debug_combat_sides(esm, &rpg, &gs_scene.actors, &raid_runtimes);
     if attackers.len() < 4 {
         return Err(format!(
@@ -732,13 +717,13 @@ pub fn run_test_ch1_complete(
 
     let _ = std::fs::remove_dir_all(&save_dir);
     println!(
-        "[PASS 7/7] Ghost Town Gunfight Combat ({} dressed raiders verified, .kf bones ranged={ranged_bones}/flinch={flinch_bones}/death={death_bones}, ai_tracers={ai_tracers}, dyn_hits={dyn_hits}, vats={vats_executed}, Autosave name='{}' traits={:?} round-trip OK)",
+        "[PASS 7/7] Forced-stage combat fixture ({} dressed raiders verified, .kf bones ranged={ranged_bones}/flinch={flinch_bones}/death={death_bones}, ai_tracers={ai_tracers}, dyn_hits={dyn_hits}, vats={vats_executed}, Autosave name='{}' traits={:?} round-trip OK)",
         attackers.len(),
         restored.courier_name,
         restored.traits
     );
     println!(
-        "=== ALL 7/7 Chapter 1 Complete E2E checks PASSED ({mode_tag}) in {:.2}s ===",
+        "=== 7/7 Chapter 1 component checks PASSED ({mode_tag}) in {:.2}s ===",
         t_all.elapsed().as_secs_f64()
     );
     Ok(())

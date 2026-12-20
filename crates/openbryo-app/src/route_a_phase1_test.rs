@@ -1,10 +1,6 @@
-//! Route A · Phase 1 (`--test-route-a-phase1`) End-to-End Zero-Glue Verification!
-//!
-//! Proves that New Game boots and plays through the entire Doc Mitchell clinic opening
-//! (`VCG00` -> `VCG01` -> `VCG01Test` -> Goodsprings `QOBJ`/`QSTA` -> Prospector Saloon)
-//! strictly via real `FalloutNV.esm` `SCDA` bytecode, `PACK` Radiant AI, `IMAD` curves,
-//! 7-bit `PlayerControlFlags`, `DIAL`/`INFO`/`TCFU`/`TCLT`, and generic `QOBJ`/`QSTA`
-//! compass resolution — with ZERO hardcoded Chapter-1 Rust glue!
+//! Route A Phase 1 script, dialogue and waypoint fixtures (`--test-route-a-phase1`).
+//! The clinic driver positions the player directly and the waypoint fixture
+//! supplies quest state. These checks run outside the controller loop.
 
 use openbryo_formats::bsa::Vfs;
 use openbryo_formats::esm::EsmIndex;
@@ -581,7 +577,7 @@ pub fn stage_vcg01_traits_hook(
 }
 
 /// Stage helper for `--screenshot-ui pr17-vcg01-generic-qobj`: activates real ESM `VCG02` Stage 5
-/// (`QOBJ 3` targeting `SunnyREF`) with Pip-Boy equipped via generic ESM quest state (ZERO glue!).
+/// (`QOBJ 3` targeting `SunnyREF`) with Pip-Boy equipped by staging the quest state.
 pub fn stage_goodsprings_generic_qobj(esm: &EsmIndex, rpg: &mut RpgState) -> bool {
     rpg.has_pipboy = true;
     rpg.char_created = true;
@@ -605,7 +601,7 @@ pub fn run_test_route_a_phase1(
     esm: &EsmIndex,
     world: &str,
 ) -> Result<(), String> {
-    println!("=== openbryo Route A Phase 1 (--test-route-a-phase1) ZERO-GLUE E2E ===");
+    println!("=== openbryo Route A Phase 1 (--test-route-a-phase1) clinic and waypoint fixtures ===");
     let mut nif_cache = NifCache::new();
     let hour = 9.0f32;
 
@@ -1020,6 +1016,6 @@ pub fn run_test_route_a_phase1(
         sal_speeches, first_sub
     );
 
-    println!("=== ALL ROUTE A PHASE 1 ZERO-GLUE CHECKS PASSED (6/6) ===");
+    println!("=== ROUTE A PHASE 1 FIXTURE CHECKS PASSED (6/6) ===");
     Ok(())
 }

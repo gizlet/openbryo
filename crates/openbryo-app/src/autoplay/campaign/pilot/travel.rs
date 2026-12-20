@@ -1,0 +1,487 @@
+//! Resolve named story objectives, authored landmarks and live portal paths.
+use super::{active, dist, Goal, Pilot, Vec3, View};
+use openbryo_formats::esm::{eval_conditions_with_esm, QuestObjective, QuestRecord};
+use openbryo_world::{portal::PortalNode, rpg::ActorAiState};
+
+// Follow the caravan approach and motel parking lot, then the highways via
+// El Dorado and the 188 Trading Post. A direct walk crosses a Cazador nest.
+pub(super) const MOTEL: [u32; 2] = [0x0016_50b0, 0x000b_af5e];
+pub(super) const BOULDER: [u32; 3] = [0x0015_5953, 0x000e_7d95, 0x000c_df06];
+pub(super) const FREESIDE: [u32; 2] = [0x000e_7795, 0x000f_4cbd];
+pub(super) const STRIP_GATE: u32 = 0x0011_6425;
+
+fn caravan(
+    v: &View<'_>,
+    route: &[u32],
+    leg: &mut usize,
+    radius: f32,
+) -> Result<Option<(u32, Goal)>, String> {
+    let Some(w) = v.world else { return Ok(None) };
+    while let Some(&rid) = route.get(*leg) {
+        let position = v
+            .esm
+            .find_map_marker_by_id(rid)
+            .map(|m| m.pos)
+            .or_else(|| v.esm.persistent_positions.get(&rid).copied())
+            .ok_or_else(|| format!("Missing road marker {rid:08X}"))?;
+        let mut pos = Vec3::from_array(position);
+        if rid == BOULDER[0] || rid == BOULDER[1] {
+            // Stay west of the hostiles at the station, then east of the
+            // fire ants by the dry lake before turning for the ruins.
+            let service = v
+                .esm
+                .find_map_marker_by_id(BOULDER[0])
+                .ok_or("Missing El Dorado service station")?
+                .pos[0];
+            let lake = v
+                .esm
+                .find_map_marker_by_id(BOULDER[1])
+                .ok_or("Missing El Dorado dry lake")?
+                .pos[0];
+            pos.x = service
+                + if rid == BOULDER[0] {
+                    (lake - service) * 0.23
+                } else {
+                    0.0
+                };
+        }
+        if dist(w.player.foot_pos, pos) >= radius {
+            return Ok(Some((rid, Goal::Reach(pos))));
+        }
+        *leg += 1;
+    }
+    Ok(None)
+}
+
+/// Named openers cover cases where a quest only appears after the first
+/// conversation. These are pointers into QOBJ, never coordinates or stage writes.
+pub(super) fn objective<'a>(v: &View<'a>, q: &'a QuestRecord) -> Option<&'a QuestObjective> {
+    let visible = |o: &&QuestObjective| active(v, q.form_id, o.index) && !o.target_refs.is_empty();
+    let order: &[i32] = match q.edid.as_str() {
+        "VMS16" => &[70, 65, 10, 20, 30, 40, 45, 50, 60, 5],
+        "VMS16b" => &[70, 10, 15, 20, 60],
+        "VMQ01" => &[60, 50, 45, 40, 36, 34, 30, 20],
+        "VMQTops" => &[43, 40, 60, 65, 20, 10, 5],
+        "VHDLegionBattle" => &[41, 40, 30, 20, 10],
+        "vHDBattleController" => &[45, 10],
+        "VMQYesMan03" => &[100, 90, 80, 77],
+        _ => &[],
+    };
+    for index in order {
+        if let Some(o) = q
+            .objectives
+            .iter()
+            .filter(visible)
+            .find(|o| o.index == *index)
+        {
+            if q.edid == "VMQ01" && o.index == 40 {
+                // Town markers lead to Novac. Follow the witness's actual
+                // cell after arrival, even when he walks indoors mid-approach.
+                if let Some(witness) = q.objectives.iter().find(|o| o.index == 45) {
+                    let arrived = v
+                        .esm
+                        .find_map_marker_by_edid_or_name("NovacMapMarker")
+                        .is_some_and(|m| v.rpg.discovered_map_markers.contains(&m.form_id));
+                    if arrived
+                        || v.world.is_some_and(|w| {
+                            w.runtimes.iter().any(|rt| {
+                                witness.target_refs.contains(&rt.form_id) && rt.is_alive_active()
+                            })
+                        })
+                    {
+                        return Some(witness);
+                    }
+                }
+            }
+            return Some(o);
+        }
+    }
+    if let Some(o) = q.objectives.iter().filter(visible).max_by_key(|o| o.index) {
+        return Some(o);
+    }
+    let index = match q.edid.as_str() {
+        "VMS16" if v.stage("VMS16") == 0 => {
+            return v
+                .esm
+                .find_quest_by_edid("VMQ01")?
+                .objectives
+                .iter()
+                .find(|o| o.index == 20)
+        }
+        "VMS16" | "VMQHouse1" => 5,
+        "VMS16b" => 20,
+        "VMQ01" | "VMS23" => 30,
+        "VMQTops" => 10,
+        "VMQ02" => 1,
+        "VMQYesMan01" => {
+            return v
+                .esm
+                .find_quest_by_edid("VMQYesManFailsafe")?
+                .objectives
+                .iter()
+                .find(|o| o.index == 5)
+        }
+        _ => return None,
+    };
+    q.objectives.iter().find(|o| o.index == index)
+}
+
+pub(in super::super) fn target(
+    v: &View<'_>,
+    id: u32,
+    attack: bool,
+    loot: bool,
+) -> Option<(Goal, f32)> {
+    let w = v.world?;
+    let scene = &w.scene;
+    let foot = w.player.foot_pos;
+    if !v.rpg.is_ref_enabled(v.esm, id)
+        || (!loot && v.rpg.dead_actors.contains(&id))
+        || v.rpg.picked_up_refs.contains(&id)
+    {
+        return None;
+    }
+    if let Some((i, rt)) = w.runtimes.iter().enumerate().find(|(_, rt)| {
+        rt.form_id == id && (rt.is_alive_active() || (loot && rt.state == ActorAiState::Dead))
+    }) {
+        let goal = if rt.is_alive_active() && (attack || rt.hostile) {
+            Goal::Shoot(rt.world_aabb.center())
+        } else {
+            Goal::Actor(i)
+        };
+        return Some((goal, dist(foot, rt.pos)));
+    }
+    if let Some((i, d)) = scene
+        .doors
+        .iter()
+        .enumerate()
+        .find(|(_, d)| d.form_id == id)
+    {
+        return Some((Goal::Door(i), dist(foot, d.pos)));
+    }
+    if let Some((i, d)) = scene
+        .swing_doors
+        .iter()
+        .enumerate()
+        .find(|(_, d)| d.refr_form_id == id)
+    {
+        return Some((Goal::SwingDoor(i), dist(foot, d.pos)));
+    }
+    if let Some((i, t)) = scene
+        .terminals
+        .iter()
+        .enumerate()
+        .find(|(_, t)| t.form_id == id)
+    {
+        return Some((Goal::Terminal(i), dist(foot, t.pos)));
+    }
+    if let Some((i, a)) = scene
+        .world_items
+        .iter()
+        .enumerate()
+        .find(|(_, a)| a.form_id == id)
+    {
+        return Some((Goal::WorldItem(i), dist(foot, a.pos)));
+    }
+    if let Some((i, c)) = scene
+        .containers
+        .iter()
+        .enumerate()
+        .find(|(_, c)| c.form_id == id)
+    {
+        return Some((Goal::Container(i), dist(foot, c.pos)));
+    }
+    if let Some((i, a)) = scene
+        .activators
+        .iter()
+        .enumerate()
+        .find(|(_, a)| a.form_id == id)
+    {
+        return Some((Goal::Activator(i), dist(foot, a.pos)));
+    }
+    if let Some(t) = scene.triggers.iter().find(|t| t.form_id == id) {
+        return Some((Goal::Reach(t.pos), dist(foot, t.pos)));
+    }
+    if let Some(m) = scene.markers.iter().find(|m| m.form_id == id) {
+        return Some((Goal::Reach(m.pos), dist(foot, m.pos)));
+    }
+    let here = if scene.is_interior {
+        PortalNode::from_scene(scene, v.esm)?
+    } else {
+        PortalNode::Worldspace(v.esm.find_world(&w.world_edid)?.form_id)
+    };
+    let (there, pos) = if let Some(a) = v.rpg.world_actors.get(id) {
+        if a.is_dead && !loot {
+            return None;
+        }
+        (
+            PortalNode::from_cell_id(v.esm, a.cell_id)?,
+            Vec3::from_array(a.pos),
+        )
+    } else if let Some(marker) = v.esm.find_map_marker_by_id(id) {
+        (
+            PortalNode::Worldspace(marker.world_id),
+            Vec3::from_array(marker.pos),
+        )
+    } else if let Some(a) = v.esm.persistent_actors.get(&id) {
+        (
+            PortalNode::from_owner(v.esm, a.home_owner)?,
+            Vec3::from_array(a.home_pos),
+        )
+    } else {
+        (
+            PortalNode::from_owner(v.esm, *v.esm.door_owners.get(&id)?)?,
+            Vec3::from_array(*v.esm.persistent_positions.get(&id)?),
+        )
+    };
+    if here == there {
+        return Some((Goal::Reach(pos), dist(foot, pos)));
+    }
+    let path = w.radiant.portal_graph.as_ref()?.find_portal_path_nodes(
+        here,
+        there,
+        Some(foot),
+        Some(pos),
+    )?;
+    let hop = path.first()?;
+    // A parallel XTEL can be closer and usable while the BFS door is locked
+    // or disabled. Only consider doors leading to the *same* next graph node.
+    if let Some((index, door)) = scene
+        .doors
+        .iter()
+        .enumerate()
+        .filter(|(_, d)| {
+            v.esm
+                .door_owners
+                .get(&d.dest_door_ref_id)
+                .and_then(|&owner| PortalNode::from_owner(v.esm, owner))
+                == Some(hop.to_node)
+                && v.rpg.is_ref_enabled(v.esm, d.form_id)
+                && v.rpg
+                    .effective_lock(d.form_id, d.lock)
+                    .is_none_or(|l| l.key_form_id.is_some_and(|key| v.rpg.item_count(key) > 0))
+        })
+        .min_by(|(_, a), (_, b)| dist(foot, a.pos).total_cmp(&dist(foot, b.pos)))
+    {
+        return Some((Goal::Door(index), dist(foot, door.pos)));
+    }
+    if scene.doors.iter().any(|d| d.form_id == hop.door_ref_id) {
+        return None;
+    }
+    Some((Goal::Reach(hop.door_pos), dist(foot, hop.door_pos)))
+}
+
+impl Pilot {
+    pub(super) fn travel(
+        &mut self,
+        v: &View<'_>,
+        q: &QuestRecord,
+        obj: Option<&QuestObjective>,
+    ) -> Result<Option<(u32, Goal)>, String> {
+        let Some(w) = v.world else { return Ok(None) };
+        let id = q.form_id;
+        // Approach the first checkpoint on the road side of Primm's walls.
+        // These are named landmarks in the player's data, used only for walking.
+        let road =
+            if q.edid == "VMQ01" && obj.is_some_and(|o| o.index == 30) && !w.scene.is_interior {
+                let legs = self.primm_approach.get_or_insert_with(|| {
+                    let mut legs = Vec::new();
+                    for edid in ["PrimmNCRTrooper1REF", "PrimmNCRDeputyRef1"] {
+                        if let Some(guard) = v
+                            .esm
+                            .persistent_actors
+                            .values()
+                            .find(|a| a.edid.eq_ignore_ascii_case(edid))
+                        {
+                            legs.push((guard.ref_id, Vec3::from_array(guard.home_pos)));
+                        }
+                    }
+                    if let Some(marker) = v.esm.find_map_marker_by_edid_or_name("PrimmMapMarker") {
+                        legs.push((marker.form_id, Vec3::from_array(marker.pos)));
+                    }
+                    legs
+                });
+                while legs
+                    .get(self.primm_leg)
+                    .is_some_and(|&(_, p)| dist(w.player.foot_pos, p) < 390.)
+                {
+                    self.primm_leg += 1;
+                }
+                legs.get(self.primm_leg)
+                    .map(|&(rid, p)| (rid, Goal::Reach(p)))
+            } else {
+                None
+            };
+        // After a second visit to the clinic, take the same walk out to the
+        // main road that worked on leaving the clinic during the tutorial.
+        // Only steer toward that route until clear of the entrance steps.
+        if q.edid == "VMS16"
+            && active(v, id, 50)
+            && v.rpg.completed_objectives.contains(&(id, 45))
+            && !self.left_exit
+            && !w.scene.is_interior
+        {
+            if let Some(origin) = self.first_exit {
+                let d = dist(origin, w.player.foot_pos);
+                if d < 160.0 {
+                    self.returning_to_town = true;
+                }
+                if d > 650.0 && self.returning_to_town {
+                    self.returning_to_town = false;
+                    self.left_exit = true;
+                }
+            }
+        }
+        // Follow the patrol station and highway rest stop before turning
+        // east. The landmarks lack EDIDs. Use the authored XMRK refs so the
+        // same walk works with localized marker names and map text.
+        let highway =
+            if q.edid == "VMQ01" && !w.scene.is_interior && obj.is_some_and(|o| o.index == 40) {
+                const STOPS: [u32; 3] = [0x0015_3403, 0x0015_1fed, 0x0015_3942];
+                let mut next = None;
+                while let Some(&reference) = STOPS.get(self.highway_leg) {
+                    let marker = v
+                        .esm
+                        .find_map_marker_by_id(reference)
+                        .ok_or_else(|| format!("Missing highway map marker {reference:08X}"))?;
+                    // Stay between the patrol station and the dry lake,
+                    // then follow the road past the rest stop from the east.
+                    let mut position = Vec3::from_array(marker.pos);
+                    let west = v
+                        .esm
+                        .find_map_marker_by_id(STOPS[0])
+                        .ok_or("Missing highway origin")?;
+                    let east = v
+                        .esm
+                        .find_map_marker_by_id(0x0014_5d50)
+                        .ok_or("Missing dry lake")?;
+                    if self.highway_leg < 2 {
+                        position.x = west.pos[0] + 0.29 * (east.pos[0] - west.pos[0]);
+                    }
+                    if dist(w.player.foot_pos, position) < 1200.0 {
+                        self.highway_leg += 1;
+                    } else {
+                        next = Some((reference, Goal::Reach(position)));
+                        break;
+                    }
+                }
+                next
+            } else {
+                None
+            };
+        // Once the scripted Nipton exit trigger switches the active waypoint
+        // to Novac, head east toward Wolfhorn Ranch and around the mountains.
+        let east = if q.edid == "VMQ01"
+            && !w.scene.is_interior
+            && obj.is_some_and(|o| o.index == 40)
+            && self.highway_leg >= 3
+            && v.rpg.discovered_map_markers.contains(&0x000c_df13)
+            && !v.rpg.is_ref_enabled(v.esm, 0x0017_7d36)
+        {
+            let mut next = None;
+            for &rid in [0x0010_c6c8, 0x0010_c6c9, 0x0015_492c]
+                .iter()
+                .skip(self.novac_leg)
+            {
+                let point = Vec3::from_array(
+                    v.esm
+                        .find_map_marker_by_id(rid)
+                        .ok_or("Missing marker on route to Novac")?
+                        .pos,
+                );
+                if dist(w.player.foot_pos, point) < 1450. {
+                    self.novac_leg += 1;
+                } else {
+                    next = Some((rid, Goal::Reach(point)));
+                    break;
+                }
+            }
+            next
+        } else {
+            None
+        };
+        let town_road = if self.returning_to_town {
+            v.esm
+                .find_quest_by_edid("VCG02")
+                .and_then(|q| q.objectives.iter().find(|o| o.index == 70))
+                .and_then(|o| o.target_refs.first())
+                .and_then(|&rid| target(v, rid, false, false).map(|(goal, _)| (rid, goal)))
+        } else {
+            None
+        };
+        let mut landmark = None;
+        if !w.scene.is_interior && w.world_edid == "WastelandNV" {
+            landmark = match (q.edid.as_str(), obj.map(|o| o.index)) {
+                ("VMQ01", Some(45)) => caravan(v, &MOTEL, &mut self.motel_leg, 250.)?,
+                ("VMQ01", Some(50)) => caravan(v, &BOULDER, &mut self.boulder_leg, 1550.)?,
+                ("VMQTops", Some(10)) => caravan(v, &FREESIDE, &mut self.freeside_leg, 1650.)?,
+                _ => None,
+            };
+        }
+        if q.edid == "VMQ01" && w.scene.is_interior && obj.is_some_and(|o| o.index == 45) {
+            self.witness_room = w.scene.cell_form_id;
+        }
+        if q.edid == "VMQ01"
+            && w.scene.is_interior
+            && self.witness_room == w.scene.cell_form_id
+            && obj.is_some_and(|o| o.index == 50)
+        {
+            // Both Boulder City QSTAs test GetInWorldspace. Step back out of
+            // the motel using the entrance we can reach from this interior.
+            if let Some(marker) = v.esm.find_map_marker_by_edid_or_name("NovacMapMarker") {
+                if let Some((door @ Goal::Door(_), _)) = target(v, marker.form_id, false, false) {
+                    landmark = Some((marker.form_id, door));
+                }
+            }
+        }
+        if q.edid == "VMQTops" && !w.scene.is_interior && w.world_edid == "FreesideWorld" {
+            // The Strip entrance has a greeter. Speak to him before trying
+            // the locked gate or walking into the armed exclusion area.
+            if w.scene.doors.iter().any(|d| {
+                d.form_id == STRIP_GATE && v.rpg.effective_lock(d.form_id, d.lock).is_some()
+            }) {
+                let greeter = 0x0011_9793;
+                landmark = target(v, greeter, false, false).map(|(goal, _)| (greeter, goal));
+            }
+        }
+        let candidate = landmark
+            .or(town_road)
+            .or(road)
+            .or(highway)
+            .or(east)
+            .or_else(|| {
+                let o = obj?;
+                let attack = matches!(
+                    (q.edid.as_str(), o.index),
+                    ("VMS16b", 10 | 70) | ("VMS16", 70)
+                );
+                let ctx = o
+                    .target_conditions
+                    .iter()
+                    .any(|(_, c)| !c.is_empty())
+                    .then(|| {
+                        v.rpg
+                            .build_condition_context(0, None, false, w.scene.cell_form_id)
+                    });
+                o.target_refs
+                    .iter()
+                    .filter_map(|&rid| {
+                        if let Some(ctx) = &ctx {
+                            if !o.target_conditions.iter().any(|(target, conditions)| {
+                                *target == rid && eval_conditions_with_esm(conditions, ctx, v.esm)
+                            }) {
+                                return None;
+                            }
+                        }
+                        let loot = matches!(
+                            (q.edid.as_str(), o.index),
+                            ("VMQ01", 36 | 46) | ("VMQTops", 43) | ("VMQYesMan01", 10 | 15)
+                        );
+                        target(v, rid, attack, loot).map(|(g, d)| (rid, g, d))
+                    })
+                    .min_by(|a, b| a.2.total_cmp(&b.2))
+                    .map(|(rid, g, _)| (rid, g))
+            });
+        Ok(candidate)
+    }
+}

@@ -553,6 +553,8 @@ fn should_suppress_title_screen(extra_args: &[OsString]) -> bool {
     extra_args.iter().any(|a| {
         if let Some(s) = a.to_str() {
             s.starts_with("--test-")
+                || s == "--bench-frames"
+                || s == "--quick-start"
                 || s == "--screenshot"
                 || s.starts_with("--screenshot=")
                 || s == "--screenshot-ui"
@@ -1074,6 +1076,10 @@ mod tests {
                 "480",
             ])
         );
+
+        let bench = build_openbryo_args(&resolved, save, &os(&["--bench-frames", "300"]));
+        assert!(!bench.contains(&OsString::from("--title-screen")));
+        assert!(bench.ends_with(&os(&["--bench-frames", "300"])));
 
         // --test-* suppresses --title-screen
         let test_args = build_openbryo_args(&resolved, save, &os(&["--test-rpg"]));

@@ -1,0 +1,326 @@
+//! Rank only eligible, offered responses using their authored result scripts.
+use super::{active, objective, row, InputFrame, Plan, Route, View};
+use crate::DialogueSession;
+use openbryo_formats::esm::{
+    eval_conditions_with_esm, CompiledScript, DialogueInfo, QUEST_STAGE_FAIL,
+};
+use openbryo_gfx::sdl::CONTROLLER_BUTTON_A;
+use openbryo_world::script::{
+    scda_calls_function, FN_COMPLETE_QUEST, FN_FAIL_QUEST, FN_SET_OBJECTIVE_COMPLETED,
+    FN_SET_OBJECTIVE_DISPLAYED, FN_SET_STAGE, FN_SHOW_BARTER_MENU, FN_SHOW_REPAIR_MENU,
+    FN_START_QUEST,
+};
+
+/// Read only constant quest arguments from statement-level INFO result metadata.
+/// `OP_REF` carries a reference index in place of a length. Never search raw
+/// byte windows for opcodes, since a number inside an unrelated payload can match.
+pub(super) fn effects(script: &CompiledScript, mut visit: impl FnMut(u16, u32, Option<i32>)) {
+    let mut code = script.bytecode.as_slice();
+    while let [a, b, c, d, rest @ ..] = code {
+        let op = u16::from_le_bytes([*a, *b]);
+        if op == 0x001c {
+            code = rest;
+            continue;
+        }
+        let Some((args, next)) = rest.split_at_checked(u16::from_le_bytes([*c, *d]) as usize)
+        else {
+            break;
+        };
+        code = next;
+        if !matches!(
+            op,
+            FN_SET_STAGE
+                | FN_SET_OBJECTIVE_COMPLETED
+                | FN_SET_OBJECTIVE_DISPLAYED
+                | FN_START_QUEST
+                | FN_COMPLETE_QUEST
+                | FN_FAIL_QUEST
+        ) {
+            continue;
+        }
+        let [_, _, b'r', lo, hi, tail @ ..] = args else {
+            continue;
+        };
+        let index = u16::from_le_bytes([*lo, *hi]) as usize;
+        let Some(&id) = index.checked_sub(1).and_then(|i| script.refs.get(i)) else {
+            continue;
+        };
+        let number = match tail {
+            [b'n', n0, n1, n2, n3, ..] => Some(i32::from_le_bytes([*n0, *n1, *n2, *n3])),
+            _ => None,
+        };
+        visit(op, id, number);
+    }
+}
+
+fn score(info: &DialogueInfo, view: &View<'_>, plan: &Plan, current: u32) -> Option<u8> {
+    let mut rank = if info.quest_id == current { 3 } else { 1 };
+    let mut reject = false;
+    let mut other_route = false;
+    let mut advances = false;
+    for script in info.result_scripts.iter().chain(&info.end_scripts) {
+        if [
+            FN_SHOW_BARTER_MENU,
+            FN_SHOW_REPAIR_MENU,
+            openbryo_world::script::FN_SHOW_CARAVAN_MENU,
+            openbryo_world::script::FN_SHOW_BLACKJACK_MENU_PARAMS,
+            openbryo_world::script::FN_SHOW_ROULETTE_MENU_PARAMS,
+            openbryo_world::script::FN_SHOW_SLOT_MACHINE_MENU_PARAMS,
+        ]
+        .iter()
+        .any(|&op| scda_calls_function(&script.bytecode, op))
+        {
+            return None;
+        }
+        effects(script, |op, id, number| {
+            let Some(q) = view.esm.quests.get(&id) else {
+                return;
+            };
+            let failure = op == FN_FAIL_QUEST
+                || (op == FN_SET_STAGE
+                    && q.stages.iter().any(|s| {
+                        Some(i32::from(s.index)) == number && s.flags & QUEST_STAGE_FAIL != 0
+                    }));
+            let on_path = plan.quests.contains(&id);
+            if failure {
+                reject |= on_path;
+                return;
+            }
+            if !on_path {
+                other_route |= matches!(q.edid.as_str(), "VMS16" | "VMS16b") && plan.route.local()
+                    || plan.battles.iter().any(|(_, battle)| *battle == id);
+            } else if id == current {
+                advances = true;
+                if plan.route == Route::Goodsprings
+                    && op == FN_SET_OBJECTIVE_COMPLETED
+                    && number
+                        .is_some_and(|i| matches!(i, 20 | 30 | 40 | 45) && !active(view, id, i))
+                {
+                    reject = true;
+                }
+                // During the good branch collect help before telling Ringo to start.
+                if plan.route == Route::Goodsprings
+                    && op == FN_SET_STAGE
+                    && number == Some(65)
+                    && [20, 30, 40, 45]
+                        .iter()
+                        .any(|&i| !view.rpg.completed_objectives.contains(&(id, i)))
+                {
+                    reject = true;
+                }
+                if plan.route == Route::Goodsprings
+                    && op == FN_SET_OBJECTIVE_DISPLAYED
+                    && matches!(number, Some(20 | 30 | 40 | 45))
+                {
+                    rank = rank.max(10);
+                }
+                rank = rank.max(match op {
+                    FN_SET_OBJECTIVE_COMPLETED => 9,
+                    FN_SET_STAGE | FN_COMPLETE_QUEST => 8,
+                    _ => 6,
+                });
+            } else {
+                rank = rank.max(4);
+            }
+        });
+    }
+    // Several INFO results branch over House and Independent outcomes in
+    // the same script. The VM decides which branch actually applies.
+    (!reject && (!other_route || advances)).then_some(rank)
+}
+
+pub(super) fn conversation(
+    view: &View<'_>,
+    plan: &Plan,
+    id: u32,
+    s: &DialogueSession,
+) -> Result<InputFrame, String> {
+    if s.current_page + 1 < s.current_pages.len() || s.choices.is_empty() {
+        return Ok(InputFrame::press(CONTROLLER_BUTTON_A));
+    }
+    let dialogue = view.esm.dialogue();
+    // Some versions of the dialogue overlay expose named linked INFOs even
+    // after a failed condition. A visible row alone cannot authorize a branch.
+    let mut ctx = view.rpg.build_condition_context_for_actor(
+        view.esm,
+        s.speaker_base_id,
+        s.speaker_race_id,
+        s.speaker_is_creature,
+        s.cell_form_id,
+    );
+    ctx.speaker_ref_id = s.speaker_ref_id;
+    let eligible = |i: &DialogueInfo| {
+        i.speaker_id.is_none_or(|id| id == s.speaker_base_id)
+            && eval_conditions_with_esm(&i.conditions, &ctx, view.esm)
+    };
+    let target = objective(view, &view.esm.quests[&id]);
+    // A completed objective often leaves the speaker at the top-level menu.
+    // Prefer closing it once the next task points elsewhere, while still
+    // allowing an immediate follow-up that advances the route.
+    // Some targets force a greeting even when their quest is to fight them.
+    // Resolve that conversation using only displayed, eligible choices.
+    let combat_target = target.is_some_and(|o| {
+        matches!(
+            (plan.route, o.index),
+            (Route::Powder, 10 | 70) | (Route::Goodsprings, 70)
+        ) && o.target_refs.contains(&s.speaker_ref_id)
+    });
+    let leave = combat_target || target.is_some_and(|o| !o.target_refs.contains(&s.speaker_ref_id));
+    let next = s
+        .choices
+        .iter()
+        .enumerate()
+        .filter_map(|(i, c)| {
+            if c.is_continue_followup {
+                return Some((i, 100));
+            }
+            if c.is_goodbye {
+                return Some((
+                    i,
+                    if combat_target {
+                        90
+                    } else if leave {
+                        4
+                    } else {
+                        0
+                    },
+                ));
+            }
+            if c.is_barter_shortcut || c.skill_check.is_some_and(|k| !k.passed) {
+                return None;
+            }
+            let topic = dialogue.topics.get(&c.dial_id);
+            if topic.is_some_and(|t| t.edid.to_ascii_lowercase().contains("debug")) {
+                return None;
+            }
+            if s.visited_dials.contains(&c.dial_id) {
+                return None;
+            }
+            let info = c.info_idx.and_then(|index| dialogue.infos.get(index))?;
+            if !eligible(info) {
+                return None;
+            }
+            let mut rank = score(info, view, plan, id)?;
+            // A forced greeter can legitimately open the route even when
+            // the displayed objective points to a different character.
+            if view.esm.quests[&id].edid == "VMQTops"
+                && topic.is_some_and(|t| t.edid == super::GREETER_TOPIC)
+                && view.rpg.skill(crate::Skill::Science) >= 80
+            {
+                rank = 12;
+            }
+            if combat_target {
+                if info
+                    .result_scripts
+                    .iter()
+                    .chain(&info.end_scripts)
+                    .any(|script| {
+                        scda_calls_function(
+                            &script.bytecode,
+                            openbryo_world::script::FN_START_COMBAT,
+                        )
+                    })
+                {
+                    rank = 80;
+                } else if info.is_goodbye() {
+                    rank = 70;
+                } else if info.linked_topics.is_empty() {
+                    rank = 60;
+                }
+            }
+            // Some perk or skill checks lead directly into an NPC response
+            // whose result advances the quest. Only rank the offered opener.
+            if !plan.route.local() && !leave {
+                for next in &info.follow_up_infos {
+                    let Some(reply) = dialogue.infos.iter().find(|i| i.form_id == *next) else {
+                        continue;
+                    };
+                    if eligible(reply) {
+                        if let Some(value) = score(reply, view, plan, id) {
+                            rank = rank.max(value.saturating_sub(1));
+                        }
+                    }
+                }
+            }
+            // Menus can lead to a second topic before any quest result is attached.
+            for linked in &info.linked_topics {
+                for &index in dialogue.topic_infos.get(linked).into_iter().flatten() {
+                    if !eligible(&dialogue.infos[index]) {
+                        continue;
+                    }
+                    if let Some(value) = score(&dialogue.infos[index], view, plan, id) {
+                        rank = rank.max(value.saturating_sub(2));
+                    }
+                }
+            }
+            // Some main-story topics are only learned in conversation
+            // (INFO::NAME), or have an intermediate linked reply. Follow
+            // these edges in the ESM, without acting on unoffered replies.
+            if !plan.route.local() && rank < 8 && !leave {
+                let mut seen = s.visited_dials.clone();
+                let mut frontier = vec![info];
+                for depth in 1..=4 {
+                    let mut next = Vec::new();
+                    for src in frontier {
+                        for &dial in src.linked_topics.iter().chain(&src.add_topics) {
+                            if !seen.insert(dial) {
+                                continue;
+                            }
+                            for &index in dialogue.topic_infos.get(&dial).into_iter().flatten() {
+                                let linked = &dialogue.infos[index];
+                                if !eligible(linked)
+                                    || (linked.is_say_once()
+                                        && view.rpg.said_infos.contains(&linked.form_id))
+                                {
+                                    continue;
+                                }
+                                if let Some(value) = score(linked, view, plan, id) {
+                                    rank = rank.max(value.saturating_sub(depth));
+                                    next.push(linked);
+                                }
+                            }
+                        }
+                    }
+                    if next.is_empty() || rank >= 8 {
+                        break;
+                    }
+                    frontier = next;
+                }
+            }
+            if c.skill_check.is_some() && rank >= 8 {
+                rank += 1;
+            } else if !plan.route.local()
+                && c.skill_check.is_some_and(|k| k.passed)
+                && !info.follow_up_infos.is_empty()
+            {
+                rank = rank.max(5);
+            }
+            Some((i, rank))
+        })
+        .max_by_key(|&(i, rank)| (rank, std::cmp::Reverse(i)))
+        .map(|(i, _)| i)
+        .ok_or_else(|| {
+            format!(
+                "No eligible dialogue choice for {} in {} INFO={:?}, offered={:?}",
+                s.speaker_edid,
+                view.esm.quests[&id].edid,
+                s.current_info_id,
+                s.choices.iter().map(|c| c.info_form_id).collect::<Vec<_>>()
+            )
+        })?;
+    if next == s.selected {
+        println!(
+            "[route] speaker={} INFO={:?} choice={next} topics={:?}",
+            s.speaker_edid,
+            s.choices[next].info_form_id,
+            s.choices
+                .iter()
+                .map(|c| dialogue
+                    .topics
+                    .get(&c.dial_id)
+                    .map_or("exit", |t| t.edid.as_str()))
+                .collect::<Vec<_>>()
+        );
+    }
+    Ok(row(s.selected, next, CONTROLLER_BUTTON_A))
+}

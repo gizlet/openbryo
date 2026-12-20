@@ -3,6 +3,8 @@
 //! `Look`/`StopLook` continuous gaze tracking, `evp`/`AddScriptPackage` overrides, and ambient
 //! `HELLO` voice barks.
 
+mod detour;
+
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -21,6 +23,81 @@ use crate::portal::{CellPortalGraph, PortalHop, PortalNode};
 use crate::rpg::{ActorAiState, ActorRuntime, RpgState};
 use crate::scene::{Scene, SceneMarker};
 use crate::script::PLAYER_REF_ID;
+
+/// `PSDT` day filters apply to the day a shift *starts*, including overnight shifts.
+fn schedule_matches(pack: &PackageRecord, actor: u32, hour: f32, esm: &EsmIndex, rpg: &RpgState) -> bool {
+    let mut schedule = pack.schedule;
+    if let Some(&duration) =
+        rpg.pack_duration_overrides.get(&actor).or_else(|| rpg.pack_duration_overrides.get(&pack.form_id))
+    {
+        schedule.duration = duration.clamp(0, 24) as u8;
+    }
+    if !schedule.is_active_at_hour(hour) {
+        return false;
+    }
+    if schedule.day_of_week < 0 && schedule.month < 0 && schedule.date == 0 {
+        return true;
+    }
+    let mut date = rpg.game_date(esm);
+    if schedule.duration > 0 && hour.rem_euclid(24.0) < schedule.hour as f32 {
+        date = date.previous();
+    }
+    // Same Sunday-based epoch as GetDayOfWeek in the script VM.
+    let weekday = date.days_passed.rem_euclid(7) as i8;
+    let matches_day = match schedule.day_of_week {
+        -1 => true,
+        7 => (1..=5).contains(&weekday),
+        8 => matches!(weekday, 0 | 6),
+        9 => matches!(weekday, 1 | 3 | 5),
+        10 => matches!(weekday, 2 | 4),
+        d => d == weekday,
+    };
+    matches_day
+        && (schedule.month < 0 || schedule.month as i32 == date.month)
+        && (schedule.date == 0 || schedule.date as i32 == date.day)
+}
+
+pub(crate) fn script_package(rpg: &RpgState, actor: u32) -> Option<u32> {
+    rpg.script_locals.get(&(actor, 0xFF10)).map(|&id| id as u32).filter(|&id| id != 0)
+}
+
+/// Live actors and offscreen waits use the same ordered, inherited PKID stack.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn scheduled_package<'a>(
+    esm: &'a EsmIndex,
+    rpg: &RpgState,
+    hour: f32,
+    actor: u32,
+    base: u32,
+    race: Option<u32>,
+    creature: bool,
+    cell: Option<u32>,
+    override_id: Option<u32>,
+) -> Option<&'a PackageRecord> {
+    if let Some(pack) =
+        override_id.or_else(|| script_package(rpg, actor)).and_then(|id| esm.packages.get(&id))
+    {
+        return Some(pack);
+    }
+    let ids = esm.resolve_actor_packages(base, creature);
+    let mut context = None;
+    ids.iter().filter_map(|id| esm.packages.get(id)).find(|pack| {
+        if !schedule_matches(pack, actor, hour, esm, rpg) {
+            return false;
+        }
+        pack.conditions.is_empty()
+            || eval_conditions_with_esm(
+                &pack.conditions,
+                context.get_or_insert_with(|| {
+                    let mut ctx = rpg.build_condition_context_for_actor(esm, base, race, creature, cell);
+                    ctx.speaker_ref_id = actor;
+                    ctx.current_hour = Some(hour.rem_euclid(24.0));
+                    ctx
+                }),
+                esm,
+            )
+    })
+}
 
 /// Wrap an angle in radians to `[-PI, PI]`.
 #[inline]
@@ -271,11 +348,14 @@ pub struct RadiantActorSnapshot {
 #[derive(Clone, Debug)]
 struct RadiantActorState {
     override_pack_id: Option<u32>,
+    /// Anchor for PLDT Near Current Location, captured when the package starts.
+    package_origin: Vec3,
     active_pack_id: Option<u32>,
     active_pack_edid: String,
     active_pack_type: u8,
     path: Vec<Vec3>,
     path_idx: usize,
+    detour_len: usize,
     goal_pos: Option<Vec3>,
     repath_timer: f32,
     pause_timer: f32,
@@ -307,11 +387,13 @@ impl RadiantActorState {
             ^ 0x517C_C1B7_2722_0A95;
         Self {
             override_pack_id: None,
+            package_origin: initial_pos,
             active_pack_id: None,
             active_pack_edid: String::new(),
             active_pack_type: PACK_TYPE_SANDBOX,
             path: Vec::new(),
             path_idx: 0,
+            detour_len: 0,
             goal_pos: None,
             repath_timer: 0.0,
             pause_timer: stagger,
@@ -347,9 +429,41 @@ impl RadiantActorState {
         ((self.next_u64() >> 40) as f32) / ((1u32 << 24) as f32)
     }
 
+    /// Travel and escort finish upon reaching their destination. Their POEA may
+    /// change the condition that selects the next package, so waiting for a
+    /// package switch would keep the completed package selected indefinitely.
+    fn finish_route(
+        &mut self,
+        actor: &ActorInstance,
+        package: Option<&PackageRecord>,
+        events: &mut RadiantTickEvents,
+    ) {
+        let Some(pack) = package else { return };
+        if self.pack_done_emitted {
+            return;
+        }
+        self.pack_done_emitted = true;
+        if matches!(pack.package_type, PACK_TYPE_TRAVEL | PACK_TYPE_ESCORT) {
+            if let Some(script) = &pack.on_end_script {
+                events.package_scripts.push(PackageScriptEvent {
+                    actor_ref_id: actor.form_id,
+                    actor_base_id: actor.base_id,
+                    script: script.clone(),
+                });
+            }
+        }
+        events.package_lifecycle.push(PackageLifecycleEvent {
+            actor_ref_id: actor.form_id,
+            actor_base_id: actor.base_id,
+            pack_id: pack.form_id,
+            kind: PackageLifecycleKind::Done,
+        });
+    }
+
     fn clear_path(&mut self) {
         self.path.clear();
         self.path_idx = 0;
+        self.detour_len = 0;
         self.goal_pos = None;
         self.stuck_timer = 0.0;
     }
@@ -472,7 +586,7 @@ impl RadiantAiState {
         esm: &EsmIndex,
         rpg: &RpgState,
         runtimes: &mut [ActorRuntime],
-    ) -> usize {
+    ) -> (usize, RadiantTickEvents) {
         let mut changed = 0usize;
         let prev_packs: Vec<Option<u32>> = self.actors.iter().map(|a| a.active_pack_id).collect();
         for st in &mut self.actors {
@@ -482,7 +596,7 @@ impl RadiantAiState {
             st.seated_furniture_ref_id = None;
             st.is_seated = false;
         }
-        let _ = self.step(
+        let events = self.step(
             0.05,
             game_hour,
             player_foot_pos,
@@ -498,7 +612,7 @@ impl RadiantAiState {
                 changed += 1;
             }
         }
-        changed
+        (changed, events)
     }
 
     /// Inspect an actor's current Radiant AI status (for HUD debug & E2E verification).
@@ -534,6 +648,15 @@ impl RadiantAiState {
 
         if self.actors.len() != scene.actors.len() {
             *self = Self::new(scene, esm);
+        }
+        if self.navmesh.disabled_path_links != rpg.disabled_path_links
+            || self.navmesh.disabled_navmeshes != rpg.disabled_navmeshes
+        {
+            self.navmesh.disabled_path_links.clone_from(&rpg.disabled_path_links);
+            self.navmesh.disabled_navmeshes.clone_from(&rpg.disabled_navmeshes);
+            for actor in &mut self.actors {
+                actor.clear_path();
+            }
         }
 
         if self.global_bark_cooldown > 0.0 {
@@ -604,8 +727,20 @@ impl RadiantAiState {
 
             let dist_to_player = horiz_dist(rt.pos, player_foot_pos);
 
-            // 1. Companion Follow (`rt.following_player`)
-            if rt.following_player {
+            // Waiting companions do not resume their ordinary sandbox or follow package.
+            let companion = rpg.companions.get(actor.form_id);
+            if rt.unconscious_timer > 0.0 || companion.is_some_and(|c| c.stance_wait || c.is_unconscious()) {
+                self.actors[i].clear_path();
+                rt.state = ActorAiState::Idle;
+                continue;
+            }
+            if companion.is_some() || rpg.script_locals.contains_key(&(actor.form_id, 0xFF17)) {
+                rt.following_player = rpg.follows_player(actor.form_id);
+            }
+            if rt.following_player && self.override_package(i).is_none()
+                && script_package(rpg, actor.form_id).is_none()
+            {
+                self.actors[i].active_pack_id = None;
                 self.actors[i].active_pack_type = PACK_TYPE_FOLLOW;
                 self.actors[i].active_pack_edid = "CompanionFollow".to_string();
                 self.actors[i].is_seated = false;
@@ -616,8 +751,8 @@ impl RadiantAiState {
                     i,
                     dt,
                     player_foot_pos,
-                    155.0,
-                    225.0,
+                    companion.map_or(155.0, |c| c.follow_distance_units()),
+                    companion.map_or(225.0, |c| c.follow_distance_units() + 70.0),
                     actor,
                     rt,
                     &scene.collider,
@@ -654,12 +789,14 @@ impl RadiantAiState {
                     )
                 };
 
-            if self.actors[i].active_pack_id != pack_id {
+            if self.actors[i].active_pack_id != pack_id || self.actors[i].active_pack_type != pack_type {
                 // Emit `POEA` (OnEnd) + `OnPackageEnd`/`OnPackageChange` for previous package
                 // and `POBA` (OnBegin) + `OnPackageStart` for new package!
                 if let Some(old_pid) = self.actors[i].active_pack_id {
                     if let Some(old_pack) = esm.packages.get(&old_pid) {
-                        if let Some(sc) = &old_pack.on_end_script {
+                        let ended_at_arrival = self.actors[i].pack_done_emitted
+                            && matches!(old_pack.package_type, PACK_TYPE_TRAVEL | PACK_TYPE_ESCORT);
+                        if let Some(sc) = old_pack.on_end_script.as_ref().filter(|_| !ended_at_arrival) {
                             events.package_scripts.push(PackageScriptEvent {
                                 actor_ref_id: actor.form_id,
                                 actor_base_id: actor.base_id,
@@ -699,6 +836,7 @@ impl RadiantAiState {
                         kind: PackageLifecycleKind::Start,
                     });
                 }
+                self.actors[i].package_origin = rt.pos;
                 self.actors[i].active_pack_id = pack_id;
                 self.actors[i].active_pack_edid = pack_edid;
                 self.actors[i].active_pack_type = pack_type;
@@ -716,7 +854,14 @@ impl RadiantAiState {
             //     first hop's `XTEL` door (`dist <= 65u`), exit the current scene, and emit
             //     `PortalTransitionEvent` so `WorldActorRegistry` persists the actor in the destination!
             if let Some(pack) = chosen_pack {
-                if let Some(hop) = self.resolve_cross_cell_first_hop(pack, scene, rt.pos, esm) {
+                if let Some(hop) = self.resolve_cross_cell_first_hop(pack, scene, rt.pos, esm, rpg) {
+                    if !self.navmesh.is_path_link_enabled(hop.door_ref_id)
+                        || !hop.available(scene, esm, rpg)
+                    {
+                        self.actors[i].clear_path();
+                        rt.state = ActorAiState::Idle;
+                        continue;
+                    }
                     let scene_door = scene.doors.iter().find(|d| d.form_id == hop.door_ref_id);
                     let door_goal = scene_door
                         .map(|d| d.pos)
@@ -739,7 +884,9 @@ impl RadiantAiState {
                         rt,
                         &scene.collider,
                     );
-                    if arrived || horiz_dist(rt.pos, door_goal) <= 65.0 {
+                    if (arrived || horiz_dist(rt.pos, door_goal) <= 65.0)
+                        && (rt.pos.z - door_goal.z).abs() <= 96.0
+                    {
                         self.actors[i].clear_path();
                         self.actors[i].is_seated = false;
                         self.actors[i].seated_furniture_ref_id = None;
@@ -780,11 +927,16 @@ impl RadiantAiState {
                     let target_furn_id = loc_ref_id
                         .filter(|&id| self.is_furniture_ref(id, scene))
                         .or_else(|| target_ref_id.filter(|&id| self.is_furniture_ref(id, scene)));
-                    let dest = self
-                        .resolve_ref_position(loc_ref_id, &actor_positions, scene)
-                        .or_else(|| chosen_pack.and_then(|p| Self::persistent_travel_goal(p, scene, esm)))
-                        .or_else(|| self.resolve_ref_position(target_ref_id, &actor_positions, scene))
-                        .unwrap_or(rt.home_pos);
+                    let dest = if chosen_pack.and_then(|p| p.location).is_some_and(|l| l.loc_type == 2) {
+                        // Near Current Location stays with the actor when the package
+                        // starts. Near Editor Location uses the original home instead.
+                        self.actors[i].package_origin
+                    } else {
+                        self.resolve_ref_position(loc_ref_id, &actor_positions, scene)
+                            .or_else(|| chosen_pack.and_then(|p| Self::persistent_travel_goal(p, scene, esm)))
+                            .or_else(|| self.resolve_ref_position(target_ref_id, &actor_positions, scene))
+                            .unwrap_or(rt.home_pos)
+                    };
                     // Furniture meshes carry solid Havok/visual collision & NavMesh carve-outs,
                     // so Gamebryo actors enter furniture markers from ~88u in front of the seat!
                     let arrive_dist = if target_furn_id.is_some() { 92.0 } else { 36.0 };
@@ -801,17 +953,7 @@ impl RadiantAiState {
                         &scene.collider,
                     );
                     if arrived {
-                        if !self.actors[i].pack_done_emitted {
-                            self.actors[i].pack_done_emitted = true;
-                            if let Some(pid) = pack_id {
-                                events.package_lifecycle.push(PackageLifecycleEvent {
-                                    actor_ref_id: actor.form_id,
-                                    actor_base_id: actor.base_id,
-                                    pack_id: pid,
-                                    kind: PackageLifecycleKind::Done,
-                                });
-                            }
-                        }
+                        self.actors[i].finish_route(actor, chosen_pack, &mut events);
                         if let Some(fid) = target_furn_id {
                             self.actors[i].is_seated = true;
                             self.actors[i].seated_furniture_ref_id = Some(fid);
@@ -857,16 +999,8 @@ impl RadiantAiState {
                         rt,
                         &scene.collider,
                     );
-                    if arrived && !self.actors[i].pack_done_emitted {
-                        self.actors[i].pack_done_emitted = true;
-                        if let Some(pid) = pack_id {
-                            events.package_lifecycle.push(PackageLifecycleEvent {
-                                actor_ref_id: actor.form_id,
-                                actor_base_id: actor.base_id,
-                                pack_id: pid,
-                                kind: PackageLifecycleKind::Done,
-                            });
-                        }
+                    if arrived {
+                        self.actors[i].finish_route(actor, chosen_pack, &mut events);
                     }
                 }
                 PACK_TYPE_DIALOGUE => {
@@ -940,22 +1074,29 @@ impl RadiantAiState {
                     }
                 }
                 PACK_TYPE_FOLLOW | PACK_TYPE_ACCOMPANY => {
-                    let follow_pos = self
-                        .resolve_ref_position(target_ref_id, &actor_positions, scene)
-                        .or_else(|| {
-                            // `PTDT` Object ID targets name a base form: follow the loaded actor of it.
-                            scene.actors.iter().enumerate().find_map(|(j, a)| {
-                                (target_ref_id.is_some_and(|t| t != 0 && a.base_id == t) && actor_positions[j].3)
-                                    .then_some(actor_positions[j].2)
-                            })
-                        })
-                        .unwrap_or(player_foot_pos);
+                    // An unloaded target is not the player. Only an explicit player
+                    // reference (or player base form) grants a player-follow package.
+                    let target = chosen_pack.and_then(|p| p.target);
+                    let follow_pos = target.and_then(|t| match (t.target_type, t.target_id) {
+                        (0, PLAYER_REF_ID) | (1, crate::polish::PLAYER_BASE_ID) => Some(player_foot_pos),
+                        (kind @ (0 | 1), id) if id != 0 => actor_positions.iter()
+                            .find(|&&(rid, bid, _, alive)| alive && rid != actor.form_id
+                                && if kind == 0 { rid == id } else { bid == id })
+                            .map(|t| t.2),
+                        _ => None,
+                    });
+                    let Some(follow_pos) = follow_pos else {
+                        self.actors[i].clear_path();
+                        rt.state = ActorAiState::Idle;
+                        continue;
+                    };
+                    let spacing = if target_dist > 0 { target_dist as f32 } else { 140.0 };
                     self.step_follow_target(
                         i,
                         dt,
                         follow_pos,
-                        140.0,
-                        230.0,
+                        spacing,
+                        spacing + 90.0,
                         actor,
                         rt,
                         &scene.collider,
@@ -1093,94 +1234,30 @@ impl RadiantAiState {
         scene.furniture.iter().any(|f| f.form_id == ref_id)
     }
 
-    fn select_active_package<'a>(
+    pub(crate) fn override_package(&self, index: usize) -> Option<u32> {
+        self.actors.get(index)?.override_pack_id
+    }
+
+    pub(crate) fn select_active_package<'a>(
         &self,
-        actor_idx: usize,
-        game_hour: f32,
+        index: usize,
+        hour: f32,
         actor: &ActorInstance,
         scene: &Scene,
         esm: &'a EsmIndex,
         rpg: &RpgState,
     ) -> Option<&'a PackageRecord> {
-        // Priority 1: Explicit script/quest override package (`AddScriptPackage`).
-        if let Some(ov_id) = self.actors[actor_idx].override_pack_id {
-            if let Some(pack) = esm.packages.get(&ov_id) {
-                return Some(pack);
-            }
-        }
-
-        let pkg_ids = esm.resolve_actor_packages(actor.base_id, actor.is_creature);
-        if pkg_ids.is_empty() {
-            return None;
-        }
-
-        let mut cond_ctx = rpg.build_condition_context_for_actor(
+        scheduled_package(
             esm,
+            rpg,
+            hour,
+            actor.form_id,
             actor.base_id,
             actor.race_id,
             actor.is_creature,
             scene.cell_form_id,
-        );
-        cond_ctx.speaker_ref_id = actor.form_id;
-
-        let mut fallback_out_of_scene: Option<&'a PackageRecord> = None;
-        let mut fallback_sleep: Option<&'a PackageRecord> = None;
-
-        for pid in pkg_ids {
-            let Some(pack) = esm.packages.get(&pid) else {
-                continue;
-            };
-            let mut sched = pack.schedule;
-            if let Some(&dur_override) = rpg.pack_duration_overrides.get(&pid) {
-                sched.duration = dur_override.clamp(0, 24) as u8;
-            }
-            if !sched.is_active_at_hour(game_hour) {
-                continue;
-            }
-
-            // Evaluate authentic `PACK` `CTDA` conditions (with full AND/OR chain semantics!).
-            if !eval_conditions_with_esm(&pack.conditions, &cond_ctx, esm) {
-                continue;
-            }
-
-            // Prefer packages whose `PLDT` reference exists in the current scene OR resolves cleanly
-            // to a reachable cross-cell destination via `CellPortalGraph`!
-            let target_in_scene = match pack.location.as_ref() {
-                None => true,
-                Some(loc) => match loc.loc_type {
-                    0 => {
-                        loc.loc_id == 0
-                            || self.marker_by_id.contains_key(&loc.loc_id)
-                            || scene.furniture.iter().any(|f| f.form_id == loc.loc_id)
-                            || scene.activators.iter().any(|a| a.form_id == loc.loc_id)
-                            || scene.doors.iter().any(|d| d.form_id == loc.loc_id)
-                            || scene.actors.iter().any(|a| a.form_id == loc.loc_id)
-                    }
-                    1 => scene.cell_form_id == Some(loc.loc_id),
-                    _ => true,
-                },
-            };
-
-            if target_in_scene || Self::persistent_travel_goal(pack, scene, esm).is_some() {
-                return Some(pack);
-            }
-            if let Some(hop) = self.resolve_cross_cell_first_hop(pack, scene, actor.transform.translation, esm) {
-                if self.navmesh.is_path_link_enabled(hop.door_ref_id)
-                    && !rpg.disabled_path_links.contains(&hop.door_ref_id)
-                {
-                    return Some(pack);
-                }
-            }
-            if fallback_out_of_scene.is_none()
-                && !matches!(pack.package_type, PACK_TYPE_SLEEP | PACK_TYPE_TRAVEL)
-            {
-                fallback_out_of_scene = Some(pack);
-            } else if fallback_sleep.is_none() && pack.package_type == PACK_TYPE_SLEEP {
-                fallback_sleep = Some(pack);
-            }
-        }
-
-        fallback_out_of_scene.or(fallback_sleep)
+            self.override_package(index),
+        )
     }
 
     /// A travel marker beyond the streaming window is still reachable on foot.
@@ -1206,6 +1283,7 @@ impl RadiantAiState {
         scene: &Scene,
         actor_pos: Vec3,
         esm: &EsmIndex,
+        rpg: &RpgState,
     ) -> Option<PortalHop> {
         if !matches!(
             pack.package_type,
@@ -1216,17 +1294,30 @@ impl RadiantAiState {
                 | PACK_TYPE_FLEE_NOT_COMBAT
                 | PACK_TYPE_DIALOGUE
                 | PACK_TYPE_ESCORT
+                | PACK_TYPE_FOLLOW
+                | PACK_TYPE_ACCOMPANY
                 | PACK_TYPE_GUARD
         ) {
             return None;
         }
         let graph = self.portal_graph.as_ref()?;
         let cur_node = PortalNode::from_scene(scene, esm)?;
-        let dest = graph.resolve_package_destination(pack, esm)?;
-        if dest.node == cur_node {
+        let (node, pos) = if matches!(pack.package_type, PACK_TYPE_FOLLOW | PACK_TYPE_ACCOMPANY) {
+            // Follow the leader's current placement rather than the original ACHR home.
+            let target = pack.target.filter(|t| t.target_type == 0 && t.target_id != PLAYER_REF_ID)?;
+            let pl = rpg.world_actors.get(target.target_id)?;
+            if pl.is_dead || !rpg.is_ref_enabled(esm, target.target_id) {
+                return None;
+            }
+            (PortalNode::from_cell_id(esm, pl.cell_id)?, Some(Vec3::from_array(pl.pos)))
+        } else {
+            let dest = graph.resolve_package_destination(pack, esm)?;
+            (dest.node, dest.pos)
+        };
+        if node == cur_node {
             return None;
         }
-        let hops = graph.find_portal_path_nodes(cur_node, dest.node, Some(actor_pos), dest.pos)?;
+        let hops = graph.find_portal_path_nodes(cur_node, node, Some(actor_pos), pos)?;
         hops.into_iter().next()
     }
 
@@ -1369,7 +1460,7 @@ impl RadiantAiState {
             self.actors[actor_idx].patrol_cursor = 0;
             self.actors[actor_idx].patrol_seed_ref = seed_ref;
             self.actors[actor_idx].clear_path();
-            // Start patrolling immediately on first entry into Goodsprings!
+            // Allow a short orientation pause before starting the circuit.
             self.actors[actor_idx].pause_timer = 0.25;
         }
 
@@ -1725,24 +1816,28 @@ impl RadiantAiState {
             .goal_pos
             .map(|g| horiz_dist(g, goal) > 48.0)
             .unwrap_or(true);
-        if !goal_changed && st.path_idx < st.path.len() && st.repath_timer > 0.0 {
+        if !goal_changed && st.path_idx < st.path.len()
+            && (st.repath_timer > 0.0 || st.path_idx < st.detour_len)
+        {
             return;
         }
 
         st.goal_pos = Some(goal);
         st.repath_timer = 1.25;
-        st.stuck_timer = 0.0;
-        st.last_progress_pos = start;
-
-        let mut pts = if !self.navmesh.is_empty() {
-            self.navmesh.find_path(start, goal)
-        } else {
-            Vec::new()
-        };
-        if pts.is_empty() {
-            pts.push(goal);
+        st.detour_len = 0;
+        // The periodic refresh interval is shorter than the stall timeout. A
+        // refresh of the same goal is not evidence that the actor has moved.
+        if goal_changed {
+            st.stuck_timer = 0.0;
+            st.last_progress_pos = start;
         }
-        st.path = pts;
+
+        // A failed A* query on an existing mesh means disconnected or blocked.
+        st.path = if self.navmesh.is_empty() {
+            vec![goal]
+        } else {
+            self.navmesh.find_path(start, goal)
+        };
         st.path_idx = 0;
     }
 
@@ -1756,7 +1851,9 @@ impl RadiantAiState {
         collider: &SpatialCollider,
     ) {
         let st = &mut self.actors[actor_idx];
-        while st.path_idx < st.path.len() && horiz_dist(rt.pos, st.path[st.path_idx]) <= 24.0 {
+        while st.path_idx < st.path.len() {
+            let tolerance = if st.path_idx < st.detour_len { 2.0 } else { 24.0 };
+            if horiz_dist(rt.pos, st.path[st.path_idx]) > tolerance { break; }
             st.path_idx += 1;
         }
         if st.path_idx >= st.path.len() {
@@ -1779,30 +1876,24 @@ impl RadiantAiState {
         let ny = dy / d;
         let candidate = Vec3::new(rt.pos.x + nx * step_dist, rt.pos.y + ny * step_dist, rt.pos.z);
 
-        // If on a real NavMesh, follow the NavMesh geometry directly (with vertical snap);
-        // otherwise use horizontal capsule collision sliding so off-mesh NPCs don't clip walls.
+        // A NAVM triangle can run through a closed door. Always resolve the
+        // capsule against live collision before sampling the supporting surface.
         let (cap_r, cap_h) = actor_capsule_dims(&actor.local_aabb, rt.scale_override, actor.is_creature);
-        let (final_xy, nav_z) = if let Some((_, proj)) = self.navmesh.find_nearest_triangle(candidate)
-        {
-            if horiz_dist(candidate, proj) <= 44.0 && (proj.z - rt.pos.z).abs() <= 110.0 {
-                (Vec3::new(candidate.x, candidate.y, proj.z), Some(proj.z))
-            } else {
-                let slid = collider.resolve_capsule_horizontal(candidate, cap_r, cap_h, 28.0);
-                (slid, None)
-            }
-        } else {
-            let slid = collider.resolve_capsule_horizontal(candidate, cap_r, cap_h, 28.0);
-            (slid, None)
+        let final_xy = collider.resolve_capsule_horizontal(candidate, cap_r, cap_h, 28.0);
+        let floor = collider.ground_height_below(final_xy.x, final_xy.y, rt.pos.z + 28.0, 80.0)
+            .map(|(z, _)| z);
+        let nav_z = self.navmesh.find_nearest_triangle(final_xy).and_then(|(_, proj)| {
+            (horiz_dist(final_xy, proj) <= cap_r && (proj.z - rt.pos.z).abs() <= 32.0)
+                .then_some(proj.z)
+        });
+        let Some(gz) = floor.or(nav_z).or_else(|| {
+            (collider.triangle_count() == 0 && collider.terrain().cells().is_empty()
+                && self.navmesh.is_empty()).then_some(rt.pos.z)
+        }) else {
+            st.clear_path();
+            rt.state = ActorAiState::Idle;
+            return;
         };
-
-        let gz = nav_z
-            .or_else(|| {
-                collider
-                    .ground_height_below(final_xy.x, final_xy.y, rt.pos.z + 56.0, 220.0)
-                    .map(|(z, _)| z)
-            })
-            .or_else(|| collider.terrain().sample(final_xy.x, final_xy.y))
-            .unwrap_or(rt.pos.z);
 
         let moved = horiz_dist(rt.pos, final_xy);
         rt.pos = Vec3::new(final_xy.x, final_xy.y, gz);
@@ -1817,16 +1908,28 @@ impl RadiantAiState {
         };
         rt.update_aabb_public(actor);
 
-        // Stuck detection: if an NPC can't make >= 12u progress in 1.8s, pause and re-pick cleanly.
+        // The NAVM funnel models a point. If a capsule cannot round a corner,
+        // seek a short walkable detour, keeping the original goal and speed.
         if horiz_dist(rt.pos, st.last_progress_pos) >= 12.0 {
             st.last_progress_pos = rt.pos;
             st.stuck_timer = 0.0;
         } else {
             st.stuck_timer += dt;
             if st.stuck_timer > 1.8 {
-                st.clear_path();
-                st.pause_timer = 2.0;
-                rt.state = ActorAiState::Idle;
+                if let Some((mut local, skip)) = detour::around(
+                    rt.pos, &st.path[st.path_idx..], cap_r, cap_h, &self.navmesh, collider,
+                ) {
+                    st.detour_len = local.len();
+                    local.extend_from_slice(&st.path[st.path_idx + skip..]);
+                    st.path = local;
+                    st.path_idx = 0;
+                    st.stuck_timer = 0.0;
+                    st.last_progress_pos = rt.pos;
+                } else {
+                    st.clear_path();
+                    st.pause_timer = 2.0;
+                    rt.state = ActorAiState::Idle;
+                }
             }
         }
     }
@@ -1932,11 +2035,13 @@ pub fn pick_ambient_hello_bark(
                 continue;
             }
 
-            // Evaluate `CTDA` conditions; reject any explicit false.
+            // Resolve the authored AND/OR chain first, including unavailable terms.
+            if !eval_conditions_with_esm(&info.conditions, &cond_ctx, esm) {
+                continue;
+            }
             let mut matched_id = info.speaker_id == Some(actor.base_id);
             let mut matched_voice = false;
             let mut matched_faction = false;
-            let mut rejected = false;
 
             if let Some(spk) = info.speaker_id {
                 if spk != actor.base_id {
@@ -1944,23 +2049,18 @@ pub fn pick_ambient_hello_bark(
                 }
             }
 
-        for cond in &info.conditions {
-                match openbryo_formats::esm::eval_condition_with_esm(cond, &cond_ctx, esm) {
-                    Some(false) => {
-                        rejected = true;
-                        break;
-                    }
-                    Some(true) => match cond.func_id {
-                        72 => matched_id = true,
-                        427 => matched_voice = true,
-                        71 => matched_faction = true,
-                        _ => {}
-                    },
-                    None => {}
+            for cond in &info.conditions {
+                if !matches!(cond.func_id, 72 | 427 | 71)
+                    || openbryo_formats::esm::eval_condition_with_esm(cond, &cond_ctx, esm) != Some(true)
+                {
+                    continue;
                 }
-            }
-            if rejected {
-                continue;
+                match cond.func_id {
+                    72 => matched_id = true,
+                    427 => matched_voice = true,
+                    71 => matched_faction = true,
+                    _ => {}
+                }
             }
 
             let resp_num = info.response_numbers.first().copied().unwrap_or(1);
@@ -2017,6 +2117,9 @@ fn horiz_dist(a: Vec3, b: Vec3) -> f32 {
     let dy = a.y - b.y;
     (dx * dx + dy * dy).sqrt()
 }
+
+#[cfg(test)]
+pub(crate) use tests::test_room_for_guards;
 
 #[cfg(test)]
 mod tests {
@@ -2136,6 +2239,368 @@ mod tests {
             },
             stats: SceneStats::default(),
         }
+    }
+
+    pub(crate) fn test_room_for_guards() -> Scene {
+        make_test_scene("owned room", vec![
+            make_test_actor(501, 500, "Owner", "Owner", Vec3::ZERO),
+            make_test_actor(503, 502, "Visitor", "Visitor", Vec3::new(45.0, 0.0, 0.0)),
+        ], vec![])
+    }
+
+    #[test]
+    fn actor_templates_evict_stale_geometry_and_keep_live_placements() {
+        use crate::portal::{ActorTemplateCache, ActorWorldPlacement};
+        let mut cache = ActorTemplateCache::new();
+        let placement = |id: u32| ActorWorldPlacement {
+            actor_ref_id: id, base_id: id + 500, is_creature: false, edid: String::new(),
+            cell_id: 1, cell_name: String::new(), world_edid: String::new(), pos: [0.0; 3],
+            yaw_rad: 0.0, active_pack_id: None, is_following_player: false, is_dead: false, hp: 1.0,
+        };
+        let actor = |id: u32| make_test_actor(id, id + 500, "A", "A", Vec3::ZERO);
+        cache.insert(actor(1));
+        let one = cache.geometry_bytes();
+        cache.insert(actor(1));
+        assert_eq!(cache.geometry_bytes(), one);
+        for i in 2..=200 {
+            cache.insert(actor(i));
+        }
+        assert!(cache.get_for_placement(&placement(1)).is_none());
+        assert!(cache.get_for_placement(&placement(200)).is_some());
+        assert_eq!(cache.geometry_bytes(), 128 * one);
+        let mut large = actor(201);
+        large.skin_rig = Some(crate::actors::ActorSkinRig::new(
+            String::new(), Default::default(), vec![crate::actors::SkinBatchRig {
+                bones: vec![], bone_node_indices: vec![], src_positions: vec![], src_normals: vec![],
+                bone_indices: vec![], bone_weights: vec![],
+                body_part_mask: vec![0; crate::streaming::MAX_NIF_CACHE_BYTES],
+            }],
+        ));
+        cache.insert(large);
+        assert!(cache.get_for_placement(&placement(201)).is_none());
+        assert!(cache.geometry_bytes() <= crate::streaming::MAX_NIF_CACHE_BYTES);
+    }
+
+    #[test]
+    fn sharing_a_skeleton_does_not_share_stats_or_inventory() {
+        use crate::actors::{creature_from_geometry, ActorSkinRig};
+        use openbryo_formats::esm::CreaRecord;
+        let mut esm = crate::portal::make_two_interior_esm();
+        esm.creatures.insert(501, CreaRecord {
+            form_id: 501, edid: "Target".into(), full_name: "Small creature".into(),
+            skeleton_model: Some("actors/creature/skeleton.nif".into()), model_parts: vec!["body.nif".into()],
+            voice_type_id: None, template_id: None, base_scale: 0.75, acbs_flags: 0, level: 1,
+            health: 18, attack_damage: 4, aggression: 0, inventory: Vec::new(), factions: Vec::new(),
+            packages: Vec::new(), script_id: None, combat_style_id: None, body_part_data_id: None,
+            kffz: Vec::new(), cscr: None, starts_dead: false, stats: Default::default(),
+        });
+        let mut model = make_test_actor(30, 31, "Donor", "Donor", Vec3::ZERO);
+        model.is_creature = true;
+        model.initially_dead = true;
+        model.has_ranged_weapon = true;
+        model.equipped_weapon_id = Some(92);
+        model.loot_items.push((92, 5));
+        assert!(creature_from_geometry(&esm, 502, 501, model.clone()).is_none());
+        model.skin_rig = Some(ActorSkinRig::new(
+            "Actors/Creature/Skeleton.nif".into(), Default::default(), vec![],
+        ));
+        let instance = creature_from_geometry(&esm, 502, 501, model).unwrap();
+        assert_eq!((instance.form_id, instance.base_id), (502, 501));
+        assert_eq!((instance.max_hp, instance.attack_damage), (18.0, 4.0));
+        assert_eq!((instance.transform.scale, instance.local_height), (0.75, 96.0));
+        assert!(!instance.initially_dead && !instance.has_ranged_weapon);
+        assert!(instance.equipped_weapon_id.is_none() && instance.loot_items.is_empty());
+    }
+
+    #[test]
+    fn exterior_walkers_keep_their_pose_across_loaded_tiles() {
+        use crate::portal::{reconcile_scene_actors, ActorTemplateCache, ActorWorldPlacement};
+        use crate::streaming::WorldStreamer;
+        use crate::terrain::TerrainHeightMap;
+        use openbryo_formats::esm::{DoorOwner, PersistentActorMeta, WorldMeta};
+        let mut esm = crate::portal::make_two_interior_esm();
+        let world = esm.worlds[0].form_id;
+        let cell = esm.worlds[0].cells[0].form_id;
+        esm.worlds.push(WorldMeta { form_id: 77, edid: "Other".into(), ..Default::default() });
+        let start = Vec3::new(-72000.0, 6100.0, 0.0);
+        let end = Vec3::new(-72000.0, 30.0, 0.0);
+        let mut scene = make_test_scene("first", vec![make_test_actor(81, 82, "Traveler", "Traveler", start)], vec![]);
+        scene.cell_form_id = Some(world);
+        scene.is_interior = false;
+        let mut rpg = RpgState::default();
+        let mut live = ActorRuntime::from_scene_actors(&scene.actors, &rpg);
+        live[0].state = ActorAiState::Walk;
+        live[0].hp = 31.0;
+        live[0].pos = end;
+        live[0].yaw_rad = 1.25;
+        live[0].combat_target = Some(42);
+        let reg = &mut rpg.world_actors;
+        reg.capture_exterior_walkers(&scene, &live, &esm);
+        assert!(reg.is_empty());
+        esm.persistent_actors.insert(81, PersistentActorMeta {
+            ref_id: 81, base_id: 82, is_creature: false, edid: "Traveler".into(),
+            home_owner: DoorOwner::World { world_idx: 0 }, home_pos: start.to_array(), home_rot_z: 0.0,
+        });
+        reg.capture_exterior_walkers(&scene, &live, &esm);
+        assert_eq!(reg.get(81).unwrap().cell_id, cell);
+        let stale = ActorWorldPlacement { pos: start.to_array(), cell_id: world,
+            active_pack_id: Some(74), ..reg.get(81).unwrap().clone() };
+        reg.record(stale.clone());
+        for case in 0..4 {
+            let mut invalid = live[0].clone();
+            match case {
+                0 => invalid.state = ActorAiState::Inactive,
+                1 => invalid.pos.x = f32::NAN,
+                2 => invalid.state = ActorAiState::Dead,
+                _ => invalid.form_id += 1,
+            }
+            reg.capture_exterior_walkers(&scene, &[invalid], &esm);
+            assert_eq!(reg.get(81), Some(&stale));
+        }
+        for other in [77, esm.interior_cells[0].form_id] {
+            let moved = ActorWorldPlacement { cell_id: other, ..stale.clone() };
+            reg.record(moved.clone());
+            reg.capture_exterior_walkers(&scene, &live, &esm);
+            assert_eq!(reg.get(81), Some(&moved));
+        }
+        reg.record(stale);
+        reg.capture_exterior_walkers(&scene, &live, &esm);
+        let placed = reg.get(81).unwrap();
+        assert_eq!(placed.pos, end.to_array());
+        assert_eq!((placed.hp, placed.yaw_rad, placed.active_pack_id), (31.0, 1.25, Some(74)));
+        let mut next = make_test_scene("next", vec![], vec![]);
+        next.is_interior = false;
+        next.cell_form_id = Some(cell);
+        let mut terrain = TerrainHeightMap::default();
+        terrain.insert(-18, 0, vec![0.0; 33 * 33]);
+        next.collider.set_terrain(terrain);
+        let mut cache = ActorTemplateCache::new();
+        cache.absorb_scene(&scene);
+        assert_eq!(reconcile_scene_actors(&mut next, &esm, &rpg, &mut cache, None, |_, _| None), (0, 1));
+        assert_eq!(reconcile_scene_actors(&mut next, &esm, &rpg, &mut cache, None, |_, _| None), (0, 0));
+        let kept = WorldStreamer::preserve_actor_runtimes(&live, &next, &rpg);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].pos, end);
+        assert_eq!(kept[0].combat_target, Some(42));
+    }
+
+    #[test]
+    fn save_during_travel_captures_partial_moves_without_changing_the_live_registry() {
+        use crate::save::SaveData;
+        use openbryo_formats::esm::{DoorOwner, PersistentActorMeta};
+        let mut esm = crate::portal::make_two_interior_esm();
+        for (owner, cell, x) in [
+            (DoorOwner::Interior { cell_idx: 0 }, esm.interior_cells[0].form_id, 100.0),
+            (DoorOwner::World { world_idx: 0 }, esm.worlds[0].cells[0].form_id, -72000.0),
+        ] {
+            let pos = Vec3::new(x, 20.0, 0.0);
+            let actor = make_test_actor(221, 222, "Walker", "Walker", pos);
+            esm.persistent_actors.insert(221, PersistentActorMeta {
+                ref_id: 221, base_id: 222, is_creature: false, edid: actor.edid.clone(),
+                home_owner: owner, home_pos: pos.to_array(), home_rot_z: 0.0,
+            });
+            let mut scene = make_test_scene("local", vec![actor], vec![]);
+            scene.cell_form_id = Some(cell);
+            scene.is_interior = matches!(owner, DoorOwner::Interior { .. });
+            let rpg = RpgState::default();
+            let mut live = ActorRuntime::from_scene_actors(&scene.actors, &rpg);
+            live[0].pos.y += 37.5;
+            live[0].yaw_rad = 0.75;
+            live[0].hp = 68.0;
+            let saved = SaveData::from_runtime("local", "", [0.0; 3], 0.0, 0.0, true, 9.0, &rpg)
+                .with_live_actors(&scene, &live, &esm);
+            assert!(rpg.world_actors.is_empty());
+            let loaded = SaveData::from_json(&saved.to_json()).unwrap().into_rpg_state(&esm);
+            let snapshot = loaded.world_actors.get(221).unwrap();
+            assert_eq!(snapshot.pos, live[0].pos.to_array());
+            assert_eq!((snapshot.yaw_rad, snapshot.hp, snapshot.cell_id), (0.75, 68.0, cell));
+        }
+    }
+
+    #[test]
+    fn script_moves_unloaded_actor_and_waits_for_enable_before_adding_live_slot() {
+        use crate::director::ScriptDirector;
+        use crate::portal::{materialize_script_arrivals, ActorTemplateCache};
+        use crate::script::ScriptExecReport;
+        use openbryo_formats::esm::{DoorOwner, PersistentActorMeta};
+        let mut esm = crate::portal::make_two_interior_esm();
+        let id = 802;
+        let dest = 803;
+        esm.initially_disabled_refs.insert(id);
+        esm.persistent_actors.insert(id, PersistentActorMeta {
+            ref_id: id, base_id: 804, is_creature: false, edid: "Visitor".into(),
+            home_owner: DoorOwner::Interior { cell_idx: 1 }, home_pos: [40.0, 10.0, 0.0], home_rot_z: 1.25,
+        });
+        let pos = Vec3::new(312.0, 410.0, 0.0);
+        esm.door_owners.insert(dest, DoorOwner::Interior { cell_idx: 0 });
+        esm.persistent_positions.insert(dest, pos.to_array());
+        let actor = make_test_actor(800, 801, "Host", "Host", Vec3::ZERO);
+        let mut scene = make_test_scene("room", vec![actor], vec![]);
+        scene.cell_form_id = Some(esm.interior_cells[0].form_id);
+        let mut rpg = RpgState::default();
+        let mut director = ScriptDirector::new();
+        let mut ai = RadiantAiState::new(&scene, &esm);
+        let mut live = ActorRuntime::from_scene_actors(&scene.actors, &rpg);
+        live[0].hp = 27.0;
+        live[0].pos.x = 55.0;
+        let mut templates = ActorTemplateCache::new();
+        templates.insert(make_test_actor(id, 804, "Visitor", "Visitor", Vec3::ZERO));
+        let mut report = ScriptExecReport::default();
+        report.moved_refs.extend([(id, dest), (999, dest), (id, 888)]);
+        director.ingest_external_report(report, &scene, &esm, &mut rpg, &mut ai, &mut live, Vec3::ZERO, 8.0);
+        assert_eq!(rpg.world_actors.len(), 1);
+        let placement = rpg.world_actors.get(id).unwrap();
+        assert_eq!((placement.pos, placement.yaw_rad), (pos.to_array(), 1.25));
+        assert!(director.take_pending_arrivals());
+        assert!(!director.take_pending_arrivals());
+        assert_eq!(materialize_script_arrivals(&mut scene, &esm, &rpg, &mut templates, None,
+            |_, _| None, &mut live, &mut ai), 0);
+        assert!(rpg.set_ref_enabled(&esm, id, true));
+        let mut enabled = ScriptExecReport::default();
+        enabled.enabled_refs.push(id);
+        director.ingest_external_report(enabled, &scene, &esm, &mut rpg, &mut ai, &mut live, Vec3::ZERO, 8.0);
+        assert!(director.take_pending_arrivals());
+        for count in [1, 0] {
+            assert_eq!(materialize_script_arrivals(&mut scene, &esm, &rpg, &mut templates, None,
+                |_, _| None, &mut live, &mut ai), count);
+        }
+        assert_eq!(live.len(), 2);
+        assert_eq!((live[0].hp, live[0].pos.x), (27.0, 55.0));
+        assert_eq!((live[1].form_id, live[1].pos), (id, pos));
+        assert!(ai.actor_snapshot(1).is_some());
+        let mut leave = ScriptExecReport::default();
+        leave.positioned_refs.push((id, [1.0, 2.0, 3.0], 90.0, Some(esm.interior_cells[1].form_id), false));
+        director.ingest_external_report(leave, &scene, &esm, &mut rpg, &mut ai, &mut live, Vec3::ZERO, 8.0);
+        assert_eq!(live[1].state, ActorAiState::Inactive);
+        assert_eq!(rpg.world_actors.get(id).unwrap().hp, 100.0);
+        assert!(!director.take_pending_arrivals());
+    }
+
+    #[test]
+    fn enabled_persistent_actor_materializes_only_in_its_home_tile() {
+        use crate::portal::{reconcile_scene_actors, ActorTemplateCache};
+        use crate::terrain::TerrainHeightMap;
+        use openbryo_formats::esm::{DoorOwner, PersistentActorMeta};
+        let mut esm = crate::portal::make_two_interior_esm();
+        let mut rpg = RpgState::default();
+        let mut scene = make_test_scene("outside", vec![], vec![]);
+        scene.is_interior = false;
+        scene.cell_form_id = Some(esm.worlds[0].cells[0].form_id);
+        let mut terrain = TerrainHeightMap::default();
+        terrain.insert(-18, 0, vec![0.0; 33 * 33]);
+        scene.collider.set_terrain(terrain);
+        let mut templates = ActorTemplateCache::new();
+        esm.initially_disabled_refs.insert(83);
+        esm.enable_parents.insert(54, (83, false));
+        for (id, y) in [(51, 10.0), (52, 20.0), (53, 6100.0), (54, 30.0)] {
+            esm.initially_disabled_refs.insert(id);
+            esm.persistent_actors.insert(id, PersistentActorMeta {
+                ref_id: id, base_id: 80, is_creature: false, edid: String::new(),
+                home_owner: DoorOwner::World { world_idx: 0 },
+                home_pos: [-72000.0, y, 0.0], home_rot_z: 0.0,
+            });
+        }
+        let build = |id, base| Some(make_test_actor(id, base, "Wanderer", "Wanderer", Vec3::ZERO));
+        assert_eq!(reconcile_scene_actors(&mut scene, &esm, &rpg, &mut templates, None, build), (0, 0));
+        rpg.enabled_refs.extend([53, 52, 51, 83]);
+        assert_eq!(reconcile_scene_actors(&mut scene, &esm, &rpg, &mut templates, None, build), (0, 3));
+        assert_eq!(scene.actors.iter().map(|a| a.form_id).collect::<Vec<_>>(), vec![51, 52, 54]);
+        assert_eq!(scene.actors[0].transform.translation.y, 10.0);
+        assert_eq!(scene.actors[1].transform.translation.y, 20.0);
+        assert_eq!(reconcile_scene_actors(&mut scene, &esm, &rpg, &mut templates, None, build), (0, 0));
+    }
+
+    #[test]
+    fn walkers_detour_around_live_obstacles_without_passing_through_closed_walls() {
+        let start = Vec3::new(180.0, 400.0, 0.0);
+        let goal = Vec3::new(660.0, 400.0, 0.0);
+        for (bottom, top, sealed) in [(300.0, 500.0, false), (-100.0, 900.0, true)] {
+            let actor = make_test_actor(51, 52, "Walker", "Walker", start);
+            let mut scene = make_test_scene("room", vec![actor], vec![]);
+            let wall = |y, z| Vec3::new(380.0, y, z);
+            scene.collider.add_triangle(wall(bottom, 0.0), wall(top, 0.0), wall(top, 200.0));
+            scene.collider.add_triangle(wall(bottom, 0.0), wall(top, 200.0), wall(bottom, 200.0));
+            let mut ai = RadiantAiState::new_with_portal_graph(&scene, None);
+            let mut live = ActorRuntime::from_scene_actors(&scene.actors, &RpgState::default());
+            let mut detoured = false;
+            let mut arrived = false;
+            for _ in 0..450 {
+                let prev = live[0].pos;
+                arrived = ai.step_travel_or_escort(
+                    0, 1.0/30.0, goal, false, start, 120.0, 36.0,
+                    &scene.actors[0], &mut live[0], &scene.collider,
+                );
+                let p = live[0].pos;
+                assert!(horiz_dist(prev, p) <= 4.01, "teleported {prev:?} -> {p:?}");
+                assert!((p.x - 380.0).abs() >= 21.9 || p.y < bottom || p.y > top);
+                detoured |= ai.actors[0].detour_len > 0;
+                if arrived {break;}
+            }
+            if sealed {
+                assert!(!arrived && live[0].pos.x < 380.0);
+            } else {
+                assert!(detoured && arrived, "did not get around the obstacle at {:?}", live[0].pos);
+            }
+        }
+    }
+
+    #[test]
+    fn travel_near_current_location_stays_at_the_package_start_position() {
+        let mut esm = crate::portal::make_two_interior_esm();
+        let mut scene = make_test_scene("room", vec![], vec![]);
+        let origin = Vec3::new(100.0, 100.0, 0.0);
+        scene.actors.push(make_test_actor(51, 52, "Guard", "Guard", origin));
+        let rpg = RpgState::default();
+        let mut live = ActorRuntime::from_scene_actors(&scene.actors, &rpg);
+        let mut ai = RadiantAiState::new(&scene, &esm);
+        let arrived = Vec3::new(600.0, 600.0, 0.0);
+        live[0].pos = arrived;
+        for (id, kind) in [(60, 2), (61, 3)] {
+            esm.packages.insert(id, PackageRecord {
+                form_id: id, edid: "Wait".into(), package_type: PACK_TYPE_TRAVEL,
+                flags: 0, schedule: PackageSchedule::default(),
+                location: Some(PackageLocation { loc_type: kind, loc_id: 0, radius: 0 }),
+                target: None, conditions: vec![], on_begin_script: None,
+                on_end_script: None, on_change_script: None,
+            });
+            ai.set_override_package(0, Some(id));
+            for _ in 0..25 {
+                ai.step(0.05, 10.0, origin, true, None, &scene, &esm, &rpg, &mut live);
+            }
+            if kind == 2 {
+                assert_eq!(live[0].pos, arrived);
+            } else {
+                assert!(horiz_dist(live[0].pos, origin) < horiz_dist(arrived, origin));
+            }
+        }
+    }
+
+    #[test]
+    fn distant_travel_uses_only_same_world_finite_marker_coordinates() {
+        use openbryo_formats::esm::{DoorOwner, WorldMeta};
+        let mut esm = crate::portal::make_two_interior_esm();
+        esm.worlds.push(WorldMeta { form_id: 77, edid: "Other".into(), ..Default::default() });
+        let mut scene = make_test_scene("outside", vec![], vec![]);
+        scene.cell_form_id = Some(esm.worlds[0].form_id);
+        scene.is_interior = false;
+        let pack = PackageRecord {
+            form_id: 78, edid: "Walk".to_string(), package_type: PACK_TYPE_TRAVEL,
+            flags: 0, schedule: PackageSchedule::default(),
+            location: Some(PackageLocation { loc_type: 0, loc_id: 79, radius: 0 }),
+            target: None, conditions: vec![], on_begin_script: None,
+            on_end_script: None, on_change_script: None,
+        };
+        let goal = |esm: &EsmIndex| RadiantAiState::persistent_travel_goal(&pack, &scene, esm);
+        assert_eq!(goal(&esm), None);
+        esm.persistent_positions.insert(79, [16000.0, -8100.0, 2.0]);
+        for owner in [DoorOwner::World { world_idx: 1 }, DoorOwner::Interior { cell_idx: 0 }] {
+            esm.door_owners.insert(79, owner);
+            assert_eq!(goal(&esm), None);
+        }
+        esm.door_owners.insert(79, DoorOwner::World { world_idx: 0 });
+        assert_eq!(goal(&esm), Some(Vec3::new(16000.0, -8100.0, 2.0)));
+        esm.persistent_positions.insert(79, [f32::NAN, -8100.0, 2.0]);
+        assert_eq!(goal(&esm), None);
     }
 
     #[test]
@@ -2380,7 +2845,7 @@ mod tests {
                 target: None,
                 conditions: Vec::new(),
                 on_begin_script: None,
-                on_end_script: None,
+                on_end_script: Some(CompiledScript { bytecode: vec![0], refs: vec![] }),
                 on_change_script: None,
             },
         );
@@ -2465,10 +2930,17 @@ mod tests {
 
         // 2. Generic PACK_TYPE_TRAVEL to FURN seats the actor and records current_furniture_ref_id!
         radiant.set_override_package(0, Some(0x0050_0011));
+        let mut endings = 0;
         for _ in 0..160 {
             let ppos = runtimes[0].pos;
-            radiant.step(0.05, 10.0, ppos, true, None, &scene, &esm, &rpg, &mut runtimes);
+            let ev = radiant.step(0.05, 10.0, ppos, true, None, &scene, &esm, &rpg, &mut runtimes);
+            endings += ev.package_scripts.len();
+            if !ev.package_scripts.is_empty() {
+                assert_eq!(ev.package_scripts[0].actor_ref_id, scene.actors[0].form_id);
+                assert!(ev.package_lifecycle.iter().any(|e| e.kind == PackageLifecycleKind::Done));
+            }
         }
+        assert_eq!(endings, 1, "POEA must run on arrival even if the same package stays selected");
         assert!(radiant.actor_snapshot(0).unwrap().is_seated);
         assert_eq!(runtimes[0].current_furniture_ref_id, Some(0x0010_55B8));
         assert_eq!(runtimes[0].state, ActorAiState::Sit);
@@ -2477,6 +2949,7 @@ mod tests {
         radiant.set_override_package(0, Some(0x0050_0012));
         let ppos = runtimes[0].pos.add(Vec3::new(100.0, 0.0, 0.0));
         let ev = radiant.step(0.05, 10.0, ppos, true, None, &scene, &esm, &rpg, &mut runtimes);
+        assert!(ev.package_scripts.is_empty(), "no repeated POEA on the next package switch");
         assert_eq!(ev.force_greets.len(), 1);
         assert_eq!(ev.force_greets[0].actor_form_id, 0x0010_4C0F);
 

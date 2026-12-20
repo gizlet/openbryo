@@ -1,0 +1,76 @@
+# Verifying a development build
+
+Keep game files, generated packs, saves, logs, input recordings and screenshots outside the checkout. Use a fresh output directory per run. The tools run locally and never upload those files.
+
+## Build and prepare data
+
+Use one commit and one data set per comparison. The `DATA` variable below points to a user-provided PC Data directory. `RUNS` points to a writable workspace with room for the pack, isolated profiles and evidence. On macOS, install SDL2 and use an active graphical login for controller and frame runs.
+
+```sh
+export GIT_SHA="$(git rev-parse HEAD)"
+cargo test --locked --workspace --release
+python3 -B scripts/test_acceptance.py
+cargo build --locked --release -p openbryo-app
+BIN="${CARGO_TARGET_DIR:-target}/release/openbryo"
+"$BIN" pack --input "$DATA" --output "$RUNS/packed" \
+  --preset all-worlds --mode standalone --include-music all --radio-mode all \
+  --voice-budget-mb 0 --pack-sfx --max-archive-mb 128 \
+  --max-tex 512 --pbr-maps glow --lod-ratio 0.65
+python3 -B scripts/verify_cells.py "$RUNS/packed"
+```
+
+For a translated master, supply `--esm` with its path at pack time. Use `--lang zh` or `--lang en` on the acceptance runner to choose the interface language independently of the master. A zero voice budget selects all matched voices up to the writer's 1.5 GiB limit. Record the actual written counts, missing and undecodable assets and any truncated archives. A larger texture limit cannot restore detail absent from the input. Verify movies and DLC separately with the relevant source files.
+
+The v33 writer records target base IDs, terminal result operands, menu and message conditions, race flags and actor seek directories. New v33 indexes also append an optional `OBEMO01` response table after the race flags. Earlier v33 readers ignore that suffix. Earlier indexes omit it, so the runtime leaves the corresponding emotion queries unavailable. v13–32 remain readable. A legacy pack can lack script operands, weapon values or initially disabled models. Rebuild from source for full script and combat checks. Use a runtime that supports the new pack before switching cards. Retain the previous data and saves for rollback.
+
+## Controller runs
+
+```sh
+python3 -B scripts/acceptance.py --binary "$BIN" --data "$DATA" \
+  --group routes --route ch1 --seed 42 --out "$RUNS/raw-chapter"
+python3 -B scripts/acceptance.py --binary "$BIN" --data "$RUNS/packed" \
+  --group routes --render-replay --out "$RUNS/packed-routes"
+```
+
+`--route` can be repeated. Omitting it runs `ch1`, `goodsprings`, `powder`, `ncr`, `legion`, `house` and `yesman`. Each route starts at New Game. The driver observes the simulation and supplies controller input at a fixed step. Automated runs disable audio for reproducibility. `--render-replay` submits every replay frame and measures completed world swaps. Use separate audio checks and a real device for display and sound judgments.
+
+Recordings contain axis and button samples, idle spans, state checks every 300 frames, and a final outcome. Replay uses a fresh process and profile. The runner validates the mode, data identity through the engine, input fingerprint, frame counts, chapter milestones, target references, objectives and final state. Frame hashes compare repeats of one data set. Different locales and pack generations can follow different timings.
+
+| Evidence | What to check |
+| --- | --- |
+| Chapter | Character creation and assessment, clinic exit, three distinct targets, an actual escort, quest enemies and player participation, completed tutorial. No void recovery, death, frozen controls or prolonged black screen. |
+| Town | Each path requires its own objectives and active battle. On the defense path verify all five recruitment results, settlers receiving explosives, the subsequent player reward and the final attack. |
+| Factions | Observe active objectives before quest completion, then the route's battle objectives, matching story state, faction narration, conclusion and final screen. |
+| Failures | Inspect the route report, input tail, log and any failure capture. Preserve the original tape. Fix the earliest divergence and start again. |
+
+`--test-playthrough` and the historical stage fixtures invoke gameplay methods directly. Use them for isolated regression checks only. Their output cannot certify a route.
+
+## Stability and performance
+
+```sh
+cargo test --locked --release -p openbryo-world --lib \
+  save::persistence_tests::seeded_save_load_1000_disk_cycles -- --ignored --exact
+python3 -B scripts/acceptance.py --binary "$BIN" --data "$RUNS/packed" \
+  --group components --out "$RUNS/components"
+OPENBRYO_DATA="$RUNS/packed" cargo test --locked --release -p openbryo-app \
+  --test packed_audio -- --include-ignored --nocapture
+python3 -B scripts/acceptance.py --binary "$BIN" --data "$RUNS/packed" \
+  --group frames --tier handheld --frames 3600 --out "$RUNS/frames-handheld"
+python3 -B scripts/acceptance.py --binary "$BIN" --data "$RUNS/packed" \
+  --group frames --tier desktop --frames 3600 --out "$RUNS/frames-desktop"
+```
+
+- The full audio test expects a pack with speech, effects and lip tracks. It decodes each archived clip, checks voice keys against the dialogue database and reads every associated lip track. Review the reported unrecorded responses and voices without lip data separately. This test does not exercise speaker output.
+- A gameplay autosave captures the current frame and writes it in the background. A second autosave, save access, return to the menu or normal shutdown waits for that write. The game confirms the save after the commit. An abrupt power loss can leave the previous generation as the latest valid save.
+- The disk test compares a continuously running control with repeated save and reload, load-order remapping and ten truncated primary generations. Verify v14 migration, v15 recovery, profile isolation and the newest usable slot on removable storage too.
+- The full-world check validates compressed cells and every new seek entry against the global placement directory. The index batch and the slowest sampled exact actor read must each finish in under 50 ms. Check large cells explicitly. The streaming budget accounts for a subset of memory. Record process peak RSS separately.
+- Frame runs discard 60 warm-up intervals. Record resolution, tier, host, frame count, p50, p95, p99, maximum and frames over 50 ms. The hidden desktop window measures local submission throughput. A handheld graphics profile alone provides no physical-device FPS measurement.
+- `summary.json` records only the selected checks. A successful subset leaves every unrun gate open. Keep raw and packed runs separate and investigate failures even if the process returned success.
+
+## Before a stable release
+
+- [ ] Use the same tested commit for runtime CI, the local build and all route replays. Keep the launcher and shared runtime installable on the same channel.
+- [ ] Verify the signed-in user's actual device, TF1 and TF2 discovery, read-only assets, independent saves, cold boot, suspend, resume and rollback. Verify trust before remote access.
+- [ ] Complete an extended session on each target device. Record loading spikes, memory growth, audio continuity, crashes and successful save recovery after restarts.
+- [ ] Have a player check movement, collisions, companion behavior, dialogue pacing, V.A.T.S., visual transitions and ending continuity with sound enabled.
+- [ ] Document exactly which source assets, language versions and optional content were exercised. Resolve failures and obtain human sign-off before publishing.

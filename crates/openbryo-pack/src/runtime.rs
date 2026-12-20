@@ -9,7 +9,8 @@ use openbryo_formats::bsa::Vfs;
 use openbryo_formats::esm::EsmIndex;
 use openbryo_formats::{FormatError, Result};
 use openbryo_world::actors::AnimLibrary;
-use openbryo_world::scene::{CellTarget, DoorCellTarget, Scene};
+use openbryo_world::scene::{CellTarget, DoorCellTarget, NifCache, Scene};
+use openbryo_world::streaming::{diff_streaming_window, CellChunk, WorldStreamer};
 
 use crate::binio::{BinReader, BinWriter};
 use crate::manifest::{PackManifest, PackedCellEntry};
@@ -316,6 +317,37 @@ fn collect_sharded_archives(
     out
 }
 
+/// Decode only the requested tiles. Keep the caller working and bound concurrent
+/// inflations, including on hosts with many cores. Completion order is immaterial
+/// because the streamer takes ownership by coordinate in its usual grid order.
+fn decode_window<T: Send>(
+    grids: &[(i32, i32)],
+    workers: usize,
+    decode: impl Fn((i32, i32)) -> Result<T> + Sync,
+) -> Result<HashMap<(i32, i32), T>> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let next = AtomicUsize::new(0);
+    let run = || {
+        let mut tiles = Vec::new();
+        while let Some(&grid) = grids.get(next.fetch_add(1, Ordering::Relaxed)) {
+            tiles.push((grid, decode(grid)?));
+        }
+        Ok::<_, FormatError>(tiles)
+    };
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (1..workers.min(grids.len()))
+            .filter_map(|_| std::thread::Builder::new().spawn_scoped(scope, &run).ok())
+            .collect();
+        let mut tiles = HashMap::with_capacity(grids.len());
+        tiles.extend(run()?);
+        for handle in handles {
+            tiles.extend(handle.join().expect("tile decoder panicked")?);
+        }
+        Ok(tiles)
+    })
+}
+
 /// Handle to an opened `<data_dir>/.openbryo/` packed dataset (including Gizlet Schema 4
 /// split-mount layouts where parts live under `<data_dir>/<part>/.openbryo/`).
 pub struct PackedDataset {
@@ -522,9 +554,14 @@ impl PackedDataset {
         } else {
             Some(LipPack::open_many(&lip_paths)?)
         };
-        let sfx = match locate("sfx.obvox").or_else(|| locate("voices.sfx.obvox")) {
-            Some(p) => Some(Arc::new(VoicePack::open(&p)?)),
-            None => None,
+        let mut sfx_paths = collect_sharded_archives(&pack_file_map, "sfx", "obvox");
+        if sfx_paths.is_empty() {
+            sfx_paths.extend(locate("voices.sfx.obvox"));
+        }
+        let sfx = if sfx_paths.is_empty() {
+            None
+        } else {
+            Some(Arc::new(VoicePack::open_many(&sfx_paths)?))
         };
         let world_lod = match locate("world_lod.oblod") {
             Some(p) => Some(LodPack::open(&p)?),
@@ -895,6 +932,44 @@ impl PackedDataset {
         Ok(Some(self.load_scene_entry_filtered(entry, is_enabled)?))
     }
 
+    /// Open the requested exterior window, decoding the largest packed cells
+    /// first. Only the independent CPU tile reads can run concurrently. Keep the
+    /// non-Unix fallback serial because cloned static archive handles share a cursor.
+    pub fn open_exterior_window_filtered(
+        &self,
+        esm: &EsmIndex,
+        world_edid: &str,
+        center: (i32, i32),
+        radius: i32,
+        nif_cache: &mut NifCache,
+        is_enabled: impl Fn(u32) -> bool + Sync,
+    ) -> Result<(WorldStreamer, Scene)> {
+        let workers = if cfg!(unix) {
+            std::thread::available_parallelism().map_or(1, |n| n.get().min(3))
+        } else {
+            1
+        };
+        let (_, mut grids) = diff_streaming_window(&HashSet::new(), center, radius);
+        grids.sort_by_cached_key(|&(x, y)| {
+            std::cmp::Reverse(self.find_exterior_tile(world_edid, x, y).map(|e| e.byte_len))
+        });
+        let mut tiles = decode_window(&grids, workers, |(x, y)| {
+            Ok(self
+                .load_exterior_tile_filtered(world_edid, x, y, &is_enabled)?
+                .map(|scene| CellChunk::from_tile_scene((x, y), scene)))
+        })?;
+        WorldStreamer::open_with_tile_loader(
+            esm,
+            world_edid,
+            center.0,
+            center.1,
+            radius,
+            nif_cache,
+            0,
+            |x, y| Ok(tiles.remove(&(x, y)).flatten()),
+        )
+    }
+
     fn find_exterior_cell(&self, world_edid: &str, gx: i32, gy: i32) -> Option<&PackedCellEntry> {
         let w_low = world_edid.to_ascii_lowercase();
         // 1. O(1) exact center-grid match (preferring 1×1 tile if both exact and legacy exist).
@@ -966,6 +1041,17 @@ impl PackedDataset {
         Ok(Some(self.load_scene_entry(entry)?))
     }
 
+    fn actors_for_lookup(&self, idx: usize) -> Result<Vec<openbryo_world::actors::ActorInstance>> {
+        let entry = &self.manifest.cells[idx];
+        let path = self.resolve_pack_file(&format!("cells/{}.obcell", entry.key));
+        crate::obcell::decode_scene_actors(&fs::read(path)?)
+    }
+
+    /// Return the exact indexed cell, without decoding the actor or falling back to a template.
+    pub fn indexed_actor_cell(&self, id: u32) -> Option<&PackedCellEntry> {
+        self.actor_ref_to_cell.get(&id).and_then(|&i| self.manifest.cells.get(i))
+    }
+
     /// Find and extract a pre-baked `ActorInstance` by `actor_ref_id` (or `base_id` fallback)
     /// using the O(1) `actor_cells.bin` index (never scanning all manifest cells on full-map packs).
     /// On legacy packs lacking `actor_cells.bin`, checks `home_owner` plus at most 16 nearest cells.
@@ -1019,10 +1105,10 @@ impl PackedDataset {
             if !checked_ref.insert(idx) {
                 continue;
             }
-            if let Ok(sc) = self.load_scene_entry(&self.manifest.cells[idx]) {
-                if let Some(a) = sc.actors.into_iter().find(|a| a.form_id == actor_ref_id) {
-                    return Some(a);
-                }
+            let cell = &self.manifest.cells[idx];
+            let path = self.resolve_pack_file(&format!("cells/{}.obcell", cell.key));
+            if let Ok(Some(actor)) = crate::obcell::read_cell_actor(&path, actor_ref_id, false) {
+                return Some(actor);
             }
         }
 
@@ -1030,66 +1116,41 @@ impl PackedDataset {
             if base_id != 0 {
                 if let Some(cells) = self.actor_base_to_cells.get(&base_id) {
                     for &idx in cells.iter().take(4) {
-                        if let Ok(sc) = self.load_scene_entry(&self.manifest.cells[idx]) {
-                            if let Some(mut a) = sc.actors.into_iter().find(|a| a.base_id == base_id)
-                            {
-                                a.form_id = actor_ref_id;
-                                return Some(a);
-                            }
+                        let cell = &self.manifest.cells[idx];
+                        let path = self.resolve_pack_file(&format!("cells/{}.obcell", cell.key));
+                        if let Ok(Some(mut actor)) = crate::obcell::read_cell_actor(&path, base_id, true) {
+                            actor.form_id = actor_ref_id;
+                            return Some(actor);
                         }
                     }
                 }
                 if let Some(crea) = esm.creatures.get(&base_id) {
                     if let Some(target_skel) = crea.skeleton_model.as_deref() {
                         let target_skel_low = target_skel.replace('/', "\\").to_ascii_lowercase();
-                        let mut skel_cells: Vec<usize> = Vec::new();
-                        for (other_id, other_crea) in &esm.creatures {
-                            if *other_id == base_id {
+                        // Hash map order varies across runs. Prefer the same visual parts,
+                        // then the cheapest cell and a stable actor ID for a repeatable replay.
+                        let mut candidates = Vec::new();
+                        for (&other_id, other) in &esm.creatures {
+                            if other_id == base_id || !other.skeleton_model.as_ref().is_some_and(|s|
+                                s.replace('/', "\\").eq_ignore_ascii_case(&target_skel_low)) {
                                 continue;
                             }
-                            let same = other_crea
-                                .skeleton_model
-                                .as_deref()
-                                .map(|s| s.replace('/', "\\").eq_ignore_ascii_case(&target_skel_low))
-                                .unwrap_or(false);
-                            if same {
-                                if let Some(list) = self.actor_base_to_cells.get(other_id) {
-                                    for &idx in list {
-                                        if !skel_cells.contains(&idx) {
-                                            skel_cells.push(idx);
-                                            if skel_cells.len() >= 4 {
-                                                break;
-                                            }
-                                        }
-                                    }
+                            if let Some(cells) = self.actor_base_to_cells.get(&other_id) {
+                                for &idx in cells {
+                                    candidates.push((other.model_parts != crea.model_parts,
+                                        self.manifest.cells[idx].byte_len, other_id, idx));
                                 }
                             }
-                            if skel_cells.len() >= 4 {
-                                break;
-                            }
                         }
-                        for idx in skel_cells {
-                            if let Ok(sc) = self.load_scene_entry(&self.manifest.cells[idx]) {
-                                if let Some(mut a) = sc.actors.into_iter().find(|a| {
-                                    a.is_creature
-                                        && a.skin_rig
-                                            .as_ref()
-                                            .map(|r| {
-                                                r.skeleton_path
-                                                    .replace('/', "\\")
-                                                    .eq_ignore_ascii_case(&target_skel_low)
-                                            })
-                                            .unwrap_or(false)
-                                }) {
-                                    a.form_id = actor_ref_id;
-                                    a.base_id = base_id;
-                                    if !crea.full_name.is_empty() {
-                                        a.name = crea.full_name.clone();
-                                    }
-                                    a.edid = crea.edid.clone();
-                                    a.max_hp = (crea.health as f32).max(80.0);
-                                    a.attack_damage = (crea.attack_damage as f32).max(12.0);
-                                    return Some(a);
+                        candidates.sort_unstable();
+                        for (_, _, other_id, idx) in candidates.into_iter().take(4) {
+                            let cell = &self.manifest.cells[idx];
+                            let path = self.resolve_pack_file(&format!("cells/{}.obcell", cell.key));
+                            if let Ok(Some(model)) = crate::obcell::read_cell_actor(&path, other_id, true) {
+                                if let Some(actor) = openbryo_world::actors::creature_from_geometry(
+                                    esm, actor_ref_id, base_id, model,
+                                ) {
+                                    return Some(actor);
                                 }
                             }
                         }
@@ -1135,8 +1196,8 @@ impl PackedDataset {
         };
         let mut skel_match: Option<openbryo_world::actors::ActorInstance> = None;
         for idx in scan_indices {
-            if let Ok(sc) = self.load_scene_entry(&self.manifest.cells[idx]) {
-                for a in sc.actors {
+            if let Ok(actors) = self.actors_for_lookup(idx) {
+                for a in actors {
                     if a.form_id == actor_ref_id {
                         return Some(a);
                     }
@@ -1153,18 +1214,9 @@ impl PackedDataset {
                                 .map(|r| r.skeleton_path.replace('/', "\\").eq_ignore_ascii_case(ts))
                                 .unwrap_or(false)
                         {
-                            let mut m = a;
-                            m.form_id = actor_ref_id;
-                            m.base_id = base_id;
-                            if let Some(crea) = esm.creatures.get(&base_id) {
-                                if !crea.full_name.is_empty() {
-                                    m.name = crea.full_name.clone();
-                                }
-                                m.edid = crea.edid.clone();
-                                m.max_hp = (crea.health as f32).max(80.0);
-                                m.attack_damage = (crea.attack_damage as f32).max(12.0);
-                            }
-                            skel_match = Some(m);
+                            skel_match = openbryo_world::actors::creature_from_geometry(
+                                esm, actor_ref_id, base_id, a,
+                            );
                         }
                     }
                 }
@@ -1185,6 +1237,30 @@ mod tests {
     use crate::manifest::PackManifest;
     use crate::obidx::write_esm_index_file;
     use crate::{PACK_DIR_NAME, PACK_SCHEMA_VERSION};
+
+    #[test]
+    fn parallel_windows_load_each_requested_grid_once_and_propagate_errors() {
+        let (_, grids) = diff_streaming_window(&HashSet::new(), (-8, 4), 1);
+        for workers in [1, 3] {
+            let seen = std::sync::Mutex::new(HashSet::new());
+            let mut tiles = decode_window(&grids, workers, |grid| {
+                assert!(seen.lock().unwrap().insert(grid));
+                Ok((grid != (-8, 3)).then_some(grid))
+            })
+            .unwrap();
+            assert_eq!(tiles.len(), 9);
+            for &key in &grids {
+                assert_eq!(tiles.remove(&key).unwrap(), (key != (-8, 3)).then_some(key));
+            }
+            let bad = decode_window(&grids, workers, |grid| {
+                if grid == (-9, 5) {
+                    return Err(FormatError::InvalidData("bad tile".into()));
+                }
+                Ok(grid)
+            });
+            assert!(matches!(bad, Err(FormatError::InvalidData(_))));
+        }
+    }
 
     #[test]
     fn try_open_discovers_split_mount_gizla_layout() {
@@ -1294,6 +1370,15 @@ mod tests {
             vec![("sound\\fx\\ui\\packed.wav".into(), crate::obvox::VoiceFormat::Wav, b"RIFFPK".to_vec())],
         )
         .unwrap();
+        crate::obvox::write_voice_pack(
+            core_pack.join("sfx.2.obvox"),
+            vec![(
+                "sound\\fx\\ui\\extra.ogg".into(),
+                crate::obvox::VoiceFormat::OggVorbis,
+                b"OggS".to_vec(),
+            )],
+        )
+        .unwrap();
         write_actor_cell_index(
             core_pack.join("actor_cells.bin"),
             &[(0x0010_0001, 0x0010_0002, "tile_demo".into())],
@@ -1305,7 +1390,13 @@ mod tests {
         assert!(ds2.resolve_data_path("Credits.txt").is_some());
         assert!(ds2.resolve_data_path("note.txt").is_some());
         let mut vfs = Vfs::open_with_extra_roots(&tmp, ds2.extra_data_dirs()).unwrap();
+        assert!(vfs.sound_variants("sound/fx/ui/extra", 1).is_empty());
         ds2.attach_to_vfs(&mut vfs);
+        assert_eq!(
+            vfs.sound_variants("sound/fx/ui/extra", 1),
+            ["sound\\fx\\ui\\extra.ogg"]
+        );
+        assert_eq!(vfs.read("sound/fx/ui/extra.ogg").unwrap(), b"OggS");
         assert!(vfs.exists("sound\\fx\\ui\\ping.wav"));
         assert!(!vfs.exists("voices\\sound\\fx\\ui\\ping.wav"));
         assert!(vfs.exists("sound\\fx\\ui\\packed.wav"));

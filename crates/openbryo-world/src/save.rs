@@ -15,6 +15,8 @@ use crate::minigames::CasinoStanding;
 use crate::portal::{ActorWorldPlacement, WorldActorRegistry};
 use crate::rpg::{InventoryItem, Perk, QuestProgress, RpgState, Skill, Trait};
 
+mod disk;
+
 pub const SAVE_FORMAT_VERSION: u32 = 15;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -161,6 +163,8 @@ pub struct SaveData {
     pub next_spawn_ref_id: u32,
     pub actor_equipped: Vec<(u32, Vec<(u32, u32)>)>,
     pub rng_seed: u64,
+    /// Optional in early v15 files. The seed alone restarts the roll sequence on load.
+    pub rng_epoch: u64,
     pub stopped_quests: Vec<u32>,
     pub failed_quests: Vec<u32>,
     pub dead_ref_bases: Vec<(u32, u32)>,
@@ -180,7 +184,29 @@ pub struct SaveData {
     pub disabled_path_links: Vec<u32>,
 }
 
+fn valid_plugin_table(plugins: &[String]) -> bool {
+    // 0xff is the runtime-created reference namespace, never a plugin.
+    let mut seen = HashSet::new();
+    plugins.len() <= 0xff
+        && plugins.iter().all(|p| !p.trim().is_empty() && seen.insert(p.to_ascii_lowercase()))
+}
+
 impl SaveData {
+    /// Merge the live actor poses into this snapshot only. Saving must leave
+    /// the running simulation and its package schedule unchanged.
+    pub fn with_live_actors(
+        mut self, scene: &crate::scene::Scene, runtimes: &[crate::rpg::ActorRuntime], esm: &EsmIndex,
+    ) -> Self {
+        let mut registry = WorldActorRegistry::new();
+        for placement in self.world_actors.drain(..) {
+            registry.record(placement);
+        }
+        registry.capture_actor_positions(scene, runtimes, esm, true);
+        self.world_actors.extend(registry.placements.into_values());
+        self.world_actors.sort_unstable_by_key(|p| p.actor_ref_id);
+        self
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn from_runtime(
         cell_spec: &str,
@@ -340,11 +366,11 @@ impl SaveData {
         let mut item_conditions: Vec<(u32, f32)> = rpg
             .inventory
             .iter()
-            .filter(|i| (i.condition - 100.0).abs() > 0.05)
+            .filter(|i| i.condition != 100.0)
             .map(|i| (i.form_id, i.condition))
             .collect();
         for (&fid, &cond) in &rpg.item_conditions {
-            if (cond - 100.0).abs() > 0.05 && !item_conditions.iter().any(|(id, _)| *id == fid) {
+            if cond != 100.0 && !item_conditions.iter().any(|(id, _)| *id == fid) {
                 item_conditions.push((fid, cond));
             }
         }
@@ -482,7 +508,7 @@ impl SaveData {
         faction_memberships.sort_unstable_by_key(|(k, _)| *k);
         let mut fm_by_from: HashMap<u32, Vec<(u32, u32)>> = HashMap::new();
         for (&(from, to), &m) in &rpg.faction_runtime.modifier_overrides {
-            fm_by_from.entry(from).or_default().push((to, (m + 1_000_000).max(0) as u32));
+            fm_by_from.entry(from).or_default().push((to, m.wrapping_add(1_000_000) as u32));
         }
         let mut faction_modifier_overrides: Vec<(u32, Vec<(u32, u32)>)> = fm_by_from
             .into_iter()
@@ -728,6 +754,7 @@ impl SaveData {
             next_spawn_ref_id: rpg.next_spawn_ref_id,
             actor_equipped,
             rng_seed: rpg.rng_seed,
+            rng_epoch: rpg.rng_epoch,
             stopped_quests,
             failed_quests,
             dead_ref_bases,
@@ -748,59 +775,58 @@ impl SaveData {
         }
     }
 
-    /// Attach the active plugin load order (`esm.loaded_plugins`) to this v14 save.
+    /// Attach the active plugin load order (`esm.loaded_plugins`) to the save.
     pub fn with_loaded_plugins(mut self, plugins: &[String]) -> Self {
         self.loaded_plugins = plugins.to_vec();
         self
     }
 
-    /// Milestone M11 (`SaveData` v14): remap FormIDs across all stored state when plugin load order
-    /// shifts between saving and loading! Returns warnings for any plugin referenced by the save
-    /// that is absent from `current_plugins`.
+    /// Resolve the saved table as a unit. A missing plugin's old slot may now belong to
+    /// another plugin, so applying even a partial permutation could merge distinct IDs.
+    /// On any warning the save is unchanged and can be retried with the correct plugins.
     pub fn remap_form_ids_for_load_order(&mut self, current_plugins: &[String]) -> Vec<String> {
+        if self.loaded_plugins.is_empty() {
+            return Vec::new(); // Pre-v14, no plugin names to resolve.
+        }
+        if !valid_plugin_table(&self.loaded_plugins) || !valid_plugin_table(current_plugins) {
+            return vec!["Invalid or ambiguous plugin table".into()];
+        }
+        if !current_plugins.first().is_some_and(|p| p.eq_ignore_ascii_case(&self.loaded_plugins[0])) {
+            return vec![format!("Save requires base master '{}'", self.loaded_plugins[0])];
+        }
         let mut warnings = Vec::new();
-        if self.loaded_plugins.is_empty() || current_plugins.is_empty() {
-            return warnings;
-        }
-        let mut slot_map: [Option<u8>; 256] = [None; 256];
-        slot_map[0] = Some(0);
-        slot_map[0xFF] = Some(0xFF);
-        let mut any_changed = false;
-        for (old_idx, old_name) in self.loaded_plugins.iter().enumerate() {
-            if old_idx == 0 || old_idx >= 0xFF {
-                continue;
-            }
-            if let Some(new_idx) = current_plugins
-                .iter()
-                .position(|cur| cur.eq_ignore_ascii_case(old_name))
-            {
-                if new_idx < 0xFF {
-                    slot_map[old_idx] = Some(new_idx as u8);
-                    if new_idx != old_idx {
-                        any_changed = true;
-                    }
-                }
+        let mut slots: [u8; 256] = std::array::from_fn(|i| i as u8);
+        for (old, name) in self.loaded_plugins.iter().enumerate().skip(1) {
+            if let Some(new) = current_plugins.iter().position(|p| p.eq_ignore_ascii_case(name)) {
+                slots[old] = new as u8;
             } else {
-                warnings.push(format!(
-                    "Save references missing plugin '{}' (previous slot 0x{:02X})",
-                    old_name, old_idx
-                ));
+                warnings.push(format!("Save references missing plugin '{name}' (previous slot 0x{old:02X})"));
             }
         }
-        if !any_changed {
+        if !warnings.is_empty() {
             return warnings;
         }
+        if slots.iter().enumerate().any(|(i, &slot)| slot as usize != i) {
+            self.map_form_ids(|id| {
+                let slot = slots[(id >> 24) as usize];
+                ((slot as u32) << 24) | (id & 0x00ff_ffff)
+            });
+        }
+        self.loaded_plugins = current_plugins.to_vec();
+        warnings
+    }
 
-        let rm = |id: u32| -> u32 {
-            let slot = (id >> 24) as usize;
-            if slot == 0 || slot == 0xFF {
-                return id;
-            }
-            match slot_map[slot] {
-                Some(new_slot) => ((new_slot as u32) << 24) | (id & 0x00FF_FFFF),
-                None => id,
-            }
-        };
+    /// Use the same load-order check for Continue, manual loads and quickloads.
+    pub fn for_load_order(mut self, plugins: &[String]) -> Result<Self, String> {
+        let warnings = self.remap_form_ids_for_load_order(plugins);
+        if warnings.is_empty() {
+            Ok(self)
+        } else {
+            Err(warnings.join(", "))
+        }
+    }
+
+    fn map_form_ids(&mut self, rm: impl Fn(u32) -> u32) {
         let rm_opt = |opt: &mut Option<u32>| {
             if let Some(id) = opt {
                 *id = rm(*id);
@@ -994,7 +1020,8 @@ impl SaveData {
                 *to = rm(*to);
             }
         }
-        for (_, b) in &mut self.spawned_refs {
+        for (r, b) in &mut self.spawned_refs {
+            *r = rm(*r);
             *b = rm(*b);
         }
         for (r, items) in &mut self.actor_equipped {
@@ -1047,9 +1074,6 @@ impl SaveData {
         }
         rm_vec(&mut self.disabled_navmeshes);
         rm_vec(&mut self.disabled_path_links);
-
-        self.loaded_plugins = current_plugins.to_vec();
-        warnings
     }
 
     pub fn with_metadata(
@@ -1376,21 +1400,21 @@ impl SaveData {
                 memberships: self
                     .faction_memberships
                     .iter()
-                    .map(|(r, v)| (*r, v.iter().map(|&(f, rank)| (f, (rank as i32 - 128) as i8)).collect()))
+                    .map(|(r, v)| (*r, v.iter().map(|&(f, rank)| (f, (rank.min(255) as i32 - 128) as i8)).collect()))
                     .collect(),
                 cleared: self.faction_cleared_refs.iter().copied().collect(),
                 modifier_overrides: self
                     .faction_modifier_overrides
                     .iter()
-                    .flat_map(|(from, tos)| tos.iter().map(move |&(to, m)| ((*from, to), m as i32 - 1_000_000)))
+                    .flat_map(|(from, tos)| tos.iter().map(move |&(to, m)| ((*from, to), (m as i32).wrapping_sub(1_000_000))))
                     .collect(),
             },
             world_snapshot: Default::default(),
             pending_deaths: Vec::new(),
-            rng_seed: if self.rng_seed != 0 { self.rng_seed } else { RpgState::default().rng_seed },
-            rng_epoch: 0,
+            rng_seed: self.rng_seed,
+            rng_epoch: self.rng_epoch,
             player_sneaking: false,
-            game_hour: 8.0,
+            game_hour: self.hour,
             next_spawn_ref_id: self.next_spawn_ref_id.max(RpgState::default().next_spawn_ref_id),
             spawned_refs: self.spawned_refs.iter().copied().collect(),
             actor_equipped: self
@@ -1420,7 +1444,7 @@ impl SaveData {
         let _ = std::fmt::Write::write_fmt(
             &mut out,
             format_args!(
-                "  \"version\": {},\n  \"slot_label\": {},\n  \"location_name\": {},\n  \"quest_title\": {},\n  \"play_time_secs\": {},\n  \"saved_at_unix\": {},\n  \"cell_spec\": {},\n  \"world_edid\": {},\n  \"pos\": [{:.4}, {:.4}, {:.4}],\n  \"yaw_deg\": {:.4},\n  \"pitch_deg\": {:.4},\n  \"walk_mode\": {},\n  \"hour\": {:.4},\n",
+                "  \"version\": {},\n  \"slot_label\": {},\n  \"location_name\": {},\n  \"quest_title\": {},\n  \"play_time_secs\": {},\n  \"saved_at_unix\": {},\n  \"cell_spec\": {},\n  \"world_edid\": {},\n  \"pos\": [{:?}, {:?}, {:?}],\n  \"yaw_deg\": {:?},\n  \"pitch_deg\": {:?},\n  \"walk_mode\": {},\n  \"hour\": {:?},\n",
                 self.version,
                 json_str(&self.slot_label),
                 json_str(&self.location_name),
@@ -1441,7 +1465,7 @@ impl SaveData {
         let _ = std::fmt::Write::write_fmt(
             &mut out,
             format_args!(
-                "  \"hp\": {:.3},\n  \"max_hp\": {:.3},\n  \"ap\": {:.3},\n  \"max_ap\": {:.3},\n  \"level\": {},\n  \"xp\": {},\n  \"xp_next\": {},\n  \"caps\": {},\n",
+                "  \"hp\": {:?},\n  \"max_hp\": {:?},\n  \"ap\": {:?},\n  \"max_ap\": {:?},\n  \"level\": {},\n  \"xp\": {},\n  \"xp_next\": {},\n  \"caps\": {},\n",
                 self.hp,
                 self.max_hp,
                 self.ap,
@@ -1613,14 +1637,14 @@ impl SaveData {
             if i > 0 {
                 out.push_str(", ");
             }
-            let _ = std::fmt::Write::write_fmt(&mut out, format_args!("[{k}, {v:.4}]"));
+            let _ = std::fmt::Write::write_fmt(&mut out, format_args!("[{k}, {v:?}]"));
         }
         out.push_str("],\n  \"script_locals\": [");
         for (i, &(o, idx, v)) in self.script_locals.iter().enumerate() {
             if i > 0 {
                 out.push_str(", ");
             }
-            let _ = std::fmt::Write::write_fmt(&mut out, format_args!("[{o}, {idx}, {v:.4}]"));
+            let _ = std::fmt::Write::write_fmt(&mut out, format_args!("[{o}, {idx}, {v:?}]"));
         }
         out.push_str("],\n  \"script_ref_locals\": [");
         for (i, &(o, idx, fid)) in self.script_ref_locals.iter().enumerate() {
@@ -1658,13 +1682,11 @@ impl SaveData {
             }
             let _ = std::fmt::Write::write_fmt(
                 &mut out,
-                format_args!("[{rid}, {fame:.3}, {infamy:.3}]"),
+                format_args!("[{rid}, {fame:?}, {infamy:?}]"),
             );
         }
         out.push_str("],\n");
         write_u32_list(&mut out, "hacked_terminals", &self.hacked_terminals);
-        out.push_str(",\n");
-        out.push_str("  \"broken_bottles\": []");
         let _ = std::fmt::Write::write_fmt(
             &mut out,
             format_args!(
@@ -1691,7 +1713,7 @@ impl SaveData {
             let _ = std::fmt::Write::write_fmt(
                 &mut out,
                 format_args!(
-                    "\n    [{}, {}, {}, {}, {}, {}, {}, [{:.3}, {:.3}, {:.3}], {:.4}, {}, {}, {}, {:.2}]",
+                    "\n    [{}, {}, {}, {}, {}, {}, {}, [{:?}, {:?}, {:?}], {:?}, {}, {}, {}, {:?}]",
                     pl.actor_ref_id,
                     pl.base_id,
                     pl.is_creature,
@@ -1721,7 +1743,7 @@ impl SaveData {
         let _ = std::fmt::Write::write_fmt(
             &mut out,
             format_args!(
-                "  \"rads\": {:.3},\n  \"forced_weather_id\": {},\n  \"limb_conditions\": [{:.2}, {:.2}, {:.2}, {:.2}, {:.2}, {:.2}],\n",
+                "  \"rads\": {:?},\n  \"forced_weather_id\": {},\n  \"limb_conditions\": [{:?}, {:?}, {:?}, {:?}, {:?}, {:?}],\n",
                 self.rads,
                 fw_json,
                 self.limb_conditions[0],
@@ -1744,7 +1766,7 @@ impl SaveData {
             if i > 0 {
                 out.push_str(", ");
             }
-            let _ = std::fmt::Write::write_fmt(&mut out, format_args!("[{fid}, {cond:.2}]"));
+            let _ = std::fmt::Write::write_fmt(&mut out, format_args!("[{fid}, {cond:?}]"));
         }
         out.push_str("],\n  \"active_effects\": [");
         for (i, ae) in self.active_effects.iter().enumerate() {
@@ -1754,7 +1776,7 @@ impl SaveData {
             let _ = std::fmt::Write::write_fmt(
                 &mut out,
                 format_args!(
-                    "\n    [{}, {}, {}, {}, {}, {:.3}, {:.3}, {:.3}, {}, {}]",
+                    "\n    [{}, {}, {}, {}, {}, {:?}, {:?}, {:?}, {}, {}]",
                     ae.source_form_id,
                     json_str(&ae.source_name),
                     ae.mgef_id,
@@ -1791,7 +1813,7 @@ impl SaveData {
             let _ = std::fmt::Write::write_fmt(
                 &mut out,
                 format_args!(
-                    "\n    [{}, {}, {}, {}, {}, {}, {}, {}, [{:.3}, {:.3}, {:.3}], {}, {}, {}, {}, {}, {}, {:.2}, {:.2}, [{:.1}, {:.1}, {:.1}, {:.1}, {:.1}, {:.1}], {:.2}, [",
+                    "\n    [{}, {}, {}, {}, {}, {}, {}, {}, [{:?}, {:?}, {:?}], {}, {}, {}, {}, {}, {}, {:?}, {:?}, [{:?}, {:?}, {:?}, {:?}, {:?}, {:?}], {:?}, [",
                     c.ref_id,
                     c.base_id,
                     json_str(&c.edid),
@@ -1826,7 +1848,7 @@ impl SaveData {
                 }
                 let _ = std::fmt::Write::write_fmt(
                     &mut out,
-                    format_args!("[{}, {}, {:.1}]", it.form_id, it.count, it.condition),
+                    format_args!("[{}, {}, {:?}]", it.form_id, it.count, it.condition),
                 );
             }
             out.push_str("]]");
@@ -1874,7 +1896,7 @@ impl SaveData {
             if i > 0 {
                 out.push_str(", ");
             }
-            let _ = std::fmt::Write::write_fmt(&mut out, format_args!("[{k}, {v:.4}]"));
+            let _ = std::fmt::Write::write_fmt(&mut out, format_args!("[{k}, {v:?}]"));
         }
         out.push_str("],\n  \"ref_angles\": [");
         for (i, &(k, a)) in self.ref_angles.iter().enumerate() {
@@ -1883,7 +1905,7 @@ impl SaveData {
             }
             let _ = std::fmt::Write::write_fmt(
                 &mut out,
-                format_args!("[{k}, {:.3}, {:.3}, {:.3}]", a[0], a[1], a[2]),
+                format_args!("[{k}, {:?}, {:?}, {:?}]", a[0], a[1], a[2]),
             );
         }
         out.push_str("],\n  \"ash_piles\": [");
@@ -1902,7 +1924,7 @@ impl SaveData {
             if i > 0 {
                 out.push_str(", ");
             }
-            let _ = std::fmt::Write::write_fmt(&mut out, format_args!("[{k}, {v:.3}]"));
+            let _ = std::fmt::Write::write_fmt(&mut out, format_args!("[{k}, {v:?}]"));
         }
         out.push_str("],\n  \"actor_full_names\": [");
         for (i, (k, name)) in self.actor_full_names.iter().enumerate() {
@@ -1940,7 +1962,7 @@ impl SaveData {
         let _ = std::fmt::Write::write_fmt(
             &mut out,
             format_args!(
-                ",\n  \"dehydration_h2o\": {:.2},\n  \"starvation_fod\": {:.2},\n  \"sleep_deprivation_slp\": {:.2},\n  \"active_disguise_faction_id\": {disg_str},\n  \"disguise_blown\": {},\n  \"caravan_wins\": {},\n  \"caravan_losses\": {},\n",
+                ",\n  \"dehydration_h2o\": {:?},\n  \"starvation_fod\": {:?},\n  \"sleep_deprivation_slp\": {:?},\n  \"active_disguise_faction_id\": {disg_str},\n  \"disguise_blown\": {},\n  \"caravan_wins\": {},\n  \"caravan_losses\": {},\n",
                 self.dehydration_h2o,
                 self.starvation_fod,
                 self.sleep_deprivation_slp,
@@ -1963,21 +1985,21 @@ impl SaveData {
         out.push_str("]");
         let _ = std::fmt::Write::write_fmt(
             &mut out,
-            format_args!(",\n  \"total_game_hours\": {:.6}", self.total_game_hours),
+            format_args!(",\n  \"total_game_hours\": {:?}", self.total_game_hours),
         );
         out.push_str(",\n  \"cell_last_visited_hours\": [");
         for (i, &(cid, h)) in self.cell_last_visited_hours.iter().enumerate() {
             if i > 0 {
                 out.push_str(", ");
             }
-            let _ = std::fmt::Write::write_fmt(&mut out, format_args!("[{cid}, {h:.6}]"));
+            let _ = std::fmt::Write::write_fmt(&mut out, format_args!("[{cid}, {h:?}]"));
         }
         out.push_str("],\n  \"cell_cleared_hours\": [");
         for (i, &(cid, h)) in self.cell_cleared_hours.iter().enumerate() {
             if i > 0 {
                 out.push_str(", ");
             }
-            let _ = std::fmt::Write::write_fmt(&mut out, format_args!("[{cid}, {h:.6}]"));
+            let _ = std::fmt::Write::write_fmt(&mut out, format_args!("[{cid}, {h:?}]"));
         }
         out.push_str("],\n  \"looted_containers\": [");
         for (i, &(rid, cid, bid, h)) in self.looted_containers.iter().enumerate() {
@@ -1986,7 +2008,7 @@ impl SaveData {
             }
             let _ = std::fmt::Write::write_fmt(
                 &mut out,
-                format_args!("[{rid}, {cid}, {bid}, {h:.6}]"),
+                format_args!("[{rid}, {cid}, {bid}, {h:?}]"),
             );
         }
         out.push_str("],\n  \"dead_respawnable_actors\": [");
@@ -1996,7 +2018,7 @@ impl SaveData {
             }
             let _ = std::fmt::Write::write_fmt(
                 &mut out,
-                format_args!("[{rid}, {cid}, {bid}, {is_c}, {h:.6}]"),
+                format_args!("[{rid}, {cid}, {bid}, {is_c}, {h:?}]"),
             );
         }
         out.push_str("],\n  \"broadcast_states\": [");
@@ -2038,8 +2060,8 @@ impl SaveData {
         let _ = std::fmt::Write::write_fmt(
             &mut out,
             format_args!(
-                ",\n  \"next_spawn_ref_id\": {},\n  \"rng_seed\": \"{}\",\n",
-                self.next_spawn_ref_id, self.rng_seed
+                ",\n  \"next_spawn_ref_id\": {},\n  \"rng_seed\": \"{}\",\n  \"rng_epoch\": \"{}\",\n",
+                self.next_spawn_ref_id, self.rng_seed, self.rng_epoch
             ),
         );
         write_u32_list(&mut out, "stopped_quests", &self.stopped_quests);
@@ -2065,7 +2087,7 @@ impl SaveData {
             if i > 0 {
                 out.push_str(", ");
             }
-            let _ = std::fmt::Write::write_fmt(&mut out, format_args!("[{k}, {dmg:.3}, {st}]"));
+            let _ = std::fmt::Write::write_fmt(&mut out, format_args!("[{k}, {dmg:?}, {st}]"));
         }
         out.push_str("],\n  \"dynamic_form_lists\": [");
         for (i, (flst, entries)) in self.dynamic_form_lists.iter().enumerate() {
@@ -2086,7 +2108,7 @@ impl SaveData {
             if i > 0 {
                 out.push_str(", ");
             }
-            let _ = std::fmt::Write::write_fmt(&mut out, format_args!("[{k}, {v:.4}]"));
+            let _ = std::fmt::Write::write_fmt(&mut out, format_args!("[{k}, {v:?}]"));
         }
         out.push_str("],\n  \"pc_misc_stats\": [");
         for (i, &(k, v)) in self.pc_misc_stats.iter().enumerate() {
@@ -2127,6 +2149,31 @@ impl SaveData {
             return Err("save root must be a JSON object".into());
         };
 
+        if let Some(tag) = map.get("fnv1a64") {
+            disk::verify(text, tag)?;
+        }
+        let version = map.get("version").and_then(Value::as_u64)
+            .ok_or("missing or invalid save version")?;
+        if !(1..=u64::from(SAVE_FORMAT_VERSION)).contains(&version) {
+            return Err(format!("unsupported save version {version}"));
+        }
+        let cell_spec = map.get("cell_spec").and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty()).ok_or("missing or invalid save cell")?.to_owned();
+        let loaded_plugins = match map.get("loaded_plugins") {
+            None => Vec::new(),
+            Some(Value::Array(names)) => names.iter().map(|n| n.as_str().map(str::to_owned))
+                .collect::<Option<Vec<_>>>().ok_or("invalid plugin name")?,
+            _ => return Err("invalid plugin table".into()),
+        };
+        if !valid_plugin_table(&loaded_plugins) {
+            return Err("invalid or ambiguous plugin table".into());
+        }
+        let rng_value = |key: &str| -> Result<Option<u64>, String> {
+            map.get(key).map(|v| {
+                v.as_u64().or_else(|| v.as_str()?.parse::<u64>().ok())
+                    .ok_or_else(|| format!("invalid {key}"))
+            }).transpose()
+        };
         let get_str = |k: &str, default: &str| -> String {
             map.get(k)
                 .and_then(Value::as_str)
@@ -2173,14 +2220,56 @@ impl SaveData {
             })
         };
 
+        // The current writer always emits a pose, vitals and inventory. Don't turn
+        // a partial JSON object into a new character with a recent timestamp.
+        let finite = |v: &Value| v.as_f64().is_some_and(|f| (f as f32).is_finite());
         let pos = match map.get("pos") {
-            Some(Value::Array(a)) if a.len() >= 3 => [
-                a[0].as_f64().unwrap_or(0.0) as f32,
-                a[1].as_f64().unwrap_or(0.0) as f32,
-                a[2].as_f64().unwrap_or(0.0) as f32,
-            ],
-            _ => [0.0, 0.0, 0.0],
+            Some(Value::Array(a)) if a.len() == 3 && a.iter().all(finite) => {
+                std::array::from_fn(|i| a[i].as_f64().unwrap() as f32)
+            }
+            None if version < 15 => [0.0; 3],
+            _ => return Err("invalid save position".into()),
         };
+        for key in ["hp", "max_hp", "ap", "max_ap", "hour", "yaw_deg", "pitch_deg"] {
+            if map.get(key).map_or(version >= 15, |v| !finite(v)) {
+                return Err(format!("missing or invalid {key}"));
+            }
+        }
+        for key in ["saved_at_unix", "play_time_secs"] {
+            if map.get(key).is_some_and(|v| v.as_u64().is_none()) {
+                return Err(format!("invalid {key}"));
+            }
+        }
+        for key in ["level", "caps", "xp", "next_spawn_ref_id"] {
+            if map.get(key).is_some_and(|v| !matches!(v.as_u64(), Some(0..=0xffff_ffff))) {
+                return Err(format!("invalid {key}"));
+            }
+        }
+        for key in ["inventory", "spawned_refs", "script_ref_locals"] {
+            let Some(rows) = map.get(key) else {
+                if version >= 15 && key == "inventory" {
+                    return Err("missing inventory".into());
+                }
+                continue;
+            };
+            let mut created = HashSet::new();
+            let columns = if key == "script_ref_locals" { 3 } else { 2 };
+            for row in rows.as_array().ok_or_else(|| format!("invalid {key}"))? {
+                let fields = row.as_array().ok_or_else(|| format!("invalid {key} row"))?;
+                if fields.len() != columns || fields.iter().any(|v| !matches!(v.as_u64(), Some(0..=0xffff_ffff))) {
+                    return Err(format!("invalid {key} row"));
+                }
+                if key == "spawned_refs" {
+                    let id = fields[0].as_u64().unwrap();
+                    if id < 0xff00_0800 || !created.insert(id) || fields[1].as_u64() == Some(0) {
+                        return Err("invalid or duplicate created reference".into());
+                    }
+                }
+                if key == "script_ref_locals" && fields[1].as_u64().unwrap() > u16::MAX as u64 {
+                    return Err("invalid script reference index".into());
+                }
+            }
+        }
 
         let mut special = [5u8; 7];
         if let Some(Value::Array(a)) = map.get("special") {
@@ -2397,7 +2486,6 @@ impl SaveData {
             }
         }
 
-        let cell_spec = get_str("cell_spec", "Goodsprings");
         let location_name = {
             let v = get_str("location_name", "");
             if v.is_empty() { cell_spec.clone() } else { v }
@@ -2454,8 +2542,8 @@ impl SaveData {
             out
         };
 
-        Ok(Self {
-            version: get_u32("version", SAVE_FORMAT_VERSION),
+        let mut save = Self {
+            version: version as u32,
             slot_label: get_str("slot_label", ""),
             location_name,
             quest_title,
@@ -2512,10 +2600,10 @@ impl SaveData {
             // SaveData <= v14 tracked shot target bottles separately; they are destroyed refs.
             destroyed_refs: {
                 let mut v = parse_u32s("destroyed_refs");
-                for b in parse_u32s("broken_bottles") {
-                    if !v.contains(&b) {
-                        v.push(b);
-                    }
+                if version <= 14 {
+                    v.extend(parse_u32s("broken_bottles"));
+                    v.sort_unstable();
+                    v.dedup();
                 }
                 v
             },
@@ -2895,14 +2983,14 @@ impl SaveData {
                                 if let (Some(cid), Some(chips), Some(net), Some(tier)) = (
                                     row[0].as_f64(),
                                     row[1].as_f64(),
-                                    row[2].as_f64(),
+                                    row[2].as_i64(),
                                     row[3].as_f64(),
                                 ) {
                                     let banned = matches!(row[4], Value::Bool(true));
                                     out.push((
                                         cid as u32,
                                         chips as u32,
-                                        net as i64,
+                                        net,
                                         tier.clamp(0.0, 255.0) as u8,
                                         banned,
                                     ));
@@ -3003,19 +3091,7 @@ impl SaveData {
                 }
                 out
             },
-            loaded_plugins: {
-                let mut out = Vec::new();
-                if let Some(Value::Array(arr)) = map.get("loaded_plugins") {
-                    for item in arr {
-                        if let Some(s) = item.as_str() {
-                            if !s.is_empty() {
-                                out.push(s.to_string());
-                            }
-                        }
-                    }
-                }
-                out
-            },
+            loaded_plugins,
             dismembered_actors: {
                 let mut out = Vec::new();
                 if let Some(Value::Array(arr)) = map.get("dismembered_actors") {
@@ -3040,7 +3116,8 @@ impl SaveData {
             spawned_refs: parse_pairs("spawned_refs"),
             next_spawn_ref_id: get_u32("next_spawn_ref_id", 0),
             actor_equipped: parse_nested_pairs("actor_equipped"),
-            rng_seed: get_str("rng_seed", "0").parse::<u64>().unwrap_or(0),
+            rng_seed: rng_value("rng_seed")?.unwrap_or_else(|| RpgState::default().rng_seed),
+            rng_epoch: rng_value("rng_epoch")?.unwrap_or(0),
             stopped_quests: parse_u32s("stopped_quests"),
             failed_quests: parse_u32s("failed_quests"),
             dead_ref_bases: parse_pairs("dead_ref_bases"),
@@ -3168,26 +3245,30 @@ impl SaveData {
             item_value_overrides: parse_pairs("item_value_overrides"),
             disabled_navmeshes: parse_u32s("disabled_navmeshes"),
             disabled_path_links: parse_u32s("disabled_path_links"),
-        })
+        };
+        // A stale counter or an old save without a spawn table can still have live
+        // created IDs in script locals, inventories, actor placements, etc. Reserve
+        // those too, without interpreting counts, ranks or timers as FormIDs.
+        let next = std::cell::Cell::new(save.next_spawn_ref_id.max(0xff00_0800));
+        save.map_form_ids(|id| {
+            if id >= next.get() && id != u32::MAX {
+                next.set(id + 1);
+            }
+            id
+        });
+        save.next_spawn_ref_id = next.get();
+        Ok(save)
     }
 
     pub fn write_to_file<P: AsRef<Path>>(&self, path: P) -> Result<(), String> {
-        let p = path.as_ref();
-        if let Some(parent) = p.parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent)
-                    .map_err(|e| format!("failed to create save dir {}: {e}", parent.display()))?;
-            }
-        }
-        let json = self.to_json();
-        fs::write(p, json).map_err(|e| format!("failed to write save {}: {e}", p.display()))
+        disk::write(path.as_ref(), self)
     }
 
     pub fn read_from_file<P: AsRef<Path>>(path: P) -> Result<Self, String> {
-        let p = path.as_ref();
-        let text = fs::read_to_string(p)
-            .map_err(|e| format!("failed to read save {}: {e}", p.display()))?;
-        Self::from_json(&text)
+        let path = path.as_ref();
+        disk::read(disk::generations(path))?
+            .map(|file| file.data)
+            .ok_or_else(|| format!("save {} not found", path.display()))
     }
 }
 
@@ -3204,6 +3285,14 @@ pub fn resolve_save_path(explicit: Option<&Path>) -> PathBuf {
     PathBuf::from("openbryo_save.json")
 }
 
+/// An explicit profile must not inherit the process-wide or working-directory quicksave.
+pub fn resolve_quick_load_path(explicit_dir: Option<&Path>, explicit_file: Option<&Path>) -> PathBuf {
+    match (explicit_dir, explicit_file) {
+        (Some(dir), None) => dir.join("save0.json"),
+        _ => resolve_save_path(explicit_file),
+    }
+}
+
 /// Resolve the multi-slot save & settings directory:
 /// `--save-dir` > parent dir of `--save` > `$GIZLET_SAVE_DIR` > `./saves`.
 pub fn resolve_save_dir(explicit_dir: Option<&Path>, explicit_save_file: Option<&Path>) -> PathBuf {
@@ -3211,11 +3300,8 @@ pub fn resolve_save_dir(explicit_dir: Option<&Path>, explicit_save_file: Option<
         return d.to_path_buf();
     }
     if let Some(f) = explicit_save_file {
-        if let Some(parent) = f.parent() {
-            if !parent.as_os_str().is_empty() {
-                return parent.to_path_buf();
-            }
-        }
+        return f.parent().filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new(".")).to_owned();
     }
     if let Ok(dir) = std::env::var("GIZLET_SAVE_DIR") {
         if !dir.trim().is_empty() {
@@ -3294,7 +3380,7 @@ impl SaveSlotId {
             Self::Manual(4) => "slot_4.json",
             Self::Manual(5) => "slot_5.json",
             Self::Manual(6) => "slot_6.json",
-            Self::Manual(_) => "slot_6.json",
+            Self::Manual(_) => "invalid_slot.json",
         }
     }
 
@@ -3327,7 +3413,7 @@ impl SaveSlotId {
     }
 
     pub fn is_manual_writable(self) -> bool {
-        !matches!(self, Self::Autosave)
+        matches!(self, Self::Quicksave | Self::Manual(1..=6))
     }
 }
 
@@ -3350,6 +3436,12 @@ pub struct SaveSlotSummary {
 }
 
 impl SaveSlotSummary {
+    /// Unreadable files still occupy a slot and can be explicitly deleted. A
+    /// successfully parsed save always has a nonempty cell specification.
+    pub fn is_unreadable(&self) -> bool {
+        self.occupied && self.cell_spec.is_empty()
+    }
+
     pub fn empty(slot: SaveSlotId) -> Self {
         Self {
             slot,
@@ -3379,43 +3471,37 @@ impl SaveManager {
         dir.join(slot.filename())
     }
 
-    fn resolve_readable_path(dir: &Path, slot: SaveSlotId) -> Option<PathBuf> {
-        let primary = Self::slot_path(dir, slot);
-        if primary.is_file() {
-            return Some(primary);
+    fn paths(dir: &Path, slot: SaveSlotId) -> Result<Vec<PathBuf>, String> {
+        if !SaveSlotId::ALL.contains(&slot) {
+            return Err(format!("invalid save slot {slot:?}"));
         }
+        let mut paths = disk::generations(&Self::slot_path(dir, slot)).to_vec();
         if slot == SaveSlotId::Quicksave {
-            let legacy = dir.join("save0.json");
-            if legacy.is_file() {
-                return Some(legacy);
-            }
+            paths.extend(disk::generations(&dir.join("save0.json")));
         }
-        None
+        Ok(paths)
     }
 
-    fn file_mtime_unix(path: &Path) -> u64 {
-        fs::metadata(path)
-            .ok()
-            .and_then(|m| m.modified().ok())
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map(|d| d.as_secs())
-            .unwrap_or(0)
-    }
-
-    pub fn list_slots(dir: &Path) -> Vec<SaveSlotSummary> {
+    /// Collect the rows and Continue selection in one snapshot, using the same
+    /// generation as load_from_slot, including its own mtime on legacy saves.
+    pub fn scan_slots(dir: &Path) -> (Vec<SaveSlotSummary>, Option<usize>) {
         let mut out = Vec::with_capacity(SaveSlotId::ALL.len());
+        let mut latest = None;
         for slot in SaveSlotId::ALL {
-            let Some(path) = Self::resolve_readable_path(dir, slot) else {
-                out.push(SaveSlotSummary::empty(slot));
-                continue;
-            };
-            match SaveData::read_from_file(&path) {
-                Ok(sd) => {
+            match Self::paths(dir, slot).and_then(disk::read) {
+                Ok(Some(file)) => {
+                    let sd = file.data;
                     let ts = if sd.saved_at_unix > 0 {
                         sd.saved_at_unix
                     } else {
-                        Self::file_mtime_unix(&path)
+                        file.modified.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
                     };
+                    // Multiple saves can share the same Unix second. Use precise
+                    // mtime, then play time on coarse filesystems, then ALL order.
+                    let key = (ts, file.modified, sd.play_time_secs);
+                    if latest.is_none_or(|(best, _)| key > best) {
+                        latest = Some((key, out.len()));
+                    }
                     let loc = if !sd.location_name.is_empty() {
                         sd.location_name
                     } else {
@@ -3442,30 +3528,29 @@ impl SaveManager {
                         timestamp_str: format_unix_timestamp(ts),
                     });
                 }
-                Err(_) => out.push(SaveSlotSummary::empty(slot)),
+                Ok(None) => out.push(SaveSlotSummary::empty(slot)),
+                Err(_) => out.push(SaveSlotSummary {
+                    occupied: true,
+                    ..SaveSlotSummary::empty(slot)
+                }),
             }
         }
-        out
+        (out, latest.map(|(_, i)| i))
+    }
+
+    pub fn list_slots(dir: &Path) -> Vec<SaveSlotSummary> {
+        Self::scan_slots(dir).0
     }
 
     pub fn latest_slot(dir: &Path) -> Option<SaveSlotSummary> {
-        Self::list_slots(dir)
-            .into_iter()
-            .filter(|s| s.occupied)
-            .max_by_key(|s| {
-                // Prefer highest timestamp; break ties by preferring Autosave > Quicksave > Manual
-                let tie_prio = match s.slot {
-                    SaveSlotId::Autosave => 8u8,
-                    SaveSlotId::Quicksave => 7u8,
-                    SaveSlotId::Manual(n) => 7u8.saturating_sub(n),
-                };
-                (s.saved_at_unix, tie_prio)
-            })
+        let (mut slots, latest) = Self::scan_slots(dir);
+        latest.map(|i| slots.swap_remove(i))
     }
 
     pub fn save_to_slot(dir: &Path, slot: SaveSlotId, data: &SaveData) -> Result<PathBuf, String> {
-        fs::create_dir_all(dir)
-            .map_err(|e| format!("failed to create save dir {}: {e}", dir.display()))?;
+        if !SaveSlotId::ALL.contains(&slot) {
+            return Err(format!("invalid save slot {slot:?}"));
+        }
         let mut tagged = data.clone();
         if tagged.slot_label.is_empty() {
             tagged.slot_label = slot.label_en().to_string();
@@ -3474,35 +3559,42 @@ impl SaveManager {
             tagged.saved_at_unix = now_unix_secs();
         }
         let path = Self::slot_path(dir, slot);
-        let tmp_path = dir.join(format!(".{}.tmp", slot.filename()));
-        fs::write(&tmp_path, tagged.to_json())
-            .map_err(|e| format!("failed to write temp save {}: {e}", tmp_path.display()))?;
-        fs::rename(&tmp_path, &path).or_else(|_| {
-            let _ = fs::remove_file(&tmp_path);
-            fs::write(&path, tagged.to_json())
-        }).map_err(|e| format!("failed to commit save {}: {e}", path.display()))?;
+        tagged.write_to_file(&path)?;
+        Ok(path)
+    }
+
+    /// `--save` requests an additional legacy copy. Don't write the same slot twice
+    /// (which would replace the previous backup with the just-written generation).
+    pub fn quicksave(dir: &Path, explicit_file: Option<&Path>, data: &SaveData) -> Result<PathBuf, String> {
+        let path = Self::save_to_slot(dir, SaveSlotId::Quicksave, data)?;
+        if let Some(copy) = explicit_file {
+            let same_path = copy == path || matches!(
+                (copy.canonicalize(), path.canonicalize()), (Ok(a), Ok(b)) if a == b
+            );
+            if !same_path {
+                data.write_to_file(copy).map_err(|e| format!("quicksave committed, copy failed: {e}"))?;
+            }
+        }
         Ok(path)
     }
 
     pub fn load_from_slot(dir: &Path, slot: SaveSlotId) -> Result<SaveData, String> {
-        let path = Self::resolve_readable_path(dir, slot)
+        let file = disk::read(Self::paths(dir, slot)?)?
             .ok_or_else(|| format!("save slot {} is empty", slot.label_en()))?;
-        SaveData::read_from_file(path)
+        if file.path != Self::slot_path(dir, slot) {
+            eprintln!("[save] loading {} from {}", slot.label_en(), file.path.display());
+        }
+        Ok(file.data)
     }
 
     pub fn delete_slot(dir: &Path, slot: SaveSlotId) -> Result<(), String> {
-        let primary = Self::slot_path(dir, slot);
         let mut deleted = false;
-        if primary.is_file() {
-            fs::remove_file(&primary)
-                .map_err(|e| format!("failed to delete {}: {e}", primary.display()))?;
-            deleted = true;
-        }
-        if slot == SaveSlotId::Quicksave {
-            let legacy = dir.join("save0.json");
-            if legacy.is_file() {
-                let _ = fs::remove_file(&legacy);
-                deleted = true;
+        // Delete fallbacks first so an interrupted delete cannot resurrect an older save.
+        for path in Self::paths(dir, slot)?.into_iter().rev() {
+            match fs::remove_file(&path) {
+                Ok(()) => deleted = true,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(format!("failed to delete {}: {e}", path.display())),
             }
         }
         if deleted {
@@ -3821,6 +3913,44 @@ fn write_nested_pair_list(out: &mut String, key: &str, vals: &[(u32, Vec<(u32, u
 }
 
 #[cfg(test)]
+mod persistence_tests;
+
+#[cfg(test)]
+fn empty_esm() -> EsmIndex {
+    EsmIndex::from_parts(
+        PathBuf::new(),
+        HashMap::new(),
+        HashMap::new(),
+        HashMap::new(),
+        HashMap::new(),
+        HashMap::new(),
+        HashMap::new(),
+        HashMap::new(),
+        HashMap::new(),
+        HashMap::new(),
+        HashMap::new(),
+        HashMap::new(),
+        HashMap::new(),
+        HashMap::new(),
+        HashMap::new(),
+        HashMap::new(),
+        HashMap::new(),
+        HashMap::new(),
+        HashMap::new(),
+        HashMap::new(),
+        HashMap::new(),
+        HashMap::new(),
+        HashMap::new(),
+        HashMap::new(),
+        Vec::new(),
+        Vec::new(),
+        HashMap::new(),
+        None,
+        None,
+    )
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -4079,37 +4209,7 @@ mod tests {
         let parsed = SaveData::from_json(&json).expect("round-trip PR13 save JSON");
         assert_eq!(parsed.reputations.len(), 2);
 
-        let esm = EsmIndex::from_parts(
-            PathBuf::new(),
-            HashMap::new(),
-            HashMap::new(),
-            HashMap::new(),
-            HashMap::new(),
-            HashMap::new(),
-            HashMap::new(),
-            HashMap::new(),
-            HashMap::new(),
-            HashMap::new(),
-            HashMap::new(),
-            HashMap::new(),
-            HashMap::new(),
-            HashMap::new(),
-            HashMap::new(),
-            HashMap::new(),
-            HashMap::new(),
-            HashMap::new(),
-            HashMap::new(),
-            HashMap::new(),
-            HashMap::new(),
-            HashMap::new(),
-            HashMap::new(),
-            HashMap::new(),
-            Vec::new(),
-            Vec::new(),
-            HashMap::new(),
-            None,
-            None,
-        );
+        let esm = empty_esm();
         let restored = parsed.into_rpg_state(&esm);
         assert_eq!(restored.faction_runtime, rpg.faction_runtime);
         assert_eq!(restored.spawned_refs.get(&0xFF00_0801), Some(&0x0010_4C0C));

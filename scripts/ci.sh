@@ -10,6 +10,7 @@ musl_target="aarch64-unknown-linux-musl"
 
 echo "==> 1. Running workspace release tests"
 cargo test --locked --workspace --release
+python3 -B scripts/test_acceptance.py
 
 echo "==> 2. Building openbryo (ARM64 GNU release)"
 cargo build --locked --release -p openbryo-app --bin openbryo

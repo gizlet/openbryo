@@ -2212,7 +2212,7 @@ impl Condition {
             3 => lhs >= rhs - 1e-3,
             4 => lhs < rhs,
             5 => lhs <= rhs + 1e-3,
-            _ => true,
+            _ => false,
         }
     }
 }
@@ -2467,6 +2467,18 @@ pub struct NavMeshRecord {
     pub door_portals: Vec<NavMeshDoorPortal>,
 }
 
+/// Camera offsets in world units along right, left, back and front of a VATS shot.
+/// The probe horizon is a lower bound for an unobstructed rail, never a wall.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct VatsCameraSpace {
+    pub area_free: [f32; 4],
+    pub target_visible: [f32; 4],
+}
+
+impl VatsCameraSpace {
+    pub const LIMIT: f32 = 512.0;
+}
+
 /// Evaluation context for `CTDA` dialogue/quest/package conditions.
 #[derive(Clone, Debug, Default)]
 pub struct ConditionContext {
@@ -2478,9 +2490,14 @@ pub struct ConditionContext {
     pub player_is_female: bool,
     pub speaker_voice_type_id: Option<u32>,
     pub speaker_factions: Vec<u32>,
+    /// Script edits may postdate the last director snapshot.
+    pub actor_dispositions: HashMap<u32, i32>,
+    pub ref_ownership_overrides: HashMap<u32, Option<u32>>,
+    /// Exists only during selection of a path for the current VATS shot.
+    pub vats_camera: Option<VatsCameraSpace>,
     /// Target (`CTDA run_on == 1`) reference FormID (`0` defaults to Player `0x0000_0014`).
     pub target_ref_id: u32,
-    /// Target (`CTDA run_on == 1`) base FormID (`0` defaults to Player `0x0000_0007`).
+    /// Target (`CTDA run_on == 1`) base FormID (`0` resolves the target reference).
     pub target_base_id: u32,
     /// XLKR of the calling reference, for CTDA Run On Linked Reference.
     pub linked_ref_id: Option<u32>,
@@ -2498,7 +2515,7 @@ pub struct ConditionContext {
     pub dead_base_counts: HashMap<u32, u32>,
     pub disabled_refs: std::collections::HashSet<u32>,
     pub enabled_refs: std::collections::HashSet<u32>,
-    pub talking_refs: std::collections::HashSet<u32>,
+    pub talking_refs: crate::factions::SceneActivity,
     pub globals: HashMap<u32, f32>,
     pub actor_values: HashMap<u32, f32>,
     pub item_counts: HashMap<u32, u32>,
@@ -2532,7 +2549,7 @@ pub struct ConditionContext {
     pub player_sitting: u8,
     /// Player health ratio `0.0..=1.0` (`GetHealthPercentage`).
     pub player_hp_pct: f32,
-    /// Optional deterministic/rolled `GetRandomPercent` (`0..=99`); `None` keeps `None` (`unknown_default`).
+    /// Optional deterministic/rolled `GetRandomPercent` (`0..=99`); `None` means no sample is available.
     pub random_percent: Option<f32>,
     /// Milestone M11: dismembered body-part bitmask per actor ref (`0x01=Head..0x20=RLeg`) for `IsLimbGone`.
     pub dismembered_actors: HashMap<u32, u8>,
@@ -2598,6 +2615,63 @@ pub struct ActorConditionState {
 }
 
 impl ActorConditionState {
+    pub fn health_percentage(&self) -> Option<f32> {
+        if self.dead {
+            Some(0.0)
+        } else if self.health.is_finite() && self.max_health.is_finite() && self.max_health > 0.0 {
+            Some((self.health / self.max_health).clamp(0.0, 1.0))
+        } else {
+            None
+        }
+    }
+
+    /// Procedure numbers follow xNVSE GameForms.h TESPackage::eProcedure and FNV IDLE CTDAs.
+    /// Subprocedures (e.g. travel to a bed before sleeping) depend on the live state.
+    pub fn ai_procedure(
+        &self,
+        talking: bool,
+        activity: Option<&crate::factions::ActorActivity>,
+    ) -> Option<i32> {
+        if self.dead {
+            return None;
+        }
+        if activity.is_some_and(|a| a.fleeing) {
+            return Some(if self.in_combat { 16 } else { 34 });
+        }
+        if self.in_combat {
+            return Some(13);
+        }
+        if self.knocked_state == 2 {
+            return Some(21);
+        }
+        if talking {
+            return Some(4);
+        }
+        if self.sleeping {
+            return Some(8);
+        }
+        if self.current_package == 0 {
+            return None;
+        }
+        if activity.and_then(|a| a.finished_package) == Some(self.current_package) {
+            return Some(17);
+        }
+        Some(match u8::try_from(self.current_package_type).ok()? {
+            PACK_TYPE_TRAVEL => 0,
+            PACK_TYPE_WANDER => 7,
+            PACK_TYPE_EAT if self.sitting == 3 => 10,
+            PACK_TYPE_FOLLOW => 11,
+            PACK_TYPE_ESCORT => 12,
+            PACK_TYPE_FLEE_NOT_COMBAT => 34,
+            PACK_TYPE_DIALOGUE => 4,
+            PACK_TYPE_ACCOMPANY => 27,
+            PACK_TYPE_PATROL => 41,
+            PACK_TYPE_GUARD => 44,
+            PACK_TYPE_SANDBOX => 45,
+            _ => return None,
+        })
+    }
+
     /// Base actor value (no damage applied) for FNV AV index `av`.
     pub fn base_actor_value(&self, av: u32) -> Option<f32> {
         Some(match av {
@@ -2638,14 +2712,33 @@ pub struct WorldSnapshot {
     pub player_pos: [f32; 3],
     pub player_sneaking: bool,
     pub player_in_combat: bool,
-    /// Actors currently speaking (`IsTalking`).
-    pub talking: std::collections::HashSet<u32>,
+    /// A committed load is visible to OnLoad, package selection and the first
+    /// GameMode dispatch, even when the new scene hasn't been sampled yet.
+    pub player_entering_space: bool,
+    /// Speaking references plus their per-frame activity shared with condition contexts.
+    pub talking: crate::factions::SceneActivity,
     /// `true` once built from a loaded scene (vs. the empty default).
     pub loaded: bool,
     /// Loaded containers' initial contents (`ref -> [(item, count)]`) for lazy inventory init.
     pub containers: HashMap<u32, Vec<(u32, u32)>>,
     pub is_interior: bool,
     pub worldspace_id: Option<u32>,
+}
+
+impl WorldSnapshot {
+    /// A loaded scene, including a combat-only snapshot, is a known idle state
+    /// unless a transition is pending. A default snapshot has no observation.
+    pub fn player_moving_into_new_space(&self) -> Option<bool> {
+        (self.loaded || self.player_entering_space).then_some(self.player_entering_space)
+    }
+
+    pub fn condition_frame(&self) -> Option<&crate::factions::ConditionFrame> {
+        self.talking.frame.as_deref()
+    }
+
+    pub fn condition_frame_mut(&mut self) -> &mut crate::factions::ConditionFrame {
+        std::sync::Arc::make_mut(self.talking.frame.get_or_insert_with(Default::default))
+    }
 }
 
 /// Key FNV CTDA function IDs.
@@ -2707,7 +2800,40 @@ pub const CTDA_GET_OBJECTIVE_DISPLAYED: u16 = 421;
 pub const CTDA_GET_IS_VOICE_TYPE: u16 = 427;
 pub const CTDA_HAS_PERK: u16 = 449;
 pub const CTDA_IS_PLAYER_TAG_SKILL: u16 = 462;
-pub const CTDA_IS_ACTOR_TALKING_THROUGH_ACTIVATOR: u16 = 503;
+// FNV function numbers and parameter types from xEdit wbDefinitionsFNV.pas, wbCTDAFunctions.
+// In particular the last two do not have the same ordinal as the SCDA opcodes.
+pub const CTDA_GET_POS: u16 = 6;
+pub const CTDA_IS_MOVING: u16 = 25;
+pub const CTDA_MENU_MODE: u16 = 36;
+pub const CTDA_IS_WEAPON_SKILL_TYPE: u16 = 109;
+pub const CTDA_IS_IDLE_PLAYING: u16 = 112;
+pub const CTDA_GET_CURRENT_AI_PROCEDURE: u16 = 143;
+pub const CTDA_GET_FURNITURE_MARKER_ID: u16 = 160;
+pub const CTDA_IS_CURRENT_FURNITURE_REF: u16 = 162;
+pub const CTDA_IS_CURRENT_FURNITURE_OBJ: u16 = 163;
+pub const CTDA_GET_DESTROYED: u16 = 203;
+pub const CTDA_HAS_MAGIC_EFFECT: u16 = 214;
+pub const CTDA_IS_SPELL_TARGET: u16 = 223;
+pub const CTDA_GET_IN_CELL_PARAM: u16 = 230;
+pub const CTDA_GET_RESTRAINED: u16 = 244;
+pub const CTDA_GET_FRIEND_HIT: u16 = 288;
+pub const CTDA_IS_ESSENTIAL: u16 = 354;
+pub const CTDA_IS_PLAYER_MOVING_INTO_NEW_SPACE: u16 = 358;
+pub const CTDA_IS_CHILD: u16 = 365;
+pub const CTDA_GET_HIT_LOCATION: u16 = 391;
+pub const CTDA_IS_PC_1ST_PERSON: u16 = 392;
+pub const CTDA_IS_WEAPON_IN_LIST: u16 = 399;
+pub const CTDA_GET_VATS_VALUE: u16 = 408;
+pub const CTDA_IS_ACTOR_TALKING_THROUGH_ACTIVATOR: u16 = 430;
+pub const CTDA_IS_LAST_IDLE_PLAYED: u16 = 451;
+pub const CTDA_GET_MAP_MARKER_VISIBLE: u16 = 492;
+// 503 is GetRadiationLevel (ambient exposure), not accumulated RadiationRads (AV 54).
+pub const CTDA_GET_RADIATION_LEVEL: u16 = 503;
+pub const CTDA_IS_COMBAT_TARGET: u16 = 515;
+pub const CTDA_IS_PS3: u16 = 523;
+pub const CTDA_IS_WIN32: u16 = 524;
+pub const CTDA_GET_CASINO_WINNING_STAGE: u16 = 610;
+pub const CTDA_PLAYER_IN_REGION: u16 = 612;
 pub const CTDA_GET_QUEST_COMPLETED: u16 = 546;
 pub const CTDA_IS_GORE_DISABLED: u16 = 550;
 pub const CTDA_GET_REPUTATION: u16 = 573;
@@ -2731,21 +2857,58 @@ pub const CTDA_GET_IS_CURRENT_PACKAGE: u16 = 161;
 pub const CTDA_IS_SNEAKING: u16 = 286;
 pub const CTDA_GET_IS_CREATURE_TYPE: u16 = 438;
 pub const CTDA_GET_FACTION_RELATION: u16 = 450;
+pub const CTDA_GET_SCALE: u16 = 24;
+pub const CTDA_GET_DISPOSITION: u16 = 76;
+pub const CTDA_IS_GREETING_PLAYER: u16 = 123;
+pub const CTDA_GET_DIALOGUE_EMOTION: u16 = 435;
+pub const CTDA_GET_DIALOGUE_EMOTION_VALUE: u16 = 436;
+pub const CTDA_GET_IS_ALIGNMENT: u16 = 474;
+pub const CTDA_GET_TRESPASS_WARNING_LEVEL: u16 = 144;
+pub const CTDA_IS_TRESPASSING: u16 = 145;
+pub const CTDA_GET_HEADING_ANGLE: u16 = 99;
+pub const CTDA_IS_RAINING: u16 = 62;
+pub const CTDA_GET_ATTACKED: u16 = 63;
+pub const CTDA_GET_ARMOR_RATING: u16 = 81;
+pub const CTDA_GET_IS_USED_ITEM: u16 = 246;
+pub const CTDA_GET_IS_USED_ITEM_TYPE: u16 = 247;
+pub const CTDA_GET_USED_ITEM_ACTIVATE: u16 = 259;
+pub const CTDA_GET_IS_OBJECT_TYPE: u16 = 433;
+pub const CTDA_IS_SWIMMING: u16 = 185;
+pub const CTDA_IS_RUNNING: u16 = 287;
+pub const CTDA_IS_FACING_UP: u16 = 106;
+pub const CTDA_IS_LEFT_UP: u16 = 285;
+pub const CTDA_IS_OWNER: u16 = 278;
+pub const CTDA_EXISTS: u16 = 415;
+pub const CTDA_GET_GROUP_MEMBER_COUNT: u16 = 416;
+pub const CTDA_GET_GROUP_TARGET_COUNT: u16 = 417;
+pub const CTDA_GET_VATS_TARGET_HEIGHT: u16 = 235;
+pub const CTDA_GET_VATS_RIGHT_AREA_FREE: u16 = 518;
+pub const CTDA_GET_VATS_LEFT_AREA_FREE: u16 = 519;
+pub const CTDA_GET_VATS_BACK_AREA_FREE: u16 = 520;
+pub const CTDA_GET_VATS_FRONT_AREA_FREE: u16 = 521;
+pub const CTDA_GET_VATS_RIGHT_TARGET_VISIBLE: u16 = 525;
+pub const CTDA_GET_VATS_LEFT_TARGET_VISIBLE: u16 = 526;
+pub const CTDA_GET_VATS_BACK_TARGET_VISIBLE: u16 = 527;
+pub const CTDA_GET_VATS_FRONT_TARGET_VISIBLE: u16 = 528;
 
-static UNIMPLEMENTED_CTDA_LOGGED: [std::sync::atomic::AtomicU64; 64] =
-    [const { std::sync::atomic::AtomicU64::new(0) }; 64];
+// One bit per u16 (including extender IDs) and a hard cap on actual stderr output.
+static UNIMPLEMENTED_CTDA_LOGGED: [std::sync::atomic::AtomicU64; 1024] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 1024];
+static CTDA_LOG_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// Log an unimplemented `CTDA` function once per process (returns `true` the first time).
+/// Returns true on the first observation of this function, even after the log budget runs out.
 pub fn note_unimplemented_ctda(func_id: u16) -> bool {
-    let idx = (func_id as usize) & 0x0FFF;
+    use std::sync::atomic::Ordering::Relaxed;
+    let idx = usize::from(func_id);
     let bit = 1u64 << (idx % 64);
-    let prev = UNIMPLEMENTED_CTDA_LOGGED[idx / 64].fetch_or(bit, std::sync::atomic::Ordering::Relaxed);
-    if prev & bit == 0 {
-        eprintln!("[ctda] condition function {func_id} unimplemented or lacking runtime data: evaluating as 0");
-        true
-    } else {
-        false
+    let word = &UNIMPLEMENTED_CTDA_LOGGED[idx / 64];
+    if word.load(Relaxed) & bit != 0 || word.fetch_or(bit, Relaxed) & bit != 0 {
+        return false;
     }
+    if CTDA_LOG_COUNT.fetch_add(1, Relaxed) < 32 {
+        eprintln!("[ctda] unsupported condition or missing data for function {func_id}, rejecting term");
+    }
+    true
 }
 
 /// Extracted dialogue skill or S.P.E.C.I.A.L. check metadata from an `INFO`'s `CTDA` list.
@@ -2843,7 +3006,7 @@ pub fn fnv_voice_rel_path(
 }
 
 /// Evaluate a single `CTDA` condition. Returns `Some(bool)` for supported functions,
-/// or `None` for unknown/untracked engine functions so callers can decide strict vs lenient handling.
+/// or `None` for an unsupported query or missing input. Use `eval_conditions` for OR groups.
 pub fn eval_condition(cond: &Condition, ctx: &ConditionContext) -> Option<bool> {
     eval_condition_inner(cond, ctx, None)
 }
@@ -2899,6 +3062,181 @@ pub fn effective_faction_rank(
         .unwrap_or(-1)
 }
 
+/// REGN membership needs both the region data and the player's actual exterior position.
+pub fn player_in_region(
+    esm: &EsmIndex,
+    region: u32,
+    interior: bool,
+    worldspace: Option<u32>,
+    pos: [f32; 3],
+) -> Option<bool> {
+    if region == 0 {
+        return None;
+    }
+    if interior {
+        return Some(false);
+    }
+    let reg = esm.regions.get(&region)?;
+    let wid = worldspace?;
+    if reg.world_id.is_some_and(|id| id != wid) {
+        return Some(false);
+    }
+    if !pos[0].is_finite() || !pos[1].is_finite() {
+        return None;
+    }
+    if !reg.areas.is_empty() {
+        return Some(reg.areas.iter().any(|a| point_in_polygon_2d(pos[0], pos[1], &a.vertices)));
+    }
+    let world = esm.worlds.iter().find(|w| w.form_id == wid)?;
+    let grid = ((pos[0] / 4096.0).floor() as i32, (pos[1] / 4096.0).floor() as i32);
+    Some(world.cells.get(*world.grid_index.get(&grid)?)?.region_ids.contains(&region))
+}
+
+/// Match an active FNV menu mode ID against a `Begin MenuMode` / `MenuMode` argument.
+/// `0` (no arg) matches any active menu; `1` matches any non-console/non-main active menu (`!= 3, 1007`);
+/// any other ID matches itself.
+#[inline]
+pub fn menu_mode_matches(active_menu_id: u32, requested: u32) -> bool {
+    if active_menu_id == 0 {
+        return false;
+    }
+    match requested {
+        0 => true,
+        1 => active_menu_id != 3 && active_menu_id != 1007,
+        other => active_menu_id == other,
+    }
+}
+
+fn flag(v: bool) -> f32 {
+    u8::from(v) as f32
+}
+
+/// xEdit wbVatsValueFunctionEnum. No inference from normal combat or camera LOS.
+fn vats_value(
+    shot: &crate::factions::VatsConditionState,
+    esm: Option<&EsmIndex>,
+    selector: u32,
+    arg: u32,
+) -> Option<f32> {
+    Some(match selector {
+        0 => flag(shot.weapon? == arg),
+        1 => flag(esm?.form_lists.get(&arg)?.entries.contains(&shot.weapon?)),
+        2 => flag(shot.target_base? == arg),
+        3 => flag(esm?.form_lists.get(&arg)?.entries.contains(&shot.target_base?)),
+        4 => shot.distance?,
+        5 => flag(shot.target_part_av? == arg),
+        6 => flag(shot.action? == arg),
+        7 => flag(shot.success?),
+        8 => flag(shot.critical?),
+        11 => flag(shot.fatal?),
+        12 => flag(shot.exploded?),
+        13 => flag(shot.dismembered?),
+        14 => flag(shot.crippled?),
+        15 => flag(esm?.weapons.get(&shot.weapon?)?.anim_type == arg),
+        _ => return None,
+    })
+}
+
+/// The live AI records individual combat targets. A group is one side of the
+/// current engagement. Allied combatants join through a common opponent, so a
+/// second fight involving the same faction elsewhere in the scene stays separate.
+/// Incoming attacks count too (the player has no AI target). Only run the graph
+/// walk on demand, never during ordinary scene sampling or AI ticks.
+fn combat_group_counts(ctx: &ConditionContext, esm: Option<&EsmIndex>, subject: u32) -> Option<(usize, usize)> {
+    use crate::factions::{REACTION_ALLY, REACTION_FRIEND};
+    const PLAYER: u32 = 0x14;
+    let world = &ctx.world;
+    let active = |id| {
+        !ctx.disabled_refs.contains(&id) && !ctx.dead_actors.contains(&id)
+            && (id == PLAYER || world.actors.get(&id).is_some_and(|a| !a.dead && !a.unconscious))
+    };
+    if !world.loaded || !active(subject) {
+        return None;
+    }
+    let mut encounters: HashMap<u32, Vec<u32>> = HashMap::new();
+    for (&id, actor) in &world.actors {
+        if !actor.in_combat || !active(id) {
+            continue;
+        }
+        let target = actor.combat_target;
+        if target == id || target == 0 || !active(target) {
+            if id == subject {
+                return None;
+            }
+            continue;
+        }
+        encounters.entry(id).or_default().push(target);
+        encounters.entry(target).or_default().push(id);
+    }
+    let player_side = |id| id == PLAYER || world.condition_frame().is_some_and(|f| f.player_allies.contains(&id));
+    let ally = |id| {
+        if player_side(subject) && player_side(id) {
+            return true;
+        }
+        let (Some(a), Some(b)) = (world.actors.get(&subject), world.actors.get(&id)) else {
+            return false;
+        };
+        matches!(ctx.faction_runtime.reaction_between(esm, &a.factions, &b.factions), REACTION_ALLY | REACTION_FRIEND)
+    };
+    let mut members = HashSet::from([subject]);
+    let mut opponents = HashSet::new();
+    let mut pending = vec![subject];
+    while let Some(member) = pending.pop() {
+        for &enemy in encounters.get(&member)? {
+            if members.contains(&enemy) {
+                return None; // conflicting combat orders within one side
+            }
+            if opponents.insert(enemy) {
+                for &other in encounters.get(&enemy)? {
+                    if !members.contains(&other) && ally(other) {
+                        if opponents.contains(&other) {
+                            return None;
+                        }
+                        members.insert(other);
+                        pending.push(other);
+                    }
+                }
+            }
+        }
+    }
+    Some((members.len(), opponents.len()))
+}
+
+/// Runtime object forms supported by the index (xEdit wbFormTypeEnum).
+/// Some base records only occur in their typed collections in packed data.
+fn object_form_type(esm: &EsmIndex, id: u32) -> Option<u32> {
+    Some(match esm.base_objects.get(&id).map(|base| &base.sig) {
+        Some(b"ACTI") => 0x15,
+        Some(b"TACT") => 0x16,
+        Some(b"TERM") => 0x17,
+        Some(b"ARMO") => 0x18,
+        Some(b"BOOK") => 0x19,
+        Some(b"CLOT") => 0x1a,
+        Some(b"CONT") => 0x1b,
+        Some(b"DOOR") => 0x1c,
+        Some(b"LIGH") => 0x1e,
+        Some(b"MISC") => 0x1f,
+        Some(b"FURN") => 0x27,
+        Some(b"WEAP") => 0x28,
+        Some(b"AMMO") => 0x29,
+        Some(b"NPC_") => 0x2a,
+        Some(b"CREA") => 0x2b,
+        Some(b"KEYM") => 0x2e,
+        Some(b"ALCH") => 0x2f,
+        Some(b"NOTE") => 0x31,
+        None if esm.talking_activators.contains_key(&id) => 0x16,
+        None if esm.terminals.contains_key(&id) => 0x17,
+        None if esm.armors.contains_key(&id) => 0x18,
+        None if esm.containers.contains_key(&id) => 0x1b,
+        None if esm.weapons.contains_key(&id) => 0x28,
+        None if esm.ammos.contains_key(&id) => 0x29,
+        None if esm.npcs.contains_key(&id) => 0x2a,
+        None if esm.creatures.contains_key(&id) => 0x2b,
+        None if esm.alchs.contains_key(&id) => 0x2f,
+        _ => return None,
+    })
+}
+
 fn eval_condition_inner(
     cond: &Condition,
     ctx: &ConditionContext,
@@ -2907,60 +3245,60 @@ fn eval_condition_inner(
     const PLAYER_REF: u32 = 0x0000_0014;
     const PLAYER_BASE: u32 = 0x0000_0007;
 
+    if cond.cmp_op() > 5 {
+        return None;
+    }
     let target_ref = if ctx.target_ref_id != 0 {
         ctx.target_ref_id
     } else {
         PLAYER_REF
     };
-    let target_base = if ctx.target_base_id != 0 {
-        ctx.target_base_id
-    } else {
-        PLAYER_BASE
+    let resolve_ref = |r| {
+        let player = r == PLAYER_REF || r == PLAYER_BASE;
+        let base = if player {
+            PLAYER_BASE
+        } else {
+            ctx.world
+                .actors
+                .get(&r)
+                .map(|s| s.base_id)
+                .or_else(|| esm?.persistent_actors.get(&r).map(|m| m.base_id))
+                .unwrap_or(r)
+        };
+        (r, base, player)
     };
-    // Resolve CTDA subject reference/base respecting `run_on` (`0=Subject`, `1=Target`, `2=Reference`)
-    // and `operator & 0x02` (`Run On Target`).
     let eff_run_on = if (cond.operator & 0x02) != 0 && cond.run_on == 0 {
         1
     } else {
         cond.run_on
     };
     let (subj_ref, subj_base, subj_is_player) = match eff_run_on {
-        1 => (
-            target_ref,
-            target_base,
-            target_ref == PLAYER_REF || target_base == PLAYER_BASE,
+        0 if ctx.speaker_ref_id == 0 && ctx.speaker_base_id == 0 => resolve_ref(PLAYER_REF),
+        0 if ctx.speaker_base_id == 0 => resolve_ref(ctx.speaker_ref_id),
+        0 => (
+            ctx.speaker_ref_id,
+            ctx.speaker_base_id,
+            ctx.speaker_ref_id == PLAYER_REF || ctx.speaker_base_id == PLAYER_BASE,
         ),
-        2 | 4 if eff_run_on == 4 || cond.reference != 0 => {
-            let r = if eff_run_on == 4 {
-                let Some(linked) = ctx.linked_ref_id else { return Some(false) };
-                linked
-            } else {
-                cond.reference
-            };
-            let is_p = r == PLAYER_REF || r == PLAYER_BASE;
-            let b = if is_p {
-                PLAYER_BASE
-            } else {
-                ctx.world.actors.get(&r).map(|actor| actor.base_id)
-                    .or_else(|| esm.and_then(|e| e.persistent_actors.get(&r).map(|m| m.base_id)))
-                    .unwrap_or(r)
-            };
-            (r, b, is_p)
+        1 if ctx.target_base_id == 0 => resolve_ref(target_ref),
+        1 => (target_ref, ctx.target_base_id, target_ref == PLAYER_REF || ctx.target_base_id == PLAYER_BASE),
+        2 if cond.reference != 0 => resolve_ref(cond.reference),
+        3 => {
+            let target = ctx.world.actors.get(&ctx.speaker_ref_id)?.combat_target;
+            if target == 0 {
+                return None;
+            }
+            resolve_ref(target)
         }
-        _ => {
-            let is_p = ctx.speaker_ref_id == PLAYER_REF
-                || ctx.speaker_base_id == PLAYER_BASE
-                || ctx.speaker_base_id == 0;
-            (ctx.speaker_ref_id, ctx.speaker_base_id, is_p)
-        }
+        4 => resolve_ref(ctx.linked_ref_id.or_else(|| {
+            ctx.world.condition_frame()?.linked_refs.get(&ctx.speaker_ref_id).copied()
+        })?),
+        // A missing reference or unknown selector is never the speaker.
+        _ => return None,
     };
 
-    let resolve_global = |gid: u32| -> f32 {
-        ctx.globals
-            .get(&gid)
-            .copied()
-            .or_else(|| esm.and_then(|e| e.globals.get(&gid).map(|g| g.value)))
-            .unwrap_or(0.0)
+    let resolve_global = |gid: u32| {
+        ctx.globals.get(&gid).copied().or_else(|| esm?.globals.get(&gid).map(|g| g.value))
     };
 
     // Milestone M12: live per-actor snapshot of the subject (when loaded).
@@ -2996,7 +3334,359 @@ fn eval_condition_inner(
         ctx.faction_runtime.effective_factions(r, &base)
     };
 
+    let frame = ctx.world.condition_frame();
+    let activity = frame.and_then(|f| f.actors.get(&subj_ref));
+    let weapon = || {
+        let idx = esm?;
+        if let Some(w) = idx.weapons.get(&subj_base) {
+            return Some(Some(w));
+        }
+        let equipped = if subj_is_player {
+            ctx.equipped_items.iter().find_map(|id| idx.weapons.get(id))
+        } else {
+            subj_state?.equipped.iter().find_map(|id| idx.weapons.get(id))
+        };
+        Some(equipped)
+    };
     let val = match cond.func_id {
+        CTDA_GET_POS => {
+            let pos = if subj_is_player && ctx.world.loaded { ctx.world.player_pos } else { subj_state?.pos };
+            match cond.param1 {
+                88 => pos[0],
+                89 => pos[1],
+                90 => pos[2],
+                _ => return None,
+            }
+        }
+        CTDA_GET_GROUP_MEMBER_COUNT | CTDA_GET_GROUP_TARGET_COUNT => {
+            let (members, targets) = combat_group_counts(ctx, esm, subj_ref)?;
+            if cond.func_id == CTDA_GET_GROUP_MEMBER_COUNT { members as f32 } else { targets as f32 }
+        }
+        CTDA_EXISTS => {
+            // A missing operand uses the actual calling reference. A default context
+            // has no caller. Unloaded records cannot prove that a reference was deleted.
+            if cond.param1 == 0 && eff_run_on == 0 && ctx.speaker_ref_id == 0 {
+                return None;
+            }
+            let id = if cond.param1 == 0 { subj_ref } else { cond.param1 };
+            let known = (id == PLAYER_REF && ctx.world.loaded)
+                || ctx.world.actors.contains_key(&id)
+                || ctx.in_scene_refs.contains(&id)
+                || ctx.world.locks.contains_key(&id)
+                || frame.is_some_and(|f| f.owners.contains_key(&id) || f.other_refs.contains(&id))
+                || esm.is_some_and(|e| {
+                    e.persistent_actors.contains_key(&id)
+                        || e.door_owners.contains_key(&id)
+                        || e.persistent_positions.contains_key(&id)
+                });
+            if id == 0 || !known {
+                return None;
+            }
+            1.0
+        }
+        CTDA_IS_OWNER => {
+            if cond.param1 == 0 {
+                return None;
+            }
+            let owner = ctx.ref_ownership_overrides.get(&subj_ref)
+                .or_else(|| frame?.owners.get(&subj_ref))?;
+            // SetOwnership without an argument stores PlayerRef, XOWN uses the base.
+            let owner_base = |id| if id == PLAYER_REF { PLAYER_BASE } else { id };
+            flag(owner.is_some_and(|id| owner_base(id) == owner_base(cond.param1)))
+        }
+        CTDA_GET_DIALOGUE_EMOTION | CTDA_GET_DIALOGUE_EMOTION_VALUE => {
+            let line = frame?.speech.filter(|s| s.speaker != 0 && s.speaker == subj_ref)?;
+            let emotion = esm?.dialogue().emotions.get(&(line.info, line.number))?;
+            if cond.func_id == CTDA_GET_DIALOGUE_EMOTION {
+                f32::from(emotion.kind)
+            } else {
+                emotion.value as f32
+            }
+        }
+        CTDA_IS_GREETING_PLAYER => {
+            let line = frame?.speech.filter(|s| s.speaker != 0 && s.speaker == subj_ref)?;
+            let topic = esm?.dialogue().topics.get(&line.topic)?;
+            flag(line.target? == PLAYER_REF && topic.edid.eq_ignore_ascii_case("GREETING"))
+        }
+        CTDA_GET_IS_ALIGNMENT => {
+            // The parameter is the FNV alignment enum. The two extreme bands
+            // follow good/neutral/evil in record order, not in karma order.
+            let karma = if subj_is_player {
+                *ctx.actor_values.get(&23)?
+            } else if let Some(&value) = ctx.script_locals.get(&(subj_ref, 0x8000 | 23)) {
+                value
+            } else {
+                let stats = subj_profile()?.stats;
+                if !stats.parsed {
+                    return None;
+                }
+                stats.karma
+            };
+            if !karma.is_finite() || cond.param1 > 4 {
+                return None;
+            }
+            let band = if karma >= 750.0 { 3 } else if karma >= 250.0 { 0 }
+                else if karma <= -750.0 { 4 } else if karma <= -250.0 { 2 } else { 1 };
+            flag(cond.param1 == band)
+        }
+        CTDA_GET_TRESPASS_WARNING_LEVEL => *frame?.trespass_warnings.get(&subj_ref)? as f32,
+        CTDA_IS_TRESPASSING if subj_is_player => flag(frame?.player_trespassing?),
+        CTDA_GET_DISPOSITION => {
+            // SetDisposition currently stores one value per actor, toward the player.
+            // Do not apply that override to a different pair of actors.
+            let other = if cond.param1 == 0 { target_ref } else { cond.param1 };
+            if !matches!(other, PLAYER_REF | PLAYER_BASE) || subj_is_player {
+                return None;
+            }
+            if let Some(&value) = ctx.actor_dispositions.get(&subj_ref) {
+                value.clamp(0, 100) as f32
+            } else {
+                let stats = subj_profile()?.stats;
+                if !stats.parsed {
+                    return None;
+                }
+                let player = ref_factions(PLAYER_REF);
+                let mut modifier = None;
+                for (from, _) in subj_factions() {
+                    for &(to, _) in &player {
+                        let value = ctx.faction_runtime.modifier(esm, from, to);
+                        if value != 0 {
+                            // Multiple conflicting XNAM modifiers need a stacking rule.
+                            if modifier.is_some_and(|old| old != value) {
+                                return None;
+                            }
+                            modifier = Some(value);
+                        }
+                    }
+                }
+                i32::from(stats.disposition_base).saturating_add(modifier.unwrap_or(0)).clamp(0, 100) as f32
+            }
+        }
+        CTDA_GET_SCALE => activity?.scale.filter(|s| *s > 0.0)?,
+        CTDA_GET_HEADING_ANGLE => {
+            let [fx, fy] = activity?.forward_xy?;
+            let position = |id| {
+                if id == PLAYER_REF && ctx.world.loaded {
+                    Some(ctx.world.player_pos)
+                } else {
+                    ctx.world.actors.get(&id).map(|actor| actor.pos)
+                }
+            };
+            let from = position(subj_ref)?;
+            let to = position(cond.param1)?;
+            let (dx, dy) = (to[0] - from[0], to[1] - from[1]);
+            if (dx == 0.0 && dy == 0.0) || (fx == 0.0 && fy == 0.0) {
+                return None;
+            }
+            // Clockwise from forward. Match the engine's (-180, 180] wrap.
+            let angle = (dx * fy - dy * fx).atan2(dx * fx + dy * fy).to_degrees();
+            if angle <= -180.0 { 180.0 } else { angle }
+        }
+        CTDA_GET_ATTACKED => {
+            // Only a hit from an identified third party establishes an attack.
+            // Neither a flinch nor self-inflicted damage supplies that evidence.
+            let source = activity?.attacker?;
+            if source == 0 || source == subj_ref {
+                return None;
+            }
+            1.0
+        }
+        CTDA_GET_IS_USED_ITEM => {
+            let event = frame?.item_uses.get(&subj_ref)?;
+            let requested = cond.param1;
+            if requested == 0 {
+                return None;
+            }
+            if event.base == requested || event.added_lists.contains(&requested) {
+                1.0
+            } else if let Some(list) = esm?.form_lists.get(&requested) {
+                flag(list.entries.contains(&event.base))
+            } else {
+                object_form_type(esm?, requested)?;
+                0.0
+            }
+        }
+        CTDA_GET_USED_ITEM_ACTIVATE => flag(frame?.item_uses.get(&subj_ref)?.activated),
+        CTDA_GET_IS_USED_ITEM_TYPE | CTDA_GET_IS_OBJECT_TYPE => {
+            if !matches!(cond.param1, 0x15..=0x1c | 0x1e | 0x1f | 0x27..=0x2b | 0x2e | 0x2f | 0x31) {
+                return None;
+            }
+            let base = if cond.func_id == CTDA_GET_IS_USED_ITEM_TYPE {
+                frame?.item_uses.get(&subj_ref)?.base
+            } else {
+                subj_base
+            };
+            flag(object_form_type(esm?, base)? == cond.param1)
+        }
+        CTDA_GET_ARMOR_RATING => {
+            // AR is distinct from DT. The NPC snapshot can contain only a CNTO
+            // weapon, so an absent ARMO here cannot establish an unarmored NPC.
+            let idx = esm?;
+            let mut total = (subj_is_player && ctx.world.loaded).then_some(0.0);
+            let mut add = |id: &u32| {
+                if let Some(armor) = idx.armors.get(id) {
+                    *total.get_or_insert(0.0) += f32::from(armor.ar);
+                } else if !idx.weapons.contains_key(id) {
+                    return None;
+                }
+                Some(())
+            };
+            if subj_is_player {
+                ctx.equipped_items.iter().try_for_each(&mut add)?;
+            } else {
+                subj_state?.equipped.iter().try_for_each(&mut add)?;
+            }
+            total?
+        }
+        CTDA_IS_PLAYER_MOVING_INTO_NEW_SPACE => flag(ctx.world.player_moving_into_new_space()?),
+        CTDA_IS_RAINING => flag(frame?.raining?),
+        CTDA_IS_SWIMMING => flag(activity?.swimming?),
+        CTDA_IS_RUNNING => flag(activity?.running?),
+        CTDA_IS_FACING_UP => flag(activity?.facing_up?),
+        CTDA_IS_LEFT_UP => flag(activity?.left_up?),
+        CTDA_IS_MOVING => flag(activity?.moving?),
+        CTDA_IS_PC_1ST_PERSON => flag(frame?.first_person?),
+        CTDA_GET_HIT_LOCATION => activity?.hit_location? as f32,
+        CTDA_GET_FRIEND_HIT => activity?.friend_hits as f32,
+        CTDA_IS_COMBAT_TARGET => flag(cond.param1 != 0 && subj_state?.combat_target == cond.param1),
+        CTDA_GET_CURRENT_AI_PROCEDURE => subj_state?.ai_procedure(
+            ctx.talking_refs.contains(&subj_ref) || ctx.world.talking.contains(&subj_ref),
+            activity,
+        )? as f32,
+        CTDA_IS_IDLE_PLAYING => flag(activity?.idle_playing),
+        CTDA_IS_LAST_IDLE_PLAYED => {
+            let a = activity?;
+            if a.idle_playing && a.last_idle.is_none() {
+                return None;
+            }
+            flag(a.last_idle == Some(cond.param1))
+        }
+        CTDA_IS_CURRENT_FURNITURE_REF => flag(activity?.furniture_ref == Some(cond.param1)),
+        CTDA_IS_CURRENT_FURNITURE_OBJ => {
+            let a = activity?;
+            if a.furniture_ref.is_none() {
+                0.0
+            } else {
+                let base = a.furniture_base?;
+                flag(
+                    base == cond.param1
+                        || esm?.form_lists.get(&cond.param1).is_some_and(|list| list.entries.contains(&base)),
+                )
+            }
+        }
+        CTDA_GET_FURNITURE_MARKER_ID => {
+            let a = activity?;
+            if a.furniture_ref.is_none() {
+                -1.0
+            } else {
+                f32::from(a.furniture_marker?)
+            }
+        }
+        CTDA_IS_WEAPON_SKILL_TYPE => match weapon()? {
+            // The legacy animation-type fallback cannot distinguish Guns from Energy Weapons.
+            Some(w) if w.combat.parsed && (32..=45).contains(&w.combat.skill_av) => {
+                flag(w.combat.skill_av as u32 == cond.param1)
+            }
+            Some(_) => return None,
+            None => 0.0,
+        },
+        CTDA_IS_WEAPON_IN_LIST => {
+            let list = esm?.form_lists.get(&cond.param1)?;
+            flag(weapon()?.is_some_and(|w| list.entries.contains(&w.form_id)))
+        }
+        CTDA_GET_VATS_VALUE => vats_value(frame?.vats.as_ref()?, esm, cond.param1, cond.param2)?,
+        CTDA_GET_VATS_TARGET_HEIGHT => frame?.vats?.target_height?,
+        CTDA_GET_VATS_RIGHT_AREA_FREE
+        | CTDA_GET_VATS_LEFT_AREA_FREE
+        | CTDA_GET_VATS_BACK_AREA_FREE
+        | CTDA_GET_VATS_FRONT_AREA_FREE
+        | CTDA_GET_VATS_RIGHT_TARGET_VISIBLE
+        | CTDA_GET_VATS_LEFT_TARGET_VISIBLE
+        | CTDA_GET_VATS_BACK_TARGET_VISIBLE
+        | CTDA_GET_VATS_FRONT_TARGET_VISIBLE => {
+            // Only the player-fired camera origin has been measured.
+            if cond.param1 != 0 || !subj_is_player || frame?.vats.is_none() {
+                return None;
+            }
+            let space = ctx.vats_camera?;
+            let distance = if cond.func_id >= CTDA_GET_VATS_RIGHT_TARGET_VISIBLE {
+                space.target_visible[usize::from(cond.func_id - CTDA_GET_VATS_RIGHT_TARGET_VISIBLE)]
+            } else {
+                space.area_free[usize::from(cond.func_id - CTDA_GET_VATS_RIGHT_AREA_FREE)]
+            };
+            if distance >= VatsCameraSpace::LIMIT {
+                let rhs = if cond.use_global() { resolve_global(cond.comp_val.to_bits())? } else { cond.comp_val };
+                if rhs >= VatsCameraSpace::LIMIT - 1e-3 {
+                    return None;
+                }
+            }
+            distance
+        }
+        CTDA_GET_DESTROYED => flag(
+            ctx.destroyed_refs.contains(&subj_ref)
+                || ctx.script_locals.get(&(subj_ref, 0xFF02)).is_some_and(|v| *v > 0.5),
+        ),
+        CTDA_HAS_MAGIC_EFFECT | CTDA_IS_SPELL_TARGET => {
+            if cond.param1 == 0 {
+                return None;
+            }
+            let by_source = cond.func_id == CTDA_IS_SPELL_TARGET;
+            flag(frame?.effects.iter().any(|e| {
+                e.target == subj_ref && (if by_source { e.source } else { e.effect }) == cond.param1
+            }))
+        }
+        CTDA_MENU_MODE => flag(frame?.active_menu.is_some_and(|id| menu_mode_matches(id, cond.param1))),
+        CTDA_GET_RESTRAINED => flag(ctx.script_locals.get(&(subj_ref, 0xFF16)).is_some_and(|v| *v != 0.0)),
+        CTDA_GET_MAP_MARKER_VISIBLE => {
+            let value = frame?.map_markers.get(&subj_ref).copied().unwrap_or(0);
+            if value == 2 {
+                2.0
+            } else {
+                let marker = esm?.find_map_marker_by_id(subj_ref)?;
+                let show_all = ctx.script_locals.get(&(PLAYER_REF, 0xFF29)).is_some_and(|v| *v > 0.5);
+                flag(
+                    value == 1 || marker.is_initially_visible() || (show_all && !marker.is_show_all_hidden()),
+                )
+            }
+        }
+        CTDA_GET_CASINO_WINNING_STAGE => f32::from(*frame?.casino_stages.get(&cond.param1)?),
+        CTDA_PLAYER_IN_REGION => {
+            if !ctx.world.loaded && !ctx.is_interior {
+                return None;
+            }
+            flag(player_in_region(
+                esm?,
+                cond.param1,
+                ctx.is_interior,
+                ctx.world.worldspace_id.or(ctx.current_worldspace_id),
+                ctx.world.player_pos,
+            )?)
+        }
+        CTDA_IS_ESSENTIAL => {
+            if let Some(v) = ctx
+                .script_locals
+                .get(&(subj_ref, 0xFF03))
+                .or_else(|| ctx.script_locals.get(&(subj_base, 0xFF03)))
+            {
+                flag(*v != 0.0)
+            } else {
+                flag(subj_state.map(|s| s.essential).or_else(|| subj_profile().map(|p| p.is_essential()))?)
+            }
+        }
+        CTDA_IS_CHILD => {
+            if subj_state.is_some_and(|s| s.is_creature)
+                || (ctx.speaker_is_creature && subj_ref == ctx.speaker_ref_id)
+                || esm?.creatures.contains_key(&subj_base)
+            {
+                0.0
+            } else {
+                let race = (subj_ref == ctx.speaker_ref_id)
+                    .then_some(ctx.speaker_race_id)
+                    .flatten()
+                    .or_else(|| esm?.npcs.get(&subj_base)?.race_id)?;
+                flag(*esm?.race_is_child.get(&race)?)
+            }
+        }
         CTDA_GET_DISTANCE => {
             if cond.param1 == 0 || cond.param1 == PLAYER_REF || eff_run_on == 1 {
                 let dist3 = |a: [f32; 3], b: [f32; 3]| {
@@ -3153,11 +3843,13 @@ fn eval_condition_inner(
             if subj_state.map(|s| s.alerted || s.in_combat).unwrap_or(false) { 1.0 } else { 0.0 }
         }
         CTDA_GET_KNOCKED_STATE => subj_state.map(|s| s.knocked_state as f32).unwrap_or(0.0),
-        CTDA_GET_WEAPON_ANIM_TYPE => match subj_state {
-            // Equipped weapon `DNAM` animation type; unarmed / no weapon reads as `0` (Hand to Hand).
-            Some(s) if !subj_is_player => s.weapon_anim_type.max(0) as f32,
-            _ => return None,
-        },
+        CTDA_GET_WEAPON_ANIM_TYPE => {
+            if subj_is_player {
+                weapon()?.map_or(0.0, |w| w.anim_type as f32)
+            } else {
+                subj_state?.weapon_anim_type.max(0) as f32
+            }
+        }
         CTDA_IS_SNEAKING => {
             let sn = if subj_is_player {
                 ctx.world.player_sneaking
@@ -3175,7 +3867,7 @@ fn eval_condition_inner(
         }
         CTDA_GET_DAY_OF_WEEK => {
             // Match the script VM's GetDayOfWeek for day-specific terminal commands.
-            let days = esm?.find_global_by_edid("GameDaysPassed").map(|g| resolve_global(g.form_id))?;
+            let days = esm?.find_global_by_edid("GameDaysPassed").and_then(|g| resolve_global(g.form_id))?;
             (days.max(0.0) as u32 % 7) as f32
         }
         CTDA_GET_CURRENT_TIME => match ctx.current_hour {
@@ -3260,29 +3952,14 @@ fn eval_condition_inner(
             if (cond.param1 == 1) == ctx.player_is_female { 1.0 } else { 0.0 }
         }
         CTDA_GET_IN_FACTION | CTDA_GET_FACTION_RANK => {
-            let base_fs = if subj_is_player {
-                None
-            } else {
-                esm.and_then(|e| {
-                    e.npcs
-                        .get(&subj_base)
-                        .map(|n| n.factions.as_slice())
-                        .or_else(|| e.creatures.get(&subj_base).map(|c| c.factions.as_slice()))
-                })
-            };
-            let mut rank =
-                effective_faction_rank(subj_ref, cond.param1, &ctx.script_locals, base_fs);
-            // Fall back to pre-populated `ctx.speaker_factions` when `esm` is `None` in unit tests.
-            if rank < 0
-                && base_fs.is_none()
-                && !subj_is_player
-                && subj_ref == ctx.speaker_ref_id
-                && !ctx.script_locals.contains_key(&(subj_ref, faction_local_slot(cond.param1)))
-                && ctx.script_locals.get(&(subj_ref, FACTION_CLEARED_SLOT)).copied().unwrap_or(0.0) <= 0.5
-                && ctx.speaker_factions.contains(&cond.param1)
+            let actor = if subj_is_player { PLAYER_REF } else { subj_ref };
+            let mut memberships = subj_factions();
+            if !subj_is_player && subj_ref == ctx.speaker_ref_id && subj_state.is_none()
+                && !esm.is_some_and(|e| e.npcs.contains_key(&subj_base) || e.creatures.contains_key(&subj_base))
             {
-                rank = 0;
+                memberships.extend(ctx.speaker_factions.iter().map(|&f| (f, 0)));
             }
+            let rank = ctx.faction_runtime.rank_for_query(actor, cond.param1, &ctx.script_locals, &memberships);
             if cond.func_id == CTDA_GET_FACTION_RANK {
                 rank as f32
             } else if rank >= 0 {
@@ -3321,11 +3998,19 @@ fn eval_condition_inner(
                 0.0
             }
         }
-        CTDA_GET_IN_CELL => {
-            let cell_id = if subj_is_player || subj_ref == ctx.speaker_ref_id {
+        CTDA_GET_IN_CELL | CTDA_GET_IN_CELL_PARAM => {
+            let who = if cond.func_id == CTDA_GET_IN_CELL_PARAM && cond.param2 != 0 {
+                cond.param2
+            } else {
+                subj_ref
+            };
+            let cell_id = if who == PLAYER_REF
+                || who == ctx.speaker_ref_id
+                || (ctx.is_interior && ctx.world.actors.contains_key(&who))
+            {
                 ctx.current_cell_id
             } else {
-                esm.and_then(|e| e.persistent_actors.get(&subj_ref))
+                esm.and_then(|e| e.persistent_actors.get(&who))
                     .and_then(|m| match m.home_owner {
                         DoorOwner::Interior { cell_idx } => {
                             esm.and_then(|e| e.interior_cells.get(cell_idx).map(|c| c.form_id))
@@ -3333,12 +4018,17 @@ fn eval_condition_inner(
                         DoorOwner::World { .. } => None,
                     })
             };
-            if cell_id == Some(cond.param1) { 1.0 } else { 0.0 }
+            if cond.func_id == CTDA_GET_IN_CELL_PARAM && cell_id.is_none() {
+                return None;
+            }
+            flag(cell_id == Some(cond.param1))
         }
         CTDA_IS_IN_INTERIOR => {
             if ctx.is_interior { 1.0 } else { 0.0 }
         }
-        CTDA_IS_XBOX => 0.0,
+        // Use the same game platform as SCDA on desktop and handheld.
+        CTDA_IS_XBOX | CTDA_IS_PS3 => 0.0,
+        CTDA_IS_WIN32 => 1.0,
         CTDA_GET_IN_WORLDSPACE => {
             let world_id = if subj_is_player || subj_ref == ctx.speaker_ref_id {
                 ctx.current_worldspace_id
@@ -3440,7 +4130,7 @@ fn eval_condition_inner(
                 0.0
             }
         }
-        CTDA_GET_GLOBAL_VALUE => resolve_global(cond.param1),
+        CTDA_GET_GLOBAL_VALUE => resolve_global(cond.param1)?,
         CTDA_GET_RANDOM_PERCENT => match ctx.random_percent {
             Some(r) => r,
             None => return None,
@@ -3458,7 +4148,12 @@ fn eval_condition_inner(
         }
         CTDA_GET_ACTOR_VALUE | CTDA_GET_BASE_ACTOR_VALUE | CTDA_GET_PERMANENT_ACTOR_VALUE => {
             if subj_is_player {
-                *ctx.actor_values.get(&cond.param1).unwrap_or(&0.0)
+                match ctx.actor_values.get(&cond.param1) {
+                    Some(&value) => value,
+                    // Script-backed actor variables start at zero until first written.
+                    None if (62..=71).contains(&cond.param1) => 0.0,
+                    None => return None,
+                }
             } else {
                 // `SetActorValue`/`ForceActorValue` overrides first, then live / ESM base stats.
                 let slot = 0x8000 | (cond.param1 as u16 & 0x7FFF);
@@ -3470,8 +4165,11 @@ fn eval_condition_inner(
                     } else {
                         s.base_actor_value(cond.param1)
                     };
-                    v.unwrap_or(0.0)
+                    v?
                 } else if let Some(p) = subj_profile() {
+                    if cond.param1 == 16 {
+                        return None;
+                    }
                     let st = ActorConditionState {
                         aggression: p.aggression,
                         confidence: p.stats.confidence,
@@ -3485,9 +4183,9 @@ fn eval_condition_inner(
                         karma: p.stats.karma,
                         ..Default::default()
                     };
-                    st.base_actor_value(cond.param1).unwrap_or(0.0)
+                    st.base_actor_value(cond.param1)?
                 } else {
-                    0.0
+                    return None;
                 }
             }
         }
@@ -3496,10 +4194,8 @@ fn eval_condition_inner(
                 ctx.player_hp_pct.clamp(0.0, 1.0)
             } else if ctx.dead_actors.contains(&subj_ref) {
                 0.0
-            } else if let Some(s) = subj_state.filter(|s| s.max_health > 0.0) {
-                (s.health / s.max_health).clamp(0.0, 1.0)
             } else {
-                1.0
+                subj_state?.health_percentage()?
             }
         }
         CTDA_GET_ITEM_COUNT => {
@@ -3585,14 +4281,7 @@ fn eval_condition_inner(
                 0.0
             }
         }
-        CTDA_GET_DESTRUCTION_STAGE => {
-            let r = if cond.run_on == 2 && cond.reference != 0 {
-                cond.reference
-            } else {
-                subj_ref
-            };
-            if ctx.destroyed_refs.contains(&r) { 1.0 } else { 0.0 }
-        }
+        CTDA_GET_DESTRUCTION_STAGE => f32::from(*frame?.destruction_stages.get(&subj_ref).unwrap_or(&0)),
         CTDA_IS_IN_LIST => {
             let in_list = esm
                 .and_then(|e| e.form_lists.get(&cond.param1))
@@ -3635,7 +4324,15 @@ fn eval_condition_inner(
                 0.0
             }
         }
-        CTDA_IS_ACTOR_TALKING_THROUGH_ACTIVATOR => 0.0,
+        CTDA_IS_ACTOR_TALKING_THROUGH_ACTIVATOR => {
+            let idx = esm?;
+            // Direct TACT speaker, or a SetTalkingActivatorActor binding for this line.
+            let proxy = ctx
+                .talking_refs
+                .iter()
+                .any(|&r| ctx.script_locals.get(&(r, 0xFF2A)).is_some_and(|&v| v as u32 == subj_ref));
+            flag(idx.talking_activators.contains_key(&subj_base) || proxy)
+        }
         CTDA_GET_HAS_NOTE => {
             if ctx.player_notes.contains(&cond.param1) {
                 1.0
@@ -3700,15 +4397,15 @@ fn eval_condition_inner(
         _ => return None,
     };
     let rhs = if cond.use_global() {
-        resolve_global(cond.comp_val.to_bits())
+        resolve_global(cond.comp_val.to_bits())?
     } else {
         cond.comp_val
     };
-    Some(cond.compare_rhs(val, rhs))
+    (val.is_finite() && rhs.is_finite()).then(|| cond.compare_rhs(val, rhs))
 }
 
 /// Evaluate a full `CTDA` condition list respecting Bethesda OR-chaining (`operator & 0x01`).
-/// Unimplemented functions are logged once and evaluated as returning `0`.
+/// An unavailable term cannot satisfy a comparison, including `== 0`. Other OR terms can pass.
 pub fn eval_conditions(conditions: &[Condition], ctx: &ConditionContext) -> bool {
     eval_conditions_inner(conditions, ctx, None)
 }
@@ -3732,26 +4429,15 @@ fn eval_conditions_inner(
         let mut group_ok = false;
         loop {
             let c = &conditions[i];
-            // Milestone M12: functions without an evaluator (or without the data they need) are
-            // logged once and evaluated as returning `0`, like an engine stub, instead of passing.
-            let res = match eval_condition_inner(c, ctx, esm) {
-                Some(b) => b,
-                None => {
-                    note_unimplemented_ctda(c.func_id);
-                    let rhs = if c.use_global() {
-                        let gid = c.comp_val.to_bits();
-                        ctx.globals
-                            .get(&gid)
-                            .copied()
-                            .or_else(|| esm.and_then(|e| e.globals.get(&gid).map(|g| g.value)))
-                            .unwrap_or(0.0)
-                    } else {
-                        c.comp_val
-                    };
-                    c.compare_rhs(0.0, rhs)
+            // Skip the rest of a satisfied disjunction but still consume its OR flags.
+            if !group_ok {
+                match eval_condition_inner(c, ctx, esm) {
+                    Some(ok) => group_ok = ok,
+                    None => {
+                        note_unimplemented_ctda(c.func_id);
+                    }
                 }
-            };
-            group_ok |= res;
+            }
             let chained_or = c.is_or();
             i += 1;
             if !chained_or || i >= conditions.len() {
@@ -3873,8 +4559,32 @@ impl DialogueInfo {
     }
 }
 
+/// Per-response TRDT metadata, separate from the speaker's default AI mood.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DialogueEmotion {
+    pub kind: u8,
+    pub value: i32,
+    pub use_animation: bool,
+}
+
+impl DialogueEmotion {
+    fn from_trdt(data: &[u8]) -> Option<Self> {
+        let kind = u32_le(data.get(..4)?);
+        if kind > 7 || data.get(12) == Some(&0) {
+            return None;
+        }
+        Some(Self {
+            kind: kind as u8,
+            value: i32::from_le_bytes(data.get(4..8)?.try_into().ok()?),
+            use_animation: data.get(20).is_some_and(|flags| flags & 1 != 0),
+        })
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct DialogueDatabase {
+    /// Keyed by remapped INFO ID and authored response number, independent of localized text.
+    pub emotions: std::collections::BTreeMap<(u32, u8), DialogueEmotion>,
     pub topics: HashMap<u32, DialogueTopic>,
     pub infos: Vec<DialogueInfo>,
     pub speaker_infos: HashMap<u32, Vec<usize>>,
@@ -5132,6 +5842,8 @@ pub struct EsmIndex {
     pub npcs: HashMap<u32, NpcRecord>,
     pub creatures: HashMap<u32, CreaRecord>,
     pub races: HashMap<u32, RaceRecord>,
+    /// IsChild condition metadata. Pack v31 contains meshes but omits RACE::DATA.
+    pub race_is_child: HashMap<u32, bool>,
     pub armors: HashMap<u32, ArmorRecord>,
     pub weapons: HashMap<u32, WeaponRecord>,
     pub alchs: HashMap<u32, AlchRecord>,
@@ -5471,6 +6183,7 @@ impl EsmIndex {
         let mut npcs = HashMap::new();
         let mut creatures = HashMap::new();
         let mut races = HashMap::new();
+        let mut race_is_child = HashMap::new();
         let mut armors = HashMap::new();
         let mut weapons = HashMap::new();
         let mut alchs = HashMap::new();
@@ -5632,6 +6345,7 @@ impl EsmIndex {
                 } else if &label == b"RACE" {
                     let data = reader.read_span(pos + 24, group_size - 24)?;
                     parse_races_buf(&data, &mut races)?;
+                    read_child_flags(&data, None, &mut race_is_child)?;
                 } else if &label == b"HAIR" {
                     let data = reader.read_span(pos + 24, group_size - 24)?;
                     parse_hairs_buf(&data, &mut hairs)?;
@@ -5995,6 +6709,7 @@ impl EsmIndex {
             npcs,
             creatures,
             races,
+            race_is_child,
             armors,
             weapons,
             alchs,
@@ -6272,6 +6987,7 @@ impl EsmIndex {
             npcs,
             creatures,
             races,
+            race_is_child: HashMap::new(),
             armors,
             weapons,
             alchs,
@@ -8701,6 +9417,7 @@ impl EsmIndex {
                     apply_creatures_plugin(data, &remapper, &mut self.creatures, &mut report)?;
                 } else if &label == b"RACE" {
                     apply_races_plugin(data, &remapper, &mut self.races, &mut report)?;
+                    read_child_flags(data, Some(&remapper), &mut self.race_is_child)?;
                 } else if &label == b"HAIR" {
                     apply_hairs_plugin(data, &remapper, &mut self.hairs, &mut report)?;
                 } else if &label == b"HDPT" {
@@ -8996,6 +9713,29 @@ impl FormIdRemapper {
     fn remap_condition(&self, mut c: Condition) -> Condition {
         match c.func_id {
             CTDA_GET_DISTANCE
+            | CTDA_GET_DISPOSITION
+            | CTDA_GET_IS_USED_ITEM
+            | CTDA_GET_HEADING_ANGLE
+            | CTDA_IS_OWNER
+            | CTDA_EXISTS
+            | CTDA_GET_VATS_RIGHT_AREA_FREE
+            | CTDA_GET_VATS_LEFT_AREA_FREE
+            | CTDA_GET_VATS_BACK_AREA_FREE
+            | CTDA_GET_VATS_FRONT_AREA_FREE
+            | CTDA_GET_VATS_RIGHT_TARGET_VISIBLE
+            | CTDA_GET_VATS_LEFT_TARGET_VISIBLE
+            | CTDA_GET_VATS_BACK_TARGET_VISIBLE
+            | CTDA_GET_VATS_FRONT_TARGET_VISIBLE
+            | CTDA_GET_IN_CELL_PARAM
+            | CTDA_IS_CURRENT_FURNITURE_REF
+            | CTDA_IS_CURRENT_FURNITURE_OBJ
+            | CTDA_IS_WEAPON_IN_LIST
+            | CTDA_IS_LAST_IDLE_PLAYED
+            | CTDA_HAS_MAGIC_EFFECT
+            | CTDA_IS_SPELL_TARGET
+            | CTDA_IS_COMBAT_TARGET
+            | CTDA_GET_CASINO_WINNING_STAGE
+            | CTDA_PLAYER_IN_REGION
             | CTDA_GET_FACTION_REACTION
             | CTDA_GET_IN_SAME_CELL
             | CTDA_GET_DISABLED
@@ -9036,7 +9776,11 @@ impl FormIdRemapper {
             _ => {}
         }
         match c.func_id {
-            CTDA_GET_FACTION_REACTION
+            CTDA_GET_VATS_VALUE if matches!(c.param1, 0..=3 | 9 | 10) && c.param2 != 0 => {
+                c.param2 = self.remap(c.param2);
+            }
+            CTDA_GET_IN_CELL_PARAM
+            | CTDA_GET_FACTION_REACTION
             | CTDA_GET_FACTION_RANK_DIFFERENCE
             | CTDA_GET_FACTION_COMBAT_REACTION => {
                 if c.param2 != 0 {
@@ -10965,6 +11709,9 @@ fn apply_dialogue_plugin(
                     }
                     for &idx in &removed_set {
                         if let Some(info) = db.infos.get_mut(idx) {
+                            for number in info.response_numbers.drain(..) {
+                                db.emotions.remove(&(info.form_id, number));
+                            }
                             info.responses.clear();
                         }
                     }
@@ -11047,6 +11794,9 @@ fn apply_topic_info_children_plugin(
         if (flags & REC_FLAG_DELETED) != 0 {
             if let Some(&idx) = info_index_by_id.get(&form_id) {
                 let old_dial = db.infos[idx].dial_id;
+                for number in db.infos[idx].response_numbers.drain(..) {
+                    db.emotions.remove(&(form_id, number));
+                }
                 db.infos[idx].responses.clear();
                 if let Some(list) = db.topic_infos.get_mut(&old_dial) {
                     list.retain(|&i| i != idx);
@@ -11067,6 +11817,8 @@ fn apply_topic_info_children_plugin(
         let mut responses = Vec::new();
         let mut response_numbers = Vec::new();
         let mut pending_resp_num: Option<u8> = None;
+        let mut pending_emotion = None;
+        let mut emotions = Vec::new();
         let mut response_sound_id: Option<u32> = None;
         let mut conditions = Vec::new();
         let mut linked_topics = Vec::new();
@@ -11120,10 +11872,8 @@ fn apply_topic_info_children_plugin(
                     }
                 }
                 b"TRDT" if sub_data.len() >= 13 => {
-                    let rn = sub_data[12];
-                    if rn > 0 {
-                        pending_resp_num = Some(rn);
-                    }
+                    pending_resp_num = (sub_data[12] > 0).then_some(sub_data[12]);
+                    pending_emotion = DialogueEmotion::from_trdt(sub_data);
                     if response_sound_id.is_none() && sub_data.len() >= 20 {
                         let sid = u32_le(&sub_data[16..20]);
                         if sid != 0 {
@@ -11136,9 +11886,13 @@ fn apply_topic_info_children_plugin(
                     let rnum = pending_resp_num
                         .take()
                         .unwrap_or((responses.len() + 1).min(255) as u8);
+                    let emotion = pending_emotion.take();
                     if !s.is_empty() {
                         responses.push(s);
                         response_numbers.push(rnum);
+                        if let Some(emotion) = emotion {
+                            emotions.push(((form_id, rnum), emotion));
+                        }
                     }
                 }
                 b"TCLT" if sub_data.len() >= 4 => {
@@ -11234,6 +11988,10 @@ fn apply_topic_info_children_plugin(
                 ex.prompt_override = Some(p);
             }
             if !responses.is_empty() {
+                for &number in &ex.response_numbers {
+                    db.emotions.remove(&(form_id, number));
+                }
+                db.emotions.extend(emotions);
                 ex.responses = responses;
                 ex.response_numbers = response_numbers;
             }
@@ -11276,6 +12034,7 @@ fn apply_topic_info_children_plugin(
             || !follow_up_infos.is_empty()
             || !add_topics.is_empty()
         {
+            db.emotions.extend(emotions);
             let primary_speaker = speaker_ids.first().copied();
             let idx = db.infos.len();
             db.infos.push(DialogueInfo {
@@ -14511,6 +15270,32 @@ fn parse_creatures_buf(buf: &[u8], out: &mut HashMap<u32, CreaRecord>) -> Result
     })
 }
 
+// RACE::DATA contains seven skill pairs, padding, heights, weights, then flags at 32.
+// Track both flag values so a missing field cannot silently satisfy IsChild == 0.
+fn read_child_flags(
+    data: &[u8],
+    remapper: Option<&FormIdRemapper>,
+    flags_by_race: &mut HashMap<u32, bool>,
+) -> Result<()> {
+    walk_records(data, |sig, flags, id, raw| {
+        if &sig != b"RACE" {
+            return Ok(());
+        }
+        let id = remap_opt_id(id, remapper);
+        if flags & REC_FLAG_DELETED != 0 {
+            flags_by_race.remove(&id);
+        } else {
+            let body = maybe_decompress(flags, raw)?;
+            for (name, bytes) in SubrecordIter::new(&body) {
+                if &name == b"DATA" && bytes.len() >= 36 {
+                    flags_by_race.insert(id, u32_le(&bytes[32..36]) & 4 != 0);
+                }
+            }
+        }
+        Ok(())
+    })
+}
+
 fn parse_races_buf(buf: &[u8], out: &mut HashMap<u32, RaceRecord>) -> Result<()> {
     walk_records(buf, |sig, flags, form_id, raw| {
         if &sig != b"RACE" || (flags & REC_FLAG_DELETED) != 0 {
@@ -16965,6 +17750,8 @@ fn parse_topic_info_children(
         let mut responses = Vec::new();
         let mut response_numbers = Vec::new();
         let mut pending_resp_num: Option<u8> = None;
+        let mut pending_emotion = None;
+        let mut emotions = Vec::new();
         let mut response_sound_id: Option<u32> = None;
         let mut conditions = Vec::new();
         let mut linked_topics = Vec::new();
@@ -17021,10 +17808,8 @@ fn parse_topic_info_children(
                     }
                 }
                 b"TRDT" if sub_data.len() >= 13 => {
-                    let rn = sub_data[12];
-                    if rn > 0 {
-                        pending_resp_num = Some(rn);
-                    }
+                    pending_resp_num = (sub_data[12] > 0).then_some(sub_data[12]);
+                    pending_emotion = DialogueEmotion::from_trdt(sub_data);
                     if response_sound_id.is_none() && sub_data.len() >= 20 {
                         let sid = u32_le(&sub_data[16..20]);
                         if sid != 0 {
@@ -17037,9 +17822,13 @@ fn parse_topic_info_children(
                     let rnum = pending_resp_num
                         .take()
                         .unwrap_or((responses.len() + 1).min(255) as u8);
+                    let emotion = pending_emotion.take();
                     if !s.is_empty() {
                         responses.push(s);
                         response_numbers.push(rnum);
+                        if let Some(emotion) = emotion {
+                            emotions.push(((form_id, rnum), emotion));
+                        }
                     }
                 }
                 b"TCLT" if sub_data.len() >= 4 => {
@@ -17132,6 +17921,7 @@ fn parse_topic_info_children(
                 speaker_ids.push(ov);
             }
         }
+        db.emotions.extend(emotions);
         let primary_speaker = speaker_ids.first().copied();
         let idx = db.infos.len();
         db.infos.push(DialogueInfo {
@@ -18868,13 +19658,9 @@ fn parse_cell_children_buf(
                     if (flags & REC_FLAG_STARTS_DEAD) != 0 {
                         actor.starts_dead = true;
                     }
-                    if init_disabled && (xy_bounds.is_some() || actor.edid.is_empty()) {
-                        if is_overlay {
-                            out.actors.retain(|a| a.form_id != form_id);
-                        }
-                        pos += 24 + size;
-                        continue;
-                    }
+                    // Disabled ACHR/ACRE records can become active via Enable or XESP while
+                    // their tile is loaded. Preserve the instance and its original mesh for
+                    // both raw scenes and packed cells. Visibility is resolved by the RPG.
                     let in_bounds = match xy_bounds {
                         Some((min_x, max_x, min_y, max_y)) => {
                             actor.pos[0] >= min_x
@@ -20542,7 +21328,15 @@ fn parse_micn_single(form_id: u32, body: &[u8]) -> MicnRecord {
             b"ICON" => {
                 let s = read_cstr(sub_data);
                 if !s.is_empty() {
-                    icon = ensure_textures_prefix(&s);
+                    let path = normalize_vfs_path(&s);
+                    // MICN accepts TypeIcons relative to Interface/Icons as well
+                    // as fully qualified texture paths. The VFS key is shared
+                    // by the raw renderer and the offline packer.
+                    icon = if path.starts_with("typeicons\\") {
+                        format!("textures\\interface\\icons\\{path}")
+                    } else {
+                        ensure_textures_prefix(&path)
+                    };
                 }
             }
             _ => {}
@@ -22549,6 +23343,248 @@ mod tests {
         out
     }
 
+    fn condition(func_id: u16, param1: u32, comp_val: f32) -> Condition {
+        Condition { operator: 0, comp_val, func_id, param1, param2: 0, run_on: 0, reference: 0 }
+    }
+
+    #[test]
+    fn dialogue_emotions_follow_response_numbers_and_plugin_replacements() {
+        let response = |number: u8, kind: u32, value: i32, text: &str| {
+            let mut trdt = [0u8; 24];
+            trdt[..4].copy_from_slice(&kind.to_le_bytes());
+            trdt[4..8].copy_from_slice(&value.to_le_bytes());
+            trdt[12] = number;
+            trdt[20] = 1;
+            [sub(b"TRDT", &trdt), sub(b"NAM1", text.as_bytes())].concat()
+        };
+        let mut db = DialogueDatabase::default();
+        let id = 0x0300_0111;
+        let first = [response(1, 3, 75, "First"), response(7, 5, 40, "Second"),
+            response(8, 5, 0, ""), sub(b"NAM1", b"No metadata"), response(10, 8, 0, "Unknown")].concat();
+        parse_topic_info_children(&rec(b"INFO", 0, id, &first), 99, &mut db).unwrap();
+        assert_eq!(db.emotions.len(), 2);
+        assert_eq!(db.emotions[&(id, 1)], DialogueEmotion { kind: 3, value: 75, use_animation: true });
+        assert_eq!(db.emotions[&(id, 7)].kind, 5);
+        let remap = FormIdRemapper { master_map: vec![0], plugin_slot: 3 };
+        let mut index = HashMap::from([(id, 0)]);
+        let mut report = PluginApplyReport::default();
+        let apply = |db: &mut DialogueDatabase, idx: &mut HashMap<u32, usize>, report: &mut PluginApplyReport, flags, body: &[u8]| {
+            apply_topic_info_children_plugin(&rec(b"INFO", flags, 0x0100_0111, body), 99, &remap, db, idx, report).unwrap();
+        };
+        apply(&mut db, &mut index, &mut report, 0, &response(6, 0, -5, "Replacement"));
+        assert_eq!(db.emotions.len(), 1);
+        assert_eq!(db.emotions[&(id, 6)].value, -5);
+        apply(&mut db, &mut index, &mut report, REC_FLAG_DELETED, &[]);
+        assert!(db.emotions.is_empty());
+    }
+
+    #[test]
+    fn ctda_alignment_uses_karma_of_the_selected_actor() {
+        let mut ctx = ConditionContext { speaker_ref_id: 91, speaker_base_id: 191, ..Default::default() };
+        let target = |kind| Condition { run_on: 1, ..condition(CTDA_GET_IS_ALIGNMENT, kind, 1.0) };
+        assert_eq!(eval_condition(&target(1), &ctx), None);
+        for (karma, band) in [(-750.0, 4), (-749.0, 2), (-250.0, 2), (-249.0, 1), (0.0, 1),
+            (249.0, 1), (250.0, 0), (749.0, 0), (750.0, 3)] {
+            ctx.actor_values.insert(23, karma);
+            for selector in 0..=4 {
+                assert_eq!(eval_condition(&target(selector), &ctx), Some(selector == band));
+            }
+        }
+        assert_eq!(eval_condition(&target(5), &ctx), None);
+        let subject = condition(CTDA_GET_IS_ALIGNMENT, 4, 1.0);
+        assert_eq!(eval_condition(&subject, &ctx), None);
+        ctx.script_locals.insert((91, 0x8000 | 23), -950.0);
+        assert_eq!(eval_condition(&subject, &ctx), Some(true));
+        assert_eq!(eval_condition(&target(4), &ctx), Some(false));
+        ctx.actor_values.insert(23, f32::NAN);
+        assert_eq!(eval_condition(&target(1), &ctx), None);
+    }
+
+    #[test]
+    fn ctda_unavailable_is_never_zero_and_or_stops_at_the_group_boundary() {
+        let ctx = ConditionContext::default();
+        let unknown = condition(0xfffa, 0, 0.0);
+        let yes = condition(CTDA_GET_STAGE, 1, 0.0);
+        let no = condition(CTDA_GET_STAGE, 1, 1.0);
+        let or = |c: Condition| Condition { operator: c.operator | 1, ..c };
+        for c in [
+            unknown,
+            Condition { operator: 32, comp_val: 1.0, ..unknown },
+            Condition { operator: 4, comp_val: f32::from_bits(44), ..yes },
+            Condition { operator: 0xc0, ..yes },
+            Condition { run_on: 2, ..yes },
+            Condition { run_on: 3, ..yes },
+            Condition { run_on: 4, ..yes },
+            Condition { run_on: 20, ..yes },
+            condition(CTDA_GET_GLOBAL_VALUE, 99, 0.0),
+            condition(CTDA_GET_ACTOR_VALUE, 999, 0.0),
+            condition(CTDA_IS_PC_1ST_PERSON, 0, 0.0),
+            condition(CTDA_GET_VATS_VALUE, 0, 0.0),
+        ] {
+            assert_eq!(eval_condition(&c, &ctx), None, "{c:?}");
+            assert!(!eval_conditions(&[c], &ctx));
+            assert!(!eval_conditions(&[or(c), no], &ctx));
+            assert!(eval_conditions(&[or(c), yes], &ctx));
+            assert!(eval_conditions(&[or(yes), or(c), no, yes], &ctx));
+            assert!(!eval_conditions(&[or(yes), c, no], &ctx));
+            assert!(!eval_conditions(&[yes, or(c)], &ctx));
+        }
+        assert!(eval_conditions(&[], &ctx));
+        assert!(!Condition { operator: 0xe0, ..yes }.compare(0.0));
+        assert!(note_unimplemented_ctda(0xfeee));
+        assert!(note_unimplemented_ctda(0xeeee));
+        assert!(!note_unimplemented_ctda(0xfeee));
+    }
+
+    #[test]
+    fn ctda_groups_follow_live_engagements_and_distinct_opponents() {
+        let mut ctx = ConditionContext { speaker_ref_id: 91, speaker_base_id: 191, ..Default::default() };
+        let world = std::sync::Arc::make_mut(&mut ctx.world);
+        world.loaded = true;
+        let player = 0x14;
+        // 91 and 92 fight the player. 93 attacks 92 in support of the player.
+        // 94 and 95 are fighting a different battle. 96 is unrelated to 91.
+        for (id, faction, target) in [
+            (91, 1, player), (92, 2, player), (93, 3, 92), (94, 1, 95), (95, 3, 94),
+            (96, 4, player), (97, 1, 0), (98, 1, player), (99, 1, player),
+        ] {
+            world.actors.insert(id, ActorConditionState {
+                in_combat: target != 0,
+                combat_target: target,
+                dead: id == 98,
+                unconscious: id == 99,
+                factions: vec![(faction, 0)],
+                ..Default::default()
+            });
+        }
+        world.condition_frame_mut().player_allies.insert(93);
+        let count = |id, run_on, expected| Condition { run_on, ..condition(id, 0, expected) };
+        assert!(eval_conditions(&[count(416, 0, 1.0), count(417, 0, 1.0)], &ctx));
+        ctx.faction_runtime.set_ally(1, 2, false, false);
+        assert!(eval_conditions(&[count(416, 0, 2.0), count(417, 0, 2.0)], &ctx));
+        assert!(eval_conditions(&[count(416, 3, 2.0), count(417, 3, 3.0)], &ctx));
+        ctx.disabled_refs.insert(92);
+        assert!(eval_conditions(&[count(416, 0, 1.0), count(417, 0, 1.0)], &ctx));
+        for id in [97, 98, 99, 100] {
+            assert_eq!(eval_condition(&Condition { reference: id, ..count(416, 2, 0.0) }, &ctx), None);
+        }
+    }
+
+    #[test]
+    fn ctda_uses_combat_targets_explicit_refs_and_live_procedures() {
+        let mut ctx = ConditionContext { speaker_ref_id: 101, speaker_base_id: 201, ..Default::default() };
+        let world = std::sync::Arc::make_mut(&mut ctx.world);
+        world.actors.insert(
+            101,
+            ActorConditionState {
+                combat_target: 102,
+                in_combat: true,
+                health: 50.0,
+                max_health: 100.0,
+                ..Default::default()
+            },
+        );
+        world.actors.insert(
+            102,
+            ActorConditionState {
+                base_id: 202,
+                current_package: 9,
+                current_package_type: i32::from(PACK_TYPE_FOLLOW),
+                health: 15.0,
+                max_health: 60.0,
+                ..Default::default()
+            },
+        );
+        let frame = world.condition_frame_mut();
+        frame.linked_refs.insert(101, 102);
+        frame.destruction_stages.insert(102, 2);
+        ctx.destroyed_refs.insert(102);
+        let on = |run_on, id, val| Condition { run_on, reference: 102, ..condition(id, 0, val) };
+        for run_on in [2, 3, 4] {
+            assert!(eval_conditions(
+                &[on(run_on, 431, 0.25), on(run_on, 143, 11.0), on(run_on, 203, 1.0), on(run_on, 471, 2.0),],
+                &ctx
+            ));
+        }
+        assert!(eval_conditions(&[on(0, 431, 0.5), on(0, 143, 13.0), on(0, 203, 0.0)], &ctx));
+        let world = std::sync::Arc::make_mut(&mut ctx.world);
+        let target = world.actors.get_mut(&102).unwrap();
+        // xNVSE TESPackage::eProcedure ordinals, distinct from PKDT package types.
+        for (package, procedure) in [(PACK_TYPE_PATROL, 41), (PACK_TYPE_GUARD, 44), (PACK_TYPE_SANDBOX, 45)] {
+            target.current_package_type = i32::from(package);
+            assert_eq!(target.ai_procedure(false, None), Some(procedure));
+        }
+        target.sleeping = true;
+        target.dead = true;
+        assert!(eval_conditions(&[on(3, 431, 0.0)], &ctx));
+        assert_eq!(eval_condition(&on(3, 143, 0.0), &ctx), None);
+        let target = std::sync::Arc::make_mut(&mut ctx.world).actors.get_mut(&102).unwrap();
+        target.dead = false;
+        target.max_health = 0.0;
+        assert!(eval_conditions(&[on(3, 143, 8.0)], &ctx));
+        assert_eq!(eval_condition(&on(3, 431, 1.0), &ctx), None);
+    }
+
+    #[test]
+    fn ctda_race_data_and_form_parameters_are_remapped_without_rewriting_selectors() {
+        let mut flags = HashMap::new();
+        let race = |child| {
+            let mut data = [0; 36];
+            data[32] = if child { 4 } else { 1 };
+            rec(b"RACE", REC_FLAG_COMPRESSED, 0x0100_0801, &sub(b"DATA", &data))
+        };
+        let remap = FormIdRemapper { master_map: vec![0], plugin_slot: 3 };
+        read_child_flags(&race(true), Some(&remap), &mut flags).unwrap();
+        assert!(flags[&0x0300_0801]);
+        read_child_flags(&race(false), Some(&remap), &mut flags).unwrap();
+        assert!(!flags[&0x0300_0801]);
+        for id in [76, 99, 246, 278, 415, 518, 519, 520, 521, 525, 526, 527, 528, 612] {
+            assert_eq!(remap.remap_condition(condition(id, 0x0100_0801, 1.0)).param1, 0x0300_0801);
+        }
+        let c = Condition { param2: 0x0100_0801, ..condition(408, 0, 1.0) };
+        assert_eq!(remap.remap_condition(c).param2, 0x0300_0801);
+        assert_eq!(remap.remap_condition(Condition { param1: 15, ..c }).param2, c.param2);
+        let mut region = parse_regn_single(9, &[], None);
+        region.world_id = Some(2);
+        region.areas.push(RegionArea {
+            edge_falloff: 0,
+            vertices: vec![(1.0, 1.0), (5.0, 1.0), (5.0, 5.0), (1.0, 5.0)],
+        });
+        let tmp = std::env::temp_dir().join(format!("openbryo_ctda_flags_{}.esm", std::process::id()));
+        std::fs::write(&tmp, [rec(b"TES4", 0, 0, &[]), grup(b"RACE", 0, &race(true))].concat()).unwrap();
+        let mut esm = EsmIndex::open(&tmp).unwrap();
+        std::fs::remove_file(tmp).unwrap();
+        esm.regions.insert(9, region);
+        let mut ctx = ConditionContext {
+            speaker_race_id: Some(0x0100_0801),
+            speaker_ref_id: 15,
+            speaker_base_id: 45,
+            ..Default::default()
+        };
+        let world = std::sync::Arc::make_mut(&mut ctx.world);
+        world.loaded = true;
+        world.worldspace_id = Some(2);
+        world.player_pos = [3.0, 2.0, 0.0];
+        assert!(eval_conditions_with_esm(&[condition(365, 0, 1.0), condition(612, 9, 1.0)], &ctx, &esm));
+        assert_eq!(player_in_region(&esm, 9, false, Some(2), [7.0; 3]), Some(false));
+        assert_eq!(player_in_region(&esm, 9, false, None, [2.0; 3]), None);
+        assert_eq!(player_in_region(&esm, 10, false, Some(2), [2.0; 3]), None);
+        esm.race_is_child.clear();
+        assert_eq!(eval_condition_with_esm(&condition(365, 0, 0.0), &ctx, &esm), None);
+        ctx.script_locals.insert((80, 0xFF2A), 15.0);
+        assert!(eval_conditions_with_esm(&[condition(430, 0, 0.0)], &ctx, &esm));
+        ctx.talking_refs.insert(80);
+        assert!(eval_conditions_with_esm(&[condition(430, 0, 1.0)], &ctx, &esm));
+        let frame = std::sync::Arc::make_mut(&mut ctx.world).condition_frame_mut();
+        frame.active_menu = Some(1009);
+        frame.casino_stages.insert(70, 3);
+        frame.map_markers.insert(15, 2);
+        assert!(eval_conditions_with_esm(
+            &[condition(36, 1009, 1.0), condition(36, 1, 1.0), condition(610, 70, 3.0), condition(492, 0, 2.0)],
+            &ctx, &esm,
+        ));
+    }
+
     #[test]
     fn esm_roundtrip_base_land_and_persistent_refr() {
         let mut esm_bytes = Vec::new();
@@ -22622,6 +23658,45 @@ mod tests {
         assert_eq!(persist[0].base_id, 0x300);
 
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn menu_icon_resolves_relative_and_qualified_paths_once() {
+        for (src, expected) in [
+            ("TypeIcons/Example.dds", "textures/interface/icons/typeicons/example.dds"),
+            ("Interface/Icons/Other.dds", "textures/interface/icons/other.dds"),
+            ("Textures/Mods/Example.dds", "textures/mods/example.dds"),
+        ] {
+            let record = parse_micn_single(5, &sub(b"ICON", src.as_bytes()));
+            assert_eq!(record.icon, normalize_vfs_path(expected));
+        }
+    }
+
+    #[test]
+    fn disabled_actors_remain_available_in_their_native_tile() {
+        let mut records = Vec::new();
+        for (id, signature, flags, x) in [
+            (21u32, b"ACRE", REC_FLAG_INITIALLY_DISABLED, -2.0f32),
+            (22, b"ACHR", REC_FLAG_INITIALLY_DISABLED, -3.0),
+            (23, b"ACRE", REC_FLAG_INITIALLY_DISABLED, 20.0),
+            (24, b"ACRE", REC_FLAG_DELETED, -1.0),
+        ] {
+            let mut position = [0u8; 24];
+            position[..4].copy_from_slice(&x.to_le_bytes());
+            let mut body = sub(b"NAME", &5u32.to_le_bytes());
+            body.extend(sub(b"DATA", &position));
+            records.extend_from_slice(signature);
+            records.extend_from_slice(&(body.len() as u32).to_le_bytes());
+            records.extend_from_slice(&flags.to_le_bytes());
+            records.extend_from_slice(&id.to_le_bytes());
+            records.extend_from_slice(&[0; 8]);
+            records.extend(body);
+        }
+        let mut cell = CellContents::default();
+        parse_cell_children_buf(&records, &mut cell, Some((-4096.0, 0.0, -1.0, 1.0)), None).unwrap();
+        assert_eq!(cell.actors.iter().map(|a| a.form_id).collect::<Vec<_>>(), [21, 22]);
+        assert!(cell.actors.iter().all(|a| a.initially_disabled));
+        assert!(cell.actors[0].is_creature && !cell.actors[1].is_creature);
     }
 
     #[test]

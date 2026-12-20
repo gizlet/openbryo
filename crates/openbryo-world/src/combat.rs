@@ -3,7 +3,7 @@
 //! - Death / essential pipeline (`Kill`, lethal hits, `Resurrect`) with kill XP, karma and
 //!   `OnDeath` queueing.
 //! - Faction / aggression driven hostility ([`CombatEnv`]).
-//! - NPC weapon damage, spread and fire rate from `WEAP::DATA`/`DNAM` + skill `GMST`s.
+//! - Player and NPC attacks from WEAP, AMMO, BPTD and skill GMSTs.
 //!
 //! Every tunable here is either an ESM field or a `GMST` confirmed present in `FalloutNV.esm`
 //! (defaults below are the `FalloutNV.esm` values, used only when the index lacks the setting,
@@ -23,7 +23,9 @@ use crate::radiant::RadiantAiState;
 use crate::scene::Scene;
 use openbryo_formats::esm::{ActorConditionState, WorldSnapshot};
 use std::collections::HashMap;
-use crate::rpg::{ActorAiState, ActorRuntime, RpgState};
+use crate::rpg::{ActorAiState, ActorRuntime, RpgState, Skill, StealthMovementKind, Trait};
+use crate::stage2::{compute_effective_weapon_stats, AmmoCombatModifiers};
+use crate::layer3::Limb;
 use crate::script::PLAYER_REF_ID;
 
 /// Seconds an essential actor stays unconscious after reaching `0` health.
@@ -159,6 +161,7 @@ pub fn is_player_side(rpg: &RpgState, killer_ref: u32) -> bool {
     killer_ref == PLAYER_REF_ID
         || rpg.player_teammates.contains(&killer_ref)
         || rpg.companions.is_companion(killer_ref)
+        || rpg.world_actors.get(killer_ref).is_some_and(|p| p.is_following_player)
 }
 
 /// Knock an actor unconscious (essential pipeline / `SetUnconscious`).
@@ -335,6 +338,7 @@ pub struct ActorCombatProfile {
     pub assistance: u8,
     /// Governing combat skill for the equipped weapon (NPC `DNAM` skill or `CREA` combat skill).
     pub weapon_skill: f32,
+    pub weapon_id: Option<u32>,
     /// `S.P.E.C.I.A.L.` (`[5; 7]` when the ESM lacks stats).
     pub special: [u8; 7],
     pub unarmed_skill: f32,
@@ -436,13 +440,18 @@ impl<'a> CombatEnv<'a> {
 
     /// Uniform `[0, 1)` from the deterministic combat RNG.
     pub fn next_unit(&mut self) -> f32 {
-        let mut x = self.rng.max(1);
-        x ^= x << 13;
-        x ^= x >> 7;
-        x ^= x << 17;
-        self.rng = x;
-        ((x >> 40) as f32) / ((1u64 << 24) as f32)
+        next_unit(&mut self.rng)
     }
+}
+
+/// Resolve the same live equipment for AI, governing skill and condition queries.
+fn actor_weapon(esm: &EsmIndex, actor: &ActorInstance, rpg: &RpgState) -> Option<u32> {
+    if let Some(ids) = rpg.actor_equipped.get(&actor.form_id) {
+        return ids.iter().rev().copied().find(|id| esm.weapons.contains_key(id));
+    }
+    rpg.companions.get(actor.form_id).and_then(|c| c.equipped_weapon)
+        .or(actor.equipped_weapon_id)
+        .or_else(|| esm.npcs.get(&actor.base_id).and_then(|n| crate::actors::resolve_npc_equipped_weapon(esm, n)))
 }
 
 fn build_profile(
@@ -455,7 +464,7 @@ fn build_profile(
     let base_factions = esm.map(|e| e.actor_base_factions(actor.base_id)).unwrap_or_default();
     let factions = factions_rt.effective_factions(actor.form_id, &base_factions);
     let av = |idx: u32| rpg.script_locals.get(&(actor.form_id, 0x8000 | idx as u16)).copied();
-    let (aggr, conf, assist, special, skills, combat_skill, parsed) = match base {
+    let (aggr, conf, assist, mut special, skills, combat_skill, parsed) = match base {
         Some(p) => (
             p.aggression,
             p.stats.confidence,
@@ -467,7 +476,11 @@ fn build_profile(
         ),
         None => (0, 2, 0, [5; 7], [0; 14], 0, false),
     };
-    let weapon = actor.equipped_weapon_id.and_then(|w| esm.and_then(|e| e.weapons.get(&w)));
+    for (i, value) in special.iter_mut().enumerate() {
+        if let Some(v) = av(5 + i as u32) { *value = v.clamp(0.0, 10.0) as u8; }
+    }
+    let weapon_id = esm.and_then(|e| actor_weapon(e, actor, rpg));
+    let weapon = weapon_id.and_then(|w| esm.and_then(|e| e.weapons.get(&w)));
     let weapon_skill = if actor.is_creature {
         combat_skill as f32
     } else {
@@ -486,10 +499,10 @@ fn build_profile(
         confidence: av(1).map(|v| v.clamp(0.0, 4.0) as u8).unwrap_or(conf),
         assistance: av(57).map(|v| v.clamp(0.0, 2.0) as u8).unwrap_or(assist),
         weapon_skill,
+        weapon_id,
         special,
         unarmed_skill,
-        is_teammate: rpg.player_teammates.contains(&actor.form_id)
-            || rpg.companions.is_companion(actor.form_id),
+        is_teammate: is_player_side(rpg, actor.form_id),
     }
 }
 
@@ -513,9 +526,8 @@ pub fn has_los(collider: &crate::physics::SpatialCollider, from: Vec3, to: Vec3)
         return true;
     }
     collider
-        .raycast_distance(from, dv.scale(1.0 / dl), (dl - 24.0).max(1.0))
-        .map(|wd| wd >= dl - 26.0)
-        .unwrap_or(true)
+        .raycast_distance(from, dv.scale(1.0 / dl), dl - 0.01)
+        .is_none()
 }
 
 /// Eye point of a scene actor.
@@ -539,19 +551,14 @@ pub fn observer_detects_player(
     if !rt.is_alive_active() || rt.unconscious_timer > 0.0 {
         return false;
     }
-    let mut max_d = gmst_f(Some(esm), "fSneakMaxDistance", 2500.0);
-    if !scene.is_interior {
-        max_d *= gmst_f(Some(esm), "fSneakExteriorDistanceMult", 2.0);
-    }
-    let d = player_pos.sub(rt.pos).length();
-    if d > max_d {
-        return false;
+    if let Some(obs) = rt.observation {
+        return (los && obs.seen) || obs.heard.is_some();
     }
     if !rpg.player_sneaking {
-        return los;
+        return los && player_pos.sub(rt.pos).length() <= rpg.gmst.detection_range(scene.is_interior);
     }
     let peye = Vec3::new(player_pos.x, player_pos.y, player_pos.z + crate::physics::PLAYER_CROUCH_EYE);
-    let ev = crate::rpg::evaluate_stealth(&crate::rpg::StealthQuery {
+    let query = crate::rpg::StealthQuery {
         crouching: true,
         player_pos,
         player_eye: peye,
@@ -559,7 +566,7 @@ pub fn observer_detects_player(
         game_hour: rpg.game_hour,
         is_interior: scene.is_interior,
         pipboy_light_on: false,
-        movement: crate::rpg::StealthMovementKind::SneakWalk,
+        movement: StealthMovementKind::Still,
         equipped_armor_weight: rpg.equipped_armor_weight(esm),
         noise_events: &rpg.active_noise_events,
         gmst: &rpg.gmst,
@@ -567,9 +574,11 @@ pub fn observer_detects_player(
         actors: std::slice::from_ref(actor),
         runtimes: std::slice::from_ref(rt),
         collider: &scene.collider,
-    });
-    // Witness evaluation applies to non-hostile observers too: force threat semantics off/on by state.
-    !matches!(ev.state, crate::rpg::StealthState::Hidden | crate::rpg::StealthState::Standing)
+    };
+    let per = crate::rpg::effective_perception(esm, rpg, actor);
+    let light = crate::rpg::scene_light(scene, peye, rpg.game_hour, false);
+    let obs = query.observe(actor, rt, light, los, per);
+    obs.seen || obs.heard.is_some()
 }
 
 /// Build the live world snapshot consumed by `CTDA` evaluation and script opcodes.
@@ -590,8 +599,9 @@ pub fn build_world_snapshot(
     worldspace_id: Option<u32>,
 ) -> WorldSnapshot {
     let mut actors: HashMap<u32, ActorConditionState> = HashMap::with_capacity(scene.actors.len());
-    let peye = Vec3::new(player_pos.x, player_pos.y, player_pos.z + crate::physics::PLAYER_STAND_EYE);
-    let detect_max = gmst_f(Some(esm), "fSneakMaxDistance", 2500.0);
+    let eye_height = if rpg.player_sneaking { crate::physics::PLAYER_CROUCH_EYE } else { crate::physics::PLAYER_STAND_EYE };
+    let peye = player_pos.add(Vec3::Z.scale(eye_height));
+    let detect_max = rpg.gmst.detection_range(scene.is_interior);
     let mut player_in_combat = false;
     for (i, (a, rt)) in scene.actors.iter().zip(runtimes.iter()).enumerate() {
         let profile = esm.actor_base_profile(a.base_id);
@@ -615,7 +625,9 @@ pub fn build_world_snapshot(
         }
         let (los_to_player, detects_player, los_refs) = if refresh_perception {
             let eye = actor_eye(a, rt);
-            let los = alive && eye.sub(peye).length() <= detect_max * 2.0 && has_los(&scene.collider, eye, peye);
+            let los = alive && rt.observation.map(|o| o.los).unwrap_or_else(|| {
+                eye.sub(peye).length() <= detect_max && has_los(&scene.collider, eye, peye)
+            });
             let det = observer_detects_player(esm, rpg, scene, a, rt, player_pos, los);
             let mut refs = Vec::new();
             if alive {
@@ -636,9 +648,7 @@ pub fn build_world_snapshot(
                 .map(|p| (p.los_to_player, p.detects_player, p.los_refs.clone()))
                 .unwrap_or((false, false, Vec::new()))
         };
-        let weapon = a
-            .equipped_weapon_id
-            .or_else(|| esm.npcs.get(&a.base_id).and_then(|n| crate::actors::resolve_npc_equipped_weapon(esm, n)));
+        let weapon = actor_weapon(esm, a, rpg);
         let items: Vec<(u32, u32)> = rpg
             .actor_loot
             .get(&a.form_id)
@@ -729,6 +739,8 @@ pub fn build_world_snapshot(
         player_pos: player_pos.to_array(),
         player_sneaking: rpg.player_sneaking,
         player_in_combat,
+        // Snapshot refreshes and streaming cell seams are not load events.
+        player_entering_space: prev.player_entering_space,
         talking: talking.iter().copied().collect(),
         loaded: true,
         containers: scene.containers.iter().map(|c| (c.form_id, c.initial_items.clone())).collect(),
@@ -744,35 +756,288 @@ pub fn skill_damage_mult(esm: Option<&EsmIndex>, skill: f32) -> f32 {
     (base + mult * skill.clamp(0.0, 100.0) / 100.0).max(0.0)
 }
 
-/// Total weapon spread cone (degrees): `(min spread + spread) x (1 + max(0, fGunSpreadSkillBase
-/// + fGunSpreadSkillMult x skill))`, plus `fGunSpreadArmBase + fGunSpreadArmMult x arm condition`
-/// when an arm is crippled.
+/// A trigger pull costs rounds, independently of the number of projectiles it emits.
+pub fn rounds_per_attack(w: &WeaponRecord) -> u32 {
+    if w.combat.parsed { u32::from(w.combat.ammo_use) } else { 1 }
+}
+
+/// A grenade launcher consumes ammunition, unlike a grenade or mine.
+pub fn is_thrown(w: &WeaponRecord) -> bool {
+    matches!(w.anim_type, 10..=13)
+}
+
+pub fn refire_interval(w: &WeaponRecord) -> f32 {
+    w.refire_interval_secs()
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or_else(|| w.fire_cooldown_secs())
+}
+
+// No base contact distance or bare hand animation is exposed by the index.
+pub const UNARMED_ATTACK_INTERVAL: f32 = 0.55;
+pub fn melee_reach(w: Option<&WeaponRecord>) -> f32 {
+    125.0 * w.map(|w| w.reach).filter(|&v| v > 0.0).unwrap_or(1.0)
+}
+
+fn melee_bonus(esm: Option<&EsmIndex>, strength: u8) -> f32 {
+    strength as f32 * gmst_f(esm, "fAVDMeleeDamageStrengthMult", 0.5)
+        + gmst_f(esm, "fAVDMeleeDamageStrengthOffset", 0.0)
+}
+
+fn next_unit(state: &mut u64) -> f32 {
+    let mut x = (*state).max(1);
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    *state = x;
+    (x >> 40) as f32 / (1u64 << 24) as f32
+}
+
+pub(crate) fn combat_roll(rpg: &mut RpgState) -> f32 {
+    // Advance the existing persisted seed, including during paused VATS playback.
+    next_unit(&mut rpg.rng_seed)
+}
+
+/// Damage carried by one projectile, fixed at launch even if the shooter switches ammo.
+#[derive(Clone, Copy, Debug)]
+pub struct ShotDamage {
+    pub base: f32,
+    pub limb_mult: f32,
+    pub critical: bool,
+    pub sneak: bool,
+    bonus: f32,
+    sneak_mult: f32,
+    dt_mult: f32,
+    dt_add: f32,
+}
+
+impl ShotDamage {
+    fn new(total: f32, count: u32, ammo: AmmoCombatModifiers, w: Option<&WeaponRecord>) -> Self {
+        Self {
+            base: ammo.adjusted(total, 0.0).0 / count as f32,
+            limb_mult: w.map_or(1.0, |w| w.combat.limb_damage_mult.max(0.0)),
+            critical: false,
+            sneak: false,
+            bonus: 0.0,
+            sneak_mult: 1.0,
+            dt_mult: ammo.dt_mult,
+            dt_add: ammo.dt_add,
+        }
+    }
+
+    pub(crate) fn single(
+        esm: Option<&EsmIndex>,
+        rpg: &RpgState,
+        weapon: Option<u32>,
+        base: f32,
+        sneak: bool,
+    ) -> Self {
+        let w = esm.zip(weapon).and_then(|(e, id)| e.weapons.get(&id));
+        let ammo = esm
+            .zip(weapon)
+            .map(|(e, id)| rpg.active_weapon_ammo_modifiers(e, id))
+            .unwrap_or_default();
+        Self::new(base, 1, ammo, w).with_crit(rpg, w, false, sneak)
+    }
+
+    fn with_crit(mut self, rpg: &RpgState, w: Option<&WeaponRecord>, critical: bool, sneak: bool) -> Self {
+        self.critical = critical || sneak;
+        self.sneak = sneak;
+        if self.critical {
+            // CRDT is a flat bonus per projectile, separate from BPTD location damage.
+            let bonus = w.map_or(0.0, |w| w.crit_damage.max(0) as f32);
+            self.bonus = bonus
+                * rpg.cached_perk_mods.crit_damage_mult
+                * if rpg.has_trait(Trait::HeavyHanded) { 0.8 } else { 1.0 };
+        }
+        if sneak {
+            self.sneak_mult = if w.is_none_or(WeaponRecord::is_melee) {
+                rpg.gmst.melee_sneak_crit_mult
+            } else {
+                rpg.gmst.sneak_crit_mult
+            };
+        }
+        self
+    }
+
+    pub fn resolve(self, esm: Option<&EsmIndex>, target_dt: f32, part_mult: f32) -> f32 {
+        let dt = target_dt * self.dt_mult + self.dt_add;
+        mitigate_dt(esm, self.base + self.bonus, dt) * part_mult * self.sneak_mult
+    }
+}
+
+/// Pure preview of one attack. Consume ammo and apply wear once, then roll the projectiles.
+#[derive(Clone, Copy, Debug)]
+pub struct PlayerAttack {
+    pub weapon: Option<u32>,
+    pub skill: u8,
+    pub melee: bool,
+    pub thrown: bool,
+    pub cooldown: f32,
+    pub range: f32,
+    pub spread: f32,
+    pub speed_mult: f32,
+    pub pellets: u32,
+    pub damage: ShotDamage,
+    pub crit_chance: f32,
+    pub vats_bonus: f32,
+    wear: f32,
+}
+
+impl PlayerAttack {
+    pub fn equipped(esm: &EsmIndex, rpg: &RpgState, aimed: bool, movement: StealthMovementKind) -> Self {
+        let special = rpg.effective_special();
+        let Some((w, stats)) = rpg
+            .equipped_weapon
+            .and_then(|id| Some((esm.weapons.get(&id)?, compute_effective_weapon_stats(esm, rpg, id)?)))
+        else {
+            let skill = rpg.skill(Skill::Unarmed);
+            let raw = unarmed_damage(Some(esm), skill as f32) * rpg.weapon_bonuses(true);
+            return Self {
+                weapon: None,
+                skill,
+                melee: true,
+                thrown: false,
+                cooldown: UNARMED_ATTACK_INTERVAL,
+                range: melee_reach(None),
+                spread: 0.0,
+                speed_mult: 1.0,
+                pellets: 1,
+                damage: ShotDamage::new(raw, 1, AmmoCombatModifiers::default(), None),
+                crit_chance: 0.0,
+                vats_bonus: 0.0,
+                wear: 0.0,
+            };
+        };
+        let melee = w.is_melee();
+        let skill = rpg.skill(Skill::from_av_index(w.governing_skill_av()).unwrap_or(Skill::Guns));
+        let cond = rpg.equipped_weapon_condition();
+        let ammo = rpg.active_weapon_ammo_modifiers(esm, w.form_id);
+        let pellets = projectile_count(esm, w, rpg.active_weapon_ammo_id(esm, w.form_id))
+            .saturating_add(stats.split_beam_count.saturating_sub(1))
+            .min(u8::MAX as u32);
+        let raw = (stats.base_damage + if melee { melee_bonus(Some(esm), special[0]) } else { 0.0 })
+            * skill_damage_mult(Some(esm), skill as f32)
+            * rpg.weapon_bonuses(melee)
+            * rpg.gmst.weapon_condition_damage_mult(cond, melee);
+        let range = if melee {
+            melee_reach(Some(w))
+        } else {
+            // DNAM distances are AI preferences. The PROJ record defines physical range.
+            w.projectile_id
+                .and_then(|id| esm.projectiles.get(&id))
+                .map(|p| p.range)
+                .filter(|&v| v.is_finite() && v > 0.0)
+                .unwrap_or(3600.0)
+        };
+        let spread = if melee {
+            0.0
+        } else {
+            let arm = rpg.limb_conditions[Limb::LeftArm.index()].min(rpg.limb_conditions[Limb::RightArm.index()]);
+            let base = stats.min_spread + if aimed { 0.0 } else { stats.spread };
+            let mut mult = spread_mult(Some(esm), skill as f32, arm)
+                + esm.gmst_float("fGunSpreadCondBase", 0.0)
+                + esm.gmst_float("fGunSpreadCondMult", 0.0) * cond / 100.0
+                + requirement_penalty(esm, w, special[0], skill as f32);
+            if rpg.player_sneaking {
+                mult += esm.gmst_float("fGunSpreadCrouchMult", -0.4);
+            }
+            if matches!(
+                movement,
+                StealthMovementKind::Run | StealthMovementKind::Sprint
+            ) {
+                mult += esm.gmst_float("fGunSpreadRunMult", 0.0);
+            }
+            let traits = 1.0 - rpg.vats_accuracy_bonus(false) / 100.0;
+            (base * mult.max(0.0) * traits * ammo.spread_mult + ammo.spread_add).max(0.0)
+        };
+        // crit_chance_bonus already includes perk entry points and equipment bonuses.
+        let chance = special[6] as f32 + rpg.cached_stat_mods.crit_chance_bonus + rpg.trait_crit_chance_bonus();
+        let rate = if w.combat.is_automatic() {
+            w.combat.auto_fire_rate.max(1.0)
+        } else {
+            1.0
+        };
+        Self {
+            weapon: Some(w.form_id),
+            skill,
+            melee,
+            thrown: is_thrown(w),
+            cooldown: stats.fire_cooldown_secs * rpg.fire_cooldown_multiplier(melee),
+            range,
+            spread,
+            speed_mult: stats.projectile_speed_mult * if is_thrown(w) { rpg.trait_throw_speed_mult() } else { 1.0 },
+            pellets,
+            damage: ShotDamage::new(raw, pellets, ammo, Some(w)),
+            crit_chance: chance * w.crit_mult.max(0.0) / rate,
+            vats_bonus: stats.vats_hit_bonus,
+            wear: crate::layer3::weapon_wear(esm, rpg, w, &stats, ammo.condition_wear_mult),
+        }
+    }
+
+    pub fn consume(self, esm: &EsmIndex, rpg: &mut RpgState) -> bool {
+        if self.weapon != rpg.equipped_weapon || !rpg.consume_equipped_shot(esm) {
+            return false;
+        }
+        if let Some(id) = self.weapon.filter(|_| !self.thrown) {
+            crate::layer3::apply_weapon_wear(rpg, id, self.wear);
+        }
+        true
+    }
+
+    /// Throwing knives and spears use direct PROJ impacts. Timed/placed explosives use the fuse system.
+    pub fn explosive_throw(self, esm: &EsmIndex) -> Option<u32> {
+        self.weapon.filter(|id| esm.weapons.get(id).is_some_and(|w| matches!(w.anim_type, 10..=12)))
+    }
+
+    pub fn direction(self, dir: Vec3, rpg: &mut RpgState) -> Vec3 {
+        if self.spread <= 0.0 { return dir; }
+        perturb_dir(dir, self.spread, combat_roll(rpg), combat_roll(rpg))
+    }
+
+    pub fn roll_damage(self, esm: &EsmIndex, rpg: &mut RpgState, sneak: bool, vats: bool) -> ShotDamage {
+        let w = self.weapon.and_then(|id| esm.weapons.get(&id));
+        let chance = self.crit_chance + if vats { rpg.gmst.vats_crit_bonus } else { 0.0 };
+        let crit = w.is_some_and(|w| w.crit_damage > 0) && combat_roll(rpg) * 100.0 < chance;
+        self.damage.with_crit(rpg, w, crit, sneak)
+    }
+}
+
+pub(crate) fn requirement_penalty(esm: &EsmIndex, w: &WeaponRecord, strength: u8, skill: f32) -> f32 {
+    (w.combat.skill_req as f32 - skill).max(0.0) * esm.gmst_float("fWeapSkillReqPenalty", 0.01)
+        + w.combat.strength_req.saturating_sub(strength as u32) as f32
+            * esm.gmst_float("fWeapStrengthReqPenalty", 0.025)
+}
+
+
+/// AMMO DAT2 overrides the weapon count (including a single slug). Zero inherits DNAM.
+pub fn projectile_count(esm: &EsmIndex, w: &WeaponRecord, ammo_id: Option<u32>) -> u32 {
+    ammo_id.and_then(|id| esm.ammos.get(&id)).map(|a| a.proj_per_shot)
+        .filter(|&n| n > 0).unwrap_or_else(|| w.combat.projectile_count.max(1) as u32)
+        .min(u8::MAX as u32)
+}
+
+/// Spread cone in degrees. Apply the same skill and damaged-arm terms to both shooters.
 pub fn weapon_spread_deg(esm: Option<&EsmIndex>, weap: &WeaponRecord, skill: f32, arm_condition: f32) -> f32 {
-    let base = (weap.min_spread.max(0.0) + weap.spread.max(0.0)).max(0.0);
+    (weap.min_spread.max(0.0) + weap.spread.max(0.0)) * spread_mult(esm, skill, arm_condition)
+}
+
+fn spread_mult(esm: Option<&EsmIndex>, skill: f32, arm_condition: f32) -> f32 {
     let skill_term = (gmst_f(esm, "fGunSpreadSkillBase", 0.5)
         + gmst_f(esm, "fGunSpreadSkillMult", -0.005) * skill.clamp(0.0, 100.0))
     .max(0.0);
-    let arm_term = if arm_condition <= 0.0 {
-        (gmst_f(esm, "fGunSpreadArmBase", 0.5) + gmst_f(esm, "fGunSpreadArmMult", -0.5) * (arm_condition / 100.0))
-            .max(0.0)
-    } else {
-        0.0
-    };
-    base * (1.0 + skill_term + arm_term)
+    let arm_term = gmst_f(esm, "fGunSpreadArmBase", 0.5)
+        + gmst_f(esm, "fGunSpreadArmMult", -0.5) * (arm_condition / 100.0).clamp(0.0, 1.0);
+    1.0 + skill_term + arm_term.max(0.0)
 }
 
 /// Per-projectile damage of one NPC shot / swing (before target DT):
 /// `WEAP::DATA` damage split over `DNAM[42]` projectiles, scaled by the skill multiplier; melee adds
 /// the Melee Damage AV (`STR x fAVDMeleeDamageStrengthMult + fAVDMeleeDamageStrengthOffset`).
 pub fn npc_weapon_projectile_damage(esm: Option<&EsmIndex>, weap: &WeaponRecord, profile: &ActorCombatProfile) -> f32 {
-    let count = weap.combat.projectile_count.max(1) as f32;
-    let mut dmg = weap.base_damage as f32 / count;
-    if weap.is_melee() {
-        let str_v = profile.special[0] as f32;
-        dmg += str_v * gmst_f(esm, "fAVDMeleeDamageStrengthMult", 0.5)
-            + gmst_f(esm, "fAVDMeleeDamageStrengthOffset", 0.0);
-    }
-    dmg * skill_damage_mult(esm, profile.weapon_skill)
+    let count = esm.map(|e| projectile_count(e, weap, e.resolve_weapon_ammo(weap)))
+        .unwrap_or(weap.combat.projectile_count.max(1) as u32);
+    let bonus = if weap.is_melee() { melee_bonus(esm, profile.special[0]) } else { 0.0 };
+    (weap.base_damage as f32 + bonus) * skill_damage_mult(esm, profile.weapon_skill) / count as f32
 }
 
 /// Unarmed damage AV: `fAVDUnarmedDamageBase + fAVDUnarmedDamageMult x Unarmed`.
@@ -784,6 +1049,27 @@ pub fn unarmed_damage(esm: Option<&EsmIndex>, unarmed_skill: f32) -> f32 {
 pub fn mitigate_dt(esm: Option<&EsmIndex>, dmg: f32, dt: f32) -> f32 {
     let floor = gmst_f(esm, "fMinDamMultiplier", 0.2);
     (dmg - dt.max(0.0)).max(dmg * floor).max(0.0)
+}
+
+/// A reload gives a ranged actor time for a short lateral move. Only consider positions
+/// reachable without crossing a wall and actually shielded from the target.
+pub(crate) fn reload_cover(
+    collider: &crate::physics::SpatialCollider, eye: Vec3, target: Vec3,
+    radius: f32, side: f32,
+) -> Option<Vec3> {
+    let to = target.sub(eye);
+    let lateral = Vec3::new(to.y, -to.x, 0.0).normalize_or_z();
+    if radius <= 0.0 || lateral.z != 0.0 { return None; }
+    for step in 1..=4 {
+        for sign in [side, -side] {
+            let offset = lateral.scale(sign * radius * step as f32 / 4.0);
+            let candidate = eye.add(offset);
+            if has_los(collider, eye, candidate) && !has_los(collider, target, candidate) {
+                return Some(offset);
+            }
+        }
+    }
+    None
 }
 
 /// Perturb a unit aim direction uniformly inside a cone of `spread_deg` (full angle).

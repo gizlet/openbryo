@@ -372,7 +372,9 @@ pub fn run_test_m8b(
         idx.terminals.insert(terminal.base_id, TerminalRecord {
             form_id: terminal.base_id, edid: terminal.edid.clone(), full_name: terminal.name.clone(),
             desc: String::new(), difficulty: 0, flags: 2, items: vec![
-                TerminalMenuItem { label: "解锁保险箱".into(), result_text: "已执行".into(), ..Default::default() },
+                // Incidental opcode bytes in another statement's payload must do nothing.
+                TerminalMenuItem { label: "解锁保险箱".into(), result_text: "已执行".into(),
+                    result_script: vec![0x15, 0, 2, 0, 0x73, 0x10], ..Default::default() },
                 TerminalMenuItem { label: "诊断例程".into(), result_script: scda,
                     result_refs: vec![safe_ref], ..Default::default() },
             ],

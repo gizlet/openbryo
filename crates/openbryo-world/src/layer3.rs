@@ -13,10 +13,10 @@ use openbryo_formats::esm::{
 use openbryo_formats::math::Vec3;
 
 use crate::actors::ActorInstance;
-use crate::rpg::{compute_damage, ActorRuntime, RpgState, Skill};
+use crate::rpg::{ActorRuntime, RpgState, Skill};
 use crate::scene::Scene;
 use crate::stage2::{
-    compute_damage_with_ammo, compute_effective_weapon_stats, hardcore_stage_modifiers,
+    compute_effective_weapon_stats, hardcore_stage_modifiers,
 };
 
 // ============================================================================
@@ -61,6 +61,7 @@ pub struct GmstRules {
     pub pickpocket_amount_mult: f32,
     pub pickpocket_max_chance: f32,
     pub sneak_base_value: f32,
+    pub sneak_action_mult: f32,
     pub sneak_skill_mult: f32,
     pub sneak_light_mult: f32,
     pub sneak_max_distance: f32,
@@ -85,6 +86,10 @@ impl Default for GmstRules {
 }
 
 impl GmstRules {
+    pub(crate) fn detection_range(&self, interior: bool) -> f32 {
+        self.sneak_max_distance * if interior { 1.0 } else { self.sneak_exterior_dist_mult }
+    }
+
     /// Authentic Fallout: New Vegas defaults (matching `FalloutNV.esm` + engine defaults).
     pub fn authentic_fnv_defaults() -> Self {
         Self {
@@ -121,6 +126,7 @@ impl GmstRules {
             pickpocket_amount_mult: -0.50,
             pickpocket_max_chance: 85.0,
             sneak_base_value: -35.0,
+            sneak_action_mult: 2.0,
             sneak_skill_mult: 0.50,
             sneak_light_mult: 1.40,
             sneak_max_distance: 2500.0,
@@ -173,6 +179,7 @@ impl GmstRules {
             pickpocket_amount_mult: -0.50,
             pickpocket_max_chance: 85.0,
             sneak_base_value: -35.0,
+            sneak_action_mult: 2.0,
             sneak_skill_mult: 0.50,
             sneak_light_mult: 1.40,
             sneak_max_distance: 2500.0,
@@ -215,19 +222,19 @@ impl GmstRules {
             barter_buy_mult: esm.gmst_float("fBarterBuyMult", def.barter_buy_mult),
             barter_sell_base: esm.gmst_float("fBarterSellBase", def.barter_sell_base),
             barter_sell_mult: esm.gmst_float("fBarterSellMult", def.barter_sell_mult),
-            weapon_cond_base: wcond_base.clamp(0.25, 1.0),
-            weapon_cond_mult: wcond_mult.clamp(0.0, 1.0),
+            weapon_cond_base: wcond_base.max(0.0),
+            weapon_cond_mult: wcond_mult.max(0.0),
             melee_cond_base: esm
                 .gmst_float("fDamageMeleeWeapCondBase", def.melee_cond_base)
-                .clamp(0.25, 1.0),
+                .max(0.0),
             armor_cond_base: esm
                 .gmst_float("fArmorRatingConditionBase", def.armor_cond_base)
                 .clamp(0.25, 1.0),
             armor_cond_mult: esm
                 .gmst_float("fArmorRatingConditionMult", def.armor_cond_mult)
                 .clamp(0.0, 1.0),
-            sneak_crit_mult: sneak_mult.clamp(1.25, 5.0),
-            melee_sneak_crit_mult: melee_sneak.clamp(1.25, 5.0),
+            sneak_crit_mult: sneak_mult.max(0.0),
+            melee_sneak_crit_mult: melee_sneak.max(0.0),
             xp_base: esm.gmst_int("iXPBase", def.xp_base as i32).max(50) as u32,
             xp_bump_base: esm.gmst_int("iXPBumpBase", def.xp_bump_base as i32).max(0) as u32,
             level_up_skill_base: esm
@@ -242,13 +249,12 @@ impl GmstRules {
                 .clamp(0.5, 4.0),
             weapon_wear_gun_mult: esm
                 .gmst_float("fDamageToWeaponGunMult", def.weapon_wear_gun_mult)
-                .clamp(0.005, 0.25),
+                .max(0.0),
             move_leg_cond_mult: esm
                 .gmst_float("fMoveLegConditionMult", def.move_leg_cond_mult)
-                .clamp(0.5, 1.0),
+                .max(0.0),
             vats_crit_bonus: esm
-                .gmst_float("fVATSCriticalChanceBonus", def.vats_crit_bonus)
-                .clamp(0.0, 50.0),
+                .gmst_float("fVATSCriticalChanceBonus", def.vats_crit_bonus),
             pickpocket_actor_skill_base: esm
                 .gmst_float("fPickPocketActorSkillBase", def.pickpocket_actor_skill_base)
                 .clamp(0.0, 80.0),
@@ -264,33 +270,16 @@ impl GmstRules {
             pickpocket_max_chance: esm
                 .gmst_float("fPickPocketMaxChance", def.pickpocket_max_chance)
                 .clamp(50.0, 95.0),
-            sneak_base_value: esm
-                .gmst_float("fSneakBaseValue", def.sneak_base_value)
-                .clamp(-80.0, 0.0),
-            sneak_skill_mult: esm
-                .gmst_float("fSneakSkillMult", def.sneak_skill_mult)
-                .clamp(0.1, 2.0),
-            sneak_light_mult: esm
-                .gmst_float("fSneakLightMult", def.sneak_light_mult)
-                .clamp(0.5, 3.0),
-            sneak_max_distance: esm
-                .gmst_float("fSneakMaxDistance", def.sneak_max_distance)
-                .clamp(800.0, 4000.0),
-            sneak_running_mult: esm
-                .gmst_float("fSneakRunningMult", def.sneak_running_mult)
-                .clamp(1.0, 3.0),
-            sneak_boot_weight_base: esm
-                .gmst_float("fSneakBootWeightBase", def.sneak_boot_weight_base)
-                .clamp(2.0, 40.0),
-            sneak_boot_weight_mult: esm
-                .gmst_float("fSneakBootWeightMult", def.sneak_boot_weight_mult)
-                .clamp(0.05, 2.0),
-            sneak_sound_los_mult: esm
-                .gmst_float("fSneakSoundLosMult", def.sneak_sound_los_mult)
-                .clamp(0.02, 1.0),
-            sneak_exterior_dist_mult: esm
-                .gmst_float("fSneakExteriorDistanceMult", def.sneak_exterior_dist_mult)
-                .clamp(1.0, 3.5),
+            sneak_action_mult: esm.gmst_float("fSneakActionMult", def.sneak_action_mult),
+            sneak_base_value: esm.gmst_float("fSneakBaseValue", def.sneak_base_value),
+            sneak_skill_mult: esm.gmst_float("fSneakSkillMult", def.sneak_skill_mult),
+            sneak_light_mult: esm.gmst_float("fSneakLightMult", def.sneak_light_mult),
+            sneak_max_distance: esm.gmst_float("fSneakMaxDistance", def.sneak_max_distance),
+            sneak_running_mult: esm.gmst_float("fSneakRunningMult", def.sneak_running_mult),
+            sneak_boot_weight_base: esm.gmst_float("fSneakBootWeightBase", def.sneak_boot_weight_base),
+            sneak_boot_weight_mult: esm.gmst_float("fSneakBootWeightMult", def.sneak_boot_weight_mult),
+            sneak_sound_los_mult: esm.gmst_float("fSneakSoundLosMult", def.sneak_sound_los_mult),
+            sneak_exterior_dist_mult: esm.gmst_float("fSneakExteriorDistanceMult", def.sneak_exterior_dist_mult),
             hc_dehydration_rate: esm
                 .gmst_float("fHCDehydrationRate", def.hc_dehydration_rate)
                 .clamp(5.0, 120.0),
@@ -347,13 +336,19 @@ impl GmstRules {
         (self.barter_sell_base + self.barter_sell_mult * frac).clamp(0.35, 0.95)
     }
 
+    /// Interpret the leg GMST as the fraction of speed governed by mean leg health.
+    pub(crate) fn leg_speed(&self, limbs: &[f32; 6]) -> f32 {
+        let condition = (limbs[Limb::LeftLeg.index()] + limbs[Limb::RightLeg.index()]) / 200.0;
+        (1.0 - self.move_leg_cond_mult * (1.0 - condition)).clamp(0.0, 1.0)
+    }
+
     /// Weapon damage condition scalar for `cond` in `0.0..=100.0`.
     pub fn weapon_condition_damage_mult(&self, cond: f32, is_melee: bool) -> f32 {
         let c = (cond / 100.0).clamp(0.0, 1.0);
         if is_melee {
-            (self.melee_cond_base + (1.0 - self.melee_cond_base) * c).clamp(0.35, 1.0)
+            (self.melee_cond_base + (1.0 - self.melee_cond_base) * c).max(0.0)
         } else {
-            (self.weapon_cond_base + self.weapon_cond_mult * c).clamp(0.35, 1.0)
+            (self.weapon_cond_base + self.weapon_cond_mult * c).max(0.0)
         }
     }
 
@@ -1004,6 +999,7 @@ pub fn apply_alch_effects(esm: &EsmIndex, form_id: u32, rpg: &mut RpgState) -> A
     let Some(alch) = esm.alchs.get(&form_id) else {
         return out;
     };
+    rpg.record_item_use(crate::script::PLAYER_REF_ID, form_id, false);
     let source_name = if !alch.full_name.is_empty() {
         alch.full_name.clone()
     } else {
@@ -1821,18 +1817,21 @@ pub fn bptd_part_stats(
     is_creature: bool,
     limb: Limb,
 ) -> (f32, f32) {
-    let default_pair = match limb {
+    if let Some(part) = bptd_part_entry(esm, base_id, is_creature, limb) {
+        return (
+            part.damage_mult.max(0.0),
+            part.health_percent as f32,
+        );
+    }
+    default_part_stats(limb)
+}
+
+pub(crate) fn default_part_stats(limb: Limb) -> (f32, f32) {
+    match limb {
         Limb::Head => (2.0, 20.0),
         Limb::Torso => (1.0, 60.0),
         Limb::LeftArm | Limb::RightArm | Limb::LeftLeg | Limb::RightLeg => (1.0, 25.0),
-    };
-    if let Some(part) = bptd_part_entry(esm, base_id, is_creature, limb) {
-        return (
-            part.damage_mult.clamp(0.5, 4.0),
-            (part.health_percent as f32).clamp(10.0, 100.0),
-        );
     }
-    default_pair
 }
 
 /// Apply limb damage to `limb_conds[limb]`; returns `true` if this hit freshly crippled the limb (`>0` -> `0`).
@@ -1846,8 +1845,11 @@ pub fn apply_limb_damage(
 ) -> bool {
     let idx = limb.index();
     let was_intact = limb_conds[idx] > 0.0;
-    let pool = (max_hp.max(20.0) * (limb_health_pct.clamp(10.0, 100.0) / 100.0)).max(12.0);
-    let pct_loss = (dmg.max(0.0) * incoming_limb_mult.clamp(0.1, 2.0) / pool) * 100.0;
+    let pool = max_hp * limb_health_pct / 100.0;
+    if pool <= 0.0 || !was_intact {
+        return false;
+    }
+    let pct_loss = dmg.max(0.0) * incoming_limb_mult.max(0.0) / pool * 100.0;
     limb_conds[idx] = (limb_conds[idx] - pct_loss).clamp(0.0, 100.0);
     was_intact && limb_conds[idx] <= 0.0
 }
@@ -1877,33 +1879,40 @@ pub enum RepairOutcome {
     NotRepairable,
 }
 
-/// Gently degrade weapon condition on fire, honoring installed Max-Condition `IMOD`s and active
-/// `AMEF` `ConditionMod` wear multipliers (e.g. `3.0×` for Surplus ammo, `0.8×` for .223)!
-pub fn degrade_weapon_condition(esm: &EsmIndex, rpg: &mut RpgState, weapon_id: u32) -> f32 {
-    if rpg.god_mode {
-        return 100.0;
+/// Condition percentage spent by one attack. Snapshot the ammo modifier before draining
+/// the clip, since the next available reserve variant may have different AMEF effects.
+pub(crate) fn weapon_wear(
+    esm: &EsmIndex, rpg: &RpgState, weapon: &openbryo_formats::esm::WeaponRecord,
+    stats: &crate::stage2::EffectiveWeaponStats, ammo_wear: f32,
+) -> f32 {
+    if weapon.health <= 0 || rpg.god_mode { return 0.0; }
+    let mult = if weapon.is_melee() {
+        esm.gmst_float("fDamageToWeaponMeleeMult", 0.05)
+    } else if weapon.governing_skill_av() == openbryo_formats::esm::AV_ENERGY_WEAPONS {
+        esm.gmst_float("fDamageToWeaponEnergyMult", 0.04)
+    } else if weapon.anim_type == 9 {
+        esm.gmst_float("fDamageToWeaponLauncherMult", 0.06)
+    } else {
+        rpg.gmst.weapon_wear_gun_mult
+    };
+    let hp = esm.gmst_float("fDamageToWeaponValue", 0.2) + stats.base_damage * mult;
+    (hp * ammo_wear * rpg.trait_wear_multiplier() * 100.0 / stats.max_condition_hp).max(0.0)
+}
+
+pub(crate) fn apply_weapon_wear(rpg: &mut RpgState, id: u32, wear: f32) -> f32 {
+    let condition = (rpg.item_condition(id) - wear).max(0.0);
+    if wear > 0.0 && rpg.item_count(id) > 0 {
+        rpg.set_item_condition(id, condition);
     }
-    let weap_hp = compute_effective_weapon_stats(esm, rpg, weapon_id)
-        .map(|s| s.max_condition_hp.max(40.0))
-        .unwrap_or_else(|| {
-            esm.weapons
-                .get(&weapon_id)
-                .map(|w| w.health.max(40) as f32)
-                .unwrap_or(150.0)
-        });
-    let ammo_wear_mult = rpg
-        .active_weapon_ammo_modifiers(esm, weapon_id)
-        .condition_wear_mult
-        .clamp(0.1, 6.0);
-    let base_wear = (65.0 / weap_hp).clamp(0.15, 0.60);
-    let wear = (base_wear * ammo_wear_mult * rpg.trait_wear_multiplier()).clamp(0.05, 3.0);
-    if let Some(it) = rpg.inventory.iter_mut().find(|i| i.form_id == weapon_id) {
-        it.condition = (it.condition - wear).clamp(5.0, 100.0);
-        let c = it.condition;
-        rpg.item_conditions.insert(weapon_id, c);
-        return c;
-    }
-    100.0
+    rpg.item_condition(id)
+}
+
+pub fn degrade_weapon_condition(esm: &EsmIndex, rpg: &mut RpgState, id: u32) -> f32 {
+    let Some(w) = esm.weapons.get(&id) else { return rpg.item_condition(id); };
+    let Some(stats) = compute_effective_weapon_stats(esm, rpg, id) else { return rpg.item_condition(id); };
+    let ammo = rpg.active_weapon_ammo_modifiers(esm, id);
+    let wear = weapon_wear(esm, rpg, w, &stats, ammo.condition_wear_mult);
+    apply_weapon_wear(rpg, id, wear)
 }
 
 /// Gently degrade equipped armor condition when absorbing a hit (`0.35..=0.65%`).
@@ -2020,6 +2029,7 @@ pub struct ActiveProjectile {
     pub from_player: bool,
     pub shooter_idx: Option<usize>,
     pub sneak_crit: bool,
+    pub(crate) shot: Option<crate::combat::ShotDamage>,
 }
 
 #[derive(Clone, Debug)]
@@ -2051,17 +2061,7 @@ pub fn live_projectile_for_weapon<'a>(esm: &'a EsmIndex, weapon_id: u32) -> Opti
     let weap = esm.weapons.get(&weapon_id)?;
     let pid = weap.projectile_id?;
     let proj = esm.projectiles.get(&pid)?;
-    let edid_low = proj.edid.to_ascii_lowercase();
-    let is_energy = edid_low.contains("plasma") || edid_low.contains("flame") || edid_low.contains("incinerator");
-    if !proj.is_hitscan() || proj.has_explosion() || proj.is_lobber() || is_energy {
-        // High-speed pure bullet tracers with `speed >= 5000` and no explosion stay snappy hitscan
-        if proj.is_hitscan() && !proj.has_explosion() && !is_energy && proj.speed >= 5000.0 {
-            return None;
-        }
-        Some(proj)
-    } else {
-        None
-    }
+    (!proj.is_hitscan() || proj.has_explosion() || proj.is_lobber()).then_some(proj)
 }
 
 /// Spawn a live `ActiveProjectile` driven by real `PROJ` & `EXPL` records from `FalloutNV.esm`.
@@ -2078,7 +2078,7 @@ pub fn spawn_projectile_from_esm(
     shooter_idx: Option<usize>,
 ) -> ActiveProjectile {
     let d = dir.normalize_or_z();
-    let speed = proj.speed.clamp(450.0, 9000.0);
+    let speed = if proj.speed > 0.0 { proj.speed } else { 450.0 };
     let grav_acc = if proj.gravity > 0.01 {
         -proj.gravity * 386.0
     } else {
@@ -2097,15 +2097,14 @@ pub fn spawn_projectile_from_esm(
     let (expl_rad, expl_dmg) = proj
         .explosion_id
         .and_then(|eid| esm.explosions.get(&eid))
-        .map(|ex| (ex.radius.max(120.0), ex.damage.max(base_damage)))
+        .map(|ex| (ex.radius.max(0.0), ex.damage.max(0.0)))
         .unwrap_or((0.0, 0.0));
-    let launch = origin.add(d.scale(24.0));
     ActiveProjectile {
-        pos: launch,
-        prev_pos: launch,
+        pos: origin,
+        prev_pos: origin,
         vel: d.scale(speed),
         gravity: grav_acc,
-        max_range: proj.range.clamp(400.0, 12000.0),
+        max_range: if proj.range > 0.0 { proj.range } else { 3600.0 },
         traveled: 0.0,
         base_damage,
         weapon_id,
@@ -2117,6 +2116,7 @@ pub fn spawn_projectile_from_esm(
         from_player,
         shooter_idx,
         sneak_crit,
+        shot: None,
     }
 }
 
@@ -2139,18 +2139,18 @@ pub fn step_active_projectiles(
         p.prev_pos = p.pos;
         p.vel.z += p.gravity * dt;
         let step_vec = p.vel.scale(dt);
-        let step_len = step_vec.length();
+        let step_len = step_vec.length().min((p.max_range - p.traveled).max(0.0));
         let mut hit_pos: Option<Vec3> = None;
         let mut direct_actor: Option<(usize, f32)> = None;
 
         if step_len > 1e-4 {
-            let dir = step_vec.scale(1.0 / step_len);
+            let dir = step_vec.normalize_or_z();
             let wall_t = scene.collider.raycast_distance(p.pos, dir, step_len);
             let limit = wall_t.unwrap_or(step_len);
 
             // Check actors along the segment
             for (aidx, rt) in runtimes.iter().enumerate() {
-                if !rt.is_alive_active() || p.shooter_idx == Some(aidx) {
+                if !rt.is_alive_active() || rt.unconscious_timer > 0.0 || p.shooter_idx == Some(aidx) {
                     continue;
                 }
                 if let Some(t) = rt.world_aabb.expanded(6.0).intersects_ray(p.pos, dir, limit) {
@@ -2165,7 +2165,7 @@ pub fn step_active_projectiles(
             } else if let Some(wt) = wall_t {
                 hit_pos = Some(p.pos.add(dir.scale(wt)));
             } else {
-                let next = p.pos.add(step_vec);
+                let next = p.pos.add(dir.scale(step_len));
                 if let Some(tz) = scene.collider.terrain().sample(next.x, next.y) {
                     if next.z <= tz + 2.0 {
                         hit_pos = Some(Vec3::new(next.x, next.y, tz + 2.0));
@@ -2221,16 +2221,16 @@ fn resolve_projectile_impact(
                 continue;
             }
             let falloff = (1.0 - 0.65 * (dist / rad.max(1.0))).clamp(0.35, 1.0);
-            let dmg = compute_damage(
-                base_expl * rpg.explosive_damage_multiplier() * falloff,
-                actor.dt,
-                false,
-            );
+            if !crate::combat::has_los(&scene.collider, imp_pos, rt.world_aabb.center()) {
+                continue;
+            }
+            let dmg = crate::combat::mitigate_dt(Some(esm),
+                base_expl * rpg.explosive_damage_multiplier() * falloff, actor.dt);
             let limb = Limb::Torso;
             let (_, hpct) = bptd_part_stats(esm, actor.base_id, actor.is_creature, limb);
             let crippled = apply_limb_damage(&mut rt.limb_conditions, limb, dmg, actor.max_hp, hpct, 1.0);
             rt.hp = (rt.hp - dmg).max(0.0);
-            if proj.from_player {
+            if proj.from_player && !crate::combat::is_player_side(rpg, actor.form_id) {
                 rt.hostile = true;
                 rt.combat_target = Some(crate::script::PLAYER_REF_ID);
             }
@@ -2284,45 +2284,26 @@ fn resolve_projectile_impact(
     if let Some(idx) = direct_actor {
         if let (Some(actor), Some(rt)) = (actors.get(idx), runtimes.get_mut(idx)) {
             let limb = resolve_hit_limb(imp_pos, rt.world_aabb, rt.yaw_rad, actor.is_creature);
-            let (part_mult, hpct) = bptd_part_stats(esm, actor.base_id, actor.is_creature, limb);
-            let sneak_mult = if proj.sneak_crit {
-                rpg.adjust_crit_multiplier(rpg.gmst.sneak_crit_mult)
+            let (dmg, crippled, killed) = if proj.from_player {
+                let damage = proj.shot.unwrap_or_else(|| crate::combat::ShotDamage::single(
+                    Some(esm), rpg, proj.weapon_id, proj.base_damage, proj.sneak_crit,
+                ));
+                let hit = crate::rpg::apply_player_hit(Some(esm), rpg, idx, actor, rt, imp_pos, limb, damage);
+                xp_awarded = hit.xp_awarded;
+                level_up_toast = hit.level_up_toast;
+                (hit.damage, hit.crippled_limb, hit.killed)
             } else {
-                1.0
+                let (part_mult, hpct) = bptd_part_stats(esm, actor.base_id, actor.is_creature, limb);
+                let dmg = crate::combat::mitigate_dt(Some(esm), proj.base_damage, actor.dt) * part_mult;
+                let crippled = apply_limb_damage(&mut rt.limb_conditions, limb, dmg, rt.max_hp, hpct, 1.0);
+                rt.hp = (rt.hp - dmg).max(0.0);
+                rt.hurt_flash = 1.0;
+                rt.flinch_timer = 0.34;
+                let killer = proj.shooter_idx.and_then(|i| actors.get(i)).map_or(0, |a| a.form_id);
+                let killed = rt.hp <= 0.0 && matches!(crate::combat::apply_lethal(Some(esm), rpg, actor, rt, killer),
+                    crate::combat::LethalOutcome::Killed(_));
+                (dmg, crippled, killed)
             };
-            let ammo_mods = if proj.from_player {
-                proj.weapon_id
-                    .map(|wid| rpg.active_weapon_ammo_modifiers(esm, wid))
-                    .unwrap_or_default()
-            } else {
-                Default::default()
-            };
-            let base = compute_damage_with_ammo(proj.base_damage, actor.dt, false, &ammo_mods);
-            let dmg = base * part_mult * sneak_mult;
-            let crippled = apply_limb_damage(&mut rt.limb_conditions, limb, dmg, actor.max_hp, hpct, 1.0);
-            rt.hp = (rt.hp - dmg).max(0.0);
-            if proj.from_player {
-                rt.hostile = true;
-                rt.combat_target = Some(crate::script::PLAYER_REF_ID);
-            }
-            rt.hurt_flash = 1.0;
-            rt.flinch_timer = 0.34;
-            if crippled && matches!(limb, Limb::LeftLeg | Limb::RightLeg) && rt.hp > 0.0 {
-                rt.attack_cooldown = rt.attack_cooldown.max(1.8);
-            }
-            let mut killed = false;
-            if rt.hp <= 0.0 {
-                match crate::combat::apply_lethal(Some(esm), rpg, actor, rt, if proj.from_player { crate::script::PLAYER_REF_ID } else { 0 }) {
-                    crate::combat::LethalOutcome::Killed(ev) => {
-                        killed = true;
-                        xp_awarded = xp_awarded.saturating_add(ev.xp_awarded);
-                        if ev.level_up_toast.is_some() {
-                            level_up_toast = ev.level_up_toast;
-                        }
-                    }
-                    _ => {}
-                }
-            }
             hits.push(ProjectileActorHit {
                 actor_idx: idx,
                 actor_name: actor.name.clone(),
@@ -2603,6 +2584,25 @@ impl WeatherEngine {
         }
     }
 
+    /// WTHR DATA[11], xEdit wbWthrDataClassification. Neither the weather's
+    /// name nor its fog/particle settings identify rain. In a mixed transition
+    /// the precipitation fade points are unavailable in the index.
+    pub fn is_raining(&self, esm: &EsmIndex) -> Option<bool> {
+        let rain = |id| match esm.weathers.get(&id)?.precip_flags & 0x3f {
+            4 => Some(true),
+            1 | 2 | 8 => Some(false),
+            _ => None,
+        };
+        if !(0.0..=1.0).contains(&self.blend) {
+            return None;
+        }
+        if self.blend == 1.0 {
+            return rain(self.active_weather_id);
+        }
+        let previous = rain(self.previous_weather_id?)?;
+        (self.blend == 0.0 || previous == rain(self.active_weather_id)?).then_some(previous)
+    }
+
     /// Sample blended sky, sunlight, ambient, and fog parameters from `WTHR` records at `hour` (`0.0..24.0`).
     pub fn sample(&self, esm: &EsmIndex, hour: f32) -> Option<WeatherAtmosphere> {
         let active = esm
@@ -2861,12 +2861,34 @@ mod tests {
         rpg.add_item(&esm, 0x202, 1);
         rpg.add_item(&esm, 0x401, 1);
 
+        // Distinguish AR from the item's DT when checking the equipment snapshot.
+        esm.armors.get_mut(&0x401).unwrap().ar = 12;
         let _ = rpg.equip_or_use(&esm, 0x201);
+        let condition = |rpg: &RpgState, func_id, param1, comp_val| {
+            use openbryo_formats::esm::{eval_condition_with_esm, Condition};
+            let ctx = rpg.build_condition_context(crate::polish::PLAYER_BASE_ID, None, false, None);
+            let c = Condition { func_id, param1, param2: 0, comp_val, operator: 0, run_on: 0, reference: 0 };
+            eval_condition_with_esm(&c, &ctx, &esm)
+        };
+        assert_eq!(condition(&rpg, 246, 0x201, 1.0), Some(true));
+        assert_eq!(condition(&rpg, 247, 0x2f, 1.0), Some(true));
+        assert_eq!(condition(&rpg, 259, 0, 0.0), Some(true));
         assert_eq!(rpg.effective_special()[0], str0 + 2);
         assert_eq!(rpg.active_effects.len(), 1);
 
         // Equip ENCH armor
         let _ = rpg.equip_or_use(&esm, 0x401);
+        assert_eq!(condition(&rpg, 81, 0, 12.0), Some(true));
+        {
+            use openbryo_formats::esm::{eval_condition_with_esm, ActorConditionState, Condition};
+            let mut npc = rpg.build_condition_context(201, None, false, None);
+            let state = ActorConditionState { equipped: vec![0x401], ..Default::default() };
+            std::sync::Arc::make_mut(&mut npc.world).actors.insert(201, state);
+            let rating = Condition { func_id: 81, param1: 0, param2: 0, comp_val: 12.0, operator: 0, run_on: 0, reference: 0 };
+            assert_eq!(eval_condition_with_esm(&rating, &npc, &esm), Some(true));
+        }
+        assert_eq!(condition(&rpg, 246, 0x201, 0.0), Some(true));
+        assert_eq!(condition(&rpg, 247, 0x18, 1.0), Some(true));
         assert_eq!(rpg.skill(Skill::Speech), speech0 + 5);
 
         // Radiation tiers: 220 -> Minor (-1 END), 620 -> Critical (-3 END, -2 AGI, -1 STR)
@@ -3028,6 +3050,19 @@ mod tests {
         for _ in 0..30 { we.step(0.2); }
         let d0 = we.sample(&esm, 14.0).unwrap();
         assert!(d0.is_dust_storm && d0.fog_far < c0.fog_far);
+        assert_eq!(we.is_raining(&esm), Some(false));
+        let mut rainy = esm.weathers[&0x8002].clone();
+        rainy.form_id = 0x8003;
+        rainy.precip_flags = 0x84;
+        esm.weathers.insert(0x8003, rainy);
+        we.force_weather(0x8003, false);
+        assert_eq!(we.is_raining(&esm), Some(false));
+        we.step(0.1);
+        assert_eq!(we.is_raining(&esm), None);
+        we.force_weather(0x8003, true);
+        assert_eq!(we.is_raining(&esm), Some(true));
+        we.force_weather(0x8004, true);
+        assert_eq!(we.is_raining(&esm), None);
         we.sync_from_rpg(None);
         for _ in 0..30 { we.step(0.2); }
         assert!(!we.sample(&esm, 14.0).unwrap().is_dust_storm);

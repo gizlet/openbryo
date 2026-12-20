@@ -24,6 +24,129 @@ pub const REACTION_ENEMY: u8 = 1;
 pub const REACTION_ALLY: u8 = 2;
 pub const REACTION_FRIEND: u8 = 3;
 
+/// Actor activity sampled by the director. The speaker set is also populated by
+/// the combat-only snapshot builder, which has no access to script events.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SceneActivity {
+    pub speakers: HashSet<u32>,
+    /// Shared across dialogue candidates. None until the director samples the scene.
+    pub frame: Option<std::sync::Arc<ConditionFrame>>,
+}
+
+impl FromIterator<u32> for SceneActivity {
+    fn from_iter<I: IntoIterator<Item = u32>>(iter: I) -> Self {
+        Self { speakers: iter.into_iter().collect(), frame: None }
+    }
+}
+
+impl std::ops::Deref for SceneActivity {
+    type Target = HashSet<u32>;
+    fn deref(&self) -> &Self::Target {
+        &self.speakers
+    }
+}
+
+impl std::ops::DerefMut for SceneActivity {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.speakers
+    }
+}
+
+/// A dialogue page or a scripted line. Response numbers may have gaps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SpokenResponse {
+    pub speaker: u32,
+    pub target: Option<u32>,
+    pub topic: u32,
+    pub info: u32,
+    pub number: u8,
+}
+
+/// Supplemental, transient CTDA input. No save slots or FormIDs encoded as floats.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ConditionFrame {
+    pub actors: HashMap<u32, ActorActivity>,
+    pub first_person: Option<bool>,
+    pub raining: Option<bool>,
+    /// Current use events expire when the director replaces the scene snapshot.
+    pub item_uses: HashMap<u32, ItemUse>,
+    pub active_menu: Option<u32>,
+    pub speech: Option<SpokenResponse>,
+    /// Runtime map marker visibility (1 visible, 2 discovered).
+    pub map_markers: HashMap<u32, u8>,
+    pub effects: Vec<ActiveConditionEffect>,
+    pub destruction_stages: HashMap<u32, u8>,
+    pub casino_stages: HashMap<u32, u8>,
+    pub linked_refs: HashMap<u32, u32>,
+    /// An entry with no owner is distinct from an unsampled reference.
+    pub owners: HashMap<u32, Option<u32>>,
+    /// Scene and spawned references outside the actor, lock and ownership tables.
+    pub other_refs: HashSet<u32>,
+    /// Companions, teammates and followers as identified by the combat system.
+    pub player_allies: HashSet<u32>,
+    /// Active warning number by witness. Absence means no alarm was sampled.
+    pub trespass_warnings: HashMap<u32, u32>,
+    pub player_trespassing: Option<bool>,
+    pub vats: Option<VatsConditionState>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ActorActivity {
+    pub moving: Option<bool>,
+    pub running: Option<bool>,
+    pub swimming: Option<bool>,
+    /// World-space facing, including the skeleton's local forward axis.
+    pub forward_xy: Option<[f32; 2]>,
+    /// Signs of the actor root's forward/left projections on world up.
+    /// Absent if no tipped pose has been sampled or the axis is horizontal.
+    pub facing_up: Option<bool>,
+    pub left_up: Option<bool>,
+    pub scale: Option<f32>,
+    pub fleeing: bool,
+    pub finished_package: Option<u32>,
+    pub idle_playing: bool,
+    pub last_idle: Option<u32>,
+    pub furniture_ref: Option<u32>,
+    pub furniture_base: Option<u32>,
+    pub furniture_marker: Option<u8>,
+    /// Body part enum (BPTD), not the engine's compact limb index.
+    pub hit_location: Option<i32>,
+    pub friend_hits: u32,
+    pub attacker: Option<u32>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ItemUse {
+    pub base: u32,
+    pub activated: bool,
+    pub added_lists: Vec<u32>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ActiveConditionEffect {
+    pub target: u32,
+    pub source: u32,
+    pub effect: u32,
+}
+
+/// Only facts known for the particular queued/resolved VATS attack may be supplied.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct VatsConditionState {
+    pub weapon: Option<u32>,
+    pub target_base: Option<u32>,
+    pub target_ref: Option<u32>,
+    pub target_height: Option<f32>,
+    pub distance: Option<f32>,
+    pub target_part_av: Option<u32>,
+    pub action: Option<u32>,
+    pub success: Option<bool>,
+    pub critical: Option<bool>,
+    pub fatal: Option<bool>,
+    pub exploded: Option<bool>,
+    pub dismembered: Option<bool>,
+    pub crippled: Option<bool>,
+}
+
 /// Runtime faction state mutated by scripts (persisted in `SaveData`).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct FactionRuntime {
@@ -79,6 +202,33 @@ impl FactionRuntime {
     /// Player memberships: `PlayerFaction` plus runtime edits on the player reference.
     pub fn player_factions(&self, player_ref: u32) -> Vec<(u32, i8)> {
         self.effective_factions(player_ref, &[(PLAYER_FACTION_ID, 0)])
+    }
+
+    /// Resolve a script or condition query against the same memberships as combat.
+    /// Edits have full form IDs. Only consult legacy local slots when an unrelated
+    /// faction's edit did not reuse the same short slot.
+    pub fn rank_for_query(
+        &self,
+        actor: u32,
+        faction: u32,
+        locals: &HashMap<(u32, u16), f32>,
+        memberships: &[(u32, i8)],
+    ) -> i8 {
+        use crate::esm::{effective_faction_rank, faction_local_slot};
+        if faction == 0 {
+            return -1;
+        }
+        let edits = self.memberships.get(&actor).map(Vec::as_slice).unwrap_or_default();
+        if let Some(&(_, rank)) = edits.iter().find(|&&(id, _)| id == faction) {
+            return rank;
+        }
+        if self.cleared.contains(&actor) {
+            return -1;
+        }
+        if edits.iter().any(|&(id, _)| faction_local_slot(id) == faction_local_slot(faction)) {
+            return memberships.iter().find(|&&(id, _)| id == faction).map_or(-1, |&(_, rank)| rank);
+        }
+        effective_faction_rank(actor, faction, locals, Some(memberships))
     }
 
     /// Directional combat reaction of `from` faction members toward `to` faction members.

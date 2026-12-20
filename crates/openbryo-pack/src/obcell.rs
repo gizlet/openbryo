@@ -7,7 +7,9 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Seek, Write};
+
+mod actor_index;
 use std::path::Path;
 
 use flate2::write::ZlibEncoder;
@@ -65,7 +67,7 @@ pub struct SceneInstanceInspection {
 /// Encode a full `Scene` into compact zlib-compressed `.obcell` bytes (`OBC9` envelope),
 /// storing all `scene.batches` as quantized unique batches and all collider triangles inline.
 pub fn encode_scene(scene: &Scene) -> Vec<u8> {
-    compress_obc9(&encode_scene_raw(scene))
+    encode_scene_with_statics(scene, &[], None, scene.collider.raw_triangles())
 }
 
 /// Encode a `Scene` in Pack v17 instanced format referencing shared meshes in `statics.obstm`.
@@ -75,8 +77,9 @@ pub fn encode_scene_with_statics(
     item_mesh_refs: Option<&HashMap<u32, WorldItemMeshRef>>,
     extra_collider_tris: &[ColliderTri],
 ) -> Vec<u8> {
-    let raw = encode_scene_raw_v17(scene, static_instances, item_mesh_refs, extra_collider_tris);
-    compress_obc9(&raw)
+    let mut spans = Vec::with_capacity(scene.actors.len());
+    let raw = encode_cell(scene, static_instances, item_mesh_refs, extra_collider_tris, &mut spans);
+    actor_index::encode(&raw, &spans, &scene.actors).unwrap_or_else(|| compress_obc9(&raw))
 }
 
 fn compress_obc9(raw: &[u8]) -> Vec<u8> {
@@ -101,6 +104,16 @@ pub fn encode_scene_raw_v17(
     static_instances: &[StaticMeshInstance],
     item_mesh_refs: Option<&HashMap<u32, WorldItemMeshRef>>,
     extra_collider_tris: &[ColliderTri],
+) -> Vec<u8> {
+    encode_cell(scene, static_instances, item_mesh_refs, extra_collider_tris, &mut Vec::new())
+}
+
+fn encode_cell(
+    scene: &Scene,
+    static_instances: &[StaticMeshInstance],
+    item_mesh_refs: Option<&HashMap<u32, WorldItemMeshRef>>,
+    extra_collider_tris: &[ColliderTri],
+    spans: &mut Vec<std::ops::Range<usize>>,
 ) -> Vec<u8> {
     let mut w = BinWriter::with_capacity(512 * 1024);
     w.write_bytes(OBCELL_MAGIC);
@@ -201,6 +214,7 @@ pub fn encode_scene_raw_v17(
     // Pre-skinned actor instances
     w.write_u32(scene.actors.len() as u32);
     for a in &scene.actors {
+        let start = w.len();
         w.write_u32(a.form_id);
         w.write_u32(a.base_id);
         w.write_opt_u32(a.race_id);
@@ -231,6 +245,7 @@ pub fn encode_scene_raw_v17(
         w.write_f32(a.phase);
         write_mesh_batches_quantized(&mut w, &a.batches);
         write_opt_skin_rig_v17(&mut w, a.skin_rig.as_ref());
+        spans.push(start..w.len());
     }
 
     // Loose pickable world items (v17 references statics.obstm when available, else quantized inline batches)
@@ -608,8 +623,11 @@ fn inflate_obc9_if_needed<'a>(bytes: &'a [u8]) -> Result<std::borrow::Cow<'a, [u
         }
         let mut raw = Vec::with_capacity(uncomp_len);
         let mut dec = Decompress::new(true);
-        dec.decompress_vec(&bytes[8..], &mut raw, FlushDecompress::Finish)
+        let status = dec.decompress_vec(&bytes[8..], &mut raw, FlushDecompress::Finish)
             .map_err(|e| FormatError::InvalidData(format!("OBC9 zlib inflate failed: {e}")))?;
+        if status != flate2::Status::StreamEnd || raw.len() != uncomp_len {
+            return Err(FormatError::InvalidData("incomplete OBC9 stream or length mismatch".into()));
+        }
         return Ok(std::borrow::Cow::Owned(raw));
     }
     Ok(std::borrow::Cow::Borrowed(bytes))
@@ -716,11 +734,112 @@ fn read_static_instances(r: &mut BinReader<'_>) -> Result<Vec<StaticMeshInstance
     Ok(out)
 }
 
+fn read_actor(r: &mut BinReader<'_>, is_v17: bool) -> Result<ActorInstance> {
+    let form_id = r.read_u32()?;
+    let base_id = r.read_u32()?;
+    let race_id = r.read_opt_u32()?;
+    let name = r.read_str()?;
+    let edid = r.read_str()?;
+    let is_creature = r.read_bool()?;
+    let is_female = r.read_bool()?;
+    let services = r.read_u32()?;
+    let max_hp = r.read_f32()?;
+    let attack_damage = r.read_f32()?;
+    let dt = r.read_f32()?;
+    // Retired Pack <= v31 glue slots (`hostile_by_default`, `FactionGroup`, `ActorRaidRole`).
+    let _legacy_hostile = r.read_bool()?;
+    let _legacy_faction = r.read_u8()?;
+    let has_ranged_weapon = r.read_bool()?;
+    let _legacy_raid_role = r.read_u8()?;
+    let loot_len = r.read_u32()? as usize;
+    let mut loot_items = Vec::with_capacity(loot_len);
+    for _ in 0..loot_len {
+        loot_items.push((r.read_u32()?, r.read_u32()?));
+    }
+    let transform = r.read_transform()?;
+    let local_aabb = r.read_aabb()?;
+    let local_height = r.read_f32()?;
+    let aabb = r.read_aabb()?;
+    let triangle_count = r.read_u32()? as usize;
+    let phase = r.read_f32()?;
+    let (abatches, skin_rig) = if is_v17 {
+        (read_mesh_batches_quantized(r)?, read_opt_skin_rig_v17(r)?)
+    } else {
+        (read_mesh_batches(r)?, read_opt_skin_rig(r)?)
+    };
+    Ok(ActorInstance {
+        form_id,
+        base_id,
+        race_id,
+        name,
+        edid,
+        is_creature,
+        is_female,
+        services,
+        max_hp,
+        attack_damage,
+        dt,
+        has_ranged_weapon,
+        equipped_weapon_id: None,
+        initially_dead: false,
+        loot_items,
+        transform,
+        local_aabb,
+        local_height,
+        aabb,
+        triangle_count,
+        phase,
+        batches: abatches,
+        skin_rig,
+    })
+}
+
+// Actor metadata lives after the collider in v23+. Share the exact same decoder up
+// to that point, but never pull in static assets or bake collision for a lookup.
+enum DecodedCell {
+    Full(Box<Scene>),
+    Actors(Vec<ActorInstance>),
+}
+
 fn decode_scene_raw(
     bytes: &[u8],
     statics: Option<&StaticMeshPack>,
     is_enabled: Option<&dyn Fn(u32) -> bool>,
 ) -> Result<Scene> {
+    match decode_cell(bytes, statics, is_enabled, false)? {
+        DecodedCell::Full(scene) => Ok(*scene),
+        DecodedCell::Actors(_) => unreachable!("full scene requested"),
+    }
+}
+
+/// Exact reference and base-template lookup share the same bounded file access.
+/// A legacy OBC9 stream without a seek directory needs one sequential inflate.
+pub(crate) fn read_cell_actor(path: &Path, id: u32, by_base: bool) -> Result<Option<ActorInstance>> {
+    let key = if by_base { actor_index::Key::Base(id) } else { actor_index::Key::Reference(id) };
+    let mut file = fs::File::open(path)?;
+    if let Some(actor) = actor_index::lookup(&mut file, key) {
+        return Ok(Some(actor));
+    }
+    file.rewind()?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    Ok(decode_scene_actors(&bytes)?.into_iter().find(|a| key.matches(a.form_id, a.base_id)))
+}
+
+pub(crate) fn decode_scene_actors(bytes: &[u8]) -> Result<Vec<ActorInstance>> {
+    let raw = inflate_obc9_if_needed(bytes)?;
+    match decode_cell(&raw, None, None, true)? {
+        DecodedCell::Actors(actors) => Ok(actors),
+        DecodedCell::Full(_) => unreachable!("only actors requested"),
+    }
+}
+
+fn decode_cell(
+    bytes: &[u8],
+    statics: Option<&StaticMeshPack>,
+    is_enabled: Option<&dyn Fn(u32) -> bool>,
+    only_actors: bool,
+) -> Result<DecodedCell> {
     let mut r = BinReader::new(bytes);
     let magic = r.read_array::<8>()?;
     if &magic != OBCELL_MAGIC {
@@ -851,65 +970,12 @@ fn decode_scene_raw(
     let actor_len = r.read_u32()? as usize;
     let mut actors = Vec::with_capacity(actor_len);
     for _ in 0..actor_len {
-        let form_id = r.read_u32()?;
-        let base_id = r.read_u32()?;
-        let race_id = r.read_opt_u32()?;
-        let name = r.read_str()?;
-        let edid = r.read_str()?;
-        let is_creature = r.read_bool()?;
-        let is_female = r.read_bool()?;
-        let services = r.read_u32()?;
-        let max_hp = r.read_f32()?;
-        let attack_damage = r.read_f32()?;
-        let dt = r.read_f32()?;
-        // Retired Pack <= v31 glue slots (`hostile_by_default`, `FactionGroup`, `ActorRaidRole`).
-        let _legacy_hostile = r.read_bool()?;
-        let _legacy_faction = r.read_u8()?;
-        let has_ranged_weapon = r.read_bool()?;
-        let _legacy_raid_role = r.read_u8()?;
-        let loot_len = r.read_u32()? as usize;
-        let mut loot_items = Vec::with_capacity(loot_len);
-        for _ in 0..loot_len {
-            loot_items.push((r.read_u32()?, r.read_u32()?));
-        }
-        let transform = r.read_transform()?;
-        let local_aabb = r.read_aabb()?;
-        let local_height = r.read_f32()?;
-        let aabb = r.read_aabb()?;
-        let triangle_count = r.read_u32()? as usize;
-        let phase = r.read_f32()?;
-        let (abatches, skin_rig) = if is_v17 {
-            (read_mesh_batches_quantized(&mut r)?, read_opt_skin_rig_v17(&mut r)?)
-        } else {
-            (read_mesh_batches(&mut r)?, read_opt_skin_rig(&mut r)?)
-        };
-        actors.push(ActorInstance {
-            form_id,
-            base_id,
-            race_id,
-            name,
-            edid,
-            is_creature,
-            is_female,
-            services,
-            max_hp,
-            attack_damage,
-            dt,
-            has_ranged_weapon,
-            equipped_weapon_id: None,
-            initially_dead: false,
-            loot_items,
-            transform,
-            local_aabb,
-            local_height,
-            aabb,
-            triangle_count,
-            phase,
-            batches: abatches,
-            skin_rig,
-        });
+        actors.push(read_actor(&mut r, is_v17)?);
     }
 
+    if only_actors && (version < 23 || actors.is_empty()) {
+        return Ok(DecodedCell::Actors(actors));
+    }
     let item_len = r.read_u32()? as usize;
     let mut world_items = Vec::with_capacity(item_len);
     for _ in 0..item_len {
@@ -925,6 +991,10 @@ fn decode_scene_raw(
                 let rot = r.read_f32x3()?;
                 let scale = r.read_f32()?;
                 let max_draw_dist = r.read_f32()?;
+                if only_actors {
+                    // The item has no inline geometry. Its mesh is unrelated to the actor.
+                    continue;
+                }
                 let sp = statics.ok_or_else(|| {
                     FormatError::InvalidData(
                         ".obcell v17 world item references statics.obstm, which is not loaded".into(),
@@ -1272,6 +1342,9 @@ fn decode_scene_raw(
                 a.equipped_weapon_id = wid;
             }
         }
+        if only_actors {
+            return Ok(DecodedCell::Actors(actors));
+        }
         if r.remaining() >= 4 {
             let fn_cnt = r.read_u32()? as usize;
             for i in 0..fn_cnt {
@@ -1492,6 +1565,10 @@ fn decode_scene_raw(
         }
     }
 
+    if only_actors {
+        // Transitional v23 files may not contain the optional metadata tail.
+        return Ok(DecodedCell::Actors(actors));
+    }
     let (batches, collider) = if let Some((terrain, mut collider_tris)) = collider_v17_raw {
         let batches = if static_instances.is_empty() {
             unique_batches
@@ -1855,7 +1932,7 @@ fn decode_scene_raw(
         stats.collider_triangles = collider.triangle_count();
     }
 
-    Ok(Scene {
+    Ok(DecodedCell::Full(Box::new(Scene {
         name,
         display_name,
         cell_form_id,
@@ -1895,7 +1972,7 @@ fn decode_scene_raw(
         collider,
         default_camera,
         stats,
-    })
+    })))
 }
 
 pub fn read_scene_file<P: AsRef<Path>>(path: P) -> Result<Scene> {
@@ -3097,8 +3174,7 @@ mod tests {
     use super::*;
     use openbryo_formats::math::{Aabb, Vec3};
 
-    #[test]
-    fn obcell_scene_roundtrip_preserves_geometry_collider_and_doors() {
+    fn fixture_scene() -> Scene {
         let mut collider = SpatialCollider::default();
         collider.add_triangle(
             Vec3::new(0.0, 0.0, 10.0),
@@ -3139,7 +3215,7 @@ mod tests {
             max_draw_dist: 0.0,
             material: MaterialProps::default(),
         };
-        let scene = Scene {
+        Scene {
             name: "TestCell".into(),
             display_name: "Test Cell".into(),
             cell_form_id: Some(0x100),
@@ -3320,8 +3396,86 @@ mod tests {
                 collider_triangles: 1,
                 ..Default::default()
             },
-        };
+        }
+    }
 
+    #[test]
+    fn actor_only_read_keeps_equipment_and_does_not_load_prop_meshes() {
+        let mut scene = fixture_scene();
+        let actor = ActorInstance {
+            form_id: 700,
+            base_id: 123,
+            race_id: Some(1),
+            name: "Fixture".into(),
+            edid: "FixtureNPC".into(),
+            is_creature: false,
+            is_female: false,
+            services: 0,
+            max_hp: 16.0,
+            attack_damage: 5.0,
+            dt: 2.0,
+            has_ranged_weapon: true,
+            equipped_weapon_id: Some(55),
+            initially_dead: true,
+            loot_items: vec![(23, 5)],
+            transform: Transform::IDENTITY,
+            local_aabb: scene.batches[0].aabb,
+            local_height: 125.0,
+            aabb: scene.batches[0].aabb,
+            triangle_count: 1,
+            phase: 0.2,
+            batches: scene.batches.clone(),
+            skin_rig: None,
+        };
+        scene.actors.push(actor.clone());
+        scene.actors.push(ActorInstance {
+            form_id: 701, initially_dead: false, equipped_weapon_id: None, ..actor
+        });
+        let by_id = HashMap::from([(scene.world_items[0].form_id, WorldItemMeshRef {
+            mesh_id: 4, rot: [0.0; 3], scale: 1.0, max_draw_dist: 200.0,
+        })]);
+        let bytes = encode_scene_with_statics(&scene, &[], Some(&by_id), &[]);
+        // A full read would require statics.obstm for the item.
+        assert!(decode_scene(&bytes).is_err());
+        let actors = decode_scene_actors(&bytes).unwrap();
+        let mut file = std::io::Cursor::new(&bytes);
+        let first = actor_index::lookup(&mut file, actor_index::Key::Base(123)).unwrap();
+        assert_eq!(first.form_id, 700);
+        assert_eq!(first.equipped_weapon_id, Some(55));
+        assert!(first.initially_dead);
+        let second = actor_index::lookup(&mut file, actor_index::Key::Reference(701)).unwrap();
+        assert!(!second.initially_dead);
+        assert_eq!(second.equipped_weapon_id, None);
+        assert_eq!(second.batches[0].indices, actors[1].batches[0].indices);
+        assert!(actor_index::lookup(&mut file, actor_index::Key::Reference(702)).is_none());
+        let mut damaged_index = bytes.clone();
+        let end = damaged_index.len();
+        damaged_index[end - 17] ^= 1;
+        let mut file = std::io::Cursor::new(&damaged_index);
+        assert!(actor_index::lookup(&mut file, actor_index::Key::Reference(701)).is_none());
+        assert_eq!(decode_scene_actors(&damaged_index).unwrap()[1].form_id, 701);
+        let raw = encode_scene_raw_v17(&scene, &[], Some(&by_id), &[]);
+        assert_eq!(inflate_obc9_if_needed(&bytes).unwrap().as_ref(), raw);
+        let old = compress_obc9(&raw);
+        assert_eq!(decode_scene_actors(&old).unwrap()[0].equipped_weapon_id, Some(55));
+        assert_eq!(actors.len(), 2);
+        assert_eq!(actors[0].form_id, 700);
+        assert!(actors[0].initially_dead);
+        assert_eq!(actors[0].equipped_weapon_id, Some(55));
+        assert_eq!(actors[0].loot_items, [(23, 5)]);
+        assert_eq!(actors[0].batches[0].indices, [0, 1, 2]);
+        assert_eq!(actors[1].form_id, 701);
+        assert!(!actors[1].initially_dead);
+        assert_eq!(actors[1].equipped_weapon_id, None);
+        let mut invalid_len = bytes.clone();
+        invalid_len[4] ^= 1;
+        assert!(decode_scene_actors(&invalid_len).is_err());
+        assert!(decode_scene_actors(&bytes[..bytes.len() / 2]).is_err());
+    }
+
+    #[test]
+    fn obcell_scene_roundtrip_preserves_geometry_collider_and_doors() {
+        let scene = fixture_scene();
         let bytes = encode_scene(&scene);
         let raw_bytes = encode_scene_raw(&scene);
         assert_eq!(&bytes[0..4], OBCELL_ZLIB_MAGIC, "v9 .obcell must carry OBC9 magic");

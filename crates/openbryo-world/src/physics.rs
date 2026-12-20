@@ -24,6 +24,8 @@ pub const PLAYER_STEP_HEIGHT: f32 = 28.0;
 pub const PLAYER_GRAVITY: f32 = -900.0;
 pub const PLAYER_JUMP_SPEED: f32 = 340.0;
 pub const PLAYER_WALK_SPEED: f32 = 250.0;
+/// Ground speed separating the player walk and run clips, in units per second.
+pub const PLAYER_RUN_THRESHOLD: f32 = 190.0;
 pub const PLAYER_SPRINT_MULT: f32 = 1.6;
 pub const PLAYER_CROUCH_MULT: f32 = 0.55;
 
@@ -975,6 +977,8 @@ pub struct PlayerController {
     pub saved_stand_foot: Vec3,
     /// Last grounded foot position for interior void fall-through recovery.
     pub last_safe_foot: Vec3,
+    /// Number of interior fall-through recoveries since spawn.
+    pub void_recoveries: u32,
     /// FNV `HavokMaterial` byte of the surface currently supporting the player (0=Stone, 2=Dirt, 5=Metal, 9=Wood).
     pub ground_material: u8,
     /// Positive downward impact speed (u/s) recorded on the tick of landing from a fall (0.0 otherwise or when swimming).
@@ -1041,6 +1045,7 @@ impl PlayerController {
             seat_eye_z: foot.z + PLAYER_STAND_EYE,
             saved_stand_foot: foot,
             last_safe_foot: foot,
+            void_recoveries: 0,
             ground_material,
             landed_impact_speed: 0.0,
             is_swimming: false,
@@ -1451,13 +1456,14 @@ impl PlayerController {
                 if !was_grounded && !self.grounded && pre_land_vel_z < 0.0 {
                     self.landed_impact_speed = -pre_land_vel_z;
                 }
-                if self.vel.z < 0.0 {
-                    self.vel.z = 0.0;
-                }
                 if tn.z >= WALKABLE_NORMAL_Z {
+                    // An uphill jump can meet the slope while still rising.
+                    // Grounded actors skip gravity, so cancel either sign on landing.
+                    self.vel.z = 0.0;
                     self.grounded = true;
                     self.ground_material = 2;
                 } else {
+                    self.vel.z = self.vel.z.max(0.0);
                     self.grounded = false;
                     let nh = (tn.x * tn.x + tn.y * tn.y).sqrt();
                     if nh > 1e-4 {
@@ -1486,6 +1492,7 @@ impl PlayerController {
         } else if is_interior && collider.terrain().is_empty() {
             if let Some(mz) = collider.min_z() {
                 if self.foot_pos.z < mz - 256.0 {
+                    self.void_recoveries = self.void_recoveries.saturating_add(1);
                     let mut safe = self.last_safe_foot;
                     if let Some((gz, _, mat)) =
                         collider.ground_height_below_with_mat(safe.x, safe.y, safe.z + 48.0, 256.0)
@@ -2004,6 +2011,44 @@ mod tests {
     }
 
     #[test]
+    fn uphill_jump_lands_without_drifting_above_the_terrain() {
+        use crate::terrain::{GRID_STEP, GRID_VERTS};
+        // A walkable slope that intercepts the last rising frame at both rates.
+        let heights = (0..GRID_VERTS * GRID_VERTS)
+            .map(|i| (i / GRID_VERTS) as f32 * GRID_STEP * 0.68)
+            .collect();
+        let mut terrain = TerrainHeightMap::default();
+        terrain.insert(0, 0, heights);
+        let mut col = SpatialCollider::default();
+        col.set_terrain(terrain);
+        for hz in [30, 60] {
+            let dt = 1.0 / hz as f32;
+            let mut pl = PlayerController::spawn_grounded(
+                Vec3::new(512.0, 512.0, 356.0), 0.0, 0.0, true, true, &col,
+            );
+            for frame in 0..hz {
+                pl.step(dt, MoveInput {
+                    forward: 1.0, jump_pressed: frame == 0, ..Default::default()
+                }, false, &col);
+                if frame == 0 {
+                    assert!(!pl.grounded && pl.vel.z > 0.0);
+                }
+                if pl.grounded {
+                    assert_eq!(pl.vel.z, 0.0, "residual velocity at {hz} Hz, frame {frame}");
+                    break;
+                }
+            }
+            assert!(pl.grounded);
+            assert_eq!(pl.landed_impact_speed, 0.0);
+            let floor = col.terrain().sample(pl.foot_pos.x, pl.foot_pos.y).unwrap();
+            for _ in 0..5 * hz {
+                pl.step(dt, MoveInput::default(), false, &col);
+                assert!(pl.grounded && (pl.foot_pos.z - floor).abs() < 0.01);
+            }
+        }
+    }
+
+    #[test]
     fn raycast_picks_closest_door_within_reach() {
         let aabbs = [
             Aabb {
@@ -2164,6 +2209,7 @@ mod tests {
         pl2.grounded = false;
         pl2.vel = Vec3::new(0.0, 0.0, -900.0);
         pl2.step(1.0 / 60.0, MoveInput::default(), true, &col);
+        assert_eq!(pl2.void_recoveries, 1);
         assert!(pl2.grounded, "void recovery must re-ground player");
         assert!(
             pl2.foot_pos.sub(Vec3::ZERO).length() < 1.0,

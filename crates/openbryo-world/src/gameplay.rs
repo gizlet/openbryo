@@ -11,14 +11,14 @@ use openbryo_formats::math::Vec3;
 
 use crate::actors::ActorInstance;
 use crate::layer3::{
-    apply_limb_damage, bptd_part_stats, degrade_weapon_condition, resolve_dismemberment,
+    bptd_part_entry, resolve_dismemberment,
     DismemberOutcome, Limb,
 };
 use crate::rpg::{
     apply_dismemberment_to_actor, compute_damage, ActorRuntime, InventoryItem, Perk,
     RpgState, Skill,
 };
-use crate::stage2::{compute_damage_with_ammo, AmmoCombatModifiers};
+use crate::combat::{combat_roll, has_los, PlayerAttack};
 use crate::scene::{Scene, TerminalInstance};
 
 // ============================================================================
@@ -27,7 +27,6 @@ use crate::scene::{Scene, TerminalInstance};
 
 pub const VATS_MAX_RANGE: f32 = 1800.0;
 pub const VATS_MAX_QUEUED_SHOTS: usize = 8;
-pub const VATS_SHOT_INTERVAL_SECS: f32 = 0.35;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VatsBodyPart {
@@ -57,20 +56,12 @@ impl VatsBodyPart {
         }
     }
 
-    pub fn damage_mult(self) -> f32 {
+    fn default_weight(self) -> u8 {
         match self {
-            Self::Head => 2.0,
-            Self::Torso => 1.0,
-            Self::LeftArm | Self::RightArm | Self::Legs => 0.85,
-        }
-    }
-
-    pub fn hit_chance_mod(self) -> f32 {
-        match self {
-            Self::Head => -18.0,
-            Self::Torso => 12.0,
-            Self::LeftArm | Self::RightArm => -6.0,
-            Self::Legs => -4.0,
+            Self::Head => 30,
+            Self::Torso => 60,
+            Self::LeftArm | Self::RightArm => 45,
+            Self::Legs => 50,
         }
     }
 
@@ -100,6 +91,8 @@ pub struct VatsPartStat {
     pub part: VatsBodyPart,
     pub hit_chance: u8,
     pub projected_damage: f32,
+    pub damage_mult: f32,
+    pub limb: Limb,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -109,12 +102,15 @@ pub struct VatsQueuedShot {
     pub hit_chance: u8,
     pub ap_cost: f32,
     pub expected_damage: f32,
+    pub limb: Limb,
+    origin: Vec3,
 }
 
 #[derive(Clone, Debug)]
 pub struct VatsShotEvent {
     pub actor_idx: usize,
     pub actor_name: String,
+    pub hit_point: Vec3,
     pub part: VatsBodyPart,
     pub hit: bool,
     pub crit: bool,
@@ -136,45 +132,40 @@ pub struct VatsSession {
     pub selected_part: usize,
     pub ap_cost_per_shot: f32,
     pub weapon_name: String,
-    pub weapon_base_dmg: f32,
-    pub weapon_spread: f32,
+    aim: VatsAim,
+    attack: PlayerAttack,
     pub is_melee: bool,
     pub queued: Vec<VatsQueuedShot>,
     /// True once player pressed Execute (`E`/`X`/`R2`) and slow-motion playback is running.
     pub executing: bool,
     pub exec_index: usize,
     pub exec_timer: f32,
-    /// Deterministic RNG state for hit/crit rolls.
-    pub rng_state: u32,
 }
 
-/// Compute authentic FNV V.A.T.S. AP cost per shot for the player's equipped weapon.
+/// DNAM AP override wins. Older packs retain the attack category and its GMST.
 pub fn weapon_vats_ap_cost(esm: &EsmIndex, rpg: &RpgState) -> f32 {
-    let Some(wid) = rpg.equipped_weapon else {
-        return 18.0; // Unarmed
+    let weapon = rpg.equipped_weapon.and_then(|id| esm.weapons.get(&id));
+    let (name, fallback) = match weapon.map_or(0, |w| w.anim_type) {
+        0 => ("fActionPointsAttackUnarmed", 22.0),
+        1 => ("fActionPointsAttackOneHandMelee", 15.0),
+        2 => ("fActionPointsAttackTwoHandMelee", 30.0),
+        3 | 4 => ("fActionPointsAttackPistol", 20.0),
+        9 => ("fActionPointsAttackLauncher", 40.0),
+        10 | 13 => ("fActionPointsAttackGrenade", 35.0),
+        11 | 12 => ("fActionPointsAttackMine", 10.0),
+        _ => ("fActionPointsAttackRifle", 25.0),
     };
-    let Some(w) = esm.weapons.get(&wid) else {
-        return 18.0;
-    };
-    let edid_low = w.edid.to_ascii_lowercase();
-    if edid_low.contains("9mm") {
-        return 17.0;
+    let mut raw = weapon
+        .map(|w| w.combat.ap_override)
+        .filter(|&v| v > 0.0)
+        .unwrap_or_else(|| esm.gmst_float(name, fallback));
+    if weapon.is_none_or(|w| w.is_melee()) {
+        raw *= esm.gmst_float("fActionPointsVATSMeleeMult", 1.0);
     }
-    if edid_low.contains("varmint") {
-        return 25.0;
-    }
-    let raw = match w.anim_type {
-        0..=2 => 20.0, // Melee
-        3 => 17.0,     // 1H pistol
-        4 => 20.0,     // 1H auto
-        5 => 25.0,     // 2H rifle / shotgun
-        6 => 28.0,     // 2H auto
-        _ => 22.0,
-    };
-    (raw * rpg.cached_perk_mods.vats_ap_cost_mult).clamp(8.0, 45.0)
+    (raw * rpg.cached_perk_mods.vats_ap_cost_mult).max(0.0)
 }
 
-/// Compute V.A.T.S. hit percentage (`5..=95`) from distance, weapon spread, Perception, and body part.
+/// Legacy callers without an index use the default humanoid part weights.
 pub fn compute_vats_hit_chance(
     dist: f32,
     weapon_spread: f32,
@@ -185,7 +176,6 @@ pub fn compute_vats_hit_chance(
     compute_vats_hit_chance_with_skills(dist, weapon_spread, perception, 25, false, part, is_melee)
 }
 
-/// Compute V.A.T.S. hit percentage (`5..=95`) including `Guns` / `MeleeWeapons` skill and `Gunslinger` perk.
 pub fn compute_vats_hit_chance_with_skills(
     dist: f32,
     weapon_spread: f32,
@@ -195,27 +185,127 @@ pub fn compute_vats_hit_chance_with_skills(
     part: VatsBodyPart,
     is_melee: bool,
 ) -> u8 {
-    if is_melee {
-        let skill_bonus = (combat_skill as f32 - 20.0) * 0.15;
-        let base = if dist <= 185.0 {
-            95.0 + part.hit_chance_mod() * 0.4 + skill_bonus
+    let aim = VatsAim {
+        range: if is_melee {
+            crate::combat::melee_reach(None)
         } else {
-            (72.0 - (dist - 185.0) * 0.08 + part.hit_chance_mod() + skill_bonus).max(5.0)
-        };
-        return base.round().clamp(5.0, 95.0) as u8;
+            VATS_MAX_RANGE
+        },
+        spread: weapon_spread,
+        bonus: if has_gunslinger { 15.0 } else { 0.0 },
+        skill: combat_skill,
+        ..Default::default()
+    };
+    aim.chance(dist, perception, part.default_weight(), 1.0)
+}
+
+#[derive(Clone, Copy, Debug)]
+struct VatsAim {
+    range: f32,
+    spread: f32,
+    bonus: f32,
+    skill: u8,
+    distance_factor: f32,
+    spread_mult: f32,
+    uncertainty: f32,
+    max_penalty: f32,
+}
+
+impl Default for VatsAim {
+    fn default() -> Self {
+        Self {
+            range: VATS_MAX_RANGE,
+            spread: 0.0,
+            bonus: 0.0,
+            skill: 0,
+            distance_factor: 2.0,
+            spread_mult: 1.1,
+            uncertainty: 0.01,
+            max_penalty: 100.0,
+        }
     }
-    let perc_bonus = (perception as f32 - 5.0) * 4.0;
-    let skill_bonus = (combat_skill as f32 - 25.0) * 0.25;
-    let perk_bonus = if has_gunslinger { 15.0 } else { 0.0 };
-    let dist_penalty = (dist / 25.0).max(0.0);
-    let spread_penalty = weapon_spread.clamp(0.0, 6.0) * 6.0;
-    let raw = 90.0 - dist_penalty + perc_bonus + skill_bonus + perk_bonus - spread_penalty
-        + part.hit_chance_mod();
-    raw.round().clamp(5.0, 95.0) as u8
+}
+
+impl VatsAim {
+    fn new(esm: &EsmIndex, rpg: &RpgState, attack: PlayerAttack) -> Self {
+        let w = attack.weapon.and_then(|id| esm.weapons.get(&id));
+        let range = if attack.melee {
+            let warp = if w.is_none_or(|w| w.anim_type == 0) {
+                esm.gmst_float("fVATSH2HWarpDistanceMult", 0.27)
+            } else {
+                esm.gmst_float("fVATSMeleeWarpDistanceMult", 0.32)
+            };
+            attack.range * (1.0 + warp)
+        } else {
+            w.map(|w| w.combat.max_range)
+                .filter(|&r| r > 0.0)
+                .map(|r| r * esm.gmst_float("fCombatCurrentWeaponAbsoluteMaxRangeMult", 1.25))
+                .unwrap_or(VATS_MAX_RANGE)
+                .min(attack.range)
+        };
+        let pistol = w.is_some_and(|w| matches!(w.anim_type, 3 | 4));
+        let bonus = w.map_or(0.0, |w| w.combat.vats_to_hit as f32)
+            + attack.vats_bonus
+            + rpg.vats_accuracy_bonus(attack.melee)
+            + if pistol && rpg.has_perk(Perk::Gunslinger) {
+                15.0
+            } else {
+                0.0
+            };
+        let def = Self::default();
+        Self {
+            range,
+            spread: attack.spread,
+            skill: attack.skill,
+            bonus,
+            distance_factor: esm.gmst_float("fVATSDistanceFactor", def.distance_factor),
+            spread_mult: esm.gmst_float("fVATSSpreadMult", def.spread_mult),
+            uncertainty: esm.gmst_float("fVATSRangeSpreadUncertainty", def.uncertainty),
+            max_penalty: esm.gmst_float("fVATSRangeSpreadMax", def.max_penalty),
+        }
+    }
+
+    // Approximate the range falloff from the authored part weight and projected spread.
+    fn chance(self, dist: f32, per: u8, weight: u8, perk: f32) -> u8 {
+        if weight == 0 || dist > self.range || self.range <= 0.0 {
+            return 0;
+        }
+        let base = weight as f32 * (1.0 + self.skill as f32 / 100.0) + self.bonus + per as f32;
+        let penalty = (self.spread * self.spread_mult * dist * self.uncertainty).min(self.max_penalty);
+        let falloff = 1.0 + (dist / self.range).powf(self.distance_factor);
+        ((base - penalty) * perk / falloff).round().clamp(0.0, 95.0) as u8
+    }
+}
+
+fn limb_point(rt: &ActorRuntime, part: VatsBodyPart, limb: Limb, creature: bool) -> Vec3 {
+    let bounds = rt.world_aabb;
+    let mut point = bounds.center();
+    point.z = bounds.min.z + (bounds.max.z - bounds.min.z) * part.height_fraction();
+    let side = match limb {
+        Limb::LeftArm => -0.75,
+        Limb::RightArm => 0.75,
+        Limb::LeftLeg => -0.35,
+        Limb::RightLeg => 0.35,
+        _ => return point,
+    };
+    let (x, y) = crate::radiant::actor_right_xy(rt.yaw_rad, creature);
+    let radius = (bounds.max.x - bounds.min.x).min(bounds.max.y - bounds.min.y) * 0.5;
+    point.add(Vec3::new(x, y, 0.0).scale(side * radius))
+}
+
+fn exposed_limb(scene: &Scene, rt: &ActorRuntime, part: VatsBodyPart, cam_pos: Vec3, creature: bool) -> (Limb, bool) {
+    let limb = part.to_limb();
+    let visible = |l| has_los(&scene.collider, cam_pos, limb_point(rt, part, l, creature));
+    let exposed = visible(limb);
+    if part == VatsBodyPart::Legs && (!exposed || rt.limb_conditions[limb.index()] <= 0.0) && visible(Limb::RightLeg) {
+        (Limb::RightLeg, true)
+    } else {
+        (limb, exposed)
+    }
 }
 
 impl VatsSession {
-    /// Scan for living targets within `1,800u` in front of the camera and open V.A.T.S.
+    /// Scan for living targets with an exposed body part inside the weapon targeting range.
     /// Prefers hostile creatures/enemies; falls back to any visible living actor in range.
     pub fn try_open(
         cam_pos: Vec3,
@@ -225,26 +315,27 @@ impl VatsSession {
         runtimes: &[ActorRuntime],
         rpg: &RpgState,
     ) -> Option<Self> {
+        let attack = PlayerAttack::equipped(esm, rpg, true, crate::rpg::StealthMovementKind::Still);
+        let aim = VatsAim::new(esm, rpg, attack);
         let mut front_candidates: Vec<(bool, f32, usize)> = Vec::new();
         let mut any_candidates: Vec<(bool, f32, usize)> = Vec::new();
 
-        for (idx, rt) in runtimes.iter().enumerate() {
-            if !rt.is_alive_active() {
+        for (idx, (actor, rt)) in scene.actors.iter().zip(runtimes).enumerate() {
+            if !rt.is_alive_active() || rt.unconscious_timer > 0.0 || crate::combat::is_player_side(rpg, actor.form_id) {
                 continue;
             }
             let center = rt.world_aabb.center();
             let to = center.sub(cam_pos);
             let dist = to.length();
-            if dist > VATS_MAX_RANGE || dist < 1.0 {
+            if dist > aim.range || dist < 1.0 {
                 continue;
             }
             let dir = to.scale(1.0 / dist);
             let dot = dir.dot(cam_fwd);
-            // Line-of-sight check against solid scene geometry (allow slight margin for actor volume)
-            if let Some(wall_d) = scene.collider.raycast_distance(cam_pos, dir, dist - 22.0) {
-                if wall_d < dist - 24.0 {
-                    continue;
-                }
+            if !VatsBodyPart::ALL.iter().any(|part| {
+                exposed_limb(scene, rt, *part, cam_pos, actor.is_creature).1
+            }) {
+                continue;
             }
             let not_hostile = !rt.hostile;
             any_candidates.push((not_hostile, dist, idx));
@@ -264,21 +355,7 @@ impl VatsSession {
         chosen.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
         let targets: Vec<usize> = chosen.into_iter().map(|(_, _, idx)| idx).collect();
 
-        let (weapon_name, raw_base_dmg, weapon_spread, is_melee) = rpg
-            .equipped_weapon
-            .and_then(|wid| esm.weapons.get(&wid))
-            .map(|w| {
-                let name = if !w.full_name.is_empty() {
-                    w.full_name.clone()
-                } else {
-                    w.edid.clone()
-                };
-                (name, w.base_damage.max(8) as f32, w.spread.max(w.min_spread), w.is_melee())
-            })
-            .unwrap_or_else(|| ("Unarmed".to_string(), 10.0, 0.0, true));
-        let cond = rpg.equipped_weapon_condition();
-        let weapon_base_dmg = raw_base_dmg * rpg.weapon_damage_multiplier_with_cond(is_melee, cond);
-
+        let weapon_name = attack.weapon.map(|id| esm.item_display_name(id)).unwrap_or_else(|| "Unarmed".into());
         let ap_cost_per_shot = weapon_vats_ap_cost(esm, rpg);
 
         Some(Self {
@@ -287,14 +364,13 @@ impl VatsSession {
             selected_part: 1, // Default to TORSO
             ap_cost_per_shot,
             weapon_name,
-            weapon_base_dmg,
-            weapon_spread,
-            is_melee,
+            attack,
+            aim,
+            is_melee: attack.melee,
             queued: Vec::new(),
             executing: false,
             exec_index: 0,
             exec_timer: 0.0,
-            rng_state: 0x7A75_2281 ^ (rpg.xp.wrapping_mul(31)),
         })
     }
 
@@ -362,68 +438,46 @@ impl VatsSession {
         let actor = &scene.actors[aidx];
         let dist = rt.world_aabb.center().sub(cam_pos).length();
         let perc = rpg.effective_special()[1];
-        let combat_skill = if self.is_melee {
-            rpg.skill(Skill::MeleeWeapons)
-        } else {
-            rpg.skill(Skill::Guns)
-        };
-        let has_gunslinger = rpg.has_perk(Perk::Gunslinger);
-        let trait_acc_bonus = rpg.vats_accuracy_bonus(self.is_melee);
-        let perk_vats_mult = rpg.cached_perk_mods.vats_hit_mult;
-        let mut out = [VatsPartStat {
-            part: VatsBodyPart::Torso,
-            hit_chance: 50,
-            projected_damage: 10.0,
-        }; 5];
-        for (i, &part) in VatsBodyPart::ALL.iter().enumerate() {
-            let base_hc = compute_vats_hit_chance_with_skills(
-                dist,
-                self.weapon_spread,
-                perc,
-                combat_skill,
-                has_gunslinger,
-                part,
-                self.is_melee,
-            ) as f32;
-            let hc = ((base_hc + trait_acc_bonus) * perk_vats_mult)
-                .round()
-                .clamp(5.0, 95.0) as u8;
-            let ammo_mods = esm
-                .zip(rpg.equipped_weapon)
-                .map(|(e, wid)| rpg.active_weapon_ammo_modifiers(e, wid))
-                .unwrap_or_else(AmmoCombatModifiers::default);
-            let base = compute_damage_with_ammo(self.weapon_base_dmg, actor.dt, false, &ammo_mods);
-            let raw_mult = esm
-                .map(|e| bptd_part_stats(e, actor.base_id, actor.is_creature, part.to_limb()).0)
-                .unwrap_or_else(|| part.damage_mult());
-            let part_mult = if part == VatsBodyPart::Head {
-                rpg.adjust_crit_multiplier(raw_mult)
-            } else {
-                raw_mult
-            };
-            let dmg = base * part_mult;
-            out[i] = VatsPartStat {
-                part,
-                hit_chance: hc,
-                projected_damage: dmg,
-            };
-        }
-        out
+        VatsBodyPart::ALL.map(|part| {
+            let (limb, exposed) = exposed_limb(scene, rt, part, cam_pos, actor.is_creature);
+            let entry = esm.and_then(|e| bptd_part_entry(e, actor.base_id, actor.is_creature, limb));
+            let weight = entry.map_or_else(|| part.default_weight(), |p| p.to_hit_chance);
+            let damage_mult = entry.map_or_else(|| crate::layer3::default_part_stats(limb).0, |p| p.damage_mult.max(0.0));
+            let hit_chance = if exposed && rt.is_alive_active() && rt.unconscious_timer <= 0.0 {
+                if entry.is_some_and(|p| p.flags & openbryo_formats::esm::BPND_FLAG_TO_HIT_ABSOLUTE != 0) {
+                    weight.min(100)
+                } else {
+                    self.aim.chance(dist, perc, weight, rpg.cached_perk_mods.vats_hit_mult)
+                }
+            } else { 0 };
+            let projected_damage = self.attack.damage.resolve(esm, actor.dt, damage_mult) * self.attack.pellets as f32;
+            VatsPartStat { part, limb, hit_chance, projected_damage, damage_mult }
+        })
     }
 
     /// Compute camera `(yaw_deg, pitch_deg)` smoothly aimed at the currently selected target.
     pub fn aim_angles_for_current(&self, cam_pos: Vec3, runtimes: &[ActorRuntime]) -> (f32, f32) {
         let rt = &runtimes[self.current_actor_idx()];
         let part = VatsBodyPart::ALL[self.selected_part.min(4)];
-        let h = (rt.world_aabb.max.z - rt.world_aabb.min.z).max(16.0);
-        let target_pt = Vec3::new(
-            (rt.world_aabb.min.x + rt.world_aabb.max.x) * 0.5,
-            (rt.world_aabb.min.y + rt.world_aabb.max.y) * 0.5,
-            rt.world_aabb.min.z + h * part.height_fraction(),
-        );
+        let target_pt = limb_point(rt, part, part.to_limb(), false);
+        Self::aim_angles(cam_pos, target_pt)
+    }
+
+    pub fn aim_in_scene(&self, cam_pos: Vec3, scene: &Scene, runtimes: &[ActorRuntime]) -> (f32, f32) {
+        let current = self.current_actor_idx();
+        let queued = self.queued.get(self.exec_index).filter(|_| self.executing);
+        let idx = queued.map_or(current, |q| q.actor_idx);
+        let part = queued.map_or(VatsBodyPart::ALL[self.selected_part.min(4)], |q| q.part);
+        let rt = &runtimes[idx];
+        let creature = scene.actors[idx].is_creature;
+        let limb = queued.map_or_else(|| exposed_limb(scene, rt, part, cam_pos, creature).0, |q| q.limb);
+        Self::aim_angles(cam_pos, limb_point(rt, part, limb, creature))
+    }
+
+    fn aim_angles(cam_pos: Vec3, target_pt: Vec3) -> (f32, f32) {
         let dir = target_pt.sub(cam_pos).normalize_or_z();
         let yaw = dir.x.atan2(dir.y).to_degrees();
-        let pitch = dir.z.clamp(-0.9, 0.9).asin().to_degrees();
+        let pitch = dir.z.clamp(-1.0, 1.0).asin().to_degrees();
         (yaw, pitch)
     }
 
@@ -435,23 +489,48 @@ impl VatsSession {
         runtimes: &[ActorRuntime],
         rpg: &RpgState,
     ) -> Result<VatsQueuedShot, &'static str> {
+        self.queue_selected_with_esm(None, cam_pos, scene, runtimes, rpg)
+    }
+
+    pub fn queue_selected_with_esm(
+        &mut self,
+        esm: Option<&EsmIndex>,
+        cam_pos: Vec3,
+        scene: &Scene,
+        runtimes: &[ActorRuntime],
+        rpg: &RpgState,
+    ) -> Result<VatsQueuedShot, &'static str> {
         if self.executing {
             return Err("Already executing");
         }
         if self.queued.len() >= VATS_MAX_QUEUED_SHOTS {
             return Err("Max V.A.T.S. shots queued");
         }
-        if self.remaining_ap(rpg) + 0.01 < self.ap_cost_per_shot {
+        if !rpg.god_mode && self.remaining_ap(rpg) < self.ap_cost_per_shot {
             return Err("Not enough AP");
         }
-        let stats = self.part_stats(cam_pos, scene, runtimes, rpg);
+        if let Some(e) = esm.filter(|_| !rpg.god_mode && !self.is_melee) {
+            if let Some((_, clip, reserve, _)) = rpg.equipped_weapon_ammo_status(e) {
+                let cost = self.attack.weapon.and_then(|id| e.weapons.get(&id))
+                    .map_or(1, crate::combat::rounds_per_attack);
+                if cost > 0 && clip.saturating_add(reserve) / cost <= self.queued.len() as u32 {
+                    return Err("Not enough ammunition");
+                }
+            }
+        }
+        let stats = self.part_stats_with_esm(esm, cam_pos, scene, runtimes, rpg);
         let st = stats[self.selected_part.min(4)];
+        if st.hit_chance == 0 {
+            return Err("No clear shot");
+        }
         let shot = VatsQueuedShot {
             actor_idx: self.current_actor_idx(),
             part: st.part,
             hit_chance: st.hit_chance,
             ap_cost: self.ap_cost_per_shot,
             expected_damage: st.projected_damage,
+            limb: st.limb,
+            origin: cam_pos,
         };
         self.queued.push(shot);
         Ok(shot)
@@ -501,10 +580,12 @@ impl VatsSession {
 
         let shot = self.queued[self.exec_index];
         self.exec_index += 1;
-        self.exec_timer = VATS_SHOT_INTERVAL_SECS;
+        self.exec_timer = self.attack.cooldown;
 
         // Skip shots on already-dead targets cleanly
-        if shot.actor_idx >= runtimes.len() || !runtimes[shot.actor_idx].is_alive_active() {
+        if shot.actor_idx >= runtimes.len() || shot.actor_idx >= scene.actors.len()
+            || !runtimes[shot.actor_idx].is_alive_active() || runtimes[shot.actor_idx].unconscious_timer > 0.0
+        {
             let done = self.exec_index >= self.queued.len();
             if done {
                 self.executing = false;
@@ -517,106 +598,53 @@ impl VatsSession {
             self.selected_target = tpos;
         }
 
-        // Spend AP, ammo, and wear weapon condition
-        rpg.spend_ap(shot.ap_cost);
-        if !self.is_melee && !rpg.consume_equipped_shot(esm) {
-            let loaded = rpg.reload_equipped(esm);
-            if loaded == 0 || !rpg.consume_equipped_shot(esm) {
+        self.selected_part = VatsBodyPart::ALL.iter().position(|&p| p == shot.part).unwrap_or(1);
+        let actor = &scene.actors[shot.actor_idx];
+        let rt = &mut runtimes[shot.actor_idx];
+        let point = limb_point(rt, shot.part, shot.limb, actor.is_creature);
+        let clear = has_los(&scene.collider, shot.origin, point)
+            && rt.world_aabb.center().sub(shot.origin).length() <= self.aim.range;
+        let attack = PlayerAttack::equipped(esm, rpg, true, crate::rpg::StealthMovementKind::Still);
+        if attack.weapon != self.attack.weapon || (!rpg.god_mode && rpg.ap < shot.ap_cost) {
+            self.executing = false;
+            return (None, true);
+        }
+        if !attack.consume(esm, rpg) {
+            if rpg.reload_equipped(esm) == 0 || !attack.consume(esm, rpg) {
                 self.executing = false;
                 return (None, true);
             }
         }
-        if let Some(wid) = rpg.equipped_weapon {
-            let _ = degrade_weapon_condition(esm, rpg, wid);
-        }
-
-        // Deterministic roll against hit_chance (1..=100)
-        self.rng_state = self
-            .rng_state
-            .wrapping_mul(1_664_525)
-            .wrapping_add(1_013_904_223);
-        let roll = ((self.rng_state >> 16) % 100) as u8;
-        let hit = roll < shot.hit_chance;
-
-        self.rng_state = self
-            .rng_state
-            .wrapping_mul(1_664_525)
-            .wrapping_add(1_013_904_223);
-        let luck = rpg.effective_special()[6] as f32;
-        let crit_chance = (rpg.gmst.vats_crit_bonus + luck + rpg.cached_stat_mods.crit_chance_bonus)
-            .round()
-            .clamp(5.0, 65.0) as u8;
-        let crit = hit && (((self.rng_state >> 16) % 100) as u8) < crit_chance;
-
-        let actor = &scene.actors[shot.actor_idx];
-        let rt = &mut runtimes[shot.actor_idx];
-        rt.hostile = true;
-        rt.combat_target = Some(crate::script::PLAYER_REF_ID);
-
-        let mut dmg = 0.0f32;
+        rpg.spend_ap(shot.ap_cost);
+        let sneak = self.exec_index == 1 && rpg.player_sneaking && rt.combat_target != Some(crate::script::PLAYER_REF_ID)
+            && rt.observation.map(|o| !o.seen && o.heard.is_none()).unwrap_or_else(|| {
+                rpg.world_snapshot.actors.get(&actor.form_id).is_some_and(|o| !o.detects_player && !o.alerted)
+            });
+        let noise = crate::stage2::weapon_fire_noise_level(esm, rpg, attack.weapon, attack.melee);
+        rpg.push_noise_event(shot.origin, crate::script::PLAYER_REF_ID, noise, 3.0);
+        let mut hit = false;
+        let mut crit = false;
+        let mut dmg = 0.0;
         let mut crippled_legs = false;
         let mut killed = false;
-        let mut xp_awarded = 0u32;
+        let mut xp_awarded = 0;
         let mut level_up_toast = None;
-        let quest_toast: Option<String> = None;
+        let quest_toast = None;
         let mut dismemberment = DismemberOutcome::None;
-
-        if hit {
-            let limb = shot.part.to_limb();
-            let (bptd_mult, bptd_hpct) = bptd_part_stats(esm, actor.base_id, actor.is_creature, limb);
-            let ammo_mods = rpg
-                .equipped_weapon
-                .map(|wid| rpg.active_weapon_ammo_modifiers(esm, wid))
-                .unwrap_or_else(AmmoCombatModifiers::default);
-            let base = compute_damage_with_ammo(self.weapon_base_dmg, actor.dt, false, &ammo_mods);
-            let part_mult = if shot.part == VatsBodyPart::Head {
-                rpg.adjust_crit_multiplier(bptd_mult)
-            } else {
-                bptd_mult
-            };
-            let crit_mult = if crit {
-                rpg.adjust_crit_multiplier(1.5 * rpg.cached_perk_mods.crit_damage_mult)
-            } else {
-                1.0
-            };
-            dmg = base * part_mult * crit_mult;
-            let crippled = apply_limb_damage(&mut rt.limb_conditions, limb, dmg, actor.max_hp, bptd_hpct, 1.0);
-            rt.hp = (rt.hp - dmg).max(0.0);
-            rt.hurt_flash = 1.0;
-            rt.flinch_timer = 0.34;
-            if shot.part == VatsBodyPart::Legs && rt.hp > 0.0 {
-                // Cripple stagger pauses enemy attack & lunge briefly
-                rt.attack_cooldown = rt.attack_cooldown.max(2.2);
-                crippled_legs = crippled || rt.limb_conditions[Limb::LeftLeg.index()] <= 0.0;
-                if !crippled_legs {
-                    crippled_legs = true; // Preserve stagger toast feedback for V.A.T.S. leg hits
-                }
-            }
-            if rt.hp <= 0.0 {
-                match crate::combat::apply_lethal(Some(esm), rpg, actor, rt, crate::script::PLAYER_REF_ID) {
-                    crate::combat::LethalOutcome::Killed(ev) => {
-                        killed = true;
-                        xp_awarded = xp_awarded.saturating_add(ev.xp_awarded);
-                        if ev.level_up_toast.is_some() {
-                            level_up_toast = ev.level_up_toast;
-                        }
-                    }
-                    _ => {}
-                }
-                let mut rng_seed = self.rng_state as u64 ^ (actor.form_id as u64);
-                dismemberment = resolve_dismemberment(
-                    esm,
-                    rpg,
-                    actor.base_id,
-                    actor.is_creature,
-                    actor.max_hp,
-                    limb,
-                    dmg,
-                    crit || shot.part == VatsBodyPart::Head,
-                    false,
-                    &mut rng_seed,
-                );
-                apply_dismemberment_to_actor(rpg, rt, actor.form_id, &dismemberment);
+        for _ in 0..attack.pellets {
+            if !clear || combat_roll(rpg) * 100.0 >= shot.hit_chance as f32 { continue; }
+            let damage = attack.roll_damage(esm, rpg, sneak, true);
+            let impact = crate::rpg::apply_player_hit(Some(esm), rpg, shot.actor_idx, actor, rt, point, shot.limb, damage);
+            hit = true;
+            crit |= impact.critical;
+            dmg += impact.damage;
+            crippled_legs |= shot.part == VatsBodyPart::Legs && impact.crippled_limb;
+            if impact.killed || rt.unconscious_timer > 0.0 {
+                killed = impact.killed;
+                xp_awarded = impact.xp_awarded;
+                level_up_toast = impact.level_up_toast;
+                dismemberment = impact.dismemberment;
+                break;
             }
         }
 
@@ -629,6 +657,7 @@ impl VatsSession {
             Some(VatsShotEvent {
                 actor_idx: shot.actor_idx,
                 actor_name: actor.name.clone(),
+                hit_point: point,
                 part: shot.part,
                 hit,
                 crit,
@@ -1151,11 +1180,41 @@ pub enum LockpickOutcome {
 /// Minimum FNV `Lockpick` skill required to attempt a lock of the given `XLOC` level.
 pub fn required_lockpick_skill(lock_level: u8) -> u8 {
     match lock_level {
-        0..=25 => 0,
-        26..=50 => 25,
-        51..=75 => 50,
-        76..=99 => 75,
+        0..=24 => 0,
+        25..=49 => 25,
+        50..=74 => 50,
+        75..=99 => 75,
         _ => 100,
+    }
+}
+
+/// Resolve the reward for one of the five authored difficulty tiers. Use the
+/// unsuffixed GMST when a data set has no per-tier entry.
+fn access_reward(esm: &EsmIndex, prefix: &str, difficulty: u8) -> u32 {
+    let Some(suffix) = ["VeryEasy", "Easy", "Average", "Hard", "VeryHard"].get(difficulty as usize) else {
+        return 0;
+    };
+    let default = esm.gmst_int(prefix, 20);
+    esm.gmst_int(&format!("{prefix}{suffix}"), default).max(0) as u32
+}
+
+/// Display a *present* XLOC or Lock command, including level zero.
+pub fn lock_label(level: u8, zh: bool) -> &'static str {
+    let (en, cn) = if level >= 250 {
+        ("Requires Key", "需要钥匙")
+    } else {
+        match required_lockpick_skill(level) {
+            0 => ("Very Easy", "非常简单"),
+            25 => ("Easy", "简单"),
+            50 => ("Average", "中等"),
+            75 => ("Hard", "困难"),
+            _ => ("Very Hard", "非常困难"),
+        }
+    };
+    if zh {
+        cn
+    } else {
+        en
     }
 }
 
@@ -1189,11 +1248,11 @@ impl LockpickSession {
         is_zh: bool,
     ) -> Self {
         let sweet_spot_deg = deterministic_sweet_spot(ref_id);
-        let base_width = match lock.level {
-            0..=25 => 20.0,
-            26..=50 => 15.0,
-            51..=75 => 11.5,
-            76..=99 => 9.0,
+        let base_width = match required_lockpick_skill(lock.level) {
+            0 => 20.0,
+            25 => 15.0,
+            50 => 11.5,
+            75 => 9.0,
             _ => 7.0,
         };
         let skill_bonus = ((lockpick_skill as f32 - 15.0).max(0.0) * 0.14).min(12.0);
@@ -1282,14 +1341,18 @@ impl LockpickSession {
             }
 
             if self.cylinder_turn >= 0.995 {
-                rpg.unlocked_refs.insert(self.ref_id);
-                let _ = rpg.award_xp(15);
-                self.status_hint = if is_zh {
-                    "开锁成功！(+15 经验)".to_string()
+                let xp = if rpg.unlocked_refs.insert(self.ref_id) {
+                    access_reward(esm, "iXPRewardPickLock", required_lockpick_skill(self.lock.level) / 25)
                 } else {
-                    "UNLOCKED! (+15 XP)".to_string()
+                    0
                 };
-                return LockpickOutcome::Unlocked { xp_awarded: 15 };
+                if xp > 0 { let _ = rpg.award_xp(xp); }
+                self.status_hint = if is_zh {
+                    format!("开锁成功！(+{xp} 经验)")
+                } else {
+                    format!("UNLOCKED! (+{xp} XP)")
+                };
+                return LockpickOutcome::Unlocked { xp_awarded: xp };
             }
 
             if self.cylinder_turn >= max_turn - 0.005 && max_turn < 0.995 {
@@ -1398,6 +1461,7 @@ pub struct TerminalHackSession {
     pub terminal_name: String,
     pub difficulty: u8,
     pub required_science: u8,
+    pub unlock_xp: u32,
     pub player_science: u8,
     pub linked_ref_id: Option<u32>,
     pub attempts_left: u8,
@@ -1479,6 +1543,7 @@ impl TerminalHackSession {
             terminal_name: term_inst.name.clone(),
             difficulty,
             required_science,
+            unlock_xp: access_reward(esm, "iXPRewardHackComputer", difficulty),
             player_science,
             linked_ref_id: term_inst.linked_ref_id,
             attempts_left: 4,
@@ -1548,12 +1613,8 @@ impl TerminalHackSession {
         if idx == self.password_idx || likeness == wlen {
             self.unlocked = true;
             let first_hack = rpg.hacked_terminals.insert(self.terminal_ref_id);
-            let xp = if first_hack {
-                let _ = rpg.award_xp(25);
-                25
-            } else {
-                0
-            };
+            let xp = if first_hack { self.unlock_xp } else { 0 };
+            if xp > 0 { let _ = rpg.award_xp(xp); }
             // Only the terminal is hacked. A linked object may be a door, actor or
             // another device and changes only if an authored script acts on it.
             rpg.script_locals.remove(&(self.terminal_ref_id, 0xFF04));
@@ -1683,6 +1744,7 @@ pub enum CraftStationKind {
     Campfire,
     Workbench,
     ReloadingBench,
+    Category(u32),
 }
 
 impl CraftStationKind {
@@ -1691,6 +1753,7 @@ impl CraftStationKind {
             Self::Campfire => "CampfireRecipes",
             Self::Workbench => "WorkbenchRecipes",
             Self::ReloadingBench => "ReloadingBenchRecipes",
+            Self::Category(_) => "",
         }
     }
 
@@ -1699,6 +1762,7 @@ impl CraftStationKind {
             Self::Campfire => "CAMPFIRE CRAFTING",
             Self::Workbench => "WORKBENCH CRAFTING",
             Self::ReloadingBench => "RELOADING BENCH",
+            Self::Category(_) => "CRAFTING",
         }
     }
 
@@ -1707,18 +1771,26 @@ impl CraftStationKind {
             Self::Campfire => "篝火制作台",
             Self::Workbench => "工作台制作",
             Self::ReloadingBench => "弹药复装台",
+            Self::Category(_) => "制作",
         }
     }
 
-    pub fn from_activator_edid(edid: &str) -> Self {
-        let low = edid.to_ascii_lowercase();
-        if low.contains("reload") {
-            Self::ReloadingBench
-        } else if low.contains("workbench") || low.contains("bench") {
-            Self::Workbench
-        } else {
-            Self::Campfire
+    /// ShowRecipeMenu passes an RCCT FormID. Never infer it from the activator name.
+    pub fn from_menu(esm: &EsmIndex, category_id: u32) -> Self {
+        [Self::Campfire, Self::Workbench, Self::ReloadingBench]
+            .into_iter()
+            .find(|kind| {
+                esm.find_recipe_category_by_edid(kind.rcct_edid()).is_some_and(|c| c.form_id == category_id)
+            })
+            .unwrap_or(Self::Category(category_id))
+    }
+
+    fn category_id(self, esm: &EsmIndex) -> Option<u32> {
+        match self {
+            Self::Category(id) => esm.recipe_categories.get(&id),
+            _ => esm.find_recipe_category_by_edid(self.rcct_edid()),
         }
+        .map(|c| c.form_id)
     }
 }
 
@@ -1874,9 +1946,7 @@ impl CampfireCraftSession {
 
     /// Populate/refresh live `RCPE` recipe list from `esm.recipes` filtered by `self.station`'s `RCCT` category.
     pub fn refresh_recipes(&mut self, esm: &EsmIndex, rpg: &RpgState) {
-        let target_cat_id = esm
-            .find_recipe_category_by_edid(self.station.rcct_edid())
-            .map(|c| c.form_id);
+        let target_cat_id = self.station.category_id(esm);
         let ctx = rpg.build_condition_context(0x0000_0007, None, false, None);
 
         let mut list: Vec<DynamicCraftRecipe> = esm
@@ -1886,10 +1956,8 @@ impl CampfireCraftSession {
                 if r.inputs.is_empty() || r.outputs.is_empty() {
                     return false;
                 }
-                if let Some(cid) = target_cat_id {
-                    if r.category_id != cid {
-                        return false;
-                    }
+                if Some(r.category_id) != target_cat_id {
+                    return false;
                 }
                 r.conditions.is_empty() || eval_conditions_with_esm(&r.conditions, &ctx, esm)
             })
@@ -1994,12 +2062,18 @@ impl CampfireCraftSession {
             rpg.add_item(esm, out_id, qty);
         }
         let crafted_name = recipe.display_name(esm, is_zh);
-        let was_crafted = rpg.campfire_crafted;
-        let toast = rpg.on_campfire_crafted_localized(esm, &crafted_name, is_zh);
+        let toast = if self.station == CraftStationKind::Campfire {
+            rpg.on_campfire_crafted_localized(esm, &crafted_name, is_zh)
+        } else if is_zh {
+            format!("已制作 {crafted_name}")
+        } else {
+            format!("Crafted {crafted_name}")
+        };
         self.status_line = toast.clone();
         CraftOutcome::Crafted {
             item_name: crafted_name,
-            quest_completed: !was_crafted && rpg.campfire_crafted,
+            // Quest advancement belongs to the authored scripts.
+            quest_completed: false,
             toast,
         }
     }
@@ -3072,14 +3146,16 @@ mod tests {
             if let LockpickOutcome::Unlocked { xp_awarded } =
                 sess.step(0.04, 0.0, true, &esm, &mut rpg)
             {
-                assert_eq!(xp_awarded, 15);
+                assert_eq!(xp_awarded, 20);
                 unlocked = true;
                 break;
             }
         }
         assert!(unlocked, "expected lock to unlock inside sweet spot");
         assert!(rpg.unlocked_refs.contains(&0x0011_64c0));
-        assert_eq!(rpg.xp, 15);
+        assert_eq!(rpg.xp, 20);
+        assert_eq!(sess.step(0.04, 0.0, true, &esm, &mut rpg), LockpickOutcome::Unlocked { xp_awarded: 0 });
+        assert_eq!(rpg.xp, 20);
     }
 
     #[test]
@@ -3113,9 +3189,12 @@ mod tests {
             key_form_id: None,
             flags: 0,
         };
-        assert_eq!(required_lockpick_skill(25), 0);
-        assert_eq!(required_lockpick_skill(50), 25);
-        assert_eq!(required_lockpick_skill(75), 50);
+        for level in [0, 25, 50, 75, 100] {
+            assert_eq!(required_lockpick_skill(level), level);
+            if level != 0 {
+                assert_eq!(required_lockpick_skill(level - 1), level - 25);
+            }
+        }
         let s_low = LockpickSession::open_with_skill(LockpickTargetKind::Door(0), 1, "Door", lock, 15);
         let s_high = LockpickSession::open_with_skill(LockpickTargetKind::Door(0), 1, "Door", lock, 75);
         assert!(s_high.sweet_half_width > s_low.sweet_half_width);
@@ -3151,6 +3230,7 @@ mod tests {
                 label: "Disengage Lock".into(),
                 result_text: "Clearance granted, Unlocking...".into(),
                 note_id: None,
+                result_script: [crate::script::FN_UNLOCK.to_le_bytes(), [0, 0]].concat(),
                 ..Default::default()
             }],
         };
@@ -3158,6 +3238,8 @@ mod tests {
         let mut rpg = RpgState::default();
         let mut esm = test_esm();
         esm.terminals.insert(rec.form_id, rec);
+        esm.gmst_by_name.insert("ixprewardhackcomputereasy".into(), openbryo_formats::esm::GmstValue::Int(37));
+        assert_eq!(access_reward(&esm, "iXPRewardHackComputer", 5), 0);
         let mut sess = TerminalHackSession::open(&inst, &esm, &rpg, None);
         assert_eq!(sess.attempts_left, 4);
         assert!(!sess.unlocked);
@@ -3176,7 +3258,7 @@ mod tests {
         let ok = sess.submit_guess(&mut rpg);
         assert_eq!(
             ok,
-            TerminalGuessOutcome::Unlocked { xp_awarded: 25 }
+            TerminalGuessOutcome::Unlocked { xp_awarded: 37 }
         );
         assert!(sess.unlocked);
         assert!(rpg.hacked_terminals.contains(&0x0011_a30a));
@@ -3184,11 +3266,13 @@ mod tests {
         let item = sess.selected_item(&esm, &rpg, None).unwrap();
         sess.show_result(item, &esm, &mut rpg, None);
         assert!(!rpg.unlocked_refs.contains(&0x0011_64c0), "text is not a command");
-        assert_eq!(rpg.xp, 25);
+        assert_eq!(rpg.xp, 37);
+        assert_eq!(sess.submit_guess(&mut rpg), TerminalGuessOutcome::AlreadyUnlocked);
+        assert_eq!(rpg.xp, 37);
     }
 
     #[test]
-    fn campfire_crafting_makes_healing_powder_and_completes_quest() {
+    fn crafting_respects_menu_category_and_leaves_quest_state_to_scripts() {
         let mut alchs = HashMap::new();
         for (fid, edid, name, heal) in [
             (0x0013_b2ba, "BrocFlower", "Broc Flower", 2.0),
@@ -3274,6 +3358,24 @@ mod tests {
         rpg.add_item(&esm, 0x0013_b2ba, 1);
         rpg.add_item(&esm, 0x0013_b2b9, 1);
 
+        let unknown = CraftStationKind::from_menu(&esm, 77);
+        assert!(CampfireCraftSession::from_esm(&esm, &rpg, unknown).recipes.is_empty());
+        assert!(CampfireCraftSession::from_esm(&esm, &rpg, CraftStationKind::Workbench).recipes.is_empty());
+        assert_eq!(CraftStationKind::from_menu(&esm, 0x0013_b2c0), CraftStationKind::Campfire);
+        let mut other = esm.recipes[&0x0013_b2c2].clone();
+        other.category_id = 77;
+        other.form_id = 88;
+        esm.recipes.insert(88, other);
+        esm.recipe_categories.insert(77, openbryo_formats::esm::RcctRecord {
+            form_id: 77, edid: "ModRecipes".into(), full_name: "Mod".into(), flags: 0,
+        });
+        let mut separate = CampfireCraftSession::from_esm(&esm, &rpg, unknown);
+        assert_eq!(separate.recipes.len(), 1);
+        assert_eq!(separate.recipes[0].form_id, 88);
+        let mut other_state = rpg.clone();
+        assert!(matches!(separate.craft_selected(&esm, &mut other_state),
+            CraftOutcome::Crafted { quest_completed: false, .. }));
+        assert!(!other_state.campfire_crafted);
         let mut craft = CampfireCraftSession::from_esm(&esm, &rpg, CraftStationKind::Campfire);
         assert!(CampfireCraftSession::can_craft_recipe(&rpg, &craft.recipes[0]));
         let res = craft.craft_selected(&esm, &mut rpg);

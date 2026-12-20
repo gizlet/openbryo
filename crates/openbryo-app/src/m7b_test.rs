@@ -47,7 +47,7 @@ const PLAYABLE_WORLDS_EXPECTED: &[&str] = &[
 ];
 
 #[cfg(unix)]
-fn peak_rss_mib() -> f64 {
+pub(crate) fn peak_rss_mib() -> f64 {
     #[repr(C)]
     struct Timeval {
         tv_sec: i64,
@@ -92,8 +92,27 @@ fn peak_rss_mib() -> f64 {
 }
 
 #[cfg(not(unix))]
-fn peak_rss_mib() -> f64 {
+pub(crate) fn peak_rss_mib() -> f64 {
     0.0
+}
+
+fn check_lookup_budget(index_ms: f64, worst_actor_ms: f64) -> Result<(), String> {
+    if !(0.0..50.0).contains(&index_ms) || !(0.0..50.0).contains(&worst_actor_ms) {
+        return Err(format!(
+            "lookup budget exceeded: index batch={index_ms:.2} ms, slowest actor={worst_actor_ms:.2} ms (each must be < 50 ms)"
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn actor_lookup_must_meet_its_own_budget() {
+    assert!(check_lookup_budget(0.76, 245.39).is_err());
+    assert!(check_lookup_budget(0.09, 263.58).is_err());
+    assert!(check_lookup_budget(50.0, 0.1).is_err());
+    assert!(check_lookup_budget(1.0, 50.0).is_err());
+    assert!(check_lookup_budget(1.0, f64::NAN).is_err());
+    assert!(check_lookup_budget(2.0, 49.0).is_ok());
 }
 
 pub fn run_test_m7b(
@@ -667,6 +686,7 @@ pub fn run_test_m7b(
     // -------------------------------------------------------------------------
     // 6. O(1) lookup performance
     // -------------------------------------------------------------------------
+    let mut lookup_budget = Ok(());
     if let Some(ds) = packed {
         if !ds.has_actor_cell_index() {
             return Err("packed dataset missing actor_cells.bin index".into());
@@ -706,43 +726,59 @@ pub fn run_test_m7b(
         }
         let miss_ms = t_miss.elapsed().as_secs_f64() * 1000.0;
 
-        // Also check one real persistent actor hit.
-        let sample_actor = esm
-            .persistent_actors
-            .values()
-            .find(|a| !a.is_creature && a.ref_id != 0 && a.base_id != 0)
-            .ok_or("no persistent NPC actor in ESM")?;
-        let t_hit = Instant::now();
-        let hit = ds.find_actor_instance_in_packed_cells(esm, sample_actor.ref_id, sample_actor.base_id);
-        let hit_ms = t_hit.elapsed().as_secs_f64() * 1000.0;
-        let _ = hit; // some test/cut persistent actors aren't rendered; verify Doc Mitchell specifically below
-        let doc_ref = esm
-            .persistent_actors
-            .values()
-            .find(|a| {
-                esm.npcs
-                    .get(&a.base_id)
-                    .map(|n| n.edid.eq_ignore_ascii_case("DocMitchell"))
-                    .unwrap_or(false)
-            })
-            .map(|a| (a.ref_id, a.base_id));
-        if let Some((dref, dbase)) = doc_ref {
-            if ds.find_actor_instance_in_packed_cells(esm, dref, dbase).is_none() {
-                return Err(format!("Doc Mitchell (ref=0x{dref:08X}) not found via actor_cells.bin"));
+        // A HashMap's first persistent reference changes per process and may be a
+        // cut actor. Sample indexed refs deterministically, spanning small to large
+        // cells, and include the opening actor. Disable the base-template fallback
+        // so an unrelated instance with the requested ID pasted on cannot pass.
+        let mut samples: Vec<_> = esm.persistent_actors.values()
+            .filter(|a| !a.is_creature && a.ref_id != 0 && a.base_id != 0)
+            .filter_map(|a| ds.indexed_actor_cell(a.ref_id)
+                .map(|cell| (cell.byte_len, a.ref_id, a.base_id)))
+            .collect();
+        samples.sort_unstable();
+        let doc = samples.iter().find(|(_, _, base)| {
+            esm.npcs.get(base).is_some_and(|n| n.edid.eq_ignore_ascii_case("DocMitchell"))
+        }).copied().ok_or("opening NPC missing from persistent actor index")?;
+        let mut targets = vec![doc];
+        for i in 0..=8 {
+            let sample = samples[i * (samples.len() - 1) / 8];
+            if !targets.contains(&sample) {
+                targets.push(sample);
             }
         }
-
-        let total_o1_ms = lookup_ms + miss_ms;
-        if total_o1_ms >= 50.0 {
-            return Err(format!(
-                "O(1) lookups too slow: {total_o1_ms:.2} ms (cell/tile={lookup_ms:.2} ms, actor_miss={miss_ms:.2} ms)"
-            ));
+        let static_accesses = || ds.statics().map(|s| {
+            let stats = s.cache_stats();
+            (stats.hits, stats.misses)
+        });
+        let before = static_accesses();
+        let mut hits_ms = Vec::new();
+        for &(bytes, id, base) in &targets {
+            let t_hit = Instant::now();
+            let hit = ds.find_actor_instance_in_packed_cells(esm, id, 0)
+                .ok_or_else(|| format!("indexed actor {id:08X} could not be decoded"))?;
+            let ms = t_hit.elapsed().as_secs_f64() * 1000.0;
+            if hit.form_id != id || hit.base_id != base {
+                return Err(format!("wrong actor for {id:08X}/{base:08X}: {:08X}/{:08X}", hit.form_id, hit.base_id));
+            }
+            println!("  actor lookup ref={id:08X} cell_bytes={bytes} elapsed_ms={ms:.3}");
+            hits_ms.push(ms);
         }
+        if before != static_accesses() {
+            return Err("actor lookup accessed unrelated static geometry".into());
+        }
+        hits_ms.sort_by(f64::total_cmp);
+        let worst = hits_ms[hits_ms.len() - 1];
+        let median = hits_ms[hits_ms.len() / 2];
+        let total_o1_ms = lookup_ms + miss_ms;
+        // A slow legacy cell must fail the command, but still exercise streaming and decoding.
+        lookup_budget = check_lookup_budget(total_o1_ms, worst);
+        let verdict = if lookup_budget.is_ok() { "PASS" } else { "FAIL" };
         println!(
-            "[PASS 6/8] O(1) lookup perf: 100 tile/cell/file lookups={lookup_ms:.2} ms (tile_hits={tile_hits}, cell_hits={cell_hits}), 100 actor misses={miss_ms:.2} ms, 1 actor hit={hit_ms:.2} ms (< 50 ms)",
+            "[{verdict} 6/8] 100 tile/cell/file lookups={lookup_ms:.2} ms (tile_hits={tile_hits}, cell_hits={cell_hits}), 100 actor misses={miss_ms:.2} ms, {} exact hits median={median:.2} ms max={worst:.2} ms (limit < 50 ms)",
+            hits_ms.len(),
         );
     } else {
-        println!("[PASS 6/8] O(1) lookup perf: skipped in RAW mode");
+        println!("[SKIP 6/8] Lookup performance requires packed data");
     }
 
     // -------------------------------------------------------------------------
@@ -898,7 +934,7 @@ pub fn run_test_m7b(
             rss_mib,
         );
     } else {
-        println!("[PASS 7/8] Streaming cruise: skipped in RAW mode");
+        println!("[SKIP 7/8] Streaming cruise requires packed data");
     }
 
     // -------------------------------------------------------------------------
@@ -1025,9 +1061,9 @@ pub fn run_test_m7b(
         }
     }
     println!(
-        "[PASS 8/8] Pack v25 roundtrip & schema version 25 verified{gzla_verified_note} (total elapsed {:.2}s, peak_rss={:.1} MiB)",
+        "[PASS 8/8] Pack v{PACK_SCHEMA_VERSION} roundtrip verified{gzla_verified_note} (total elapsed {:.2}s, peak_rss={:.1} MiB)",
         t_all.elapsed().as_secs_f64(),
         peak_rss_mib(),
     );
-    Ok(())
+    lookup_budget
 }

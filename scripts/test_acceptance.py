@@ -1,0 +1,128 @@
+#!/usr/bin/env python3
+"""The runner must never treat missing or unrelated evidence as a route pass."""
+import io
+import json
+import struct
+import unittest
+import zlib
+from unittest.mock import Mock, patch
+
+from acceptance import parse_sample, validate_replay, validate_report, validate_tape
+from verify_cells import read_global_index, validate_cell
+
+
+class AcceptanceTests(unittest.TestCase):
+    def setUp(self):
+        self.doc = {
+            'route': 'ch1', 'frame': 700, 'seed': 42, 'mode': 'autoplay',
+            'sim_t': 700 / 30, 'fixed_dt': 1 / 30, 'pass': True, 'result': 'PASS', 'version': 1,
+            'input_hash': '0123456789abcdef', 'guide_package': 123, 'sunny_distance': 15000,
+            'hooks': ['Name', 'Race', 'Special', 'TagSkills', 'Traits'], 'shots': 9,
+            'tutorial_weapon': 42, 'gecko_targets': [11, 12], 'gecko_deaths': [11, 12],
+            'geckos_killed_by_player': [11], 'broken_bottles': [13, 14, 15],
+            'maxima': {'void_recoveries': 0}, 'state_hash': 'abcd0123abcd0123',
+            'milestones': [{'id': f'M{i}', 'frame': 20 * (i + 1)} for i in range(12)],
+            'quests': {'VCG01': {'completed': True}, 'VCG02': {'completed': True,
+                       'completed_objectives': [10, 20, 30]}}, 'bottles': 3, 'geckos': 2,
+        }
+
+    def test_cell_index_checks_independent_actor_stream_and_identity(self):
+        record = struct.pack('<II', 17, 19) + b'geometry'
+        header = struct.pack('<8sI', b'OBCEL01\0', 33)
+        z = zlib.compressobj()
+        pre = z.compress(header) + z.flush(zlib.Z_FULL_FLUSH)
+        block = z.compress(record) + z.flush(zlib.Z_FULL_FLUSH)
+        stream = pre + block + z.flush()
+        envelope = struct.pack('<4sI', b'OBC9', len(header + record)) + stream
+        row = struct.pack('<8I', 17, 19, 0, 0, 8 + len(pre), len(block), len(record), zlib.crc32(record))
+        blob = envelope + row + struct.pack('<II8s', zlib.crc32(row), 1, b'OBSEEK1\0')
+        index = struct.pack('<8sIIH4sIIII', b'OBACM01\0', 1, 1, 4, b'tile', 1, 17, 19, 0)
+        self.assertTrue(validate_cell(blob, 33, read_global_index(index)['tile']))
+        for bad in (blob[:-1], blob[:-17] + b'?' + blob[-16:], envelope):
+            with self.assertRaises(ValueError):
+                validate_cell(bad, 33, {(17, 19)})
+        with self.assertRaises(ValueError):
+            validate_cell(blob, 33, {(17, 21)})
+        with self.assertRaises(ValueError):
+            read_global_index(index[:-1])
+
+    def test_clock_and_count(self):
+        sample = ('FRAME_SAMPLE frames=10 warmup=60 seconds=1 fps=10 p50_ms=100 '
+                  'p95_ms=100 p99_ms=100 max_ms=100 over_50ms=10')
+        self.assertEqual(parse_sample(sample, 10)['fps'], 10)
+        for text in ('[PASS] 60 FPS', sample + '\n' + sample, sample.replace('p95_ms=100', 'p95_ms=0'),
+                     sample.replace('fps=10', 'fps=nan'), sample.replace('frames=10', 'frames=5')):
+            with self.assertRaises(ValueError):
+                parse_sample(text, 10)
+
+    def test_chapter_cannot_pass_on_script_output(self):
+        validate_report(self.doc, 'ch1', 'autoplay', 42)
+        for patch in ({'result': 'TIMEOUT'}, {'mode': 'stage-sweep'}, {'route': 'ncr'}, {'seed': 51},
+                      {'milestones': self.doc['milestones'][:-1]}, {'maxima': {'void_recoveries': 1}},
+                      {'quests': {'VCG01': {'completed': True}, 'VCG02': {'completed': False}}},
+                      {'geckos': 0}, {'gecko_deaths': [11, 13]}, {'bottles': 2}, {'shots': 2},
+                      {'geckos_killed_by_player': []}, {'broken_bottles': [13, 13, 14]},
+                      {'input_hash': None}, {'sim_t': 42}, {'hooks': ['Special']}):
+            with self.assertRaises(ValueError, msg=str(patch)):
+                validate_report({**self.doc, **patch}, 'ch1', 'autoplay', 42)
+
+    def test_town_requires_pete_delivery_then_raid(self):
+        town = dict(recruits={'10': 310, '20': 320, '30': 330, '40': 340, '45': 350},
+                    dynamite_frame=360, raid_frame=600)
+        campaign = dict(complete=True, town=town, quests=[dict(edid='VMS16', stage=100, objective=70, frame=650)],
+                        battle_objectives=[dict(objective=o, frame=f) for o, f in
+                                           zip([10, 50, 60, 65, 70], [300, 400, 450, 550, 600])])
+        doc = dict(self.doc, route='goodsprings', campaign=campaign)
+        validate_report(doc, 'goodsprings', 'autoplay', 42)
+        for changes in (dict(dynamite_frame=None), dict(dynamite_frame=339), dict(raid_frame=0),
+                        dict(recruits={'10': 310, '40': 340})):
+            campaign['town'] = dict(town, **changes)
+            with self.assertRaises(ValueError):
+                validate_report(doc, 'goodsprings', 'autoplay', 42)
+
+    def test_faction_requires_its_own_ordered_ending(self):
+        ending = dict(battle='VHDLegionBattle', story_state=62, topic='VEndingCLCaesarDead',
+                      faction_frame=633, conclusion_frame=677, screen_frame=700)
+        quests = [dict(edid=q, objective=10, stage=100, frame=f) for q, f in
+                  zip(['VMQ01', 'VMQTops', 'VMQ02', 'VHDLegionBattle'], [270, 310, 390, 600])]
+        campaign = dict(complete=True, quests=quests, ending=ending,
+                        battle_objectives=[dict(objective=o, frame=f) for o, f in
+                                           zip([10, 20, 41], [410, 480, 560])])
+        doc = dict(self.doc, route='legion', campaign=campaign)
+        validate_report(doc, 'legion', 'autoplay', 42)
+        for patch in (dict(ending=None), dict(quests=quests[1:]), dict(battle_objectives=[]),
+                      dict(ending=dict(ending, topic='VEndingNCR')), dict(ending=dict(ending, story_state=65)),
+                      dict(ending=dict(ending, faction_frame=300)), dict(ending=dict(ending, screen_frame=650))):
+            with self.assertRaises(ValueError):
+                validate_report(dict(doc, campaign=dict(campaign, **patch)), 'legion', 'autoplay', 42)
+
+    def test_input_stream_requires_regular_checkpoints_and_trailer(self):
+        header = dict(version=1, route='ch1', seed=42, fixed_dt=1/30, human=False)
+        trailer = dict(frame=700, state_hash=int(self.doc['state_hash'], 16), exit=0)
+        rows = [header, [1, 300], dict(frame=300, state_hash=1), [301, 300],
+                dict(frame=600, state_hash=2), [601, 100], trailer]
+        def verify(data):
+            body = b''.join((json.dumps(x) + '\n').encode() for x in data)
+            h = 0xcbf29ce484222325
+            for byte in body:
+                h = (h ^ byte) * 0x100000001b3 & 0xffffffffffffffff
+            path = Mock()
+            path.open.return_value = io.BytesIO(body)
+            with patch('acceptance.fingerprint', return_value='test'):
+                return validate_tape(path, dict(self.doc, input_hash=f'{h:016x}'))
+        self.assertEqual(verify(rows)['checkpoints'], 2)
+        for invalid in [rows[:-1], rows[:2] + rows[3:], [dict(header, human=True)] + rows[1:],
+                        rows + [[701, 1]], rows[:-1] + [dict(trailer, exit=2)]]:
+            with self.assertRaises(ValueError):
+                verify(invalid)
+
+    def test_replay_must_reach_same_final_state(self):
+        replay = dict(self.doc, mode='replay')
+        validate_replay(self.doc, replay)
+        for key in ('route', 'seed', 'frame', 'fixed_dt', 'state_hash', 'input_hash', 'quests', 'campaign'):
+            with self.assertRaises(ValueError, msg=key):
+                validate_replay(self.doc, dict(replay, **{key: 'different'}))
+
+
+if __name__ == '__main__':
+    unittest.main()

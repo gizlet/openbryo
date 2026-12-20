@@ -185,13 +185,13 @@ pub fn compute_weapon_stats_with_mods(
     weap: &WeaponRecord,
     installed_mods: &[u32],
 ) -> EffectiveWeaponStats {
-    let mut base_damage = weap.base_damage.max(1) as f32;
+    let mut base_damage = weap.base_damage as f32;
     let mut clip_size = (weap.clip_size as u32).max(if weap.is_melee() { 0 } else { 1 });
     let mut min_spread = weap.min_spread.max(0.0);
     let mut spread = weap.spread.max(0.0);
     let mut weight = weap.weight.max(0.0);
     let mut anim_mult = weap.anim_mult.clamp(0.4, 3.0);
-    let mut max_condition_hp = weap.health.max(40) as f32;
+    let mut max_condition_hp = weap.health.max(1) as f32;
     let mut projectile_speed_mult = 1.0f32;
     let mut split_beam_count = 1u32;
     let mut zoom_fov_deg: Option<f32> = None;
@@ -212,14 +212,14 @@ pub fn compute_weapon_stats_with_mods(
         let (code, val) = weap.mod_effects[slot];
         match code {
             WEAP_MOD_INCREASE_DAMAGE => {
-                base_damage = (base_damage + val).max(1.0);
+                base_damage = (base_damage + val).max(0.0);
             }
             WEAP_MOD_INCREASE_CLIP => {
                 clip_size = ((clip_size as f32) + val).round().max(1.0) as u32;
             }
             WEAP_MOD_DECREASE_SPREAD => {
-                min_spread = (min_spread - val.abs()).max(0.05);
-                spread = (spread * (1.0 - (val.abs() * 0.5).clamp(0.0, 0.70))).max(0.10);
+                min_spread = (min_spread - val.abs()).max(0.0);
+                spread = (spread * (1.0 - (val.abs() * 0.5).clamp(0.0, 0.70))).max(0.0);
             }
             WEAP_MOD_DECREASE_WEIGHT => {
                 weight = (weight - val.abs()).max(0.5);
@@ -266,15 +266,9 @@ pub fn compute_weapon_stats_with_mods(
         }
     }
 
-    let base_cd = match weap.anim_type {
-        0..=2 => 0.55,
-        3 => 0.24,
-        4 => 0.12,
-        5 => 0.52,
-        6 => 0.14,
-        _ => 0.45,
-    };
-    let fire_cooldown_secs = (base_cd / anim_mult.clamp(0.4, 5.0)).clamp(0.06, 1.5);
+    // Authored rates already describe the base animation. Only scale by the installed mod delta.
+    let fire_cooldown_secs = crate::combat::refire_interval(weap)
+        * weap.anim_mult.clamp(0.4, 3.0) / anim_mult;
 
     EffectiveWeaponStats {
         base_damage,
@@ -556,7 +550,7 @@ pub fn compute_ammo_combat_modifiers(esm: &EsmIndex, ammo_id: u32) -> AmmoCombat
 }
 
 /// Authentic Fallout: New Vegas combat damage equation with `AMEF` damage & DT modifiers:
-/// - `mod_dmg = max(1.0, base_dmg * ammo.damage_mult + ammo.damage_add)`
+/// - `mod_dmg = max(0.0, base_dmg * ammo.damage_mult + ammo.damage_add)`
 /// - `eff_dt  = max(0.0, target_dt * ammo.dt_mult + ammo.dt_add)`
 /// - `final   = compute_damage(mod_dmg, eff_dt, headshot)`
 pub fn compute_damage_with_ammo(
@@ -565,9 +559,14 @@ pub fn compute_damage_with_ammo(
     headshot: bool,
     ammo_mods: &AmmoCombatModifiers,
 ) -> f32 {
-    let mod_base = (base_dmg * ammo_mods.damage_mult + ammo_mods.damage_add).max(1.0);
-    let eff_dt = (target_dt * ammo_mods.dt_mult + ammo_mods.dt_add).max(0.0);
-    compute_damage(mod_base, eff_dt, headshot)
+    let (damage, dt) = ammo_mods.adjusted(base_dmg, target_dt);
+    compute_damage(damage, dt, headshot)
+}
+
+impl AmmoCombatModifiers {
+    pub(crate) fn adjusted(&self, damage: f32, dt: f32) -> (f32, f32) {
+        ((damage * self.damage_mult + self.damage_add).max(0.0), (dt * self.dt_mult + self.dt_add).max(0.0))
+    }
 }
 
 /// Concise bottom-right HUD badge for an `AMMO` record (prefers `ONAM`, e.g. `"5.56mm AP"`, `"9mm +P"`).

@@ -1,7 +1,7 @@
 //! Authentic Fallout: New Vegas experience systems (PR #14):
 //! - Bed wake-up POV camera effect (`WakeupPovState`), started by the opening quest's data
 //! - Real data-driven Pip-Boy Local Map (`LocalMapData` from `NAVM` + `STAT` footprints + `XTEL` doors + NPCs)
-//! - Authentic `XOWN` ownership, crimson Stealing, and living witness detection + Goodsprings `REPU` infamy
+//! - Authentic `XOWN` ownership, crimson Stealing, and witness detection and GMST theft karma
 //! - `FURN` Chair sitting & Bed sleeping / Wait anywhere advancing time & Radiant AI `PACK` schedules
 //! - Interactive world tabletop Radios (`ACTI` toggle state)
 //! - Expressive NPC speaking head-nod & conversational upper-body rhythm (`step_speaking_motion`)
@@ -10,13 +10,12 @@ use openbryo_formats::esm::{EsmIndex, FurnitureKind};
 use openbryo_formats::math::Vec3;
 
 use crate::actors::ActorInstance;
-use crate::director::{ReputationBannerEvent, REPU_GOODSPRINGS_ID};
 use crate::gameplay::PlacedExplosive;
 use crate::layer3::GmstRules;
 use crate::physics::{PlayerController, PLAYER_STAND_EYE};
 use crate::radiant::{actor_facing_yaw_rad, slerp_yaw_rad, RadiantAiState};
 use crate::rpg::{
-    actor_perception, compute_stealth_state, ActorAiState, ActorRuntime, InventoryItem, RpgState,
+    actor_perception, compute_stealth_state_full, StealthMovementKind, ActorAiState, ActorRuntime, InventoryItem, RpgState,
     Skill, StealthState,
 };
 use crate::scene::{ActivatorInstance, ContainerInstance, FurnitureInstance, Scene, WorldItemInstance};
@@ -606,15 +605,56 @@ pub enum TheftOutcome {
         witness_idx: usize,
         witness_name: String,
         turned_hostile: bool,
-        rep_banner: ReputationBannerEvent,
-        bark_en: &'static str,
-        bark_zh: &'static str,
     },
 }
 
-/// Resolve a theft event when the Courier steals an owned loose item or container item.
+/// Ownership has already been resolved by the caller. The penalty is independent
+/// of detection. Reputation changes require an explicit authored REPU operation.
+fn record_theft(esm: &EsmIndex, rpg: &mut RpgState) {
+    rpg.stolen_items_count = rpg.stolen_items_count.saturating_add(1);
+    let delta = esm.gmst_float("fKarmaModStealing", 0.0);
+    if delta != 0.0 {
+        let karma = rpg.script_locals.entry((PLAYER_REF_ID, 0xFF20)).or_default();
+        *karma = (*karma + delta).clamp(-1000.0, 1000.0);
+    }
+}
+
+fn respond_to_crime(esm: &EsmIndex, rpg: &RpgState, actor: &ActorInstance, rt: &mut ActorRuntime) -> bool {
+    use openbryo_formats::factions::{aggression_attacks, reaction_toward_player};
+    let factions = crate::script::script_ref_factions(esm, rpg, actor.form_id, actor.base_id);
+    let reaction = reaction_toward_player(
+        &rpg.faction_runtime,
+        Some(esm),
+        &factions,
+        &rpg.faction_runtime.player_factions(PLAYER_REF_ID),
+        &rpg.pc_enemy_factions,
+    );
+    let aggression = rpg
+        .world_snapshot
+        .actors
+        .get(&actor.form_id)
+        .map(|a| a.aggression)
+        .or_else(|| esm.actor_base_profile(actor.base_id).map(|p| p.aggression))
+        .unwrap_or(0);
+    if !aggression_attacks(aggression, reaction)
+        || !rt.is_alive_active()
+        || rpg.companions.is_companion(actor.form_id)
+        || rpg.player_teammates.contains(&actor.form_id)
+    {
+        return false;
+    }
+    rt.hostile = true;
+    rt.combat_target = Some(PLAYER_REF_ID);
+    rt.state = ActorAiState::Chase;
+    true
+}
+
+/// Each prospective witness must personally see the theft. A different NPC's
+/// detection (or a hostile hearing a sound through a wall) cannot implicate them.
 #[allow(clippy::too_many_arguments)]
 pub fn commit_theft(
+    esm: &EsmIndex,
+    owner_id: Option<u32>,
     item_name: &str,
     player_crouching: bool,
     player_foot_pos: Vec3,
@@ -623,41 +663,73 @@ pub fn commit_theft(
     runtimes: &mut [ActorRuntime],
     rpg: &mut RpgState,
 ) -> TheftOutcome {
-    let stealth = compute_stealth_state(
-        player_crouching,
-        player_foot_pos,
-        player_eye_pos,
-        rpg.skill(Skill::Sneak),
-        &scene.actors,
-        runtimes,
-        &scene.collider,
-    );
-
-    // Find nearest living non-hostile humanoid witness within 550u.
-    let nearest_witness = scene
+    record_theft(esm, rpg);
+    let witness = scene
         .actors
         .iter()
         .zip(runtimes.iter())
         .enumerate()
-        .filter(|(_, (a, rt))| !a.is_creature && rt.is_alive_active() && !rt.hostile)
-        .filter_map(|(i, (_, rt))| {
-            let d = (rt.pos.x - player_foot_pos.x).hypot(rt.pos.y - player_foot_pos.y);
-            if d <= WITNESS_ALERT_RADIUS {
-                Some((i, d))
-            } else {
-                None
+        .filter_map(|(i, (a, rt))| {
+            let id = a.form_id;
+            let distance = rt.pos.sub(player_foot_pos).length();
+            if distance > WITNESS_ALERT_RADIUS
+                || a.is_creature
+                || rt.hostile
+                || !rt.is_alive_active()
+                || rt.unconscious_timer > 0.0
+                || rt.knocked_state() != 0
+                || rt.following_player
+                || rpg.player_teammates.contains(&id)
+                || rpg.companions.is_companion(id)
+                || !rpg.is_ref_enabled(esm, id)
+                || rpg.world_snapshot.actors.get(&id).is_some_and(|a| a.sleeping)
+                || rpg.script_locals.get(&(id, 0xFF22)).is_some_and(|v| *v != 0.0)
+            {
+                return None;
             }
+            let eye = rt.pos.add(Vec3::new(0.0, 0.0, (a.local_height * 0.82).max(40.0)));
+            let delta = player_eye_pos.sub(eye);
+            if scene
+                .collider
+                .raycast_distance(eye, delta.normalize_or_z(), (delta.length() - 1.0).max(0.0))
+                .is_some()
+            {
+                return None;
+            }
+            if player_crouching
+                && compute_stealth_state_full(
+                    true,
+                    player_foot_pos,
+                    player_eye_pos,
+                    rpg.skill(Skill::Sneak),
+                    rpg.game_hour,
+                    scene.is_interior,
+                    false,
+                    StealthMovementKind::Still,
+                    rpg.equipped_armor_weight(esm),
+                    &rpg.active_noise_events,
+                    &rpg.gmst,
+                    Some(esm),
+                    std::slice::from_ref(a),
+                    std::slice::from_ref(rt),
+                    &scene.collider,
+                ) == StealthState::Hidden
+            {
+                return None;
+            }
+            let owns = owner_id.is_some_and(|owner| {
+                owner == id
+                    || owner == a.base_id
+                    || crate::script::script_ref_factions(esm, rpg, id, a.base_id)
+                        .iter()
+                        .any(|&(f, _)| f == owner)
+            });
+            Some((i, owns, distance))
         })
-        .min_by(|a, b| a.1.total_cmp(&b.1))
-        .map(|(i, _)| i);
-
-    if stealth == StealthState::Hidden || nearest_witness.is_none() {
-        return TheftOutcome::Silent {
-            item_name: item_name.to_string(),
-        };
-    }
-
-    let widx = nearest_witness.unwrap();
+        .min_by(|a, b| b.1.cmp(&a.1).then_with(|| a.2.total_cmp(&b.2)));
+    let Some((widx, owns, _)) = witness else {
+        return TheftOutcome::Silent { item_name: item_name.to_string() };
+    };
     let witness_name = scene.actors[widx].name.clone();
     let rt = &mut runtimes[widx];
     // Turn witness smoothly toward the thief (startle turn + gaze follow-through)!
@@ -670,34 +742,8 @@ pub fn commit_theft(
     rt.update_aabb_public(&scene.actors[widx]);
 
     rpg.local_theft_count = rpg.local_theft_count.saturating_add(1);
-    let rep_banner = rpg.apply_reputation_simple(REPU_GOODSPRINGS_ID, false, 4.0);
-    let turned_hostile = rpg.local_theft_count >= 2;
-    if turned_hostile {
-        rt.hostile = true;
-        rt.combat_target = Some(crate::script::PLAYER_REF_ID);
-        rt.state = ActorAiState::Chase;
-    }
-
-    let (bark_en, bark_zh) = if turned_hostile {
-        (
-            "That's it — thief! You're going down!",
-            "够了——小偷！别想跑！",
-        )
-    } else {
-        (
-            "Hey! Put that back — stop thief!",
-            "嘿！把东西放回去——抓小偷！",
-        )
-    };
-
-    TheftOutcome::Witnessed {
-        witness_idx: widx,
-        witness_name,
-        turned_hostile,
-        rep_banner,
-        bark_en,
-        bark_zh,
-    }
+    let turned_hostile = owns && respond_to_crime(esm, rpg, &scene.actors[widx], rt);
+    TheftOutcome::Witnessed { witness_idx: widx, witness_name, turned_hostile }
 }
 
 // ============================================================================
@@ -747,6 +793,7 @@ pub struct SleepWaitOutcome {
     pub new_hour: f32,
     pub hp_restored: f32,
     pub radiant_packages_changed: usize,
+    pub radiant_events: crate::radiant::RadiantTickEvents,
     pub hardcore_events: HardcoreTickEvents,
     pub toast_en: String,
     pub toast_zh: String,
@@ -768,9 +815,8 @@ pub fn apply_sleep_or_wait(
     runtimes: &mut [ActorRuntime],
 ) -> SleepWaitOutcome {
     let clamped_h = hours.clamp(1, 24);
-    let new_hour = (*current_hour + clamped_h as f32).rem_euclid(24.0);
-    *current_hour = new_hour;
-    rpg.advance_game_hours(clamped_h as f64);
+    rpg.advance_world_clock(esm, current_hour, clamped_h as f32);
+    let new_hour = *current_hour;
 
     let mut hp_restored = 0.0f32;
     if is_sleep {
@@ -784,7 +830,7 @@ pub fn apply_sleep_or_wait(
 
     let hardcore_events = advance_hardcore_needs(esm, rpg, clamped_h as f32, is_sleep, is_sleep);
 
-    let radiant_packages_changed =
+    let (radiant_packages_changed, radiant_events) =
         radiant.refresh_after_time_skip(new_hour, player_foot_pos, scene, esm, rpg, runtimes);
 
     let (toast_en, toast_zh) = if is_sleep {
@@ -803,6 +849,7 @@ pub fn apply_sleep_or_wait(
         new_hour,
         hp_restored,
         radiant_packages_changed,
+        radiant_events,
         hardcore_events,
         toast_en,
         toast_zh,
@@ -971,9 +1018,6 @@ pub enum PickpocketOutcome {
         target_idx: usize,
         target_name: String,
         turned_hostile: bool,
-        rep_banner: ReputationBannerEvent,
-        bark_en: &'static str,
-        bark_zh: &'static str,
     },
     BlockedAlreadyCaught {
         target_name: String,
@@ -1174,23 +1218,16 @@ pub fn build_pickpocket_rows(
         .collect()
 }
 
-fn next_pickpocket_roll(rpg: &RpgState, target_ref_id: u32, item_id: u32, forced_roll: Option<u8>) -> u8 {
+fn next_pickpocket_roll(rpg: &mut RpgState, target_ref_id: u32, item_id: u32, forced_roll: Option<u8>) -> u8 {
     if let Some(r) = forced_roll {
         return r.clamp(1, 100);
     }
-    let mut h = target_ref_id
-        .wrapping_mul(0x9E37_79B1)
-        .wrapping_add(item_id.wrapping_mul(0x85EB_CA77))
-        .wrapping_add(rpg.stolen_items_count.wrapping_mul(0xC2B2_AE3D))
-        .wrapping_add(rpg.xp.wrapping_mul(31))
-        .wrapping_add(rpg.local_theft_count.wrapping_mul(97));
-    h ^= h >> 16;
-    h = h.wrapping_mul(0x7FEB_352D);
-    h ^= h >> 15;
-    ((h % 100) as u8) + 1
+    rpg.advance_rng_epoch();
+    rpg.random_percent_for(target_ref_id ^ item_id.rotate_left(16)) as u8 + 1
 }
 
 fn trigger_pickpocket_caught(
+    esm: &EsmIndex,
     target_idx: usize,
     player_foot_pos: Vec3,
     scene: &Scene,
@@ -1211,36 +1248,12 @@ fn trigger_pickpocket_caught(
     rt.yaw_rad = slerp_yaw_rad(rt.yaw_rad, desired_yaw, 0.78);
     rt.update_aabb_public(actor);
 
-    // Emit witness alert noise & faction infamy (Powder Gangers vs Goodsprings / local town)
     rpg.push_noise_event(rt.pos, actor.form_id, 70.0, 3.0);
-    let rep_banner = rpg.apply_reputation_simple(REPU_GOODSPRINGS_ID, false, 4.0);
-    // FNV: a victim who catches the player pickpocketing turns on the thief.
-    let turned_hostile = true;
-    if turned_hostile {
-        rt.hostile = true;
-        rt.combat_target = Some(crate::script::PLAYER_REF_ID);
-        rt.state = ActorAiState::Chase;
-    }
-
-    let (bark_en, bark_zh) = if turned_hostile {
-        (
-            "Keep your hands off me — thief! You're dead!",
-            "拿开你的脏手——小偷！受死吧！",
-        )
-    } else {
-        (
-            "Hey! Get your hands out of my pockets!",
-            "嘿！把你的手从我口袋里拿出去！",
-        )
-    };
-
+    let turned_hostile = respond_to_crime(esm, rpg, actor, rt);
     PickpocketOutcome::Caught {
         target_idx,
         target_name,
         turned_hostile,
-        rep_banner,
-        bark_en,
-        bark_zh,
     }
 }
 
@@ -1276,7 +1289,7 @@ pub fn attempt_pickpocket_steal(
 
     let roll = next_pickpocket_roll(rpg, actor.form_id, row.form_id, forced_roll);
     if roll > row.chance_pct {
-        return trigger_pickpocket_caught(target_idx, player_foot_pos, scene, runtimes, rpg);
+        return trigger_pickpocket_caught(esm, target_idx, player_foot_pos, scene, runtimes, rpg);
     }
 
     let transfer_qty = if row.form_id == CAPS_FORM_ID
@@ -1306,7 +1319,7 @@ pub fn attempt_pickpocket_steal(
 
     // Transfer silently to player (Caps -> `rpg.caps`, other items -> `rpg.inventory`)
     rpg.add_item(esm, row.form_id, transfer_qty);
-    rpg.stolen_items_count = rpg.stolen_items_count.saturating_add(1);
+    record_theft(esm, rpg);
     *rpg.pc_misc_stats.entry(16).or_insert(0) += 1; // FNV MiscStat 16: Pockets Picked
 
     let sneak = rpg.skill(Skill::Sneak) as u32;
@@ -1355,7 +1368,7 @@ pub fn attempt_pickpocket_plant(
 
     let roll = next_pickpocket_roll(rpg, actor.form_id, row.form_id, forced_roll);
     if roll > row.chance_pct {
-        return trigger_pickpocket_caught(target_idx, player_foot_pos, scene, runtimes, rpg);
+        return trigger_pickpocket_caught(esm, target_idx, player_foot_pos, scene, runtimes, rpg);
     }
 
     if !rpg.remove_item(row.form_id, 1) {
@@ -1620,57 +1633,66 @@ mod tests {
         unowned.owner_id = None;
         assert!(!is_item_stealing(&unowned, &other_cell, &runtimes));
 
-        // 1. Stealing while standing right beside Chet (detected) -> witnessed + Goodsprings infamy +4
-        let out1 = commit_theft(
-            "Silenced .22 Pistol",
-            false,
-            Vec3::new(120.0, 120.0, 0.0),
-            Vec3::new(120.0, 120.0, PLAYER_STAND_EYE),
-            &store,
-            &mut runtimes,
-            &mut rpg,
-        );
-        match out1 {
-            TheftOutcome::Witnessed { turned_hostile, .. } => {
-                assert!(!turned_hostile, "first theft warns rather than immediate hostility");
-            }
-            _ => panic!("expected witnessed theft next to Chet"),
+        let mut esm = scheduled_store_esm();
+        esm.gmst_by_name.insert("fkarmamodstealing".into(), openbryo_formats::esm::GmstValue::Float(-7.0));
+        let mut store = store;
+        let steal = |store: &Scene, rpg: &mut RpgState, rt: &mut [ActorRuntime], crouch| {
+            commit_theft(
+                &esm,
+                store.world_items[0].owner_id,
+                "Item",
+                crouch,
+                Vec3::new(120.0, 120.0, 0.0),
+                Vec3::new(120.0, 120.0, PLAYER_STAND_EYE),
+                store,
+                rt,
+                rpg,
+            )
+        };
+        for n in 1..=2 {
+            assert!(matches!(
+                steal(&store, &mut rpg, &mut runtimes, false),
+                TheftOutcome::Witnessed { witness_idx: 0, turned_hostile: false, .. }
+            ));
+            assert_eq!(rpg.script_locals[&(PLAYER_REF_ID, 0xFF20)], -7.0 * n as f32);
+            assert!(!runtimes[0].hostile);
+            assert!(rpg.reputations.is_empty());
         }
-        let (_, infamy1) = rpg.reputations.get(&REPU_GOODSPRINGS_ID).copied().unwrap_or((0.0, 0.0));
-        assert!((infamy1 - 4.0).abs() < 0.01);
-
-        // 2. Repeated witnessed theft (>= 2) turns witness hostile!
-        let out2 = commit_theft(
-            "Silenced .22 Pistol",
-            false,
-            Vec3::new(120.0, 120.0, 0.0),
-            Vec3::new(120.0, 120.0, PLAYER_STAND_EYE),
-            &store,
-            &mut runtimes,
-            &mut rpg,
-        );
-        match out2 {
-            TheftOutcome::Witnessed { turned_hostile, .. } => assert!(turned_hostile),
-            _ => panic!("expected second witnessed theft to turn witness hostile"),
-        }
-        assert!(runtimes[0].hostile);
-
-        // 3. Stealing when witness is far away (> 550u) -> Silent with zero additional infamy
-        runtimes[0].hostile = false;
         runtimes[0].pos = Vec3::new(2000.0, 2000.0, 0.0);
-        let (_, infamy_before) = rpg.reputations.get(&REPU_GOODSPRINGS_ID).copied().unwrap_or((0.0, 0.0));
-        let out3 = commit_theft(
-            "Silenced .22 Pistol",
-            true,
+        assert!(matches!(steal(&store, &mut rpg, &mut runtimes, true), TheftOutcome::Silent { .. }));
+        runtimes[0].pos = Vec3::new(150.0, 150.0, 0.0);
+        rpg.script_locals.insert((store.actors[0].form_id, 0xFF22), 1.0);
+        assert!(matches!(steal(&store, &mut rpg, &mut runtimes, false), TheftOutcome::Silent { .. }));
+        rpg.script_locals.remove(&(store.actors[0].form_id, 0xFF22));
+        store.collider.add_triangle(
+            Vec3::new(135.0, 0.0, 0.0),
+            Vec3::new(135.0, 300.0, 0.0),
+            Vec3::new(135.0, 150.0, 300.0),
+        );
+        assert!(matches!(steal(&store, &mut rpg, &mut runtimes, false), TheftOutcome::Silent { .. }));
+        assert_eq!(rpg.local_theft_count, 2);
+        assert_eq!(rpg.stolen_items_count, 5);
+        assert_eq!(rpg.script_locals[&(PLAYER_REF_ID, 0xFF20)], -35.0);
+        assert!(rpg.reputations.is_empty());
+        // Only a real hostile reaction and sufficient AIDT aggression provoke an attack.
+        store.collider = SpatialCollider::default();
+        let npc = esm.npcs.get_mut(&store.actors[0].base_id).unwrap();
+        npc.aggression = 1;
+        npc.factions.push((91, 0));
+        rpg.pc_enemy_factions.insert(91);
+        let result = commit_theft(
+            &esm,
+            store.world_items[0].owner_id,
+            "Item",
+            false,
             Vec3::new(120.0, 120.0, 0.0),
-            Vec3::new(120.0, 120.0, 64.0),
+            Vec3::new(120.0, 120.0, PLAYER_STAND_EYE),
             &store,
             &mut runtimes,
             &mut rpg,
         );
-        assert!(matches!(out3, TheftOutcome::Silent { .. }));
-        let (_, infamy_after) = rpg.reputations.get(&REPU_GOODSPRINGS_ID).copied().unwrap_or((0.0, 0.0));
-        assert_eq!(infamy_before, infamy_after);
+        assert!(matches!(result, TheftOutcome::Witnessed { turned_hostile: true, .. }));
+        assert!(runtimes[0].hostile);
     }
 
     #[test]
@@ -1734,8 +1756,7 @@ mod tests {
         assert!(lvl < 0.01, "speaking envelope should damp cleanly to zero when silent");
     }
 
-    #[test]
-    fn sleep_wait_advances_hour_restores_hp_and_shifts_radiant_schedule() {
+    fn scheduled_store_esm() -> EsmIndex {
         use std::collections::HashMap;
         use openbryo_formats::esm::{
             NpcRecord, PackageRecord, PackageSchedule, PACK_TYPE_SANDBOX, PACK_TYPE_SLEEP,
@@ -1817,7 +1838,7 @@ mod tests {
                 on_change_script: None,
             },
         );
-        let esm = EsmIndex::from_parts(
+        let mut esm = EsmIndex::from_parts(
             std::path::PathBuf::new(),
             HashMap::new(),
             HashMap::new(),
@@ -1850,6 +1871,21 @@ mod tests {
         )
         .with_packages(packages);
 
+        for (form_id, edid, value) in [(1, "GameHour", 10.0), (2, "GameDaysPassed", 1.0),
+            (3, "GameYear", 2281.0), (4, "GameMonth", 11.0), (5, "GameDay", 31.0)] {
+            esm.globals.insert(form_id, openbryo_formats::esm::GlobalRecord {
+                form_id, edid: edid.into(), value, value_type: b'f',
+            });
+        }
+        esm.packages.get_mut(&0x0016_8FAD).unwrap().schedule.day_of_week = 9; // M/W/F
+
+        esm
+    }
+
+    #[test]
+    fn sleep_wait_advances_hour_restores_hp_and_shifts_radiant_schedule() {
+        use openbryo_formats::esm::{PACK_TYPE_SLEEP, PACK_TYPE_SANDBOX};
+        let esm = scheduled_store_esm();
         let chet = dummy_actor(0x0010_4C79, 0x0010_4C78, "Chet", Vec3::new(100.0, 100.0, 0.0));
         let scene = make_polish_scene("GSGeneralStore", vec![chet]);
         let mut rpg = RpgState::default();
@@ -1880,11 +1916,120 @@ mod tests {
         assert!((hour - 22.0).abs() < 0.01);
         assert!((rpg.hp - rpg.max_hp).abs() < 0.01);
         assert!(out.hp_restored > 50.0);
+        assert!(out.radiant_events.package_lifecycle.iter().any(|e|
+            e.pack_id == 0x0016_8FAD && matches!(e.kind, crate::radiant::PackageLifecycleKind::Start)));
         assert_eq!(out.radiant_packages_changed, 1);
         assert_eq!(
             radiant.actor_snapshot(0).unwrap().active_pack_edid,
             "GSChetSleep22x8"
         );
+        // Monday's overnight shift stays active early Tuesday. A 24h wait
+        // changes its eligibility even though the displayed hour stays the same.
+        for (hours, expected, days) in [(4, PACK_TYPE_SLEEP, 2.0), (24, PACK_TYPE_SANDBOX, 3.0)] {
+            apply_sleep_or_wait(false, hours, &mut hour, Vec3::ZERO, &scene, &esm,
+                &mut rpg, &mut radiant, &mut runtimes);
+            assert_eq!((hour, rpg.game_hour, rpg.globals[&1]), (2.0, 2.0, 2.0));
+            assert_eq!(rpg.globals[&2], days);
+            assert_eq!(radiant.actor_snapshot(0).unwrap().active_pack_type, expected);
+        }
+        assert_eq!((rpg.globals[&3], rpg.globals[&4], rpg.globals[&5]), (2282.0, 0.0, 2.0));
+        assert_eq!(rpg.total_game_hours, 40.0);
+    }
+
+    #[test]
+    fn closed_collision_and_disabled_mesh_block_a_following_actor() {
+        let esm = scheduled_store_esm();
+        let mut rpg = RpgState::default();
+        let mut scene =
+            make_polish_scene("Doorway", vec![dummy_actor(90, 190, "Follower", Vec3::new(40.0, 100.0, 0.0))]);
+        let door = scene.doors[0].form_id;
+        scene.collider.add_triangle_tagged(
+            Vec3::new(100.0, -100.0, 0.0),
+            Vec3::new(100.0, 300.0, 0.0),
+            Vec3::new(100.0, 100.0, 300.0),
+            0,
+            door,
+        );
+        rpg.player_teammates.insert(90);
+        let mut rt = ActorRuntime::from_scene_actors(&scene.actors, &rpg);
+        let mut ai = RadiantAiState::new(&scene, &esm);
+        let player = Vec3::new(390.0, 100.0, 0.0);
+        for _ in 0..28 {
+            ai.step(0.05, 12.0, player, true, None, &scene, &esm, &rpg, &mut rt);
+        }
+        assert!(rt[0].pos.x > 40.0 && rt[0].pos.x < 100.0);
+        let blocked = rt[0].pos.x;
+        scene.collider.set_ref_disabled(door, true);
+        rpg.disabled_navmeshes.insert(scene.navmeshes[0].form_id);
+        for _ in 0..12 {
+            ai.step(0.05, 12.0, player, true, None, &scene, &esm, &rpg, &mut rt);
+        }
+        assert_eq!(rt[0].pos.x, blocked);
+        rpg.disabled_navmeshes.clear();
+        for _ in 0..20 {
+            ai.step(0.05, 12.0, player, true, None, &scene, &esm, &rpg, &mut rt);
+        }
+        assert!(rt[0].pos.x > 100.0);
+        assert_eq!(rt[0].pos.z, 0.0);
+    }
+
+    #[test]
+    fn portal_resolves_follow_chains_before_first_tick_and_preserves_wait_orders() {
+        use crate::portal::{
+            record_companion_position, sync_reconciled_runtimes, transfer_followers_through_portal,
+            ActorTemplateCache,
+        };
+        use openbryo_formats::esm::{PackageTarget, PACK_TYPE_ACCOMPANY};
+        let mut esm = scheduled_store_esm();
+        let mut rpg = RpgState::default();
+        let actors =
+            [12, 11, 10, 13, 14, 15].map(|id| dummy_actor(id, 100 + id, "Actor", Vec3::new(200.0, 200.0, 0.0)));
+        let scene = make_polish_scene("Source", actors.into());
+        let mut dest = make_polish_scene("Destination", vec![]);
+        dest.cell_form_id = Some(2);
+        for (id, target) in [(12, 11), (11, 10), (13, 0), (14, 10), (15, 999)] {
+            let mut pack = esm.packages[&0x0016_8FAC].clone();
+            pack.package_type = PACK_TYPE_ACCOMPANY;
+            pack.form_id = id + 1000;
+            pack.target = Some(PackageTarget { target_type: 0, target_id: target, count_or_dist: 0 });
+            rpg.script_locals.insert((id, 0xFF10), pack.form_id as f32);
+            esm.packages.insert(pack.form_id, pack);
+        }
+        rpg.player_teammates.extend([10, 14]);
+        rpg.companions.recruit(&esm, 14, 114, false, "Actor", "Actor", 1, "Source", "", [0.0; 3], 100.0);
+        rpg.companions.get_mut(14).unwrap().stance_wait = true;
+        let mut rt = ActorRuntime::from_scene_actors(&scene.actors, &rpg);
+        let mut ai = RadiantAiState::new(&scene, &esm);
+        rt[4].pos = Vec3::new(60.0, 40.0, 0.0);
+        rt[4].hp = 32.0;
+        record_companion_position(&scene, &esm, &mut rpg, 4, &rt[4]);
+        let foot = Vec3::new(200.0, 200.0, 0.0);
+        let ids = transfer_followers_through_portal(
+            &scene,
+            &rt,
+            &ai,
+            &dest,
+            foot,
+            0.0,
+            &esm,
+            &mut rpg,
+            &mut ActorTemplateCache::new(),
+        );
+        assert_eq!(ids, vec![10, 11, 12]);
+        assert!(rpg.world_actors.get(10).unwrap().is_following_player);
+        assert!(!rpg.world_actors.get(12).unwrap().is_following_player);
+        assert_eq!(rpg.world_actors.get(12).unwrap().active_pack_id, Some(1012));
+        for id in ids {
+            let pos = Vec3::from_array(rpg.world_actors.get(id).unwrap().pos);
+            assert!(pos.sub(foot).length() >= 44.0 && pos.z == 0.0);
+        }
+        assert_eq!(rpg.world_actors.get(14).unwrap().pos, [60.0, 40.0, 0.0]);
+        sync_reconciled_runtimes(&scene, &rpg, &mut rt, &mut ai);
+        assert!(!rt[4].following_player);
+        assert_eq!(rt[4].hp, 32.0);
+        let old = rt[5].pos;
+        ai.step(0.1, 12.0, Vec3::ZERO, true, None, &scene, &esm, &rpg, &mut rt);
+        assert_eq!(rt[5].pos.to_array(), old.to_array(), "missing target must not become player");
     }
 
     #[test]

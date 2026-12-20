@@ -3,17 +3,14 @@
 //!    `GSVictorsShack` -> `GSShackVictorInt`, `Goodsprings`, `GoodspringsSource`) + Fast Travel rows.
 //! 2. Chapter 1 voices for Ringo & Joe Cobb + Phase B SFX (explosion, glass shatter, terminal hack)
 //!    load and decode real PCM samples (`> 0` samples).
-//! 3. Computer Terminal Hacking (`TERM`) in `GSSchoolHouse`: `Likeness = N/M`, unlock (`+25 XP`),
+//! 3. Computer Terminal Hacking (`TERM`) in `GSSchoolHouse`: `Likeness = N/M`, unlock (difficulty XP),
 //!    persisted in `rpg.hacked_terminals`, and unlocks linked Schoolhouse Safe (`XLKR`).
-//! 4. Sunny Smiles Follow-Along (`ActorAiState::Follow`) + 3 Shootable Sunset Sarsaparilla target
-//!    bottles behind Prospector Saloon (`3/3 +35 XP`).
+//! 4. Direct dialogue and shots at three scripted targets with authored hit handlers.
 //! 5. Forageable Herbs (`BrocFlower` / `XanderRoot`) + Campfire Crafting (`Healing Powder` +
-//!    `Gecko Steak`) completing *By a Campfire on the Trail* (`VCG03`, `+50 XP`).
+//!    `Gecko Steak`) without synthetic quest rewards.
 //! 6. Stealth / Sneak detection (`Hidden` / `Caution` / `Danger`) + `2.0×` Sneak Attack Critical.
-//! 7. Full Townsfolk Recruitment (Easy Pete `[Explosives 25]` 4× Dynamite, Chet `[Barter 25]`,
-//!    Doc Mitchell `[Medicine 25]`, Trudy `[Speech 25]`) + Throwable Dynamite ballistic arc & AOE!
-//! 8. Full *Ghost Town Gunfight* (`Stage 50 -> 60 -> 70 -> 80`): Ranged Gunfire AI tracers from
-//!    Goodsprings allies & Powder Gangers, defeating Joe Cobb + 3 raiders -> Chapter 1 Victory!
+//! 7. Forced raid stage and throwable dynamite ballistic arc and area damage.
+//! 8. Combat fixture with ranged gunfire tracers and direct shots.
 //! 9. Save v2 JSON round-trip preserves all Phase B RPG fields cleanly.
 
 use std::path::Path;
@@ -35,6 +32,70 @@ use openbryo_world::rpg::{
 };
 use openbryo_world::save::{resolve_save_path, SaveData};
 use openbryo_world::scene::{CellTarget, NifCache, Scene};
+
+/// Component setup for combat, separate from the controller-only Goodsprings route.
+pub(crate) fn prepare_raid(
+    packed: Option<&PackedDataset>, vfs: &Vfs, esm: &EsmIndex, rpg: &mut openbryo_world::rpg::RpgState,
+    saloon_scene: &Scene, gs_scene: &mut Scene, gs_runtimes: &mut Vec<ActorRuntime>,
+) -> Result<(), String> {
+    let sunny = saloon_scene.actors.iter().find(|a|
+        openbryo_world::identity::is_sunny_smiles(&a.edid, a.base_id, &a.name)
+    ).ok_or("missing speaker for encounter fixture")?;
+    let mut director = openbryo_world::director::ScriptDirector::new();
+    let mut radiant = openbryo_world::radiant::RadiantAiState::new(gs_scene, esm);
+    // This component setup has no prior saloon encounter. Run the authored INFO
+    // that enables the actors, then consume all stage script movement requests.
+    let mut templates = openbryo_world::portal::ActorTemplateCache::new();
+    templates.absorb_scene(saloon_scene);
+    let trudy = saloon_scene.actors.iter().find(|a|
+        openbryo_world::identity::is_trudy(&a.edid, a.base_id, &a.name)
+    ).ok_or("missing shopkeeper for encounter fixture")?;
+    let quest = esm.find_quest_by_edid("VMS16").ok_or("missing raid quest")?;
+    // The five defender transfers only run for the recruited branch. Reuse
+    // the dialogue result scripts from the controller run to build this fixture.
+    for (id, speaker) in [
+        (0x0015_f8b6, sunny), (0x0010_4e74, sunny), (0x0010_b966, sunny),
+        (0x0015_d4eb, trudy), (0x0010_5cc5, sunny),
+    ] {
+        if id == 0x0010_5cc5 {
+            let before_battle = cheats::debug_run_quest_stage(esm, rpg, "VMS16", 65)
+                .ok_or("missing pre-battle stage")?;
+            director.ingest_external_report(before_battle, gs_scene, esm, rpg, &mut radiant,
+                gs_runtimes, Vec3::ZERO, 12.0);
+        }
+        let info = esm.dialogue().infos.iter().find(|i| i.form_id == id)
+            .ok_or_else(|| format!("missing encounter INFO {id:08x}"))?;
+        if speaker.form_id == trudy.form_id && !rpg.displayed_objectives.contains(&(quest.form_id, 20)) {
+            return Err("recruitment objective did not open before the defender offer".into());
+        }
+        for script in info.result_scripts.iter().chain(&info.end_scripts) {
+            let report = openbryo_world::script::ScriptVm::execute_compiled(script, esm, rpg,
+                &openbryo_world::script::ScriptContext {
+                    owner_id: info.form_id, self_ref_id: speaker.form_id, self_base_id: speaker.base_id,
+                    ..Default::default()
+                });
+            director.ingest_external_report(report, gs_scene, esm, rpg, &mut radiant,
+                gs_runtimes, Vec3::ZERO, 12.0);
+        }
+    }
+    if !rpg.completed_objectives.contains(&(quest.form_id, 20)) {
+        return Err("defender offer did not complete the recruitment objective".into());
+    }
+    let raid = cheats::debug_run_quest_stage(esm, rpg, "VMS16", 70)
+        .ok_or("missing VMS16 raid stage")?;
+    if raid.moved_refs.len() < 6 {
+        return Err(format!("missing raid placement instructions: {:?}", raid.moved_refs));
+    }
+    director.ingest_external_report(raid, gs_scene, esm, rpg, &mut radiant,
+        gs_runtimes, Vec3::ZERO, 12.0);
+    openbryo_world::portal::materialize_script_arrivals(
+        gs_scene, esm, rpg, &mut templates, if packed.is_none() { Some(vfs) } else { None },
+        |ref_id, base_id| packed.and_then(|p| p.find_actor_instance_in_packed_cells(esm, ref_id, base_id)),
+        gs_runtimes, &mut radiant,
+    );
+    openbryo_world::rpg::sync_actor_enable_states(gs_scene, esm, rpg, gs_runtimes);
+    Ok(())
+}
 
 fn load_scene_any(
     packed: Option<&PackedDataset>,
@@ -173,7 +234,7 @@ pub fn run_test_phase_b(
     let source_scene = source_scene_opt.unwrap();
 
     // M12: no synthetic raid/companion staging; Goodsprings actors come straight from the ESM.
-    let gs_scene = gs_scene;
+    let mut gs_scene = gs_scene;
     let ringo = gas_scene
         .actors
         .iter()
@@ -242,13 +303,12 @@ pub fn run_test_phase_b(
     };
     term_sess.selected = term_sess.password_idx;
     let ok_out = term_sess.submit_guess(&mut rpg);
+    let expected_xp = esm.gmst_int("iXPRewardHackComputerEasy", esm.gmst_int("iXPRewardHackComputer", 20)).max(0) as u32;
     match ok_out {
-        TerminalGuessOutcome::Unlocked {
-            xp_awarded: 25,
-        } => {}
+        TerminalGuessOutcome::Unlocked { xp_awarded } if xp_awarded == expected_xp => {}
         other => {
             return Err(format!(
-                "expected Unlocked(+25 XP), got {other:?}"
+                "expected Unlocked(+{expected_xp} XP), got {other:?}"
             ))
         }
     }
@@ -267,7 +327,7 @@ pub fn run_test_phase_b(
         return Err("terminal hack or linked safe unlock not persisted in RpgState".into());
     }
     println!(
-        "[PASS 3/9] Schoolhouse TERM '{}' hacked: wrong guess likeness={}/{} -> password '{}' unlocked (+25 XP) & linked Safe 0x{:08x} unlocked!",
+        "[PASS 3/9] Schoolhouse TERM '{}' hacked: wrong guess likeness={}/{} -> password '{}' unlocked (+{expected_xp} XP) & linked Safe 0x{:08x} unlocked!",
         term_inst.name,
         wrong_likeness,
         term_sess.password().len(),
@@ -295,7 +355,7 @@ pub fn run_test_phase_b(
     }
     // M13: Sunny Smiles following the player must come from VCG02's real Follow package
     // (the legacy `sunny_following` / `CompanionFollower` raid-role glue was retired in M12).
-    println!("[M13-PENDING] Sunny companion-follow check retired with the raid-role glue");
+    println!("[fixture] Sunny follow untested here. See --autoplay ch1.");
     let mut gs_runtimes = ActorRuntime::from_scene_actors(&gs_scene.actors, &rpg);
 
     if gs_scene.target_bottles.len() < 3 {
@@ -304,12 +364,22 @@ pub fn run_test_phase_b(
             gs_scene.target_bottles.len()
         ));
     }
+    let mut director = openbryo_world::director::ScriptDirector::new();
+    let mut radiant = openbryo_world::radiant::RadiantAiState::new(&gs_scene, esm);
+    let weapon = rpg.equipped_weapon.or_else(|| esm.find_weapon_by_edid("WeapNV9mmPistol").map(|w| w.form_id));
     for b in gs_scene.target_bottles.iter().take(3) {
         let c = b.aabb.center();
         let eye = Vec3::new(c.x, c.y - 120.0, c.z + 6.0);
         let dir = c.sub(eye).normalize_or_z();
         match fire_hitscan_shot_ex(eye, dir, 25.0, 500.0, false, &gs_scene, &mut gs_runtimes, &mut rpg) {
-            ShotOutcome::Bottle { .. } => {}
+            ShotOutcome::Bottle { bottle_ref_id, .. } => {
+                let base = b.script_base(esm).ok_or("Missing scripted target base form")?;
+                let out = director.on_hit(bottle_ref_id, base, openbryo_world::script::PLAYER_REF_ID,
+                    weapon, &gs_scene, esm, &mut rpg, &mut radiant, &mut gs_runtimes, eye, 12.0);
+                if bottle_ref_id != b.form_id || out.blocks_executed == 0 {
+                    return Err(format!("Expected authored hit handler on {:08x}", b.form_id));
+                }
+            }
             other => {
                 return Err(format!(
                     "expected ShotOutcome::Bottle for bottle 0x{:08x}, got {other:?}",
@@ -329,19 +399,13 @@ pub fn run_test_phase_b(
         return Err(format!("bottle tutorial did not complete cleanly: shattered={}", shattered_ids.len()));
     }
     println!(
-        "[PASS 4/9] 3/3 Sunset Sarsaparilla target bottles shattered (Sunny follow check -> M13)"
+        "[PASS 4/9] 3/3 Sunset Sarsaparilla target bottles shattered by direct shots"
     );
 
     // 5. Forageable Herbs & Campfire Crafting (natively placed by FalloutNV.esm around GoodspringsSource)
     let all_acts = || gs_scene.activators.iter().chain(source_scene.activators.iter());
-    let has_campfire = all_acts().any(|a| a.is_campfire());
-    let has_broc = all_acts().any(|a| a.forage_herb_alch_edid() == Some("BrocFlower"));
-    let has_xander = all_acts().any(|a| a.forage_herb_alch_edid() == Some("XanderRoot"));
-    if !has_campfire || !has_broc || !has_xander {
-        return Err(format!(
-            "Goodsprings missing campfire/herbs: campfire={has_campfire}, broc={has_broc}, xander={has_xander}"
-        ));
-    }
+    let has_campfire = all_acts().any(|a| a.is_campfire(esm));
+    if !has_campfire { return Err("Missing campfire recipe script".into()); }
     let broc_id = esm
         .find_alch_by_edid("BrocFlower")
         .ok_or("BrocFlower ALCH missing")?
@@ -354,8 +418,24 @@ pub fn run_test_phase_b(
         .find_alch_by_edid("NVGeckoMeat")
         .ok_or("NVGeckoMeat ALCH missing")?
         .form_id;
-    rpg.add_item(esm, broc_id, 1);
-    rpg.add_item(esm, xander_id, 1);
+    for item in [broc_id, xander_id] {
+        use openbryo_world::script::{ScriptContext, ScriptVm, BLOCK_ON_ACTIVATE, PLAYER_REF_ID};
+        let (act, script) = all_acts().find_map(|a| {
+            let sc = esm.scripts.get(&esm.resolve_object_script(a.base_id)?)?;
+            sc.refs.contains(&item).then_some((a, sc))
+        }).ok_or_else(|| format!("Missing herb activation for {item:08x}"))?;
+        let before = rpg.item_count(item);
+        for _ in 0..2 {
+            ScriptVm::execute_script_record(script, esm, &mut rpg, ScriptContext {
+                owner_id: act.form_id, self_ref_id: act.form_id, self_base_id: act.base_id,
+                block_filter: Some(BLOCK_ON_ACTIVATE), event_param_id: Some(PLAYER_REF_ID),
+                ..Default::default()
+            });
+            if rpg.item_count(item) != before + 1 {
+                return Err(format!("Herb {item:08x} should be harvested exactly once"));
+            }
+        }
+    }
     rpg.add_item(esm, meat_id, 1);
     // Real FalloutNV.esm `RecipeGeckoSteak` requires Survival 25!
     rpg.skill_points_spent[Skill::Survival.index()] = 15;
@@ -369,10 +449,10 @@ pub fn run_test_phase_b(
     craft.selected = hp_idx;
     match craft.craft_selected(esm, &mut rpg) {
         CraftOutcome::Crafted {
-            quest_completed: true,
+            quest_completed: false,
             ..
         } => {}
-        other => return Err(format!("expected Healing Powder craft quest completion, got {other:?}")),
+        other => return Err(format!("expected Healing Powder without automatic quest completion, got {other:?}")),
     }
     let steak_idx = craft
         .recipes
@@ -396,10 +476,10 @@ pub fn run_test_phase_b(
         return Err("crafted Healing Powder / Gecko Steak missing in inventory".into());
     }
     println!(
-        "[PASS 5/9] Campfire & Herbs verified | Crafted Healing Powder & Gecko Steak -> 'By a Campfire on the Trail' completed (+50 XP)!"
+        "[PASS 5/9] Campfire & Herbs verified | Harvested once and crafted Healing Powder & Gecko Steak"
     );
 
-    // 6. Ringo ESM Dialogue + All 4 Townsfolk Allies Recruitment!
+    // 6. Ringo dialogue and forced raid fixture
     let ringo_dlg = DialogueSession::start(
         esm,
         &rpg,
@@ -413,7 +493,7 @@ pub fn run_test_phase_b(
         return Err("Ringo ESM dialogue returned empty greeting".into());
     }
 
-    // Raise skills to pass all 4 recruitment checks (Easy Pete, Chet, Doc Mitchell, Trudy)
+    // Legacy fixture skill values. Recruitment is a separate controller test.
     rpg.skill_points_spent[Skill::Explosives.index()] = 25;
     rpg.skill_points_spent[Skill::Barter.index()] = 25;
     rpg.skill_points_spent[Skill::Medicine.index()] = 25;
@@ -421,11 +501,9 @@ pub fn run_test_phase_b(
     rpg.skill_points_spent[Skill::Sneak.index()] = 65;
 
     // M13: townsfolk recruitment is earned through VMS16 dialogue; legacy flags retired in M12.
-    // Ghost Town Gunfight starts through the real VMS16 stage 70 result script.
-    let _ = cheats::debug_run_quest_stage(esm, &mut rpg, "VMS16", 70);
-    openbryo_world::rpg::sync_actor_list_enable_states(&gs_scene.actors, esm, &rpg, &mut gs_runtimes);
+    prepare_raid(packed, vfs, esm, &mut rpg, &saloon_scene, &mut gs_scene, &mut gs_runtimes)?;
     println!(
-        "[PASS 6/9] Ringo ESM Dialogue OK; VMS16 stage 70 script applied (recruitment flags retired -> M13)"
+        "[PASS 6/9] Ringo dialogue fixture, forced VMS16 stage 70 (recruitment untested)"
     );
 
     // 7. Stealth [HIDDEN] / [DANGER] + 2x Sneak Attack Critical on Joe Cobb!
@@ -448,28 +526,27 @@ pub fn run_test_phase_b(
         .position(|a| a.edid.eq_ignore_ascii_case("GSJoeCobb"))
         .ok_or("Joe Cobb missing in Goodsprings raid")?;
     let joe_pos = gs_runtimes[joe_idx].pos;
-    // Far behind Joe Cobb -> [HIDDEN]
-    let far_stealth_foot = joe_pos.add(Vec3::new(0.0, 950.0, 0.0));
-    let st_far = compute_stealth_state(
-        true,
-        far_stealth_foot,
-        far_stealth_foot.add(Vec3::new(0.0, 0.0, 68.0)),
-        rpg.skill(Skill::Sneak),
-        &gs_scene.actors,
-        &gs_runtimes,
-        &gs_scene.collider,
-    );
-    // Right in front of Joe Cobb -> [DANGER]
-    let close_foot = joe_pos.add(Vec3::new(0.0, 95.0, 0.0));
-    let st_close = compute_stealth_state(
-        true,
-        close_foot,
-        close_foot.add(Vec3::new(0.0, 0.0, 68.0)),
-        15,
-        &gs_scene.actors,
-        &gs_runtimes,
-        &gs_scene.collider,
-    );
+    // Sample one observer from behind and in front of his actual pose.
+    // Recompute perception at each sample instead of reusing what he saw at
+    // the previous tick's player position. Other raiders face different ways.
+    let mut observer = gs_runtimes[joe_idx].clone();
+    observer.invalidate_observation();
+    let (fx, fy) = openbryo_world::radiant::actor_forward_xy(observer.yaw_rad, false);
+    let forward = Vec3::new(fx, fy, 0.0);
+    let probe = |distance: f32, skill| {
+        let pos = joe_pos.add(forward.scale(distance));
+        compute_stealth_state(true, pos,
+            pos.add(Vec3::new(0.0, 0.0, openbryo_world::physics::PLAYER_CROUCH_EYE)), skill,
+            std::slice::from_ref(&gs_scene.actors[joe_idx]), std::slice::from_ref(&observer),
+            &gs_scene.collider)
+    };
+    let st_far = probe(-950.0, rpg.skill(Skill::Sneak));
+    let st_close = probe(95.0, 15);
+    let party_far = compute_stealth_state(true, far_away, far_away.add(Vec3::Z.scale(64.0)),
+        rpg.skill(Skill::Sneak), &gs_scene.actors, &gs_runtimes, &gs_scene.collider);
+    if party_far != StealthState::Hidden {
+        return Err(format!("out-of-range hostile group still detected the player: {party_far:?}"));
+    }
     if st_far != StealthState::Hidden || st_close != StealthState::Danger {
         return Err(format!(
             "stealth detection mismatch: far={st_far:?} (expected Hidden), close={st_close:?} (expected Danger)"
@@ -520,7 +597,16 @@ pub fn run_test_phase_b(
     let mut raider_tracers = 0usize;
     let player_battle_pos = Vec3::new(-68690.0, 3230.0, 8400.0);
     let (raiders, allies) = cheats::debug_combat_sides(esm, &rpg, &gs_scene.actors, &gs_runtimes);
-    for _ in 0..90 {
+    // Give the two groups time to follow their actual travel packages and
+    // acquire targets through the live collider. Stop at the first exchange.
+    let mut radiant = openbryo_world::radiant::RadiantAiState::new(&gs_scene, esm);
+    for _ in 0..1200 {
+        let events = radiant.step(0.05, 12.0, player_battle_pos, true, None, &gs_scene,
+            esm, &rpg, &mut gs_runtimes);
+        director.apply_radiant_events(&events, &gs_scene, esm, &mut rpg, &mut radiant,
+            &mut gs_runtimes, player_battle_pos, 12.0);
+        director.step(0.05, 12.0, player_battle_pos, &gs_scene, esm, &mut rpg,
+            &mut radiant, &mut gs_runtimes);
         let pdt = rpg.player_dt(esm);
         let ev = openbryo_world::rpg::step_actors_ai_rpg(
             0.05,
@@ -540,8 +626,14 @@ pub fn run_test_phase_b(
                 raider_tracers += 1;
             }
         }
+        if ally_tracers > 0 && raider_tracers > 0 { break; }
     }
     if ally_tracers == 0 || raider_tracers == 0 {
+        for &i in raiders.iter().chain(&allies) {
+            let rt = &gs_runtimes[i];
+            eprintln!("side actor {:08x} state={:?} hp={} weapon={:?} pos={:?} target={:?}",
+                rt.form_id, rt.state, rt.hp, gs_scene.actors[i].equipped_weapon_id, rt.pos, rt.combat_target);
+        }
         return Err(format!(
             "ranged gunfire AI did not emit tracers for both sides: ally={ally_tracers}, raider={raider_tracers}"
         ));
@@ -576,19 +668,32 @@ pub fn run_test_phase_b(
         return Err("thrown Dynamite failed to hit any Powder Gangers with AOE splash".into());
     }
 
-    // Finish surviving raiders with real player hitscan shots (no forged deaths).
+    // Exercise a real unobstructed firing ray for each target. Animals and
+    // architecture can move into the originally assumed direction during AI ticks.
     for &i in &raiders {
         for _ in 0..16 {
             if !gs_runtimes[i].is_alive_active() {
                 break;
             }
             let target = gs_runtimes[i].world_aabb.center();
-            let origin = target.add(Vec3::new(0.0, 95.0, 12.0));
+            let origin = (0..16).map(|j| {
+                let (x, y) = (std::f32::consts::TAU * j as f32 / 16.0).sin_cos();
+                target.add(Vec3::new(95.0 * x, 95.0 * y, 12.0))
+            }).find(|&p| openbryo_world::combat::has_los(&gs_scene.collider, p, target)
+                && gs_runtimes.iter().enumerate().all(|(j, other)| {
+                    let ray = target.sub(p);
+                    j == i || !other.is_alive_active() || other.world_aabb
+                        .intersects_ray(p, ray.normalize_or_z(), ray.length()).is_none()
+                }))
+                .ok_or_else(|| format!("no clear firing position on {:08x}", gs_scene.actors[i].form_id))?;
             let dir = target.sub(origin).normalize_or_z();
-            let _ = fire_hitscan_shot_ex(origin, dir, 38.0, 400.0, false, &gs_scene, &mut gs_runtimes, &mut rpg);
+            match fire_hitscan_shot_ex(origin, dir, 38.0, 400.0, false, &gs_scene, &mut gs_runtimes, &mut rpg) {
+                ShotOutcome::Actor(hit) if hit.actor_idx == i => {}
+                other => return Err(format!("wrong hit on {:08x}: {other:?}", gs_scene.actors[i].form_id)),
+            }
         }
     }
-    let raiders_dead = raiders.iter().filter(|&&i| !gs_runtimes[i].is_alive_active()).count();
+    let raiders_dead = raiders.iter().filter(|&&i| rpg.dead_actors.contains(&gs_scene.actors[i].form_id)).count();
     if raiders.is_empty() || raiders_dead < raiders.len() {
         return Err(format!(
             "Ghost Town Gunfight incomplete: {raiders_dead}/{} hostile actors dead",
@@ -596,7 +701,7 @@ pub fn run_test_phase_b(
         ));
     }
     println!(
-        "[PASS 8/9] Ghost Town Gunfight Climax! Ally tracers={}, Raider tracers={}, Dynamite AOE hits={} -> {} hostile actors defeated!",
+        "[PASS 8/9] Forced-stage combat fixture. Ally tracers={}, Raider tracers={}, Dynamite AOE hits={} -> {} hostile actors defeated!",
         ally_tracers, raider_tracers, total_dyn_hits, raiders_dead
     );
 

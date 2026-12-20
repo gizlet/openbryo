@@ -1,0 +1,508 @@
+//! Read-only QA for continuous controller runs. The chapter runner owns the
+//! opening. Keep watching from the title screen through the last credits line,
+//! including button-release and replay frames.
+mod evidence;
+mod pilot;
+mod town;
+
+use super::{InputFrame, View};
+use crate::{AppOverlay, EsmIndex, MainMenuAction};
+use evidence::{Evidence, Narration, Route, Sample, ENDINGS};
+use openbryo_formats::esm::{QuestRecord, QUEST_STAGE_COMPLETE};
+use openbryo_gfx::sdl::CONTROLLER_BUTTON_A;
+
+pub(super) fn validate(route: &str) -> Result<(), String> {
+    Route::parse(route).map(|_| ())
+}
+
+struct Plan {
+    route: Route,
+    quests: Vec<u32>,
+    battles: Vec<(Route, u32)>,
+    story: u32,
+    slideshow: (u32, u16),
+    narrator: u32,
+}
+
+fn variable(esm: &EsmIndex, qid: u32, name: &str) -> Result<(u32, u16), String> {
+    let index = esm
+        .quests
+        .get(&qid)
+        .and_then(|q| q.script_id)
+        .and_then(|sid| esm.scripts.get(&sid))
+        .and_then(|s| s.find_var_index(name))
+        .ok_or_else(|| format!("Missing quest variable {qid:08X}.{name}"))?;
+    Ok((qid, index))
+}
+
+impl Plan {
+    fn load(esm: &EsmIndex, route: Route) -> Result<Self, String> {
+        let id = |name: &str| {
+            esm.find_quest_by_edid(name)
+                .map(|q| q.form_id)
+                .ok_or_else(|| format!("Missing route quest {name}"))
+        };
+        let mut quests = Vec::new();
+        for &name in route.quests() {
+            let qid = id(name)?;
+            let q = &esm.quests[&qid];
+            if q.objectives.is_empty()
+                || !q.stages.iter().any(|s| s.flags & QUEST_STAGE_COMPLETE != 0)
+            {
+                return Err(format!("{name} has no objectives or successful QSDT stage"));
+            }
+            if name == route.finale() {
+                for &index in route.battle().iter().copied().flatten() {
+                    if !q.objectives.iter().any(|o| o.index == index) {
+                        return Err(format!("Missing battle QOBJ {name} {index}"));
+                    }
+                }
+            }
+            quests.push(qid);
+        }
+        let mut battles = Vec::new();
+        for r in ENDINGS {
+            battles.push((r, id(r.finale())?));
+        }
+        Ok(Self {
+            route,
+            quests,
+            battles,
+            story: esm
+                .find_global_by_edid("VStoryState")
+                .ok_or("Missing VStoryState")?
+                .form_id,
+            slideshow: variable(esm, id("VEnding")?, "bStartSlideShow")?,
+            narrator: esm
+                .find_npc_by_edid("Narrator")
+                .ok_or("Missing Narrator")?
+                .form_id,
+        })
+    }
+}
+
+fn active(view: &View<'_>, quest: u32, objective: i32) -> bool {
+    view.rpg.displayed_objectives.contains(&(quest, objective))
+        && !view.rpg.completed_objectives.contains(&(quest, objective))
+}
+
+/// A displayed objective can point at someone in an unloaded interior.
+/// Use the same physical door path for the idle watchdog and the pilot, even
+/// during replay when the pilot is not generating inputs.
+pub(super) fn travel_goal(
+    view: &View<'_>,
+    q: &QuestRecord,
+    index: i32,
+) -> Option<super::nav::Goal> {
+    let objective = q.objectives.iter().find(|o| o.index == index)?;
+    objective
+        .target_refs
+        .iter()
+        .find_map(|&id| pilot::target(view, id, false, false).map(|(goal, _)| goal))
+}
+
+fn successful(view: &View<'_>, q: &QuestRecord) -> bool {
+    q.stages.iter().any(|s| {
+        s.flags & QUEST_STAGE_COMPLETE != 0
+            && view.rpg.completed_stages.contains(&(q.form_id, s.index))
+    })
+}
+
+#[derive(Default)]
+struct Continuity {
+    next_frame: u64,
+    new_game_selected: bool,
+    started: bool,
+    entered: bool,
+}
+
+impl Continuity {
+    fn check(
+        &mut self,
+        frame: u64,
+        previous_a: bool,
+        selected: bool,
+        world: bool,
+    ) -> Result<(), String> {
+        if frame != self.next_frame {
+            return Err(format!(
+                "Discontinuous route, expected frame {}, got {frame}",
+                self.next_frame
+            ));
+        }
+        self.next_frame += 1;
+        if self.new_game_selected && previous_a {
+            if self.started {
+                return Err("Repeated New Game during route".into());
+            }
+            self.started = true;
+        }
+        self.new_game_selected = selected;
+        if world && !self.started {
+            return Err("Route did not begin with New Game on the controller".into());
+        }
+        if self.entered && !world {
+            return Err("World closed during continuous route".into());
+        }
+        self.entered |= world;
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Campaign {
+    plan: Option<Plan>,
+    continuity: Continuity,
+    evidence: Evidence,
+    town: Option<town::Town>,
+    pilot: pilot::Pilot,
+    last_target: Option<(usize, u16, Option<i32>)>,
+    last_hp: Option<f32>,
+    checks: Vec<String>,
+    battle_frame: Option<u64>,
+    faction_line: Option<(String, u64, u32)>,
+    conclusion_frame: Option<u64>,
+    screen_frame: Option<u64>,
+}
+
+impl Campaign {
+    pub(super) fn checkpoint(&self) -> &'static str {
+        self.plan
+            .as_ref()
+            .map_or("New Game", |plan| self.evidence.checkpoint(plan.route))
+    }
+
+    pub(super) fn observe(
+        &mut self,
+        name: &str,
+        view: &View<'_>,
+        frame: u64,
+        previous: InputFrame,
+        chapter_done: bool,
+    ) -> Result<(), String> {
+        let route = Route::parse(name)?;
+        if self.plan.is_none() {
+            let plan = Plan::load(view.esm, route)?;
+            if route.local() {
+                self.town = Some(town::Town::load(view.esm, route, plan.quests[0])?);
+            }
+            self.plan = Some(plan);
+        }
+        let plan = self.plan.as_ref().unwrap();
+        if plan.route != route {
+            return Err("Route changed during play".into());
+        }
+        if matches!(view.overlay, AppOverlay::Death(_) | AppOverlay::SaveLoad(_))
+            || view.rpg.god_mode
+        {
+            return Err("Death, save/load menu or god mode during continuous route".into());
+        }
+        let selected = matches!(view.overlay, AppOverlay::MainMenu(m) if matches!(m.current_action(), MainMenuAction::NewGame));
+        self.continuity.check(
+            frame,
+            previous.held(CONTROLLER_BUTTON_A),
+            selected,
+            view.world.is_some(),
+        )?;
+        let Some(w) = view.world else { return Ok(()) };
+        let r = view.rpg;
+        let done = |id| r.quests.iter().any(|q| q.quest_id == id && q.completed);
+        let e = &mut self.evidence;
+        if e.chapter && self.last_hp.is_none_or(|hp| (hp - r.hp).abs() >= 10.) {
+            let nearest = w
+                .runtimes
+                .iter()
+                .filter(|a| a.hostile && a.is_alive_active())
+                .min_by(|a, b| {
+                    a.pos
+                        .sub(w.player.foot_pos)
+                        .length()
+                        .total_cmp(&b.pos.sub(w.player.foot_pos).length())
+                });
+            println!(
+                "[route-hp] f={frame} hp={:.0}/{:.0} ammo={:?} near={:?}",
+                r.hp,
+                r.max_hp,
+                r.equipped_weapon_ammo_status(view.esm),
+                nearest.map(|rt| (rt.form_id, rt.pos.sub(w.player.foot_pos).length()))
+            );
+            self.last_hp = Some(r.hp);
+        }
+        if !e.chapter && chapter_done {
+            if !view.quest_done("VCG01")
+                || !view.quest_done("VCG02")
+                || !r.has_pipboy
+                || !r.char_created
+            {
+                return Err("Incomplete chapter at campaign handoff".into());
+            }
+            e.chapter = true;
+            println!("[route] {name} f={frame} chapter complete");
+        }
+        for (i, &id) in plan.quests.iter().enumerate() {
+            let q = &view.esm.quests[&id];
+            if r.failed_quests.contains(&id) || (i < e.index && (!done(id) || !successful(view, q)))
+            {
+                return Err(format!(
+                    "{} failed or lost completion during {}",
+                    q.edid,
+                    e.checkpoint(route)
+                ));
+            }
+            if i > e.index && done(id) {
+                return Err(format!(
+                    "{} completed out of order before {}",
+                    q.edid,
+                    e.checkpoint(route)
+                ));
+            }
+        }
+        if let Some(&id) = plan.quests.get(e.index) {
+            let q = &view.esm.quests[&id];
+            let completed = done(id);
+            let objective = q
+                .objectives
+                .iter()
+                .find(|o| active(view, id, o.index))
+                .map(|o| o.index);
+            let target = (e.index, r.quest_stage(id), objective);
+            if self.last_target != Some(target) || completed {
+                println!(
+                    "[route] {name} f={frame} {} stage={} active={objective:?} done={completed}",
+                    q.edid, target.1
+                );
+                self.last_target = Some(target);
+            }
+            if e.chapter && e.index + 1 == plan.quests.len() {
+                e.battle(route, frame, |index| active(view, id, index), completed)?;
+            }
+            let seen = e.objective;
+            e.quest(
+                route,
+                Sample {
+                    active_objective: objective,
+                    completed,
+                    completion_stage: completed && successful(view, q),
+                    failed: r.failed_quests.contains(&id),
+                },
+            )?;
+            if completed {
+                let seen = seen.ok_or("Missing observed objective")?;
+                let edid = route.quests()[e.index - 1];
+                let stage = r.quest_stage(id);
+                if !route.local() && e.index == plan.quests.len() {
+                    self.battle_frame = Some(frame);
+                }
+                self.checks.push(format!(
+                    r#"{{"edid":"{edid}","objective":{seen},"stage":{stage},"frame":{frame}}}"#
+                ));
+            }
+        }
+        let screen = matches!(view.overlay, AppOverlay::Ending(_));
+        let started = r
+            .script_locals
+            .get(&plan.slideshow)
+            .copied()
+            .unwrap_or_default()
+            == 1.0;
+        let winners: Vec<_> = plan
+            .battles
+            .iter()
+            .filter_map(|&(f, id)| done(id).then_some(f))
+            .collect();
+        if let Some(town) = &mut self.town {
+            if screen || started || !winners.is_empty() {
+                return Err("Unexpected campaign ending during town route".into());
+            }
+            town.observe(view, previous, frame, e.index == plan.quests.len())?;
+            e.done = e.chapter && e.index == plan.quests.len();
+        } else {
+            let line = w.director.current_scene_line.as_ref().filter(|line| {
+                line.started
+                    && line.speaker_base_id == plan.narrator
+                    && line.quest_edid.eq_ignore_ascii_case("VEnding")
+            });
+            let topic = line
+                .and_then(|l| view.esm.dialogue().topics.get(&l.topic_id))
+                .map(|t| t.edid.as_str());
+            let narration = topic.and_then(Narration::topic);
+            let story = r.get_global(view.esm, plan.story);
+            let before = e.checkpoint(route);
+            if narration.is_some() && self.battle_frame.is_none_or(|f| f >= frame) {
+                return Err("Narration before a prior frame with the correct battle result".into());
+            }
+            if screen && self.conclusion_frame.is_none_or(|f| f >= frame) {
+                return Err("Credits before an observed conclusion".into());
+            }
+            if self
+                .faction_line
+                .as_ref()
+                .is_some_and(|(_, _, value)| story != *value as f32)
+            {
+                return Err("VStoryState changed during narration".into());
+            }
+            e.ending(route, &winners, story, started, narration, screen)?;
+            if let (Some(Narration::Faction(_)), Some(topic)) = (narration, topic) {
+                self.faction_line
+                    .get_or_insert_with(|| (topic.to_owned(), frame, story as u32));
+            }
+            if e.conclusion {
+                self.conclusion_frame.get_or_insert(frame);
+            }
+            if e.done {
+                self.screen_frame = Some(frame);
+            }
+            if e.checkpoint(route) != before || e.done {
+                println!("[route] {name} f={frame} VStoryState={story} narration={narration:?} screen={screen}");
+            }
+        }
+        if e.done {
+            println!(
+                "[route] {name} complete f={frame} quests={:?}",
+                route.quests()
+            );
+        }
+        Ok(())
+    }
+
+    /// Only validated route constants, matched narration topic IDs and observed
+    /// numbers are interpolated. Missing evidence remains JSON null on failure.
+    pub(super) fn report(&self, view: &View<'_>) -> String {
+        let Some(plan) = &self.plan else {
+            return "null".into();
+        };
+        let number = |n: Option<u64>| n.map_or_else(|| "null".into(), |value| value.to_string());
+        let pending = if self.evidence.chapter {
+            plan.quests.get(self.evidence.index).map(|&id| {
+                let quest = &view.esm.quests[&id];
+                let active: Vec<_> = quest.objectives.iter().filter(|o| active(view,id,o.index)).map(|o| o.index).collect();
+                let target = self.pilot.goal.filter(|(q,_,_)| *q == id).map_or_else(|| "null".into(), |(_,objective,rid)| {
+                    format!(r#"{{"objective":{objective},"ref_id":{rid}}}"#)
+                });
+                format!(r#"{{"edid":"{}","stage":{},"active_objectives":{active:?},"target":{target}}}"#, plan.route.quests()[self.evidence.index],view.rpg.quest_stage(id))
+            })
+        } else { None }.unwrap_or_else(|| "null".into());
+        let ending = match &self.faction_line {
+            Some((topic, faction, story)) => format!(
+                r#"{{"battle":"{}","story_state":{story},"topic":"{topic}","faction_frame":{faction},"conclusion_frame":{},"screen_frame":{}}}"#,
+                plan.route.finale(),
+                number(self.conclusion_frame),
+                number(self.screen_frame)
+            ),
+            None => "null".into(),
+        };
+        let town = self.town.as_ref().map_or_else(
+            || "null".into(),
+            |t| {
+                let recruits = t
+                    .recruits
+                    .iter()
+                    .map(|(index, frame)| format!(r#""{index}":{frame}"#))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                format!(
+                    r#"{{"recruits":{{{recruits}}},"dynamite_frame":{},"raid_frame":{}}}"#,
+                    number(t.award_frame),
+                    number(t.raid_frame)
+                )
+            },
+        );
+        let battle = self
+            .evidence
+            .battle
+            .iter()
+            .map(|(objective, frame)| format!(r#"{{"objective":{objective},"frame":{frame}}}"#))
+            .collect::<Vec<_>>()
+            .join(",");
+        format!(
+            r#"{{"complete":{},"checkpoint":"{}","quests":[{}],"pending":{pending},"battle_objectives":[{battle}],"ending":{ending},"town":{town}}}"#,
+            self.evidence.done,
+            self.checkpoint(),
+            self.checks.join(",")
+        )
+    }
+
+    pub(super) fn complete(&self, name: &str, view: &View<'_>) -> bool {
+        self.evidence.done
+            && self.plan.as_ref().is_some_and(|p| {
+                Route::parse(name) == Ok(p.route)
+                    && (p.route.local() || matches!(view.overlay, AppOverlay::Ending(_)))
+            })
+    }
+
+    pub(super) fn decide(
+        &mut self,
+        name: &str,
+        view: &View<'_>,
+        dt: f32,
+    ) -> Result<Option<InputFrame>, String> {
+        let plan = self
+            .plan
+            .as_ref()
+            .ok_or("Campaign started before observation")?;
+        if plan.route != Route::parse(name)? {
+            return Err("Route mismatch".into());
+        }
+        self.pilot.decide(plan, &self.evidence, view, dt)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn new_game_requires_an_accept_on_the_selected_row_and_contiguous_frames() {
+        assert!(Continuity::default().check(0, true, false, true).is_err());
+        let mut c = Continuity::default();
+        c.check(0, false, true, false).unwrap();
+        assert!(c.check(1, false, false, true).is_err());
+        let mut c = Continuity::default();
+        c.check(0, false, true, false).unwrap();
+        c.check(1, true, false, false).unwrap();
+        c.check(2, false, false, true).unwrap();
+        assert!(c.check(4, false, false, true).is_err());
+        assert!(c.check(3, false, false, false).is_err());
+    }
+
+    #[test]
+    #[ignore = "requires a user-supplied FalloutNV.esm via OPENBRYO_DATA"]
+    fn route_metadata_resolves_in_the_user_data() {
+        let path =
+            std::path::PathBuf::from(std::env::var_os("OPENBRYO_DATA").expect("set OPENBRYO_DATA"));
+        let plugin = path.join("FalloutNV.esm");
+        let esm = EsmIndex::open(&plugin).unwrap();
+        verify_routes(&esm);
+        // Exercise paths, INFO conditions, scripts and quest records in the
+        // packed representation too. This is a metadata check only.
+        let bytes = openbryo_pack::obidx::encode_esm_index(&esm);
+        drop(esm);
+        let decoded = openbryo_pack::obidx::decode_esm_index(&bytes, plugin).unwrap();
+        verify_routes(&decoded);
+    }
+
+    fn verify_routes(esm: &EsmIndex) {
+        pilot::check_route_metadata(esm);
+        for route in ENDINGS
+            .into_iter()
+            .chain([Route::Goodsprings, Route::Powder])
+        {
+            let plan = Plan::load(esm, route).unwrap();
+            if route.local() {
+                town::Town::load(esm, route, plan.quests[0]).unwrap();
+            }
+        }
+        for route in ENDINGS {
+            assert!(esm
+                .dialogue()
+                .topics
+                .values()
+                .any(|d| Narration::topic(&d.edid) == Some(Narration::Faction(route))));
+        }
+        assert!(esm
+            .dialogue()
+            .topics
+            .values()
+            .any(|d| Narration::topic(&d.edid) == Some(Narration::Conclusion)));
+    }
+}

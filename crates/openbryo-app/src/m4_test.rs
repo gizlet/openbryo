@@ -21,7 +21,7 @@ use openbryo_world::gameplay::{
 use openbryo_world::physics::{MoveInput, PlayerController, PLAYER_STAND_EYE};
 use openbryo_world::rpg::{ActorAiState, ActorRuntime};
 use openbryo_world::save::{resolve_save_path, SaveData};
-use openbryo_world::scene::{load_scene_cached, CellTarget, NifCache, Scene};
+use openbryo_world::scene::{CellTarget, NifCache, Scene};
 use openbryo_world::script::{ScriptContext, ScriptVm, BLOCK_GAME_MODE};
 use openbryo_world::streaming::{world_pos_to_grid, WorldStreamer};
 use openbryo_world::terrain::CELL_SIZE;
@@ -35,16 +35,45 @@ fn load_scene_any(
     radius: i32,
     nif_cache: &mut NifCache,
 ) -> Result<Scene, String> {
-    if let Some(pack) = packed {
-        if let Some(sc) = pack
-            .try_load_scene(world_edid, target)
-            .map_err(|e| format!("packed scene load error: {e}"))?
-        {
-            return Ok(sc);
+    crate::load_scene_any(packed, vfs, esm, world_edid, target, radius, nif_cache)
+        .map_err(|e| format!("scene load error: {e}"))
+}
+
+/// Select a walkable crossing on the intended seam. Terrain samples alone can
+/// put the capsule inside a building. Check continuous floor and space along
+/// the approach, then let the ordinary controller and streamer prove the walk.
+fn seam_start(scene: &Scene, east: bool) -> Result<PlayerController, String> {
+    use openbryo_world::physics::{PLAYER_RADIUS, PLAYER_STAND_HEIGHT, PLAYER_STEP_HEIGHT};
+    let col = &scene.collider;
+    let (gx, gy) = if east { (-18, 0) } else { (-17, 0) };
+    let start = (1..32).find_map(|lane| {
+        let lateral = CELL_SIZE * lane as f32 / 32.0;
+        let edge_x = (gx + 1) as f32 * CELL_SIZE;
+        let edge_y = gy as f32 * CELL_SIZE;
+        let point = |distance: f32| {
+            let (x, y) = if east { (edge_x + distance, edge_y + lateral) }
+                else { (gx as f32 * CELL_SIZE + lateral, edge_y - distance) };
+            Some(Vec3::new(x, y, col.terrain().sample(x, y)?))
+        };
+        let mut previous = point(-220.0)?;
+        for i in 0..=32 {
+            let p = point(-220.0 + i as f32 * 16.0)?;
+            if (p.z - previous.z).abs() > 10.0 || col.ceiling_height_above_capsule(
+                p.x, p.y, PLAYER_RADIUS, p.z + 8.0, PLAYER_STAND_HEIGHT,
+            ).is_some_and(|z| z < p.z + PLAYER_STAND_HEIGHT) {
+                return None;
+            }
+            let resolved = col.resolve_capsule_horizontal(p, PLAYER_RADIUS, PLAYER_STAND_HEIGHT, PLAYER_STEP_HEIGHT);
+            if (resolved.x - p.x).abs().max((resolved.y - p.y).abs()) > 0.5 { return None; }
+            previous = p;
         }
+        point(-220.0)
+    }).ok_or_else(|| format!("no walkable boundary lane around {gx},{gy}"))?;
+    let player = PlayerController::spawn_grounded(start, if east { 90.0 } else { 180.0 }, 0.0, true, true, col);
+    if world_pos_to_grid(player.foot_pos.x, player.foot_pos.y) != (gx, gy) || !player.grounded {
+        return Err(format!("invalid seam approach at {:?}", player.foot_pos));
     }
-    load_scene_cached(vfs, esm, world_edid, target, radius, nif_cache)
-        .map_err(|e| format!("raw scene load error: {e}"))
+    Ok(player)
 }
 
 pub fn run_test_m4(
@@ -153,24 +182,49 @@ pub fn run_test_m4(
             i.form_id == 0x0016_74bb && (!i.result_scripts.is_empty() || !i.end_scripts.is_empty())
         })
         .ok_or("Doc Mitchell healing INFO 0x001674bb not found")?;
+    let doc_scene = load_scene_any(
+        packed,
+        vfs,
+        esm,
+        world,
+        &CellTarget::Name("GSDocMitchellHouse".into()),
+        1,
+        &mut nif_cache,
+    )?;
+    let doc_actor = doc_scene
+        .actors
+        .iter()
+        .find(|a| openbryo_world::identity::is_doc_mitchell(&a.edid, a.base_id, &a.name))
+        .ok_or("Doc Mitchell missing in GSDocMitchellHouse")?;
+
+    // The INFO charges for treatment. The placed actor's GameMode block completes
+    // it several seconds later. Exercise both with the same reference and locals.
+    let mut director = openbryo_world::director::ScriptDirector::new();
+    let mut ai = openbryo_world::radiant::RadiantAiState::new(&doc_scene, esm);
+    let mut live = ActorRuntime::from_scene_actors(&doc_scene.actors, &rpg);
+    let player_pos = doc_scene.default_camera.pos;
+    director.on_enter_cell(&doc_scene, esm, &mut rpg, &mut ai, &mut live, player_pos, 14.0);
     rpg.hp = 45.0;
     rpg.caps = 200;
     let caps_before_heal = rpg.caps;
-    let doc_base = esm
-        .find_npc_by_edid("DocMitchell")
-        .map(|n| n.form_id)
-        .unwrap_or(0x0010_4c0c);
     for rs in doc_heal_info.result_scripts.iter().chain(&doc_heal_info.end_scripts) {
         let ctx = ScriptContext {
             owner_id: doc_heal_info.form_id,
-            self_ref_id: doc_base,
-            self_base_id: doc_base,
+            self_ref_id: doc_actor.form_id,
+            self_base_id: doc_actor.base_id,
             current_hour: 14.0,
             ..Default::default()
         };
         let _ = ScriptVm::execute_compiled(rs, esm, &mut rpg, &ctx);
     }
-    if (rpg.hp - rpg.max_hp).abs() > 0.5 || rpg.caps >= caps_before_heal {
+    if rpg.caps + 50 != caps_before_heal || rpg.hp != 45.0 {
+        return Err(format!("expected payment before timed treatment, caps={} hp={}", rpg.caps, rpg.hp));
+    }
+    for _ in 0..48 {
+        director.step(0.25, 14.0, player_pos, &doc_scene, esm, &mut rpg, &mut ai, &mut live);
+        if rpg.hp >= rpg.max_hp { break; }
+    }
+    if (rpg.hp - rpg.max_hp).abs() > 0.5 || rpg.caps + 50 != caps_before_heal {
         return Err(format!(
             "Doc Mitchell healing INFO 0x001674bb failed: hp={:.1}/{:.1}, caps {}->{}",
             rpg.hp, rpg.max_hp, caps_before_heal, rpg.caps
@@ -212,7 +266,7 @@ pub fn run_test_m4(
         rep_night.instructions_executed,
         chet_barter_triggered,
         rpg.hp,
-        caps_before_heal - rpg.caps,
+        caps_before_heal - caps_before_trudy,
         rpg.xp - xp_before,
         rpg.caps - caps_before_trudy,
     );
@@ -225,38 +279,25 @@ pub fn run_test_m4(
         pack.populate_anim_library(&mut anim_lib);
     }
 
-    let doc_scene = load_scene_any(
-        packed,
-        vfs,
-        esm,
-        world,
-        &CellTarget::Name("GSDocMitchellHouse".into()),
-        1,
-        &mut nif_cache,
-    )?;
-    let doc_actor = doc_scene
-        .actors
-        .iter()
-        .find(|a| openbryo_world::identity::is_doc_mitchell(&a.edid, a.base_id, &a.name))
-        .ok_or("Doc Mitchell missing in GSDocMitchellHouse")?;
-
-    let src_scene = load_scene_any(
-        packed,
-        vfs,
-        esm,
-        world,
-        &CellTarget::Grid(-16, -5),
-        1,
-        &mut nif_cache,
-    )?;
-    let gecko_idx = src_scene
-        .actors
-        .iter()
-        .position(|a| {
-            openbryo_world::identity::is_gecko(&a.edid, a.base_id, &a.name)
-                && esm.actor_base_profile(a.base_id).is_some_and(|p| p.aggression >= 1)
-        })
-        .ok_or("Young Gecko missing in GoodspringsSource (-16,-5)")?;
+    // Exercise the actual tutorial target at its placed tile. Old offline cells
+    // may omit initially disabled actors, so use the runtime's arrival path.
+    let quest = esm.find_quest_by_edid("VCG02").ok_or("Missing tutorial quest")?;
+    let target_ref = *quest.objectives.iter().find(|o| o.index == 30)
+        .and_then(|o| o.target_refs.first()).ok_or("Missing first-well target")?;
+    let home = esm.persistent_actors.get(&target_ref).ok_or("Missing first-well placement")?;
+    let (gx, gy) = world_pos_to_grid(home.home_pos[0], home.home_pos[1]);
+    let mut src_scene = load_scene_any(packed, vfs, esm, world, &CellTarget::Grid(gx, gy), 1, &mut nif_cache)?;
+    let enable = openbryo_world::script::run_quest_stage(esm, &mut rpg, quest.form_id, 25);
+    if !enable.enabled_refs.contains(&target_ref) || !rpg.is_ref_enabled(esm, target_ref) {
+        return Err("Target practice did not enable the first-well actor".into());
+    }
+    let mut templates = openbryo_world::portal::ActorTemplateCache::new();
+    openbryo_world::portal::reconcile_scene_actors(&mut src_scene, esm, &rpg, &mut templates,
+        if packed.is_none() { Some(vfs) } else { None },
+        |id, base| packed.and_then(|p| p.find_actor_instance_in_packed_cells(esm, id, base)));
+    let gecko_idx = src_scene.actors.iter().position(|a| a.form_id == target_ref && a.is_creature
+        && a.base_id == home.base_id && openbryo_world::identity::is_gecko(&a.edid, a.base_id, &a.name))
+        .ok_or_else(|| format!("No matching first-well creature at ({gx},{gy})"))?;
     let gecko_actor = &src_scene.actors[gecko_idx];
 
     let check_actor_kf = |actor: &openbryo_world::actors::ActorInstance,
@@ -335,6 +376,10 @@ pub fn run_test_m4(
     // 3. V.A.T.S. (GoodspringsSource Young Gecko targeting, AP queue, slow-mo kill)
     // ------------------------------------------------------------------------
     let mut runtimes = ActorRuntime::from_scene_actors(&src_scene.actors, &rpg);
+    openbryo_world::rpg::sync_actor_enable_states(&src_scene, esm, &rpg, &mut runtimes);
+    if !runtimes[gecko_idx].is_alive_active() {
+        return Err("The first-well target is not active".into());
+    }
     let gpos = runtimes[gecko_idx].pos;
     let cam_pos = Vec3::new(gpos.x - 180.0, gpos.y, gpos.z + PLAYER_STAND_EYE);
     let cam_fwd = runtimes[gecko_idx].world_aabb.center().sub(cam_pos).normalize_or_z();
@@ -347,20 +392,20 @@ pub fn run_test_m4(
     if let Some(pos) = vats.targets.iter().position(|&i| i == gecko_idx) {
         vats.selected_target = pos;
     }
-    let parts = vats.part_stats(cam_pos, &src_scene, &runtimes, &rpg);
+    let parts = vats.part_stats_with_esm(Some(esm), cam_pos, &src_scene, &runtimes, &rpg);
     if parts.len() != 5 || parts[0].hit_chance < 5 || parts[1].hit_chance > 95 {
         return Err(format!("invalid V.A.T.S. part stats: {parts:?}"));
     }
 
     // Queue HEAD + TORSO + TORSO shots spending AP
     vats.selected_part = 0; // HEAD
-    vats.queue_selected(cam_pos, &src_scene, &runtimes, &rpg)
+    vats.queue_selected_with_esm(Some(esm), cam_pos, &src_scene, &runtimes, &rpg)
         .map_err(|e| format!("VATS HEAD queue failed: {e}"))?;
     vats.selected_part = 1; // TORSO
-    vats.queue_selected(cam_pos, &src_scene, &runtimes, &rpg)
+    vats.queue_selected_with_esm(Some(esm), cam_pos, &src_scene, &runtimes, &rpg)
         .map_err(|e| format!("VATS TORSO queue failed: {e}"))?;
-    let _ = vats.queue_selected(cam_pos, &src_scene, &runtimes, &rpg);
-    let _ = vats.queue_selected(cam_pos, &src_scene, &runtimes, &rpg);
+    let _ = vats.queue_selected_with_esm(Some(esm), cam_pos, &src_scene, &runtimes, &rpg);
+    let _ = vats.queue_selected_with_esm(Some(esm), cam_pos, &src_scene, &runtimes, &rpg);
 
     let queued_n = vats.queued.len();
     let committed_ap = vats.committed_ap();
@@ -397,7 +442,7 @@ pub fn run_test_m4(
                 v2.selected_target = pos;
             }
             v2.selected_part = 1; // High-hit% TORSO
-            while v2.queue_selected(cam_pos, &src_scene, &runtimes, &rpg).is_ok() {}
+            while v2.queue_selected_with_esm(Some(esm), cam_pos, &src_scene, &runtimes, &rpg).is_ok() {}
             v2.start_execution();
             for _ in 0..120 {
                 let (ev, done) =
@@ -560,7 +605,15 @@ pub fn run_test_m4(
         ));
     }
 
-    // Verify Save/Load v2 persists globals + unlocked_refs + caps!
+    // Treatment ran GameMode at 14:00. Its daytime global must survive a reload
+    // along with every other script change, including a non-default nighttime value.
+    if rpg.get_global(esm, vnight_glob.form_id) != vnight_day {
+        return Err("expected active daytime GameMode to restore VNight".into());
+    }
+    ScriptVm::execute_script_record(night_scpt, esm, &mut rpg, ScriptContext {
+        owner_id: night_scpt.form_id, current_hour: 22.5, block_filter: Some(BLOCK_GAME_MODE),
+        ..Default::default()
+    });
     let save_file = resolve_save_path(save_override);
     let sd = SaveData::from_runtime(
         "GSProspectorSaloonInterior",
@@ -577,12 +630,15 @@ pub fn run_test_m4(
     let loaded_rpg = loaded_sd.into_rpg_state(esm);
     if !loaded_rpg.unlocked_refs.contains(&lock_ref_id)
         || loaded_rpg.get_global(esm, vnight_glob.form_id) != 1.0
+        || loaded_rpg.globals != rpg.globals
+        || loaded_rpg.unlocked_refs != rpg.unlocked_refs
         || loaded_rpg.caps != rpg.caps
     {
-        return Err("Save/Load v2 failed to persist unlocked_refs / globals / caps".into());
+        return Err(format!("Save/Load mismatch for lock {lock_ref_id:08x}, VNight={}, caps={}",
+            loaded_rpg.get_global(esm, vnight_glob.form_id), loaded_rpg.caps));
     }
     println!(
-        "[PASS] Lockpick (XLOC) & Save v2: picked '{}' (0x{:08x}, {} lvl={}) -> unlocked & persisted across Save/Load ({} unlocked_refs, {} globals)",
+        "[PASS] Lockpick (XLOC) & Save: picked '{}' (0x{:08x}, {} lvl={}) -> unlocked & persisted across Save/Load ({} unlocked_refs, {} globals)",
         lock_name,
         lock_ref_id,
         lock_data.difficulty_label(),
@@ -602,23 +658,7 @@ pub fn run_test_m4(
         let mut ext_runtimes = ActorRuntime::from_scene_actors(&ext_scene.actors, &rpg);
 
         // Place grounded player near East boundary of (-18, 0) and walk East into (-17, 0)
-        let east_border_x = -17.0 * CELL_SIZE; // -69632.0
-        let start_x = east_border_x - 220.0;
-        let start_y = 1800.0;
-        let start_z = ext_scene
-            .collider
-            .terrain()
-            .sample(start_x, start_y)
-            .ok_or("missing terrain sample near Goodsprings East border")?;
-
-        let mut player = PlayerController::spawn_grounded(
-            Vec3::new(start_x, start_y, start_z),
-            90.0, // +X East
-            0.0,
-            true,
-            true,
-            &ext_scene.collider,
-        );
+        let mut player = seam_start(&ext_scene, true)?;
         let mut shifted_east = None;
         for _ in 0..240 {
             player.step(
@@ -658,7 +698,7 @@ pub fn run_test_m4(
                 break;
             }
         }
-        let upd_e = shifted_east.ok_or("walking East did not trigger streaming into (-17, 0)")?;
+        let upd_e = shifted_east.ok_or_else(|| format!("No eastward shift into (-17,0), stopped at {:?}", player.foot_pos))?;
         if upd_e.new_center != (-17, 0)
             || upd_e.loaded_cells.len() != 3
             || upd_e.unloaded_cells.len() != 3
@@ -671,21 +711,7 @@ pub fn run_test_m4(
         }
 
         // Now walk South from (-17, 0) across y=0 into (-17, -1)!
-        let south_x = player.foot_pos.x;
-        let south_start_y = 220.0;
-        let south_z = ext_scene
-            .collider
-            .terrain()
-            .sample(south_x, south_start_y)
-            .ok_or("missing terrain sample near (-17, 0) South border")?;
-        player = PlayerController::spawn_grounded(
-            Vec3::new(south_x, south_start_y, south_z),
-            180.0, // -Y South
-            0.0,
-            true,
-            true,
-            &ext_scene.collider,
-        );
+        player = seam_start(&ext_scene, false)?;
         let mut shifted_south = None;
         for _ in 0..240 {
             player.step(
@@ -757,22 +783,7 @@ pub fn run_test_m4(
             1,
             &mut nif_cache,
         )?;
-        let east_border_x = -17.0 * CELL_SIZE;
-        let sx = east_border_x - 160.0;
-        let sy = 1600.0;
-        let sz = gs_scene
-            .collider
-            .terrain()
-            .sample(sx, sy)
-            .ok_or("packed Goodsprings missing terrain near East seam")?;
-        let mut p = PlayerController::spawn_grounded(
-            Vec3::new(sx, sy, sz),
-            90.0,
-            0.0,
-            true,
-            true,
-            &gs_scene.collider,
-        );
+        let mut p = seam_start(&gs_scene, true)?;
         for _ in 0..180 {
             p.step(
                 1.0 / 60.0,

@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use flate2::read::ZlibDecoder;
 
@@ -187,7 +187,7 @@ impl BsaArchive {
         self.entries.contains_key(norm_path)
     }
 
-    pub fn read_normalized(&self, norm_path: &str) -> Result<Vec<u8>> {
+    fn payload_location(&self, norm_path: &str) -> Result<(u64, usize, bool)> {
         let entry = self
             .entries
             .get(norm_path)
@@ -206,6 +206,11 @@ impl BsaArchive {
             stored_size = stored_size.saturating_sub(skip);
         }
 
+        Ok((offset, stored_size, is_compressed))
+    }
+
+    pub fn read_normalized(&self, norm_path: &str) -> Result<Vec<u8>> {
+        let (offset, stored_size, is_compressed) = self.payload_location(norm_path)?;
         let mut payload = vec![0u8; stored_size];
         read_exact_at(&self.file, offset, &mut payload)?;
 
@@ -249,6 +254,7 @@ pub struct Vfs {
     loose_files: HashMap<String, PathBuf>,
     archives: Vec<BsaArchive>,
     extra_archives: Vec<Arc<dyn ExtraVfsArchive>>,
+    fx_paths: OnceLock<Vec<String>>,
 }
 
 impl Vfs {
@@ -259,6 +265,7 @@ impl Vfs {
             loose_files: HashMap::new(),
             archives: Vec::new(),
             extra_archives: Vec::new(),
+            fx_paths: OnceLock::new(),
         }
     }
 
@@ -362,12 +369,14 @@ impl Vfs {
             loose_files,
             archives,
             extra_archives: Vec::new(),
+            fx_paths: OnceLock::new(),
         })
     }
 
     /// Mount an indexed read-only overlay archive (e.g. `.openbryo/sfx.obvox`) into this VFS.
     pub fn push_extra_archive(&mut self, archive: Arc<dyn ExtraVfsArchive>) {
         self.extra_archives.push(archive);
+        self.fx_paths.take();
     }
 
     pub fn data_dir(&self) -> &Path {
@@ -492,6 +501,26 @@ impl Vfs {
         self.extra_archives.iter().any(|a| a.contains(&norm))
     }
 
+    /// Advertised payload size without loading/decompressing a clip. Used only for
+    /// planning and budget checks. Extra archives may not expose this information.
+    pub fn payload_size(&self, rel_path: &str) -> Option<u64> {
+        let norm = normalize_vfs_path(rel_path);
+        if let Some(path) = self.loose_files.get(&norm) {
+            return fs::metadata(path).ok().map(|m| m.len());
+        }
+        let archive = self.archives.iter().find(|a| a.contains(&norm))?;
+        let (offset, size, compressed) = archive.payload_location(&norm).ok()?;
+        if !compressed {
+            return Some(size as u64);
+        }
+        if size < 4 {
+            return None;
+        }
+        let mut header = [0; 4];
+        read_exact_at(&archive.file, offset, &mut header).ok()?;
+        Some(u32::from_le_bytes(header) as u64)
+    }
+
     pub fn read(&self, rel_path: &str) -> Result<Vec<u8>> {
         let norm = normalize_vfs_path(rel_path);
         if let Some(loose) = self.loose_files.get(&norm) {
@@ -591,6 +620,47 @@ impl Vfs {
         self.list_with_prefix(prefix, ext)
     }
 
+    /// SOUN records often name a WAV while the shipped asset is an Ogg with the
+    /// same stem. Explicit filenames must never match a similarly named variant.
+    /// Directory/prefix records use a sorted index shared by packing and playback.
+    pub fn sound_variants(&self, spec: &str, limit: usize) -> Vec<String> {
+        let norm = normalize_vfs_path(spec);
+        if norm.is_empty() || limit == 0 {
+            return Vec::new();
+        }
+        const EXTENSIONS: [&str; 3] = [".wav", ".ogg", ".mp3"];
+        if let Some(stem) = EXTENSIONS.iter().find_map(|ext| norm.strip_suffix(ext)) {
+            if self.exists(&norm) {
+                return vec![norm];
+            }
+            return EXTENSIONS
+                .iter()
+                .map(|ext| format!("{stem}{ext}"))
+                .find(|path| self.exists(path))
+                .into_iter()
+                .collect();
+        }
+        let other;
+        let paths = if norm.starts_with("sound\\fx\\") {
+            self.fx_paths
+                .get_or_init(|| self.list_with_prefix("sound\\fx\\", ""))
+        } else {
+            other = self.list_with_prefix(&norm, "");
+            &other
+        };
+        let start = paths.partition_point(|s| s < &norm);
+        let mut matches = Vec::new();
+        for path in paths[start..].iter().take_while(|p| p.starts_with(&norm)) {
+            if EXTENSIONS.iter().any(|ext| path.ends_with(ext)) {
+                matches.push(path.clone());
+                if matches.len() == limit {
+                    break;
+                }
+            }
+        }
+        matches
+    }
+
     /// Resolve a Fallout: New Vegas voice `.ogg` (or `.mp3`/`.wav` fallback) entry across all loaded
     /// plugins for `(voice_type_edid, info_form_id, resp_num)`.
     ///
@@ -606,66 +676,60 @@ impl Vfs {
         resp_num: u8,
         exact_candidate: Option<&str>,
     ) -> Option<String> {
-        if let Some(cand) = exact_candidate {
-            let norm = normalize_vfs_path(cand);
-            if self.exists(&norm) {
-                return Some(norm);
+        self.find_voice_file(
+            plugins,
+            voice_type_edid,
+            info_form_id,
+            resp_num,
+            exact_candidate,
+            &["ogg", "mp3", "wav"],
+        )
+    }
+
+    fn find_voice_file(
+        &self,
+        plugins: &[String],
+        vt: &str,
+        info_id: u32,
+        response: u8,
+        hint: Option<&str>,
+        extensions: &[&str],
+    ) -> Option<String> {
+        let vt = vt.to_ascii_lowercase();
+        let slot = (info_id >> 24) as usize;
+        let local = info_id & 0x00ff_ffff;
+        let hint = hint.map(normalize_vfs_path);
+        let mut folders = Vec::new();
+        // A local FormID only identifies a DLC line inside its owning plugin. Other
+        // plugins can override it with an explicitly qualified full ID.
+        for plugin in plugins
+            .get(slot)
+            .into_iter()
+            .chain(plugins.iter().rev())
+            .map(String::as_str)
+            .chain(["falloutnv.esm"])
+        {
+            let name = Path::new(plugin)
+                .file_name()?
+                .to_str()?
+                .to_ascii_lowercase();
+            if !folders.contains(&name) {
+                folders.push(name);
             }
         }
-        let vt_low = voice_type_edid.to_ascii_lowercase();
-        let slot = (info_form_id >> 24) as usize;
-        let local_id = info_form_id & 0x00FF_FFFF;
-
-        let norm_plugin = |p: &str| -> String {
-            std::path::Path::new(p)
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or(p)
-                .to_ascii_lowercase()
-        };
-
-        let mut plugin_list: Vec<String> = Vec::new();
-        let mut push_pl = |s: String| {
-            if !s.is_empty() && !plugin_list.iter().any(|x| x == &s) {
-                plugin_list.push(s);
-            }
-        };
-        if slot > 0 {
-            if let Some(owner) = plugins.get(slot) {
-                push_pl(norm_plugin(owner));
-            }
-        }
-        // Search later plugins first (overrides win), then earlier plugins, then FalloutNV.esm.
-        for p in plugins.iter().rev() {
-            push_pl(norm_plugin(p));
-        }
-        push_pl("falloutnv.esm".to_string());
-
-        let prefixes: Vec<String> = plugin_list
-            .iter()
-            .map(|pl| format!("sound\\voice\\{pl}\\{vt_low}\\"))
-            .collect();
-
-        let mut suffixes: Vec<String> = Vec::with_capacity(6);
-        for ext in ["ogg", "mp3", "wav"] {
-            suffixes.push(format!("_{local_id:08x}_{resp_num}.{ext}"));
-            if local_id != info_form_id {
-                suffixes.push(format!("_{info_form_id:08x}_{resp_num}.{ext}"));
-            }
-        }
-
-        for folder_prefix in &prefixes {
-            for ext_suf in &suffixes {
-                for k in self.loose_files.keys() {
-                    if k.starts_with(folder_prefix) && k.ends_with(ext_suf) {
-                        return Some(k.clone());
-                    }
-                }
-                for archive in &self.archives {
-                    for k in archive.keys() {
-                        if k.starts_with(folder_prefix) && k.ends_with(ext_suf) {
-                            return Some(k.to_string());
+        for (i, plugin) in folders.iter().enumerate() {
+            let prefix = format!("sound\\voice\\{plugin}\\{vt}\\");
+            let owner = slot != 0 && i == 0 && plugins.get(slot).is_some();
+            for id in owner.then_some(local).into_iter().chain([info_id]) {
+                for ext in extensions {
+                    let suffix = format!("_{id:08x}_{response}.{ext}");
+                    if let Some(p) = &hint {
+                        if p.starts_with(&prefix) && p.ends_with(&suffix) && self.exists(p) {
+                            return Some(p.clone());
                         }
+                    }
+                    if let Some(path) = self.find_first_with_prefix(&prefix, &suffix) {
+                        return Some(path);
                     }
                 }
             }
@@ -712,62 +776,15 @@ impl Vfs {
         resp_num: u8,
         exact_voice_candidate: Option<&str>,
     ) -> Option<String> {
-        if let Some(cand) = exact_voice_candidate {
-            if let Some(lip) = self.find_paired_lip(cand) {
-                return Some(lip);
-            }
-        }
-        let vt_low = voice_type_edid.to_ascii_lowercase();
-        let slot = (info_form_id >> 24) as usize;
-        let local_id = info_form_id & 0x00FF_FFFF;
-
-        let norm_plugin = |p: &str| -> String {
-            std::path::Path::new(p)
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or(p)
-                .to_ascii_lowercase()
-        };
-
-        let mut plugin_list: Vec<String> = Vec::new();
-        let mut push_pl = |s: String| {
-            if !s.is_empty() && !plugin_list.iter().any(|x| x == &s) {
-                plugin_list.push(s);
-            }
-        };
-        if slot > 0 {
-            if let Some(owner) = plugins.get(slot) {
-                push_pl(norm_plugin(owner));
-            }
-        }
-        for p in plugins.iter().rev() {
-            push_pl(norm_plugin(p));
-        }
-        push_pl("falloutnv.esm".to_string());
-
-        let mut suffixes = vec![format!("_{local_id:08x}_{resp_num}.lip")];
-        if local_id != info_form_id {
-            suffixes.push(format!("_{info_form_id:08x}_{resp_num}.lip"));
-        }
-
-        for pl in &plugin_list {
-            let folder_prefix = format!("sound\\voice\\{pl}\\{vt_low}\\");
-            for suffix in &suffixes {
-                for k in self.loose_files.keys() {
-                    if k.starts_with(&folder_prefix) && k.ends_with(suffix) {
-                        return Some(k.clone());
-                    }
-                }
-                for archive in &self.archives {
-                    for k in archive.keys() {
-                        if k.starts_with(&folder_prefix) && k.ends_with(suffix) {
-                            return Some(k.to_string());
-                        }
-                    }
-                }
-            }
-        }
-        None
+        let hint = exact_voice_candidate.and_then(|p| self.find_paired_lip(p));
+        self.find_voice_file(
+            plugins,
+            voice_type_edid,
+            info_form_id,
+            resp_num,
+            hint.as_deref(),
+            &["lip"],
+        )
     }
 
     /// Resolve a paired Fallout: New Vegas `.lip` entry for `(voice_type_edid, info_form_id, resp_num)`.
@@ -831,58 +848,70 @@ impl Vfs {
         &self,
         voice_types_lower: &std::collections::HashSet<String>,
     ) -> HashMap<(String, String, u32, u8), String> {
-        let mut map = HashMap::new();
+        let mut map: HashMap<_, (usize, &str)> = HashMap::new();
         if voice_types_lower.is_empty() {
-            return map;
+            return HashMap::new();
         }
-        let mut consider = |k: &str| {
+        let rank = |p: &str| {
+            if p.ends_with(".ogg") {
+                0
+            } else if p.ends_with(".mp3") {
+                1
+            } else {
+                2
+            }
+        };
+        let loose = self.loose_files.keys().map(|k| (0, k.as_str()));
+        let archived = self
+            .archives
+            .iter()
+            .enumerate()
+            .flat_map(|(i, archive)| archive.keys().map(move |k| (i + 1, k)));
+        for (layer, k) in loose.chain(archived) {
             let Some(after_voice) = k.strip_prefix("sound\\voice\\") else {
-                return;
+                continue;
             };
             let Some((plugin, rest)) = after_voice.split_once('\\') else {
-                return;
+                continue;
             };
             let Some((vt, fname)) = rest.split_once('\\') else {
-                return;
+                continue;
             };
             if !voice_types_lower.contains(vt) {
-                return;
+                continue;
             }
             let Some(stem) = fname
                 .strip_suffix(".ogg")
                 .or_else(|| fname.strip_suffix(".mp3"))
                 .or_else(|| fname.strip_suffix(".wav"))
             else {
-                return;
+                continue;
             };
             let Some((head, resp_str)) = stem.rsplit_once('_') else {
-                return;
+                continue;
             };
             let Ok(resp_num) = resp_str.parse::<u8>() else {
-                return;
+                continue;
             };
             let Some((_, hex8)) = head.rsplit_once('_') else {
-                return;
+                continue;
             };
             if hex8.len() != 8 {
-                return;
+                continue;
             }
             let Ok(raw_info_id) = u32::from_str_radix(hex8, 16) else {
-                return;
+                continue;
             };
             let local_id = raw_info_id & 0x00FF_FFFF;
-            map.entry((plugin.to_string(), vt.to_string(), local_id, resp_num))
-                .or_insert_with(|| k.to_string());
-        };
-        for k in self.loose_files.keys() {
-            consider(k);
-        }
-        for archive in &self.archives {
-            for k in archive.keys() {
-                consider(k);
+            let key = (plugin.to_string(), vt.to_string(), local_id, resp_num);
+            let best = map.entry(key).or_insert((layer, k));
+            if (layer, rank(k), k) < (best.0, rank(best.1), best.1) {
+                *best = (layer, k);
             }
         }
-        map
+        map.into_iter()
+            .map(|(key, (_, path))| (key, path.to_string()))
+            .collect()
     }
 }
 
@@ -1092,6 +1121,63 @@ mod tests {
     }
 
     #[test]
+    fn voice_lookup_keeps_plugin_local_ids_separate_and_prefers_ogg() {
+        let mut vfs = Vfs::empty();
+        let base = "sound\\voice\\base.esm\\speaker\\q_00000010_4";
+        for ext in ["wav", "ogg", "lip"] {
+            vfs.loose_files
+                .insert(format!("{base}.{ext}"), PathBuf::new());
+        }
+        let plugins = ["base.esm".to_string(), "dlc.esm".to_string()];
+        assert!(vfs
+            .find_voice_ogg_in_plugins(&plugins, "Speaker", 0x01000010, 4, None)
+            .is_none());
+        assert!(vfs
+            .find_voice_lip_in_plugins(&plugins, "Speaker", 0x01000010, 4, None)
+            .is_none());
+        let dlc = "sound\\voice\\dlc.esm\\speaker\\p_00000010_4.ogg";
+        vfs.loose_files.insert(dlc.into(), PathBuf::new());
+        assert_eq!(
+            vfs.find_voice_ogg_in_plugins(&plugins, "Speaker", 0x01000010, 4, None)
+                .as_deref(),
+            Some(dlc)
+        );
+        assert_eq!(
+            vfs.find_voice_ogg_in_plugins(&plugins, "Speaker", 16, 4, None),
+            Some(format!("{base}.ogg"))
+        );
+        let map = vfs.build_voice_lookup_map(&HashSet::from(["speaker".into()]));
+        assert_eq!(
+            map[&("base.esm".into(), "speaker".into(), 16, 4)],
+            format!("{base}.ogg")
+        );
+        assert_eq!(map.len(), 2);
+    }
+
+    #[test]
+    fn sound_lookup_resolves_the_exact_stem_and_limits_sorted_prefixes() {
+        let mut vfs = Vfs::empty();
+        for file in ["b.mp3", "a.ogg", "another.wav", "c.wav", "c.ogg", "bad.txt"] {
+            vfs.loose_files
+                .insert(format!("sound\\fx\\{file}"), PathBuf::new());
+        }
+        assert_eq!(
+            vfs.sound_variants("Sound/FX/A.WAV", 1),
+            ["sound\\fx\\a.ogg"]
+        );
+        assert_eq!(
+            vfs.sound_variants("sound/fx/c.wav", 3),
+            ["sound\\fx\\c.wav"]
+        );
+        assert_eq!(
+            vfs.sound_variants("sound/fx/", 2),
+            ["sound\\fx\\a.ogg", "sound\\fx\\another.wav"]
+        );
+        assert!(vfs.sound_variants("sound/fx/an.wav", 1).is_empty());
+        assert!(vfs.sound_variants("", 1).is_empty());
+    }
+
+    #[test]
     fn bsa_roundtrip_compressed_and_embedded_filenames() {
         let dir = std::env::temp_dir().join(format!(
             "openbryo_bsa_test_{}",
@@ -1122,6 +1208,16 @@ mod tests {
 
         let vfs = Vfs::open(&dir).unwrap();
         assert_eq!(vfs.archive_count(), 2);
+        for path in [
+            "textures/test/rock.dds",
+            "meshes/test/box.nif",
+            "textures/loose.dds",
+        ] {
+            assert_eq!(
+                vfs.payload_size(path),
+                Some(vfs.read(path).unwrap().len() as u64)
+            );
+        }
         // Update.bsa beats Base.bsa
         assert_eq!(
             vfs.read("TEXTURES/Test/Rock.DDS").unwrap(),

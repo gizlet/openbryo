@@ -145,6 +145,23 @@ fn check_esm_and_scene(
         return Err(format!("expected SAVE_FORMAT_VERSION >= 13, got {SAVE_FORMAT_VERSION}"));
     }
 
+    if let Some(dataset) = packed.filter(|p| p.manifest().anim_count > 0) {
+        let pack = dataset.anims().ok_or("advertised animation archive did not load")?;
+        let mut library = openbryo_world::actors::AnimLibrary::new();
+        pack.populate_library(&mut library);
+        let mut decoded = 0;
+        for (path, clip) in pack.iter() {
+            let shared = library.peek_by_key(path).ok_or_else(|| format!("missing clip {path}"))?;
+            if !std::ptr::eq(clip, shared) || !clip.duration.is_finite() || clip.duration < 0.0 {
+                return Err(format!("invalid or duplicated clip data for {path}"));
+            }
+            decoded += 1;
+        }
+        if decoded != dataset.manifest().anim_count || decoded != pack.len() {
+            return Err(format!("animation count mismatch: {decoded} decoded / {} expected", dataset.manifest().anim_count));
+        }
+        println!("[M8a] All {decoded} indexed animation clips decoded and shared");
+    }
     let raw_esm = data_dir.join("FalloutNV.esm");
     if raw_esm.is_file() && packed.is_none() {
         let (sndd, sndx, xrad) = scan_raw_esm_audio_subrecords(&raw_esm)?;
@@ -425,6 +442,14 @@ fn check_obvid_and_playbink(tmp: &Path) -> Result<(), String> {
         return Err("streaming embedded .obvid Ogg returned 0 samples".into());
     }
 
+    // Cross the end of the one-second stream within a single read. A seek to the
+    // header page used to terminate playback on the first loop.
+    src.set_looping(true);
+    let mut looped = vec![0; OUTPUT_SAMPLE_RATE as usize * OUTPUT_CHANNELS * 2];
+    if src.read_stereo_i16(&mut looped) != looped.len() || src.is_finished() {
+        return Err("embedded Ogg stream stopped at a loop boundary".into());
+    }
+
     // Audio-clock A/V sync test: even with tiny dt, passing audio_elapsed=0.5 advances to ~frame 6.
     vid.advance_with_audio_clock(0.016, Some(0.50));
     if vid.current_frame_index() < 4 {
@@ -436,6 +461,12 @@ fn check_obvid_and_playbink(tmp: &Path) -> Result<(), String> {
     if vid.active_subtitle().is_none() {
         return Err("expected sidecar .zh.srt subtitle active at t=0.50s".into());
     }
+
+    vid.mute_audio = true;
+    if vid.advance_with_audio_clock(0.016, Some(10.0)) {
+        return Err("muted movie skipped to the end using an unrelated voice clock".into());
+    }
+    vid.mute_audio = false;
 
     // Uninterruptible cutscene blocks skip.
     vid.interruptible = false;
@@ -490,20 +521,35 @@ fn check_radio_and_saves(esm: &EsmIndex, data_dir: &Path) -> Result<(), String> 
         10.0,
         &rpg,
     );
-    if sd.version != 13 {
-        return Err(format!("expected SaveData v13, got {}", sd.version));
+    if sd.version != SAVE_FORMAT_VERSION {
+        return Err(format!(
+            "expected SaveData v{SAVE_FORMAT_VERSION}, got {}",
+            sd.version
+        ));
     }
     let json = sd.to_json();
-    let parsed = SaveData::from_json(&json).map_err(|e| format!("SaveData v13 parse: {e}"))?;
-    let restored = parsed.into_rpg_state(esm);
-    if restored.broadcast_states.get(&0x0014_DF03) != Some(&true)
-        || restored.broadcast_states.get(&0x000E_6188) != Some(&false)
-    {
-        return Err("SaveData v13 lost broadcast_states entries".into());
-    }
-    let legacy_json = json.replace("\"version\": 13", "\"version\": 12");
-    if SaveData::from_json(&legacy_json).is_err() {
-        return Err("SaveData v12 backward compatibility broken".into());
+    for version in [SAVE_FORMAT_VERSION, 13, 12] {
+        let tagged = json.replacen(
+            &format!("\"version\": {SAVE_FORMAT_VERSION}"),
+            &format!("\"version\": {version}"),
+            1,
+        );
+        let parsed =
+            SaveData::from_json(&tagged).map_err(|e| format!("SaveData v{version} parse: {e}"))?;
+        if parsed.version != version {
+            return Err(format!(
+                "expected SaveData v{version}, got {}",
+                parsed.version
+            ));
+        }
+        if version >= 13 {
+            let restored = parsed.into_rpg_state(esm);
+            if restored.broadcast_states.get(&0x0014_DF03) != Some(&true)
+                || restored.broadcast_states.get(&0x000E_6188) != Some(&false)
+            {
+                return Err(format!("SaveData v{version} lost broadcast_states entries"));
+            }
+        }
     }
 
     let legacy_settings = UserSettings::from_json(r#"{"master_volume":80,"music_volume":60}"#)
