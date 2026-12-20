@@ -709,7 +709,39 @@ where
     scene.actors = kept;
 
     // 2. Inject actors who walked INTO this cell from another cell.
-    let arrivals = rpg.world_actors.placements_for_scene(scene, esm);
+    let mut arrivals = rpg.world_actors.placements_for_scene(scene, esm);
+    // Raw persistent groups and legacy offline cells may omit initially
+    // disabled ACHR/ACREs. A script can enable one before its tile loads.
+    // Use the original placement and ordinary actor builder in that case.
+    // An explicit dynamic placement (even in another cell) takes precedence.
+    for &id in &rpg.enabled_refs {
+        if rpg.world_actors.get(id).is_some() || rpg.dead_actors.contains(&id)
+            || scene.actors.iter().any(|a| a.form_id == id)
+        {
+            continue;
+        }
+        let Some(meta) = esm.persistent_actors.get(&id) else { continue };
+        let (cell_id, cell_name, world_edid) = describe_owner_at_pos(esm, meta.home_owner, meta.home_pos);
+        let home = ActorWorldPlacement {
+            actor_ref_id: id,
+            base_id: meta.base_id,
+            is_creature: meta.is_creature,
+            edid: meta.edid.clone(),
+            cell_id,
+            cell_name,
+            world_edid,
+            pos: meta.home_pos,
+            yaw_rad: meta.home_rot_z,
+            active_pack_id: None,
+            is_following_player: false,
+            is_dead: false,
+            hp: 0.0, // use the actor base stats
+        };
+        if WorldActorRegistry::placement_matches_scene(&home, scene, esm) {
+            arrivals.push(home);
+        }
+    }
+    arrivals.sort_unstable_by_key(|p| p.actor_ref_id);
     let empty_terrain = TerrainHeightMap::default();
     for pl in arrivals {
         if scene.actors.iter().any(|a| a.form_id == pl.actor_ref_id) {
