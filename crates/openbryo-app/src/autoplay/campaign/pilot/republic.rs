@@ -95,11 +95,21 @@ const WEST_ROAD: &[(u32, f32, f32)] = &[
 ];
 
 pub(super) fn on_road(q: &QuestRecord, id: u32) -> bool {
-    q.edid == "VMQ05"
-        && matches!(
-            id,
-            CITY | DELTA | DAM | CAMP | HQ | GAS | CHANCE | RANCH | CANYON | GOODSPRINGS | MEMORIAL
-        )
+    (q.edid == "VMQYesMan02" && WEST_ROAD.iter().any(|&(marker, _, _)| marker == id))
+        || q.edid == "VMQ05"
+            && matches!(
+                id,
+                CITY | DELTA
+                    | DAM
+                    | CAMP
+                    | HQ
+                    | GAS
+                    | CHANCE
+                    | RANCH
+                    | CANYON
+                    | GOODSPRINGS
+                    | MEMORIAL
+            )
 }
 
 fn landmark(esm: &crate::EsmIndex, id: u32) -> Result<Vec3, String> {
@@ -212,18 +222,33 @@ impl Road {
         let (Some(w), Some(o)) = (v.world, objective) else {
             return Ok(None);
         };
-        if q.edid != "VMQ05" || !active(v, q.form_id, o.index) {
+        let contact = q.edid == "VMQYesMan02" && o.index == 40;
+        if (!contact && q.edid != "VMQ05") || !active(v, q.form_id, o.index) {
             return Ok(None);
         }
         let eligible = v.rpg.eligible_quest_targets(v.esm, o, w.scene.cell_form_id);
         let approach = |id| target(v, id, false, false).map(|(g, _)| (id, g));
         let khans = o.index == 20 && eligible.contains(&KHANS);
+        if contact {
+            // Side Bets needs just the visit. Don't negotiate for Moore or
+            // assume the route has visited Camp McCarran in another run.
+            if w.scene.is_interior
+                || w.world_edid != "WastelandNV"
+                || !eligible.iter().any(|id| [PAPA, REGIS, CANYON].contains(id))
+            {
+                return Ok(None);
+            }
+            if self.west.is_none() && dist(w.player.foot_pos, landmark(v.esm, CAMP)?) > 2200. {
+                return Ok(approach(CAMP));
+            }
+        }
         if self.assignment != Some(o.index) {
             self.assignment = Some(o.index);
             self.dam = None;
             self.west = None;
             println!(
-                "[route] VMQ05 objective={} health={} ammo={:?}",
+                "[route] {} objective={} health={} ammo={:?}",
+                q.edid,
                 o.index,
                 v.rpg.hp,
                 v.rpg.equipped_weapon_ammo_status(v.esm)
@@ -233,7 +258,7 @@ impl Road {
             o.index,
             10 | 25 | 26 | 35 | 36 | 45 | 55 | 56 | 65 | 66 | 70
         );
-        if khans || matches!(o.index, 27 | 30 | 40 | 50) {
+        if !contact && (khans || matches!(o.index, 27 | 30 | 40 | 50)) {
             // Leave through the upper office door, elevator and observation
             // deck. The distant assignments have no local QSTA in the offices.
             for id in [0x0013_3175, 0x0013_0de1, 0x0013_151a] {
@@ -261,7 +286,7 @@ impl Road {
         if w.scene.is_interior || w.world_edid != "WastelandNV" {
             return if khans { self.persuasion(v) } else { Ok(None) };
         }
-        let (route, state, start, label) = if khans {
+        let (route, state, start, label) = if khans || contact {
             (WEST_ROAD, &mut self.west, CAMP, "Red Rock")
         } else if eastbound && eligible.contains(&DECK) {
             (DAM_ROAD, &mut self.dam, CITY, "dam")

@@ -57,8 +57,9 @@ pub(super) fn meeting(v: &View<'_>, q: &QuestRecord) -> bool {
         && (active(v, INVITATION, 2) || active(v, INVITATION, 3))
 }
 
-// The report greeting can display the Nellis invitation before the actual
-// acceptance topic is offered. Talk to Caesar again before leaving his tent.
+// Some reports are accepted before the next greeting assigns the work.
+// Leave for Nellis as soon as its objective appears. The direct pledge
+// report (144609) is available without a second briefing.
 pub(super) fn next_briefing(v: &View<'_>, q: &QuestRecord) -> bool {
     if q.form_id != INVITATION
         || !v.world.is_some_and(|w| w.world_edid == "TheFortWorld")
@@ -70,9 +71,6 @@ pub(super) fn next_briefing(v: &View<'_>, q: &QuestRecord) -> bool {
     }
     let done = |task| v.rpg.completed_objectives.contains(&(INVITATION, task));
     let status = |name| get_quest_var(v.esm, v.rpg, DIALOGUE, name);
-    if active(v, INVITATION, 20) {
-        return done(15) && status("BoomerQuest") == Some(1.);
-    }
     if q.objectives.iter().any(|o| active(v, INVITATION, o.index)) {
         return false;
     }
@@ -213,6 +211,8 @@ pub(super) fn check(esm: &crate::EsmIndex) {
         (0x152a17, CAESAR, COMPLETE, 15),
         (0x132f57, CAESAR, STAGE, 20),
         (0x144c17, CAESAR, STAGE, 20),
+        (0x144609, CAESAR, COMPLETE, 25),
+        (0x1529c9, CAESAR, COMPLETE, 25),
         (0x140e2c, MARJORIE, COMPLETE, 40),
         (0x125ad9, MORTIMER, COMPLETE, 41),
         (0x125ada, MORTIMER, COMPLETE, 41),
