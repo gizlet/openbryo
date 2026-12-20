@@ -2071,7 +2071,7 @@ pub(crate) fn build_door_instances(
         let open_sound_path = base
             .and_then(|b| b.open_sound_id)
             .and_then(|sid| esm.sounds.get(&sid))
-            .and_then(|soun| resolve_sound_wav_path(vfs, &soun.filename));
+            .and_then(|soun| resolve_sound_path(vfs, &soun.filename));
 
         let (dest_target, dest_cell_name) = match owners.get(&xtel.dest_door_ref_id) {
             Some(DoorOwner::Interior { cell_idx }) => {
@@ -2169,11 +2169,11 @@ pub(crate) fn build_swing_door_instances(
         let open_sound_path = base
             .open_sound_id
             .and_then(|sid| esm.sounds.get(&sid))
-            .and_then(|soun| resolve_sound_wav_path(vfs, &soun.filename));
+            .and_then(|soun| resolve_sound_path(vfs, &soun.filename));
         let close_sound_path = base
             .close_sound_id
             .and_then(|sid| esm.sounds.get(&sid))
-            .and_then(|soun| resolve_sound_wav_path(vfs, &soun.filename));
+            .and_then(|soun| resolve_sound_path(vfs, &soun.filename));
 
         let mut parts = Vec::new();
         let mut open_duration = 0.85f32;
@@ -2271,14 +2271,8 @@ pub(crate) fn build_swing_door_instances(
     out
 }
 
-fn resolve_sound_wav_path(vfs: &Vfs, sound_path: &str) -> Option<String> {
-    if sound_path.ends_with(".wav") && vfs.exists(sound_path) {
-        return Some(sound_path.to_string());
-    }
-    if sound_path.ends_with('\\') || !sound_path.contains('.') {
-        return vfs.find_first_with_prefix(sound_path, ".wav");
-    }
-    None
+fn resolve_sound_path(vfs: &Vfs, sound_path: &str) -> Option<String> {
+    vfs.sound_variants(sound_path, 1).pop()
 }
 
 pub(crate) fn collect_unique_nif_paths(esm: &EsmIndex, refrs: &[PlacedRef]) -> Vec<String> {
@@ -2344,7 +2338,7 @@ pub(crate) fn try_build_container(
     let open_sound_path = cont
         .open_sound_id
         .and_then(|sid| esm.sounds.get(&sid))
-        .and_then(|soun| resolve_sound_wav_path(vfs, &soun.filename));
+        .and_then(|soun| resolve_sound_path(vfs, &soun.filename));
     Some(ContainerInstance {
         form_id: refr.form_id,
         base_id: refr.base_id,

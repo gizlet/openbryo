@@ -17,7 +17,7 @@ use openbryo_formats::nif::{
     is_solid_world_layer, parse_nif, parse_nif_with_skeleton, NifAlphaMode, NifLoadOptions,
 };
 use openbryo_formats::{normalize_vfs_path, FormatError, Result};
-use openbryo_world::actors::{resolve_actor_kf_candidates, ActorAnimKind};
+use openbryo_world::actors::ActorAnimKind;
 use openbryo_world::scene::{
     build_local_nif_batches, load_scene_for_packing, CellTarget, NifCache, Scene, SceneBuildOutput,
 };
@@ -35,7 +35,7 @@ use crate::obstm::{
     StaticCollisionTri, StaticMesh, StaticMeshInstance, StaticMeshWriter, WorldItemMeshRef,
 };
 use crate::obtex::{write_texture_pack_sharded, DEFAULT_TEX_SHARD_BYTES};
-use crate::obvid::{is_ffmpeg_available, try_transcode_intro_video};
+use crate::obvid::{is_ffmpeg_available, try_transcode_intro_video, ObvidReader};
 use crate::obvox::{make_voice_pack_key, LipPackWriter, VoiceFormat, VoicePackWriter};
 use crate::optimize::{
     compute_rebatch_bucket, optimize_local_static_batch, optimize_scene, OptimizeConfig, RebatchKey,
@@ -596,6 +596,14 @@ pub const FRONTEND_BACKDROP_TEXTURES: &[&str] = &[
     "textures\\interface\\icons\\message icons\\glow_message_vaultboy_powder_gang.dds",
 ];
 
+fn loading_textures(esm: &EsmIndex) -> HashSet<String> {
+    esm.loading_screens
+        .iter()
+        .map(|r| normalize_vfs_path(&r.icon))
+        .filter(|p| !p.is_empty())
+        .collect()
+}
+
 fn is_fullscreen_backdrop_tex(norm_path: &str) -> bool {
     norm_path.starts_with("textures\\interface\\main\\main_background")
         || norm_path.starts_with("textures\\interface\\loading\\loading_")
@@ -659,7 +667,7 @@ pub enum VideoPackMode {
     /// Transcode only the intro video (`--intro-video` or `<input>/Video/FNVIntro.bik`).
     #[default]
     Intro,
-    /// Scan `<input>/Video/*.bik` (case-insensitive) and transcode each into `.openbryo/videos/<stem>.obvid`.
+    /// Include `.obvid`, `.bik` and `.bk2` inputs from `<input>/Video/` with SRT sidecars.
     All,
 }
 
@@ -810,7 +818,7 @@ pub struct PackConfig {
     /// Optional standalone SFX archive mode: `Some(true)` writes `.openbryo/sfx.obvox`,
     /// `Some(false)` extracts loose WAVs, `None` defaults to `true` for `mojave-all`/`all-worlds`.
     pub pack_sfx: Option<bool>,
-    /// Optional max byte size (MiB) per `voices*.obvox` / `voices*.oblip` / `textures*.obtex` shard.
+    /// Optional max byte size (MiB) per voice, SFX, lip or texture shard.
     pub max_archive_mb: Option<u32>,
     /// Optional auxiliary PBR map packing mode (`--pbr-maps none|glow|all`, default `glow`).
     pub pbr_maps: PbrMapsMode,
@@ -1062,6 +1070,28 @@ pub fn run_pack(cfg: &PackConfig) -> Result<PackReport> {
         }
     }
 
+    let full_world =
+        cfg.all_worlds || matches!(cfg.preset, PackPreset::AllWorlds | PackPreset::MojaveAll);
+    let max_sfx_variants = if cfg.radio_mode == RadioPackMode::All || full_world {
+        3
+    } else {
+        1
+    };
+    const MAX_VOICE_ARCHIVE_BYTES: usize = 1536 * 1024 * 1024;
+    let voice_budget = match cfg.voice_budget_mb {
+        Some(0) => MAX_VOICE_ARCHIVE_BYTES,
+        Some(mb) => (mb as usize)
+            .saturating_mul(1024 * 1024)
+            .min(MAX_VOICE_ARCHIVE_BYTES),
+        None => {
+            if cfg.preset == PackPreset::Goodsprings {
+                26 * 1024 * 1024
+            } else {
+                34 * 1024 * 1024
+            }
+        }
+    };
+
     if cfg.dry_run {
         let total_ext_tiles = plan.total_exterior_tiles();
         let skipped_pct = if plan.total_exterior_candidates > 0 {
@@ -1150,9 +1180,33 @@ pub fn run_pack(cfg: &PackConfig) -> Result<PackReport> {
         } else {
             (15.0 + ((cell_total - 120) as f64).sqrt() * 2.8).min(220.0)
         };
-        let est_fixed_mib = 14.6 + 1.8 + 2.0 + 11.5 + 34.4; // index + meshes + anims + lod + voices/lips
+        println!("[media] source inventory before selection, decoding or budget limits");
+        let candidates = scene_voice_candidates(&vfs, &esm, &HashSet::new(), true);
+        let voice_bytes: u64 = candidates
+            .iter()
+            .filter_map(|c| vfs.payload_size(&c.path))
+            .sum();
+        let mut sfx = HashSet::new();
+        if full_world && cfg.mode == PackMode::Standalone {
+            collect_world_sfx(&vfs, &esm, max_sfx_variants, &mut sfx);
+        }
+        let fx_bytes: u64 = sfx.iter().filter_map(|p| vfs.payload_size(p)).sum();
+        let mib = |n: u64| n as f64 / (1024.0 * 1024.0);
+        println!("[media] matched voice payload={:.1} MiB budget={:.1} MiB, full-world SOUN files={} ({:.1} MiB)",
+            mib(voice_bytes), mib(voice_budget as u64), sfx.len(), mib(fx_bytes));
+        let screens = loading_textures(&esm);
         println!(
-            "Estimated Pack v{} standalone footprint: ~{:.0} MiB total (cells ~{:.0} MiB + statics.obstm ~{:.0} MiB + textures ~{:.0} MiB + index/lod/audio ~{:.0} MiB)",
+            "[media] DDS paths={} distinct LSCR artwork={}/{} KF paths={} loose video inputs={}",
+            vfs.list_with_prefix("textures\\", ".dds").len(),
+            screens.iter().filter(|p| vfs.exists(p)).count(),
+            screens.len(),
+            vfs.list_with_prefix("meshes\\", ".kf").len(),
+            video_inputs(&cfg.input)?.len()
+        );
+        let est_fixed_mib =
+            14.6 + 1.8 + 2.0 + 11.5 + mib(voice_bytes.min(voice_budget as u64) + fx_bytes);
+        println!(
+            "Estimated Pack v{} standalone subset (excludes music, radio, movies and lip tracks): ~{:.0} MiB (cells ~{:.0} MiB + statics.obstm ~{:.0} MiB + textures ~{:.0} MiB + index/lod/audio ~{:.0} MiB)",
             PACK_SCHEMA_VERSION,
             est_cells_mib + est_statics_mib + est_tex_mib + est_fixed_mib,
             est_cells_mib,
@@ -1532,14 +1586,6 @@ pub fn run_pack(cfg: &PackConfig) -> Result<PackReport> {
     }
     let mut packed_meshes: Vec<PackedMesh> = Vec::new();
     let mut seen_mesh_paths: HashSet<String> = HashSet::new();
-    let max_sfx_variants = if cfg.radio_mode == RadioPackMode::All
-        || cfg.all_worlds
-        || cfg.preset == PackPreset::AllWorlds
-    {
-        3
-    } else {
-        1
-    };
     for wid in &needed_weapon_ids {
         let Some(weap) = esm.weapons.get(wid) else {
             continue;
@@ -1986,6 +2032,7 @@ pub fn run_pack(cfg: &PackConfig) -> Result<PackReport> {
     let mut kf_sorted: Vec<String> = needed_kf_paths.into_iter().collect();
     kf_sorted.sort_unstable();
     let mut packed_anims: Vec<(String, KfClip)> = Vec::new();
+    let requested_anims = kf_sorted.len();
     for kf_path in kf_sorted {
         if let Ok(raw) = vfs.read(&kf_path) {
             if let Ok(clip) = parse_kf(&raw) {
@@ -1996,31 +2043,25 @@ pub fn run_pack(cfg: &PackConfig) -> Result<PackReport> {
         }
     }
     let anim_count = packed_anims.len();
+    println!(
+        "[KF] requested={requested_anims} written={anim_count} unreadable or empty={}",
+        requested_anims - anim_count
+    );
     let anims_bytes = write_anim_pack(pack_dir.join("anims.obanim"), &packed_anims)? as u64;
 
     // 3c. Selectively pack matched NPC/companion voice-acting clips into `voices.obvox`.
-    const MAX_VOICE_ARCHIVE_BYTES: usize = 1536 * 1024 * 1024;
-    let voice_budget = match cfg.voice_budget_mb {
-        Some(0) => MAX_VOICE_ARCHIVE_BYTES,
-        Some(mb) => (mb as usize)
-            .saturating_mul(1024 * 1024)
-            .min(MAX_VOICE_ARCHIVE_BYTES),
-        None => {
-            if cfg.preset == PackPreset::Goodsprings {
-                26 * 1024 * 1024
-            } else {
-                34 * 1024 * 1024
-            }
-        }
-    };
     let max_archive_bytes = cfg
         .max_archive_mb
         .filter(|&mb| mb > 0)
         .map(|mb| (mb as u64).saturating_mul(1024 * 1024));
     let (voice_count, voices_bytes, lip_count, lips_bytes) = pack_scene_voices(
         &vfs,
-        &esm,
-        &packed_speakers,
+        scene_voice_candidates(
+            &vfs,
+            &esm,
+            &packed_speakers,
+            full_world || cfg.voice_budget_mb == Some(0),
+        ),
         &pack_dir.join("voices.obvox"),
         &pack_dir.join("voices.oblip"),
         voice_budget,
@@ -2063,27 +2104,24 @@ pub fn run_pack(cfg: &PackConfig) -> Result<PackReport> {
         (0, 0)
     };
 
-    // 3d. Add front-end Main Title, Intro Cinematic, Loading Screen artwork, and all `MICN` / `CHIP` icons.
+    // LSCR is a list of text records. Count unique artwork separately and submit missing
+    // references to the same diagnostics as scene textures.
+    let screens = loading_textures(&esm);
+    needed_textures.extend(screens.iter().cloned());
     for &ui_tex in FRONTEND_BACKDROP_TEXTURES {
         let norm = normalize_vfs_path(ui_tex);
         if vfs.exists(&norm) {
             needed_textures.insert(norm);
         }
     }
-    for micn in esm.menu_icons.values() {
-        if !micn.icon.is_empty() {
-            let norm = normalize_vfs_path(&micn.icon);
-            if vfs.exists(&norm) {
-                needed_textures.insert(norm);
-            }
-        }
-    }
-    for chip in esm.chips.values() {
-        if !chip.icon.is_empty() {
-            let norm = normalize_vfs_path(&chip.icon);
-            if vfs.exists(&norm) {
-                needed_textures.insert(norm);
-            }
+    for icon in esm
+        .menu_icons
+        .values()
+        .map(|r| &r.icon)
+        .chain(esm.chips.values().map(|r| &r.icon))
+    {
+        if !icon.is_empty() {
+            needed_textures.insert(normalize_vfs_path(icon));
         }
     }
 
@@ -2101,21 +2139,25 @@ pub fn run_pack(cfg: &PackConfig) -> Result<PackReport> {
         path: String,
         raw_dds_len: u64,
         decoded_rgba_len: u64,
-        encoded: Option<EncodedEtc2Texture>,
+        encoded: Result<EncodedEtc2Texture>,
+        source_dim: u32,
     }
 
     let world_pbr_cap = cfg.max_pbr_tex.unwrap_or(512).min(cfg.max_tex);
     let process_one = |p: &str| -> TexJobOut {
-        let Ok(raw) = vfs.read(p) else {
-            return TexJobOut {
-                path: p.to_string(),
-                raw_dds_len: 0,
-                decoded_rgba_len: 0,
-                encoded: None,
-            };
+        let failed = |raw_dds_len, err| TexJobOut {
+            path: p.to_string(),
+            raw_dds_len,
+            decoded_rgba_len: 0,
+            encoded: Err(err),
+            source_dim: 0,
+        };
+        let raw = match vfs.read(p) {
+            Ok(raw) => raw,
+            Err(err) => return failed(0, err),
         };
         let raw_len = raw.len() as u64;
-        let is_backdrop = is_fullscreen_backdrop_tex(p);
+        let is_backdrop = is_fullscreen_backdrop_tex(p) || screens.contains(p);
         let eff_max_tex = if is_backdrop {
             cfg.max_tex.max(1024)
         } else if is_world_aux_pbr_tex(p) {
@@ -2123,14 +2165,13 @@ pub fn run_pack(cfg: &PackConfig) -> Result<PackReport> {
         } else {
             cfg.max_tex
         };
-        let Ok(img) = decode_dds(&raw, eff_max_tex) else {
-            return TexJobOut {
-                path: p.to_string(),
-                raw_dds_len: raw_len,
-                decoded_rgba_len: 0,
-                encoded: None,
-            };
+        let img = match decode_dds(&raw, eff_max_tex) {
+            Ok(img) => img,
+            Err(err) => return failed(raw_len, err),
         };
+        // DDS height and width precede the mip chain at offsets 12 and 16.
+        let source_dim = u32::from_le_bytes(raw[12..16].try_into().unwrap())
+            .max(u32::from_le_bytes(raw[16..20].try_into().unwrap()));
         let rgba_len = (img.width as u64) * (img.height as u64) * 4;
         // Fullscreen UI backdrops are composited opaque with our own vignette scrim, so RGB8_ETC2
         // keeps them razor-sharp at 1024x512 for half the size (~349 KiB each).
@@ -2140,7 +2181,8 @@ pub fn run_pack(cfg: &PackConfig) -> Result<PackReport> {
             path: p.to_string(),
             raw_dds_len: raw_len,
             decoded_rgba_len: rgba_len,
-            encoded: Some(enc),
+            encoded: Ok(enc),
+            source_dim,
         }
     };
 
@@ -2157,9 +2199,7 @@ pub fn run_pack(cfg: &PackConfig) -> Result<PackReport> {
             }
             let mut merged = Vec::with_capacity(tex_paths.len());
             for h in handles {
-                if let Ok(part) = h.join() {
-                    merged.extend(part);
-                }
+                merged.extend(h.join().expect("DDS worker panicked"));
             }
             merged
         })
@@ -2170,6 +2210,9 @@ pub fn run_pack(cfg: &PackConfig) -> Result<PackReport> {
     let mut etc2_rgb8_count = 0usize;
     let mut etc2_rgba8_count = 0usize;
     let mut textures_missing = 0usize;
+    let mut unreadable = 0usize;
+    let mut small_sources = 0usize;
+    let mut packed_screens = 0usize;
     let mut encoded_entries: Vec<(String, EncodedEtc2Texture)> =
         Vec::with_capacity(tex_results.len());
 
@@ -2177,18 +2220,28 @@ pub fn run_pack(cfg: &PackConfig) -> Result<PackReport> {
         raw_dds_bytes += r.raw_dds_len;
         decoded_rgba_bytes += r.decoded_rgba_len;
         match r.encoded {
-            Some(enc) => {
+            Ok(enc) => {
+                small_sources += usize::from(r.source_dim <= 128);
+                packed_screens += usize::from(screens.contains(&r.path));
                 match enc.format {
                     Etc2Format::Rgb8 => etc2_rgb8_count += 1,
                     Etc2Format::Rgba8Eac => etc2_rgba8_count += 1,
                 }
                 encoded_entries.push((r.path, enc));
             }
-            None => textures_missing += 1,
+            Err(err) => {
+                textures_missing += 1;
+                unreadable += usize::from(!matches!(err, FormatError::NotFound(_)));
+                if textures_missing <= 8 {
+                    eprintln!("[DDS] {}: {err}", r.path);
+                }
+            }
         }
     }
 
     let texture_count = encoded_entries.len();
+    println!("[DDS] requested={} written={texture_count} missing={} read/decode failures={unreadable} source <=128={small_sources} LSCR artwork={packed_screens}/{}",
+        tex_paths.len(), textures_missing - unreadable, screens.len());
     let tex_shard_limit = max_archive_bytes.unwrap_or(DEFAULT_TEX_SHARD_BYTES);
     let (textures_bytes_sz, _tex_shards) = write_texture_pack_sharded(
         pack_dir.join("textures.obtex"),
@@ -2266,40 +2319,44 @@ pub fn run_pack(cfg: &PackConfig) -> Result<PackReport> {
             ] {
                 add_sound_path(&vfs, sfx_spec, max_sfx_variants, &mut needed_sfx);
             }
+            if full_world {
+                collect_world_sfx(&vfs, &esm, max_sfx_variants, &mut needed_sfx);
+            }
             let mut sfx_list: Vec<String> = needed_sfx.into_iter().collect();
             sfx_list.sort_unstable();
-            let use_pack_sfx = cfg.pack_sfx.unwrap_or_else(|| {
-                cfg.all_worlds
-                    || matches!(cfg.preset, PackPreset::MojaveAll | PackPreset::AllWorlds)
-            });
-            if use_pack_sfx {
-                let sfx_path = pack_dir.join("sfx.obvox");
-                let mut sw = VoicePackWriter::create(&sfx_path)?;
-                for rel in sfx_list {
-                    if let Ok(bytes) = vfs.read(&rel) {
-                        let norm = normalize_vfs_path(&rel);
-                        let fmt = VoiceFormat::from_path(&norm);
-                        if sw.push(&norm, fmt, &bytes)? {
-                            sfx_extracted += 1;
-                        }
-                    }
-                }
-                let (_, written) = sw.finish()?;
-                sfx_packed = true;
-                sfx_bytes = written;
+            let requested = sfx_list.len();
+            let mut archive = if cfg.pack_sfx.unwrap_or(full_world) {
+                Some(AudioShards::create(
+                    pack_dir.join("sfx.obvox"),
+                    max_archive_bytes,
+                )?)
             } else {
-                for rel in sfx_list {
-                    if let Ok(bytes) = vfs.read(&rel) {
-                        let fs_rel = rel.replace('\\', "/");
-                        let dest = cfg.output.join(fs_rel);
-                        if let Some(parent) = dest.parent() {
-                            fs::create_dir_all(parent)?;
-                        }
-                        fs::write(&dest, bytes)?;
-                        sfx_extracted += 1;
+                None
+            };
+            for rel in sfx_list {
+                let Ok(bytes) = vfs.read(&rel) else {
+                    eprintln!("[SFX] unreadable {rel}");
+                    continue;
+                };
+                if let Some(sw) = &mut archive {
+                    sw.push(&rel, VoiceFormat::from_path(&rel), &bytes)?;
+                } else {
+                    let dest = cfg.output.join(rel.replace('\\', "/"));
+                    if let Some(parent) = dest.parent() {
+                        fs::create_dir_all(parent)?;
                     }
+                    fs::write(&dest, bytes)?;
                 }
+                sfx_extracted += 1;
             }
+            if let Some(sw) = archive {
+                sfx_packed = true;
+                sfx_bytes = sw.finish()?;
+            }
+            println!(
+                "[SFX] selected={requested} written={sfx_extracted} unreadable={}",
+                requested - sfx_extracted
+            );
         }
         PackMode::Hybrid => {
             // Hardlink (with copy fallback) base master, Fallout - Sound.bsa, and any loaded DLC Sound BSAs.
@@ -2354,114 +2411,7 @@ pub fn run_pack(cfg: &PackConfig) -> Result<PackReport> {
         }
     }
 
-    // 5b. Optional video transcoding (`--include-videos none|intro|all` & `--intro-video`).
-    let intro_src = cfg
-        .intro_video
-        .clone()
-        .filter(|p| p.is_file())
-        .or_else(|| find_case_insensitive_file(&cfg.input, "Video/FNVIntro.bik"));
-    let video_mode = cfg.include_videos.unwrap_or_else(|| {
-        if intro_src.is_some() {
-            VideoPackMode::Intro
-        } else {
-            VideoPackMode::None
-        }
-    });
-    let mut intro_video_bytes = 0u64;
-    match video_mode {
-        VideoPackMode::None => {
-            println!("Videos:             skipped (--include-videos none or none found)");
-        }
-        VideoPackMode::Intro | VideoPackMode::All => {
-            if !is_ffmpeg_available() {
-                println!(
-                    "Videos:             skipped (host ffmpeg unavailable on PATH; using animated 5-slide prologue)"
-                );
-            } else {
-                if let Some(src) = intro_src.as_ref() {
-                    let out_obvid = pack_dir.join("intro.obvid");
-                    match try_transcode_intro_video(
-                        src,
-                        &out_obvid,
-                        Some("Music/Special/mus_endgameslideshow.mp3"),
-                    ) {
-                        Ok(Some(bytes)) => {
-                            println!(
-                                "Intro video:        transcoded {} -> intro.obvid ({:.2} MiB)",
-                                src.display(),
-                                bytes as f64 / (1024.0 * 1024.0)
-                            );
-                            intro_video_bytes = bytes;
-                        }
-                        Ok(None) => {
-                            println!(
-                                "Intro video:        skipped {} (no frames produced)",
-                                src.display()
-                            );
-                        }
-                        Err(e) => {
-                            eprintln!("warning: intro video transcode failed ({e}); falling back to 5-slide prologue");
-                        }
-                    }
-                } else if video_mode == VideoPackMode::Intro {
-                    println!("Intro video:        none found in Data/Video/ (using animated 5-slide prologue)");
-                }
-
-                if video_mode == VideoPackMode::All {
-                    if let Some(vid_dir) = find_case_insensitive_dir(&cfg.input, "Video") {
-                        let videos_out = pack_dir.join("videos");
-                        let _ = fs::create_dir_all(&videos_out);
-                        let mut biks: Vec<PathBuf> = fs::read_dir(&vid_dir)
-                            .into_iter()
-                            .flatten()
-                            .flatten()
-                            .map(|e| e.path())
-                            .filter(|p| {
-                                p.is_file()
-                                    && p.extension()
-                                        .and_then(|e| e.to_str())
-                                        .map(|e| e.eq_ignore_ascii_case("bik"))
-                                        .unwrap_or(false)
-                            })
-                            .collect();
-                        biks.sort();
-                        let mut count = 0usize;
-                        let mut total_vid_bytes = 0u64;
-                        for bik in biks {
-                            let Some(stem) = bik.file_stem().and_then(|s| s.to_str()) else {
-                                continue;
-                            };
-                            let stem_low = stem.to_ascii_lowercase();
-                            let dest = videos_out.join(format!("{stem_low}.obvid"));
-                            if intro_src.as_deref() == Some(bik.as_path()) && intro_video_bytes > 0 {
-                                // Already transcoded into intro.obvid; hardlink/copy into videos/ too.
-                                if hardlink_or_copy(&pack_dir.join("intro.obvid"), &dest).is_ok() {
-                                    count += 1;
-                                    continue;
-                                }
-                            }
-                            match try_transcode_intro_video(&bik, &dest, None) {
-                                Ok(Some(bytes)) => {
-                                    total_vid_bytes += bytes;
-                                    count += 1;
-                                }
-                                Ok(None) => {
-                                    eprintln!("warning: skipped video {}", bik.display());
-                                }
-                                Err(e) => {
-                                    eprintln!("warning: video transcode failed for {}: {e}", bik.display());
-                                }
-                            }
-                        }
-                        println!(
-                            "Cutscene videos:    transcoded {count} .bik file(s) -> .openbryo/videos/ ({:.2} MiB extra)",
-                            total_vid_bytes as f64 / (1024.0 * 1024.0)
-                        );
-                    }
-                }
-            }
-        }
-    }
+    let intro_video_bytes = pack_videos(cfg, &pack_dir)?;
 
     // 6. Write final `pack.json` manifest (including accurate packed output size).
     let mut manifest = PackManifest {
@@ -2977,6 +2927,11 @@ fn collect_scene_assets(
         }
         collect_material_textures(&b.material, pbr_maps, textures);
     }
+    for emitter in &scene.sound_emitters {
+        if let Some(sound) = esm.sounds.get(&emitter.sound_id) {
+            add_sound_path(vfs, &sound.filename, 1, sfx);
+        }
+    }
     for sd in &scene.swing_doors {
         if let Some(p) = &sd.open_sound_path {
             sfx.insert(normalize_vfs_path(p));
@@ -2996,18 +2951,40 @@ fn collect_scene_assets(
     for a in &scene.actors {
         speakers.insert((a.base_id, a.is_creature));
         if let Some(rig) = &a.skin_rig {
+            let weapon = a.equipped_weapon_id.map(|wid| esm.weapon_anim_prefix(wid));
+            let kffz = if a.is_creature {
+                esm.resolve_creature_kffz(a.base_id)
+            } else {
+                Vec::new()
+            };
             for kind in [
                 ActorAnimKind::Idle,
                 ActorAnimKind::Walk,
+                ActorAnimKind::Run,
+                ActorAnimKind::SneakIdle,
+                ActorAnimKind::SneakWalk,
                 ActorAnimKind::Sit,
+                ActorAnimKind::Sleep,
+                ActorAnimKind::Work,
+                ActorAnimKind::GetUp,
+                ActorAnimKind::Equip,
+                ActorAnimKind::Unequip,
+                ActorAnimKind::Reload,
+                ActorAnimKind::Aim,
                 ActorAnimKind::Attack,
                 ActorAnimKind::RangedAttack,
                 ActorAnimKind::HitFlinch,
                 ActorAnimKind::Death,
             ] {
-                for cand in
-                    resolve_actor_kf_candidates(&rig.skeleton_path, a.is_creature, a.is_female, kind)
-                {
+                for cand in openbryo_world::actors::resolve_actor_kf_candidates_ex(
+                    &rig.skeleton_path,
+                    a.is_creature,
+                    a.is_female,
+                    kind,
+                    weapon,
+                    &kffz,
+                    &[],
+                ) {
                     let norm = normalize_vfs_path(&cand);
                     if vfs.exists(&norm) {
                         kf_paths.insert(norm);
@@ -3150,20 +3127,35 @@ fn bake_viewmodel_mesh(
 }
 
 fn add_sound_path(vfs: &Vfs, spec: &str, max_variants: usize, out: &mut HashSet<String>) {
-    let norm = normalize_vfs_path(spec);
-    if norm.ends_with(".wav") && vfs.exists(&norm) {
-        out.insert(norm);
-        return;
+    out.extend(vfs.sound_variants(spec, max_variants));
+}
+
+/// Placed emitters, region beds, impacts and script-driven sounds can reference any
+/// SOUN. The songs directory is handled separately by the radio bundler.
+fn collect_world_sfx(vfs: &Vfs, esm: &EsmIndex, limit: usize, out: &mut HashSet<String>) {
+    let mut specs: Vec<_> = esm
+        .sounds
+        .values()
+        .map(|s| s.filename.as_str())
+        .filter(|p| p.starts_with("sound\\fx\\"))
+        .collect();
+    specs.sort_unstable();
+    specs.dedup();
+    let mut missing = Vec::new();
+    let mut alternate = 0;
+    for &spec in &specs {
+        let found = vfs.sound_variants(spec, limit);
+        if found.is_empty() {
+            missing.push(spec);
+        } else if spec.ends_with(".wav") && found[0] != spec {
+            alternate += 1;
+        }
+        out.extend(found);
     }
-    let cap = max_variants.max(1);
-    if cap == 1 {
-        if let Some(found) = vfs.find_first_with_prefix(&norm, ".wav") {
-            out.insert(found);
-        }
-    } else {
-        for found in vfs.find_all_with_prefix(&norm, ".wav").into_iter().take(cap) {
-            out.insert(found);
-        }
+    println!("[SOUN] unique FX specs={} resolved={} alternate codec={alternate} unresolved={} (up to {limit} variants)",
+        specs.len(), specs.len() - missing.len(), missing.len());
+    for spec in missing.iter().take(5) {
+        eprintln!("[SOUN] unresolved {spec}");
     }
 }
 
@@ -3344,6 +3336,134 @@ fn copy_mojave_radio_tracks(input_dir: &Path, output_dir: &Path, mode: RadioPack
     Ok(copied)
 }
 
+/// Match the runtime's case-insensitive video stems. A preconverted file can be used
+/// without ffmpeg, including on hosts without a Bink decoder.
+fn video_inputs(root: &Path) -> Result<std::collections::BTreeMap<String, PathBuf>> {
+    let mut inputs = std::collections::BTreeMap::new();
+    let Some(dir) = find_case_insensitive_dir(root, "Video") else {
+        return Ok(inputs);
+    };
+    let mut paths = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let path = entry?.path();
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if path.is_file() && matches!(ext.as_str(), "bik" | "bk2" | "obvid") {
+            paths.push((ext != "obvid", path));
+        }
+    }
+    paths.sort();
+    for (_, path) in paths {
+        if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+            inputs.entry(stem.to_ascii_lowercase()).or_insert(path);
+        }
+    }
+    Ok(inputs)
+}
+
+fn pack_videos(cfg: &PackConfig, pack_dir: &Path) -> Result<u64> {
+    let mode = cfg.include_videos.unwrap_or(VideoPackMode::Intro);
+    if mode == VideoPackMode::None {
+        println!("[video] disabled by --include-videos none");
+        return Ok(0);
+    }
+    let inputs = video_inputs(&cfg.input)?;
+    let intro = cfg
+        .intro_video
+        .as_ref()
+        .filter(|p| {
+            if p.is_file() {
+                return true;
+            }
+            eprintln!("[video] missing explicit intro {}", p.display());
+            false
+        })
+        .or_else(|| {
+            ["fnvintro", "intro", "falloutintrovgo"]
+                .iter()
+                .find_map(|s| inputs.get(*s))
+        });
+    if intro.is_none() {
+        println!(
+            "[video] no intro input found, loose movie stems={}",
+            inputs.len()
+        );
+    }
+    let mut jobs = Vec::new();
+    if let Some(src) = intro {
+        jobs.push((src, pack_dir.join("intro.obvid"), true));
+    }
+    if mode == VideoPackMode::All {
+        for (stem, path) in &inputs {
+            jobs.push((
+                path,
+                pack_dir.join("videos").join(format!("{stem}.obvid")),
+                false,
+            ));
+        }
+    }
+    let mut intro_bytes = 0;
+    let mut written = 0;
+    let mut sidecars = 0;
+    for (src, dest, is_intro) in &jobs {
+        let ready = src
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("obvid"));
+        let result = if !is_intro && intro_bytes > 0 && Some(*src) == intro {
+            hardlink_or_copy(&pack_dir.join("intro.obvid"), dest)?;
+            Ok(Some(intro_bytes))
+        } else if ready {
+            match ObvidReader::open(src) {
+                Ok(reader) if reader.frame_count() > 0 => {
+                    hardlink_or_copy(src, dest)?;
+                    Ok(Some(src.metadata()?.len()))
+                }
+                Err(err) => Err(err),
+                _ => Ok(None),
+            }
+        } else if !is_ffmpeg_available() {
+            Err(FormatError::Unsupported("ffmpeg unavailable".into()))
+        } else {
+            // A previous run may have hardlinked a preconverted source here.
+            if dest.is_file() {
+                fs::remove_file(dest)?;
+            }
+            let fallback = is_intro.then_some("Music/Special/mus_endgameslideshow.mp3");
+            try_transcode_intro_video(src, dest, fallback)
+        };
+        match result {
+            Ok(Some(bytes)) => {
+                written += 1;
+                if *is_intro {
+                    intro_bytes = bytes;
+                }
+                if let (Some(parent), Some(stem)) =
+                    (src.parent(), src.file_stem().and_then(|s| s.to_str()))
+                {
+                    for suffix in ["srt", "en.srt", "zh.srt"] {
+                        if let Some(sub) =
+                            find_case_insensitive_file(parent, &format!("{stem}.{suffix}"))
+                        {
+                            hardlink_or_copy(&sub, &dest.with_extension(suffix))?;
+                            sidecars += 1;
+                        }
+                    }
+                }
+            }
+            Ok(None) => eprintln!("[video] no frames from {}", src.display()),
+            Err(err) => eprintln!("[video] failed {}: {err}", src.display()),
+        }
+    }
+    println!(
+        "[video] output files={written}/{} subtitle files={sidecars}",
+        jobs.len()
+    );
+    Ok(intro_bytes)
+}
+
 fn find_case_insensitive_dir(root: &Path, rel: &str) -> Option<PathBuf> {
     let mut cur = root.to_path_buf();
     for seg in rel.split('/') {
@@ -3396,9 +3516,63 @@ fn find_case_insensitive_file(root: &Path, rel: &str) -> Option<PathBuf> {
         })
 }
 
-/// Selectively pack matched voice-acting clips for NPCs present in the packed cells into `voices.obvox`.
-/// Prioritizes Goodsprings/Chapter 1 quests & greetings first and caps total voice payload at 26 MiB
-/// so `--mode standalone` stays lean (`< 165 MiB`).
+/// Audio shards use the original OBVOX directory and the same suffix as voice packs.
+struct AudioShards {
+    base: PathBuf,
+    cap: Option<u64>,
+    writer: VoicePackWriter,
+    directory_bytes: u64,
+    index: usize,
+    finished_bytes: u64,
+}
+
+impl AudioShards {
+    fn create(base: PathBuf, cap: Option<u64>) -> Result<Self> {
+        let writer = VoicePackWriter::create(&base)?;
+        Ok(Self {
+            base,
+            cap,
+            writer,
+            directory_bytes: 0,
+            index: 0,
+            finished_bytes: 0,
+        })
+    }
+
+    fn push(&mut self, key: &str, fmt: VoiceFormat, bytes: &[u8]) -> Result<bool> {
+        // Include the key length, offset, payload size, codec and worst-case alignment.
+        let row = key.len() as u64 + 4 + 8 + 4 + 1;
+        let next =
+            self.writer.payload_bytes() + 7 + bytes.len() as u64 + self.directory_bytes + row;
+        if self.cap.is_some_and(|cap| next > cap) && !self.writer.is_empty() {
+            self.index += 1;
+            let writer = VoicePackWriter::create(shard_archive_path(&self.base, self.index))?;
+            self.finished_bytes += std::mem::replace(&mut self.writer, writer).finish()?.1;
+            self.directory_bytes = 0;
+        }
+        let added = self.writer.push(key, fmt, bytes)?;
+        if added {
+            self.directory_bytes += row;
+        }
+        Ok(added)
+    }
+
+    fn finish(self) -> Result<u64> {
+        let bytes = self.finished_bytes + self.writer.finish()?.1;
+        remove_stale_audio_shards(&self.base, self.index + 1)?;
+        Ok(bytes)
+    }
+}
+
+// A smaller repack must not pick up recordings from the previous, larger pack.
+fn remove_stale_audio_shards(base: &Path, mut index: usize) -> Result<()> {
+    while shard_archive_path(base, index).is_file() {
+        fs::remove_file(shard_archive_path(base, index))?;
+        index += 1;
+    }
+    Ok(())
+}
+
 fn shard_archive_path(base_path: &Path, shard_idx: usize) -> PathBuf {
     if shard_idx == 0 {
         return base_path.to_path_buf();
@@ -3416,17 +3590,29 @@ fn shard_archive_path(base_path: &Path, shard_idx: usize) -> PathBuf {
     base_path.with_file_name(format!("{stem}.{}.{ext}", shard_idx + 1))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn pack_scene_voices(
+#[derive(Clone, Eq, PartialEq, Ord, PartialOrd)]
+struct VoiceCandidate {
+    priority: u8,
+    vt: String,
+    id: u32,
+    number: u8,
+    path: String,
+}
+
+impl VoiceCandidate {
+    fn same_line(&self, other: &Self) -> bool {
+        self.id == other.id && self.vt == other.vt
+    }
+}
+
+/// Join the archive directory to loaded INFO responses. A voice may be shared by many
+/// actors or selected entirely through conditions, with no entry in `speaker_infos`.
+fn scene_voice_candidates(
     vfs: &Vfs,
     esm: &EsmIndex,
     packed_speakers: &HashSet<(u32, bool)>,
-    out_path: &Path,
-    lip_out_path: &Path,
-    voice_budget_bytes: usize,
-    max_archive_bytes: Option<u64>,
-    verbose_progress: bool,
-) -> Result<(usize, u64, usize, u64)> {
+    include_all_types: bool,
+) -> Vec<VoiceCandidate> {
     let dialogue = esm.dialogue();
 
     // Resolve voice types for all packed speakers.
@@ -3454,211 +3640,140 @@ fn pack_scene_voices(
             }
         }
     }
-    if vt_set.is_empty() {
-        let (_, bytes) = VoicePackWriter::create(out_path)?.finish()?;
-        return Ok((0, bytes, 0, 0));
+    if include_all_types {
+        vt_set.extend(esm.voice_types.values().map(|vt| vt.to_ascii_lowercase()));
     }
-
-    // Build single-pass O(1) voice lookup map across base & DLC Voices/Sounds BSAs for active voice types.
-    let voice_map = vfs.build_voice_lookup_map(&vt_set);
-    if voice_map.is_empty() {
-        let (_, bytes) = VoicePackWriter::create(out_path)?.finish()?;
-        return Ok((0, bytes, 0, 0));
-    }
-    let lookup_voice_path = |vt_low: &str, info_form_id: u32, rnum: u8| -> Option<&String> {
-        let slot = ((info_form_id >> 24) & 0xFF) as usize;
-        let local_id = info_form_id & 0x00FF_FFFF;
-        if let Some(plug) = esm.loaded_plugins.get(slot) {
-            let plug_low = plug.to_ascii_lowercase();
-            if let Some(p) = voice_map.get(&(plug_low, vt_low.to_string(), local_id, rnum)) {
-                return Some(p);
-            }
-        }
-        if slot == 0 {
-            if let Some(p) =
-                voice_map.get(&("falloutnv.esm".to_string(), vt_low.to_string(), local_id, rnum))
-            {
-                return Some(p);
-            }
-        }
-        None
-    };
-
-    // Collect candidate `(priority, pack_key, vfs_path)` tuples, keeping the highest-priority
-    // (lowest numeric) tier when a clip appears in multiple sweeps so opening & Chapter 1 lines
-    // are never starved alphabetically by generic/Mojave-wide greetings or barks:
-    //   0: Opening quest (`VCG00`, `VCG01*` incl. `VCG01Test`) & all Doc Mitchell lines
-    //   1: Other Chapter 1 / Goodsprings quests (`VCG02*`, `VCG03*`, `VMS16*`, `VFreeformG*`, `VGS*`, `GS*`)
-    //   2: Other `GREETING` lines for packed speakers
-    //   3: Up to 6 ambient `HELLO` barks per packed voice type
-    //   4: Other conversation (`dialogue_type == 0`) lines for packed speakers
-    let mut best_candidates: HashMap<String, (u8, String)> = HashMap::new();
-    let mut record_candidate = |prio: u8, key: String, vfs_path: &str| {
-        match best_candidates.get_mut(&key) {
-            Some((existing_prio, existing_path)) if prio < *existing_prio => {
-                *existing_prio = prio;
-                *existing_path = vfs_path.to_string();
-            }
-            Some(_) => {}
-            None => {
-                best_candidates.insert(key, (prio, vfs_path.to_string()));
-            }
-        }
-    };
-
-    for (base_id, vt_low) in &speaker_vts {
-        let Some(info_indices) = dialogue.speaker_infos.get(base_id) else {
-            continue;
-        };
-        for &idx in info_indices {
-            let info = &dialogue.infos[idx];
-            let Some(topic) = dialogue.topics.get(&info.dial_id) else {
-                continue;
-            };
-            let topic_low = topic.edid.to_ascii_lowercase();
-            let is_greeting = topic_low == "greeting";
-            let is_hello = topic_low == "hello";
-            let is_gs_scene_conv = topic.dialogue_type == 1
-                && (topic_low.starts_with("gs")
-                    || topic_low.starts_with("vcg")
-                    || topic_low.starts_with("vms16"));
-            let quest_edid_low = esm
-                .quests
-                .get(&info.quest_id)
-                .map(|q| q.edid.to_ascii_lowercase())
-                .unwrap_or_default();
-            let is_opening_quest = quest_edid_low == "vcg00" || quest_edid_low.starts_with("vcg01");
-            let is_ch1_quest = quest_edid_low.starts_with("vcg02")
-                || quest_edid_low.starts_with("vcg03")
-                || quest_edid_low.starts_with("vfreeformg")
-                || quest_edid_low.starts_with("vgs")
-                || quest_edid_low.starts_with("gs")
-                || quest_edid_low.starts_with("vms16")
-                || quest_edid_low.contains("goodsprings");
-            if topic.dialogue_type != 0
-                && !is_greeting
-                && !is_hello
-                && !is_gs_scene_conv
-                && !is_opening_quest
-                && vt_low != "maleuniquedocmitchell"
-            {
-                continue;
-            }
-            if is_hello && !is_opening_quest && vt_low != "maleuniquedocmitchell" {
-                // Non-opening `HELLO` barks are capped at 6 per voice type in the sweep below.
-                continue;
-            }
-            let prio = if is_opening_quest || vt_low == "maleuniquedocmitchell" {
-                0
-            } else if is_ch1_quest {
-                1
-            } else if is_greeting {
-                2
-            } else {
-                5
-            };
-
-            let resp_count = info.responses.len().max(1);
-            for r_idx in 0..resp_count {
-                let rnum = info
-                    .response_numbers
-                    .get(r_idx)
-                    .copied()
-                    .filter(|&n| n > 0)
-                    .unwrap_or((r_idx + 1) as u8);
-                if let Some(vfs_path) = lookup_voice_path(vt_low, info.form_id, rnum) {
-                    let key = make_voice_pack_key(vt_low, info.form_id, rnum);
-                    record_candidate(prio, key, vfs_path);
-                }
+    let mut speaker_matches = HashSet::new();
+    for (base, vt) in &speaker_vts {
+        if let Some(indices) = dialogue.speaker_infos.get(base) {
+            for &idx in indices {
+                speaker_matches.insert((dialogue.infos[idx].form_id, vt.as_str()));
             }
         }
     }
-
-    // Also sweep opening & Chapter 1 quests (`VCG00`, `VCG01*`, `VCG02`, `VFreeformGoodsprings`, etc.)
-    // for shared/untagged INFOs matching any packed speaker's voice type (e.g., Doc Mitchell intro
-    // lines without a `GetIsID` CTDA).
+    let mut slots = HashMap::new();
+    for (slot, plugin) in esm.loaded_plugins.iter().enumerate() {
+        slots.insert(plugin.to_ascii_lowercase(), slot as u32);
+    }
+    // A localized master supplied by --esm may have a different filename.
+    slots.entry("falloutnv.esm".to_string()).or_insert(0);
+    let mut responses = HashMap::new();
     for info in &dialogue.infos {
-        let Some(q) = esm.quests.get(&info.quest_id) else {
-            continue;
-        };
-        let qlow = q.edid.to_ascii_lowercase();
-        let is_opening = qlow == "vcg00" || qlow.starts_with("vcg01");
-        let is_ch1 = qlow.starts_with("vcg02")
-            || qlow.starts_with("vcg03")
-            || qlow.starts_with("vms16")
-            || qlow.starts_with("vfreeformgoodsprings")
-            || qlow.starts_with("vgs");
-        let is_ending_or_dj = qlow.starts_with("vending")
-            || qlow.starts_with("vdialogueendgame")
-            || qlow == "radionewvegas"
-            || qlow == "vradionewvegas"
-            || qlow == "radioblackmountain";
-        if !is_opening && !is_ch1 && !is_ending_or_dj {
-            continue;
-        }
-        let resp_count = info.responses.len().max(1);
-        for vt_low in &vt_set {
-            let prio = if is_opening || vt_low == "maleuniquedocmitchell" {
-                0
-            } else if is_ch1 {
-                1
-            } else {
-                // Tier 3: right after Ch1 (0/1) & GREETING (2), before ambient HELLO barks (4).
-                3
-            };
-            for r_idx in 0..resp_count {
-                let rnum = info
-                    .response_numbers
-                    .get(r_idx)
-                    .copied()
-                    .filter(|&n| n > 0)
-                    .unwrap_or((r_idx + 1) as u8);
-                if let Some(vfs_path) = lookup_voice_path(vt_low, info.form_id, rnum) {
-                    let key = make_voice_pack_key(vt_low, info.form_id, rnum);
-                    record_candidate(prio, key, vfs_path);
-                }
-            }
-        }
-    }
-
-    // Also include up to 6 ambient `HELLO` voice barks per packed voice type (at tier 3, below
-    // quest dialogue and greetings) so approaching townsfolk stays voiced in Standalone mode.
-    let mut hello_per_vt: std::collections::HashMap<String, usize> =
-        std::collections::HashMap::new();
-    for (&dial_id, topic) in &dialogue.topics {
-        if !topic.edid.eq_ignore_ascii_case("HELLO") {
-            continue;
-        }
-        let Some(indices) = dialogue.topic_infos.get(&dial_id) else {
-            continue;
-        };
-        for &idx in indices {
-            let info = &dialogue.infos[idx];
-            let rnum = info
+        for i in 0..info.responses.len() {
+            let number = info
                 .response_numbers
-                .first()
+                .get(i)
                 .copied()
                 .filter(|&n| n > 0)
-                .unwrap_or(1);
-            for vt_low in &vt_set {
-                if *hello_per_vt.get(vt_low).unwrap_or(&0) >= 6 {
-                    continue;
-                }
-                if let Some(vfs_path) = lookup_voice_path(vt_low, info.form_id, rnum) {
-                    let key = make_voice_pack_key(vt_low, info.form_id, rnum);
-                    record_candidate(4, key, vfs_path);
-                    *hello_per_vt.entry(vt_low.clone()).or_insert(0) += 1;
+                .unwrap_or((i + 1).min(255) as u8);
+            responses.insert((info.form_id, number), info);
+        }
+    }
+    let voice_map = vfs.build_voice_lookup_map(&vt_set);
+    let indexed = voice_map.len();
+    let mut matched = HashSet::new();
+    let mut candidates = Vec::new();
+    for ((plugin, vt, local, number), path) in voice_map {
+        let Some(&slot) = slots.get(&plugin) else {
+            continue;
+        };
+        let id = (slot << 24) | local;
+        let Some(info) = responses.get(&(id, number)) else {
+            continue;
+        };
+        matched.insert((id, number));
+        let topic = dialogue.topics.get(&info.dial_id);
+        let q = esm
+            .quests
+            .get(&info.quest_id)
+            .map(|q| q.edid.to_ascii_lowercase())
+            .unwrap_or_default();
+        // Retain compact pack priorities. The remaining tiers now fill unused budget
+        // with matching shared, scripted, combat and ambient lines, in stable order.
+        let priority = if q == "vcg00" || q.starts_with("vcg01") || vt == "maleuniquedocmitchell" {
+            0
+        } else if q.starts_with("vcg02")
+            || q.starts_with("vcg03")
+            || q.starts_with("vms16")
+            || q.starts_with("vfreeformg")
+            || q.starts_with("vgs")
+            || q.starts_with("gs")
+            || q.contains("goodsprings")
+        {
+            1
+        } else if topic.is_some_and(|t| t.edid.eq_ignore_ascii_case("GREETING"))
+            && speaker_matches.contains(&(id, vt.as_str()))
+        {
+            2
+        } else if topic.is_some_and(|t| t.dialogue_type == 7)
+            || q.starts_with("vending")
+            || q.starts_with("vdialogueendgame")
+        {
+            3
+        } else if topic.is_some_and(|t| t.edid.eq_ignore_ascii_case("HELLO")) {
+            4
+        } else if speaker_matches.contains(&(id, vt.as_str())) {
+            5
+        } else if topic.is_some_and(|t| t.dialogue_type <= 1) {
+            6
+        } else {
+            7
+        };
+        candidates.push(VoiceCandidate {
+            priority,
+            vt,
+            id,
+            number,
+            path,
+        });
+    }
+    candidates.sort_unstable();
+    candidates.dedup_by(|a, b| a.same_line(b) && a.number == b.number);
+    // Retain the compact pack's six early HELLO slots per voice type, then let
+    // remaining barks use spare capacity after speaker-specific conversations.
+    let mut hello_count = HashMap::new();
+    for line in candidates.chunk_by_mut(VoiceCandidate::same_line) {
+        if line[0].priority == 4 {
+            let count = hello_count.entry(line[0].vt.clone()).or_insert(0);
+            *count += 1;
+            if *count > 6 {
+                for clip in line {
+                    clip.priority = 7;
                 }
             }
         }
     }
+    candidates.sort_unstable();
+    if include_all_types {
+        let mut unresolved: Vec<_> = responses.keys().filter(|&k| !matched.contains(k)).collect();
+        unresolved.sort_unstable();
+        println!("[voices] loaded INFO responses={} matched={} without matching recording={} (includes unvoiced text)",
+            responses.len(), matched.len(), unresolved.len());
+        for (id, n) in unresolved.iter().take(5) {
+            println!("[voices] unresolved INFO {id:08x}:{n}");
+        }
+    }
+    println!(
+        "[voices] voice types={} indexed keys={indexed} matched clips={} paired lip files={}",
+        vt_set.len(),
+        candidates.len(),
+        candidates
+            .iter()
+            .filter(|c| vfs.find_paired_lip(&c.path).is_some())
+            .count()
+    );
+    candidates
+}
 
-    let mut candidates: Vec<(u8, String, String)> = best_candidates
-        .into_iter()
-        .map(|(key, (prio, path))| (prio, key, path))
-        .collect();
-    candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-
+fn pack_scene_voices(
+    vfs: &Vfs,
+    candidates: Vec<VoiceCandidate>,
+    out_path: &Path,
+    lip_out_path: &Path,
+    voice_budget_bytes: usize,
+    max_archive_bytes: Option<u64>,
+    verbose_progress: bool,
+) -> Result<(usize, u64, usize, u64)> {
     let total_candidates = candidates.len();
     let t_vox = Instant::now();
     if verbose_progress {
@@ -3669,78 +3784,90 @@ fn pack_scene_voices(
         let _ = std::io::stdout().flush();
     }
 
-    let mut vox_shard_idx = 0usize;
-    let mut vox_writer = VoicePackWriter::create(shard_archive_path(out_path, vox_shard_idx))?;
+    let mut vox_writer = AudioShards::create(out_path.to_path_buf(), max_archive_bytes)?;
     let mut vox_count = 0usize;
-    let mut vox_bytes_written = 0u64;
     let mut total_payload_bytes = 0usize;
+    let mut budget_skips = 0usize;
+    let mut read_errors = 0usize;
+    let mut missing_lips = 0usize;
 
     let mut lip_shard_idx = 0usize;
     let mut lip_writer: Option<LipPackWriter> = None;
     let mut lip_count = 0usize;
     let mut lips_bytes_written = 0u64;
 
-    for (idx, (_prio, key, vfs_path)) in candidates.into_iter().enumerate() {
-        if let Ok(raw) = vfs.read(&vfs_path) {
-            if total_payload_bytes + raw.len() > voice_budget_bytes && vox_count > 0 {
+    // Consecutive keys share the same voice type and INFO. Budget all its available
+    // responses together so a size cap cannot cut the audio midway through a reply.
+    let mut processed = 0;
+    for line in candidates.chunk_by(VoiceCandidate::same_line) {
+        processed += line.len();
+        let remaining = voice_budget_bytes - total_payload_bytes;
+        let bytes = line
+            .iter()
+            .filter_map(|clip| vfs.payload_size(&clip.path))
+            .sum::<u64>();
+        if remaining == 0 || bytes > remaining as u64 {
+            budget_skips += line.len();
+            continue;
+        }
+        for clip in line {
+            let vfs_path = &clip.path;
+            let key = make_voice_pack_key(&clip.vt, clip.id, clip.number);
+            let raw = match vfs.read(vfs_path) {
+                Ok(raw) if !raw.is_empty() => raw,
+                _ => {
+                    read_errors += 1;
+                    if read_errors <= 5 {
+                        eprintln!("[voices] empty or unreadable {vfs_path}");
+                    }
+                    continue;
+                }
+            };
+            if raw.len() > voice_budget_bytes - total_payload_bytes {
+                budget_skips += 1;
                 continue;
             }
-            if let Some(cap) = max_archive_bytes {
-                let est_table = (vox_writer.len() as u64 + 1) * 64 + 64 * 1024;
-                if !vox_writer.is_empty()
-                    && vox_writer.payload_bytes() + raw.len() as u64 + est_table > cap
-                {
-                    let (_, b) = vox_writer.finish()?;
-                    vox_bytes_written += b;
-                    vox_shard_idx += 1;
-                    vox_writer =
-                        VoicePackWriter::create(shard_archive_path(out_path, vox_shard_idx))?;
-                }
-            }
-            let fmt = VoiceFormat::from_path(&vfs_path);
+            let fmt = VoiceFormat::from_path(vfs_path);
             if vox_writer.push(&key, fmt, &raw)? {
                 total_payload_bytes += raw.len();
                 vox_count += 1;
-                if let Some(lip_path) = vfs.find_paired_lip(&vfs_path) {
-                    if let Ok(lip_raw) = vfs.read(&lip_path) {
-                        if let Ok(track) = parse_fnv_lip(&lip_raw) {
-                            let encoded = track.encode_compact();
-                            if let Some(cap) = max_archive_bytes {
-                                if let Some(ref lw) = lip_writer {
-                                    let est_table = (lw.len() as u64 + 1) * 56 + 64 * 1024;
-                                    if !lw.is_empty()
-                                        && lw.payload_bytes() + encoded.len() as u64 + est_table
-                                            > cap
-                                    {
-                                        let (_, lb) = lip_writer.take().unwrap().finish()?;
-                                        lips_bytes_written += lb;
-                                        lip_shard_idx += 1;
-                                    }
-                                }
-                            }
-                            let lw = match lip_writer.as_mut() {
-                                Some(w) => w,
-                                None => {
-                                    let w = LipPackWriter::create(shard_archive_path(
-                                        lip_out_path,
-                                        lip_shard_idx,
-                                    ))?;
-                                    lip_writer = Some(w);
-                                    lip_writer.as_mut().unwrap()
-                                }
-                            };
-                            if lw.push(&key, &encoded)? {
-                                lip_count += 1;
+            }
+            if let Some(lip_path) = vfs.find_paired_lip(vfs_path) {
+                match vfs.read(&lip_path).and_then(|raw| parse_fnv_lip(&raw)) {
+                    Ok(track) if !track.samples.is_empty() => {
+                        let encoded = track.encode_compact();
+                        if let (Some(cap), Some(lw)) = (max_archive_bytes, &lip_writer) {
+                            let est_table = (lw.len() as u64 + 1) * 56 + 64 * 1024;
+                            if !lw.is_empty()
+                                && lw.payload_bytes() + encoded.len() as u64 + est_table > cap
+                            {
+                                lips_bytes_written += lip_writer.take().unwrap().finish()?.1;
+                                lip_shard_idx += 1;
                             }
                         }
+                        if lip_writer.is_none() {
+                            lip_writer = Some(LipPackWriter::create(shard_archive_path(
+                                lip_out_path,
+                                lip_shard_idx,
+                            ))?);
+                        }
+                        if lip_writer.as_mut().unwrap().push(&key, &encoded)? {
+                            lip_count += 1;
+                        }
                     }
+                    _ if vox_count - lip_count - missing_lips <= 5 => {
+                        eprintln!("[lips] unreadable or invalid {lip_path}")
+                    }
+                    _ => {}
                 }
+            } else {
+                missing_lips += 1;
             }
         }
-        if verbose_progress && ((idx + 1) % 5000 == 0 || idx + 1 == total_candidates) {
+        if verbose_progress && (processed % 5000 < line.len() || processed == total_candidates) {
             println!(
                 "  [voices {}/{total_candidates}] kept={vox_count} ({:.1} MiB) lips={lip_count} elapsed={:.1}s",
-                idx + 1,
+                processed,
                 total_payload_bytes as f64 / (1024.0 * 1024.0),
                 t_vox.elapsed().as_secs_f64(),
             );
@@ -3748,12 +3875,20 @@ fn pack_scene_voices(
         }
     }
 
-    let (_, last_vb) = vox_writer.finish()?;
-    vox_bytes_written += last_vb;
+    println!("[voices] selected={total_candidates} written={vox_count} over budget={budget_skips} empty/unreadable={read_errors}");
+    println!(
+        "[lips] written={lip_count} no pair={missing_lips} invalid/unreadable={}",
+        vox_count - lip_count - missing_lips
+    );
+    let vox_bytes_written = vox_writer.finish()?;
     if let Some(lw) = lip_writer {
         let (_, last_lb) = lw.finish()?;
         lips_bytes_written += last_lb;
     }
+    remove_stale_audio_shards(
+        lip_out_path,
+        if lip_count > 0 { lip_shard_idx + 1 } else { 0 },
+    )?;
     Ok((vox_count, vox_bytes_written, lip_count, lips_bytes_written))
 }
 
@@ -4007,6 +4142,102 @@ mod tests {
         out.extend_from_slice(&0u64.to_le_bytes());
         out.extend_from_slice(children);
         out
+    }
+
+    #[test]
+    fn full_voice_plan_matches_shared_responses_and_respects_the_budget() {
+        use crate::obvox::VoicePack;
+        let root = std::env::temp_dir().join(format!("openbryo_shared_{}", std::process::id()));
+        let input = root.join("data");
+        let vt = input.join("sound/voice/base.esm/shared");
+        fs::create_dir_all(&vt).unwrap();
+        let topic = rec(b"DIAL", 10, &sub(b"EDID", b"topic\0"));
+        let mut body = Vec::new();
+        for number in [1, 4] {
+            let mut trdt = [0; 20];
+            trdt[12] = number;
+            body.extend(sub(b"TRDT", &trdt));
+            body.extend(sub(b"NAM1", b"test\0"));
+        }
+        let group = grup(&10u32.to_le_bytes(), 7, &rec(b"INFO", 11, &body));
+        let master = input.join("base.esm");
+        fs::write(
+            &master,
+            [
+                rec(b"TES4", 0, &[]),
+                grup(b"VTYP", 0, &rec(b"VTYP", 9, &sub(b"EDID", b"Shared\0"))),
+                grup(b"DIAL", 0, &[topic, group].concat()),
+            ]
+            .concat(),
+        )
+        .unwrap();
+        for number in [1, 2, 4] {
+            fs::write(vt.join(format!("prefix_0000000b_{number}.ogg")), b"OggS").unwrap();
+        }
+        fs::write(vt.join("prefix_0000000b_4.lip"), b"invalid").unwrap();
+        let esm = EsmIndex::open(master).unwrap();
+        let vfs = Vfs::open(&input).unwrap();
+        let candidates = scene_voice_candidates(&vfs, &esm, &HashSet::new(), true);
+        assert_eq!(candidates.len(), 2);
+        let vox = root.join("voices.obvox");
+        let lips = root.join("voices.oblip");
+        let pack = |budget| {
+            pack_scene_voices(
+                &vfs,
+                candidates.clone(),
+                &vox,
+                &lips,
+                budget,
+                Some(75),
+                false,
+            )
+            .unwrap()
+        };
+        let (count, _, tracks, _) = pack(8);
+        assert_eq!((count, tracks), (2, 0));
+        let shard = shard_archive_path(&vox, 1);
+        let reader = VoicePack::open_many(&[&vox, &shard]).unwrap();
+        assert!(reader.contains_voice("Shared", 11, 1));
+        assert!(!reader.contains_voice("Shared", 11, 2));
+        assert!(reader.contains_voice("Shared", 11, 4));
+        drop(reader);
+        assert_eq!(
+            pack(5).0,
+            0,
+            "a budget for one of two clips must not split the line"
+        );
+        assert_eq!(pack(3).0, 0);
+        assert!(!shard.exists());
+        assert!(VoicePack::open(&vox).unwrap().is_empty());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn preconverted_video_keeps_localized_subtitles_and_intro_alias() {
+        use crate::obvid::{ObvidAudioKind, ObvidWriter};
+        let root = std::env::temp_dir().join(format!("openbryo_movie_{}", std::process::id()));
+        let dir = root.join("data/vIdEo");
+        let movie = dir.join("Intro.OBVID");
+        let mut writer =
+            ObvidWriter::create(&movie, 2, 2, 12, 1, ObvidAudioKind::None, String::new()).unwrap();
+        writer.push_rgb24_frame(&[0; 12]).unwrap();
+        let bytes = writer.finish(None).unwrap();
+        fs::write(dir.join("intro.ZH.SRT"), b"test").unwrap();
+        fs::write(dir.join("intro.bik"), b"invalid").unwrap();
+        let mut cfg = PackConfig::with_defaults(root.join("data"), root.join("out"));
+        cfg.include_videos = Some(VideoPackMode::All);
+        assert_eq!(pack_videos(&cfg, &cfg.output).unwrap(), bytes);
+        for stem in ["intro", "videos/intro"] {
+            let path = cfg.output.join(stem);
+            assert_eq!(
+                ObvidReader::open(path.with_extension("obvid"))
+                    .unwrap()
+                    .frame_count(),
+                1
+            );
+            assert_eq!(fs::read(path.with_extension("zh.srt")).unwrap(), b"test");
+        }
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

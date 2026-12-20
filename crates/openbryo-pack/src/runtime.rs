@@ -522,9 +522,14 @@ impl PackedDataset {
         } else {
             Some(LipPack::open_many(&lip_paths)?)
         };
-        let sfx = match locate("sfx.obvox").or_else(|| locate("voices.sfx.obvox")) {
-            Some(p) => Some(Arc::new(VoicePack::open(&p)?)),
-            None => None,
+        let mut sfx_paths = collect_sharded_archives(&pack_file_map, "sfx", "obvox");
+        if sfx_paths.is_empty() {
+            sfx_paths.extend(locate("voices.sfx.obvox"));
+        }
+        let sfx = if sfx_paths.is_empty() {
+            None
+        } else {
+            Some(Arc::new(VoicePack::open_many(&sfx_paths)?))
         };
         let world_lod = match locate("world_lod.oblod") {
             Some(p) => Some(LodPack::open(&p)?),
@@ -1294,6 +1299,15 @@ mod tests {
             vec![("sound\\fx\\ui\\packed.wav".into(), crate::obvox::VoiceFormat::Wav, b"RIFFPK".to_vec())],
         )
         .unwrap();
+        crate::obvox::write_voice_pack(
+            core_pack.join("sfx.2.obvox"),
+            vec![(
+                "sound\\fx\\ui\\extra.ogg".into(),
+                crate::obvox::VoiceFormat::OggVorbis,
+                b"OggS".to_vec(),
+            )],
+        )
+        .unwrap();
         write_actor_cell_index(
             core_pack.join("actor_cells.bin"),
             &[(0x0010_0001, 0x0010_0002, "tile_demo".into())],
@@ -1305,7 +1319,13 @@ mod tests {
         assert!(ds2.resolve_data_path("Credits.txt").is_some());
         assert!(ds2.resolve_data_path("note.txt").is_some());
         let mut vfs = Vfs::open_with_extra_roots(&tmp, ds2.extra_data_dirs()).unwrap();
+        assert!(vfs.sound_variants("sound/fx/ui/extra", 1).is_empty());
         ds2.attach_to_vfs(&mut vfs);
+        assert_eq!(
+            vfs.sound_variants("sound/fx/ui/extra", 1),
+            ["sound\\fx\\ui\\extra.ogg"]
+        );
+        assert_eq!(vfs.read("sound/fx/ui/extra.ogg").unwrap(), b"OggS");
         assert!(vfs.exists("sound\\fx\\ui\\ping.wav"));
         assert!(!vfs.exists("voices\\sound\\fx\\ui\\ping.wav"));
         assert!(vfs.exists("sound\\fx\\ui\\packed.wav"));
