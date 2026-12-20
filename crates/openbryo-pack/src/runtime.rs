@@ -811,7 +811,11 @@ impl PackedDataset {
     pub fn load_esm_index(&self) -> Result<EsmIndex> {
         let idx_path = self.resolve_pack_file("index.obidx");
         let fallback_esm = self.data_dir.join(&self.manifest.source_plugin);
-        read_esm_index_file(&idx_path, fallback_esm)
+        let mut esm = read_esm_index_file(&idx_path, fallback_esm)?;
+        if let Some(path) = self.pack_file_map.get(crate::door_bases::FILE_NAME) {
+            crate::door_bases::load(&mut esm, path)?;
+        }
+        Ok(esm)
     }
 
     /// Look up a pre-baked cell entry matching `target` in `world_edid` in O(1).
@@ -1262,6 +1266,102 @@ mod tests {
         }
     }
 
+    fn empty_index() -> EsmIndex {
+        EsmIndex::from_parts(
+            PathBuf::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            Vec::new(),
+            Vec::new(),
+            HashMap::new(),
+            None,
+            None,
+        )
+    }
+
+    #[test]
+    fn door_bases_validate_every_portal_and_resolve_localized_activation() {
+        use openbryo_formats::esm::{BaseObject, DoorOwner, DoorPortalRecord};
+        use openbryo_formats::math::{Aabb, Vec3};
+        use openbryo_world::scene::DoorInstance;
+        let mut esm = empty_index();
+        let base = |form_id| BaseObject {
+            form_id, sig: *b"DOOR", edid: String::new(), full_name: "门".into(),
+            desc: String::new(), model: None, alt_textures: vec![], open_sound_id: None,
+            close_sound_id: None, script_id: Some(form_id + 10), furn_marker_flags: 0,
+        };
+        let mut door = DoorInstance {
+            form_id: 302, name: "门".into(), pos: Vec3::ZERO, aabb: Aabb::EMPTY,
+            dest_door_ref_id: 301, dest_pos: Vec3::ZERO, dest_rot: [0.0; 3],
+            dest_target: None, dest_cell_name: String::new(), open_sound_path: None,
+            lock: None, owner_id: None,
+        };
+        // Old packs without the sidecar retain their unique-label fallback.
+        esm.base_objects.insert(101, base(101));
+        assert_eq!(door.activation_base(&esm), Some(101));
+        esm.base_objects.insert(102, base(102));
+        assert_eq!(door.activation_base(&esm), None);
+        for (reference, target, base) in [(302, 301, 102), (301, 302, 101)] {
+            let owner = DoorOwner::Interior { cell_idx: 0 };
+            esm.door_owners.insert(reference, owner);
+            esm.door_bases.insert(reference, base);
+            esm.door_portals.push(DoorPortalRecord {
+                door_ref_id: reference, source_owner: owner, source_pos: [0.0; 3],
+                dest_door_ref_id: target, dest_pos: [0.0; 3], dest_rot: [0.0; 3], flags: 0,
+            });
+        }
+        let bytes = crate::door_bases::encode(&esm).unwrap();
+        esm.door_portals.reverse();
+        assert_eq!(bytes, crate::door_bases::encode(&esm).unwrap());
+        let file = std::env::temp_dir().join(format!("openbryo-door-index-{}.bin", std::process::id()));
+        esm.door_bases.clear();
+        assert!(crate::door_bases::encode(&esm).is_err());
+        for offset in [0, 8, 12, 16, 20, 24, bytes.len() - 1] {
+            let mut bad = bytes.clone();
+            bad[offset] ^= 1;
+            fs::write(&file, bad).unwrap();
+            assert!(crate::door_bases::load(&mut esm, &file).is_err());
+            assert!(esm.door_bases.is_empty());
+        }
+        fs::write(&file, &bytes[..bytes.len() - 1]).unwrap();
+        assert!(crate::door_bases::load(&mut esm, &file).is_err());
+        fs::write(&file, bytes).unwrap();
+        esm.door_portals[0].dest_door_ref_id = 303;
+        assert!(crate::door_bases::load(&mut esm, &file).is_err());
+        esm.door_portals[0].dest_door_ref_id = 302;
+        esm.base_objects.get_mut(&102).unwrap().sig = *b"STAT";
+        assert!(crate::door_bases::load(&mut esm, &file).is_err());
+        esm.base_objects.get_mut(&102).unwrap().sig = *b"DOOR";
+        crate::door_bases::load(&mut esm, &file).unwrap();
+        fs::remove_file(file).unwrap();
+        door.name = "Different translation".into();
+        assert_eq!(door.activation_base(&esm), Some(102));
+        assert_eq!(esm.resolve_object_script(door.activation_base(&esm).unwrap()), Some(112));
+        door.form_id = 301;
+        assert_eq!(door.activation_base(&esm), Some(101));
+    }
+
     #[test]
     fn try_open_discovers_split_mount_gizla_layout() {
         let tmp = std::env::temp_dir().join(format!(
@@ -1311,37 +1411,7 @@ mod tests {
             cells: Vec::new(),
         };
         manifest.write_to_file(core_pack.join("pack.json")).unwrap();
-        let esm = EsmIndex::from_parts(
-            PathBuf::new(),
-            HashMap::new(),
-            HashMap::new(),
-            HashMap::new(),
-            HashMap::new(),
-            HashMap::new(),
-            HashMap::new(),
-            HashMap::new(),
-            HashMap::new(),
-            HashMap::new(),
-            HashMap::new(),
-            HashMap::new(),
-            HashMap::new(),
-            HashMap::new(),
-            HashMap::new(),
-            HashMap::new(),
-            HashMap::new(),
-            HashMap::new(),
-            HashMap::new(),
-            HashMap::new(),
-            HashMap::new(),
-            HashMap::new(),
-            HashMap::new(),
-            HashMap::new(),
-            Vec::new(),
-            Vec::new(),
-            HashMap::new(),
-            None,
-            None,
-        );
+        let esm = empty_index();
         write_esm_index_file(&esm, core_pack.join("index.obidx")).unwrap();
         let dummy_cell = cells_pack.join("tile_demo.obcell");
         fs::write(&dummy_cell, b"dummy").unwrap();
@@ -1355,6 +1425,14 @@ mod tests {
         assert!(ds.resolve_data_path("Music/theme.mp3").is_some());
         let loaded = ds.load_esm_index().expect("load split obidx");
         assert!(loaded.base_objects.is_empty());
+        // An absent sidecar is legacy-compatible. Corruption in a core shard
+        // must be surfaced even if the cell data is on a different mount.
+        let doors = core_pack.join(crate::door_bases::FILE_NAME);
+        fs::write(&doors, b"truncated").unwrap();
+        let broken = PackedDataset::try_open(&tmp).unwrap().unwrap();
+        assert!(broken.load_esm_index().is_err());
+        fs::write(doors, crate::door_bases::encode(&esm).unwrap()).unwrap();
+        assert!(broken.load_esm_index().unwrap().door_bases.is_empty());
 
         // Verify shard-only Credits.txt + Sound/ + sfx.obvox + sharded voices + actor_cells.bin + VFS key hygiene.
         let voices_sfx = tmp.join("voices").join("Sound").join("fx").join("ui");

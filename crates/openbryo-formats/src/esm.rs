@@ -5895,6 +5895,8 @@ pub struct EsmIndex {
     pub door_owners: HashMap<u32, DoorOwner>,
     /// Complete Mojave-wide `XTEL` teleport door edges (`source -> dest`) for generic BFS routing.
     pub door_portals: Vec<DoorPortalRecord>,
+    /// Placed XTEL REFR -> DOOR base from REFR::NAME, also available on indexed standalone packs.
+    pub door_bases: HashMap<u32, u32>,
     /// Persistent `ACHR`/`ACRE` actor metadata (`ref_id -> base_id, home_owner, home_pos`).
     pub persistent_actors: HashMap<u32, PersistentActorMeta>,
     /// Milestone M12 (Pack v32): `ACHR::XMRC` merchant chests (`actor_ref -> (chest_ref, chest CONT base)`).
@@ -6622,6 +6624,11 @@ impl EsmIndex {
             needed_refs.insert(mm.form_id);
         }
         persistent_positions.retain(|id, _| needed_refs.contains(id));
+        let door_bases = door_portals.iter().filter_map(|portal| {
+            let id = portal.door_ref_id;
+            let base = *enable_idx.persistent_ref_bases.get(&id)?;
+            Some((id, base))
+        }).collect();
         let merchant_containers: HashMap<u32, (u32, u32)> = enable_idx
             .merchant_links
             .iter()
@@ -6758,6 +6765,7 @@ impl EsmIndex {
             worlds,
             door_owners,
             door_portals,
+            door_bases,
             persistent_actors,
             merchant_containers,
             persistent_positions,
@@ -7037,6 +7045,7 @@ impl EsmIndex {
             worlds,
             door_owners,
             door_portals: Vec::new(),
+            door_bases: HashMap::new(),
             persistent_actors: HashMap::new(),
             merchant_containers: HashMap::new(),
             persistent_positions: HashMap::new(),
@@ -12980,6 +12989,7 @@ fn index_plugin_cell_children_buf(
             let form_id = remapper.remap(raw_id);
             if (flags & REC_FLAG_DELETED) != 0 {
                 esm.door_portals.retain(|d| d.door_ref_id != form_id);
+                esm.door_bases.remove(&form_id);
                 esm.map_markers.retain(|m| m.form_id != form_id);
                 esm.radio_transmitters.retain(|r| r.refr_id != form_id);
                 esm.persistent_actors.remove(&form_id);
@@ -13101,6 +13111,9 @@ fn index_plugin_cell_children_buf(
                     *entry = entry.saturating_add(1);
                 }
                 if let (Some(xt), Some(sp)) = (xtel, ref_pos) {
+                    if base_id != 0 {
+                        esm.door_bases.insert(form_id, base_id);
+                    }
                     let portal = DoorPortalRecord {
                         door_ref_id: form_id,
                         source_owner: owner,
@@ -13119,6 +13132,11 @@ fn index_plugin_cell_children_buf(
                     } else {
                         esm.door_portals.push(portal);
                     }
+                } else if &sig == b"REFR" && ref_pos.is_some() && base_id != 0
+                    && esm.door_bases.remove(&form_id).is_some()
+                {
+                    // A replacement REFR without XTEL is no longer a teleport door.
+                    esm.door_portals.retain(|d| d.door_ref_id != form_id);
                 }
                 if !is_actor && (is_map_marker || base_id == FORM_ID_MAP_MARKER_BASE) {
                     if let Some(existing) =
@@ -13835,7 +13853,7 @@ struct RefEnableIndex {
     raw_radios: Vec<(u32, u32, DoorOwner, [f32; 3], f32, u8, f32, bool)>,
     /// Milestone M12: `ACHR::XMRC` merchant container links (`actor_ref -> container_ref`).
     merchant_links: HashMap<u32, u32>,
-    /// Milestone M12: persistent non-actor `REFR -> base` (pruned to merchant chests at the end).
+    /// Persistent non-actor `REFR -> base` (pruned to merchant chests and XTEL doors).
     persistent_ref_bases: HashMap<u32, u32>,
     scratch: Vec<u8>,
 }
@@ -14370,7 +14388,7 @@ fn index_refr_headers_buf(
                 if let Some(c) = merchant_cont {
                     enable_idx.merchant_links.insert(form_id, c);
                 }
-                if !is_actor && base_id != 0 && (flags & REC_FLAG_PERSISTENT) != 0 {
+                if !is_actor && base_id != 0 && ((flags & REC_FLAG_PERSISTENT) != 0 || xtel.is_some()) {
                     enable_idx.persistent_ref_bases.insert(form_id, base_id);
                 }
                 if is_actor && base_id != 0 {
@@ -23872,6 +23890,7 @@ mod tests {
         assert_eq!(contents.refrs.len(), 1);
         let xtel_parsed = contents.refrs[0].xtel.unwrap();
         assert_eq!(xtel_parsed.dest_door_ref_id, 0x901);
+        assert_eq!(esm.door_bases.get(&0x801), Some(&0x20));
         assert_eq!(xtel_parsed.dest_pos, [100.0, 200.0, 300.0]);
         assert_eq!(contents.actors.len(), 2);
         assert!(!contents.actors[0].is_creature);
@@ -23880,6 +23899,28 @@ mod tests {
         let owners = esm.resolve_door_owners(&[0x901, 0x801]);
         assert_eq!(owners.get(&0x901), Some(&DoorOwner::World { world_idx: 0 }));
         assert_eq!(owners.get(&0x801), Some(&DoorOwner::Interior { cell_idx: 0 }));
+        assert!(!esm.door_bases.contains_key(&0x901), "destination alone does not imply XTEL");
+
+        // A plugin can replace an existing placement's base, remove its XTEL,
+        // or delete the reference. Remap the NAME just like other plugin FormIDs.
+        let mut esm = esm;
+        let remapper = FormIdRemapper { master_map: vec![0], plugin_slot: 5 };
+        let replace = |esm: &mut EsmIndex, flags, refs: Vec<Vec<u8>>| {
+            let body = rec(b"REFR", flags, 0x801, &refs.concat());
+            index_plugin_cell_children_buf(&body, DoorOwner::Interior { cell_idx: 0 }, None,
+                None, true, &remapper, esm, None, &mut PluginApplyReport::default());
+        };
+        let name = sub(b"NAME", &0x0100_1002u32.to_le_bytes());
+        let data = sub(b"DATA", &pos_bytes(10.0, 20.0, 30.0));
+        let replacement = vec![name.clone(), data.clone(), sub(b"XTEL", &xtel)];
+        replace(&mut esm, 0, replacement.clone());
+        assert_eq!(esm.door_bases[&0x801], 0x0500_1002);
+        replace(&mut esm, 0, vec![name, data]);
+        assert!(!esm.door_bases.contains_key(&0x801));
+        assert!(esm.door_portals.is_empty());
+        replace(&mut esm, 0, replacement);
+        replace(&mut esm, REC_FLAG_DELETED, vec![]);
+        assert!(esm.door_bases.is_empty() && esm.door_portals.is_empty());
 
         let _ = std::fs::remove_file(&tmp);
     }
