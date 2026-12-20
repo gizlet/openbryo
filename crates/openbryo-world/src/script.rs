@@ -1185,6 +1185,15 @@ fn statements(mut code: &[u8]) -> impl Iterator<Item = (u16, &[u8])> {
     })
 }
 
+/// Test the block header, not bytes inside a string, argument or expression.
+pub fn has_fire_event(esm: &EsmIndex, weapon: u32) -> bool {
+    esm.resolve_object_script(weapon)
+        .and_then(|id| esm.scripts.get(&id))
+        .is_some_and(|script| statements(&script.bytecode).any(|(op, args)| {
+            op == OP_BEGIN && args.len() >= 6 && u16_le(args, 0) == BLOCK_ON_FIRE
+        }))
+}
+
 /// `true` when a compiled `SCDA` stream contains a statement-level call to function `op`.
 pub fn scda_calls_function(bytecode: &[u8], op: u16) -> bool {
     statements(bytecode).any(|(cur, _)| cur == op)

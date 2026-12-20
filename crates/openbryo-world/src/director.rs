@@ -1684,6 +1684,49 @@ impl ScriptDirector {
         )
     }
 
+    /// Commit one ordinary player attack. Empty magazines and canceled attacks
+    /// must not run a weapon script. A volley has only one firing event.
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_player_attack(
+        &mut self,
+        attack: crate::combat::PlayerAttack,
+        scene: &Scene,
+        esm: &EsmIndex,
+        rpg: &mut RpgState,
+        radiant: &mut RadiantAiState,
+        runtimes: &mut [ActorRuntime],
+        player_pos: Vec3,
+        hour: f32,
+    ) -> Option<DirectorTickOutput> {
+        if !attack.consume(esm, rpg) {
+            return None;
+        }
+        Some(self.on_weapon_fire(attack.weapon, PLAYER_REF_ID, scene, esm, rpg,
+            radiant, runtimes, player_pos, hour))
+    }
+
+    /// V.A.T.S. and AI already commit their shots before delivering their events.
+    #[allow(clippy::too_many_arguments)]
+    pub fn on_weapon_fire(
+        &mut self,
+        weapon_id: Option<u32>,
+        shooter: u32,
+        scene: &Scene,
+        esm: &EsmIndex,
+        rpg: &mut RpgState,
+        radiant: &mut RadiantAiState,
+        runtimes: &mut [ActorRuntime],
+        player_pos: Vec3,
+        hour: f32,
+    ) -> DirectorTickOutput {
+        let Some(id) = weapon_id.filter(|id| shooter != 0 && esm.weapons.contains_key(id)
+            && crate::script::has_fire_event(esm, *id)) else {
+            return DirectorTickOutput::default();
+        };
+        self.dispatch_item_lifecycle_block(crate::script::BLOCK_ON_FIRE, id, shooter, None,
+            scene, esm, rpg, radiant, runtimes, player_pos, hour)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn dispatch_item_lifecycle_block(
         &mut self,
@@ -6463,6 +6506,60 @@ mod tests {
         ScriptVm::execute(&statement(FN_SET_TALKING_ACTIVATOR_ACTOR, &[]), &[], &esm, &mut rpg, &ctx);
         assert_eq!(rpg.talking_activator_actor(DEVICE), None);
         assert!(dir.take_talking_activator_dialogue(&scene, &esm, &mut rpg, 12.0).is_none());
+    }
+
+    #[test]
+    fn weapon_fire_requires_a_committed_volley_and_does_not_depend_on_hits() {
+        use crate::combat::{test_support, PlayerAttack};
+        use crate::script::{BLOCK_ON_FIRE, FN_GET_CONTAINER, FN_SHOW_MESSAGE};
+        use openbryo_formats::esm::BaseObject;
+        let (mut esm, scene) = empty_test_world();
+        let mut gun = test_support::pistol();
+        let id = gun.form_id;
+        gun.combat.projectile_count = 7;
+        esm.weapons.insert(id, gun);
+        esm.base_objects.insert(id, BaseObject {
+            form_id: id, sig: *b"WEAP", edid: String::new(), full_name: String::new(),
+            desc: String::new(), model: None, alt_textures: vec![], open_sound_id: None,
+            close_sound_id: None, script_id: Some(100), furn_marker_flags: 0,
+        });
+        let bytecode = event_block(BLOCK_ON_FIRE, &[], &[
+            assign_call(b's', 1, FN_GET_CONTAINER, &[]),
+            statement(FN_SHOW_MESSAGE, &[1, 0, b'r', 1, 0]),
+        ].concat());
+        esm.scripts.insert(100, ScriptRecord {
+            form_id: 100, edid: String::new(), script_type: 0, ref_count: 1,
+            compiled_size: bytecode.len() as u32, var_count: 1, bytecode, vars: vec![], refs: vec![101],
+        });
+        let mut dir = ScriptDirector::new();
+        let mut state = RpgState::default();
+        let mut ai = RadiantAiState::default();
+        state.add_item(&esm, id, 1);
+        state.equipped_weapon = Some(id);
+        state.ammo_in_clip.insert(id, 1);
+        let preview = |e: &EsmIndex, r: &RpgState| PlayerAttack::equipped(e, r, false, crate::rpg::StealthMovementKind::Still);
+        let attack = preview(&esm, &state);
+        assert_eq!(attack.pellets, 7);
+        assert!(dir.block_type_counts.is_empty());
+        let event = dir.commit_player_attack(attack, &scene, &esm, &mut state, &mut ai, &mut [], Vec3::ZERO, 12.0).unwrap();
+        assert_eq!(state.ammo_in_clip[&id], 0);
+        assert_eq!(event.queued_messages, [101]);
+        assert_eq!(state.script_locals[&(id, 1)], PLAYER_REF_ID as f32);
+        assert!(dir.commit_player_attack(attack, &scene, &esm, &mut state, &mut ai, &mut [], Vec3::ZERO, 12.0).is_none());
+        assert_eq!(dir.block_type_counts[&BLOCK_ON_FIRE], 1);
+        let event = dir.on_weapon_fire(Some(id), 909, &scene, &esm, &mut state, &mut ai, &mut [], Vec3::ZERO, 12.0);
+        assert_eq!(state.script_locals[&(id, 1)], 909.0);
+        assert_eq!(event.queued_messages, [101]);
+        let weapon = esm.weapons.get_mut(&id).unwrap();
+        weapon.combat.ammo_use = 0;
+        weapon.base_damage = 0;
+        let remote = preview(&esm, &state);
+        assert_eq!(remote.pellets, 0);
+        assert!(dir.commit_player_attack(remote, &scene, &esm, &mut state, &mut ai, &mut [], Vec3::ZERO, 12.0).is_some());
+        assert_eq!(dir.block_type_counts[&BLOCK_ON_FIRE], 3);
+        state.equipped_weapon = None;
+        assert!(dir.commit_player_attack(remote, &scene, &esm, &mut state, &mut ai, &mut [], Vec3::ZERO, 12.0).is_none());
+        assert_eq!(dir.block_type_counts[&BLOCK_ON_FIRE], 3);
     }
 
     #[test]

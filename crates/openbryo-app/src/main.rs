@@ -12338,9 +12338,15 @@ fn main() {
                 vm_anim.muzzle_flash = (vm_anim.muzzle_flash - dt * 12.0).max(0.0);
 
                 if session.executing {
+                    let firing_weapon = rpg.equipped_weapon;
                     let (ev, done) =
                         session.step_execution(dt, &esm, scene, runtimes, &mut rpg);
                     if let Some(shot) = ev {
+                        if firing_weapon.is_some_and(|id| openbryo_world::script::has_fire_event(&esm, id)) {
+                            pending_world_events.get_or_insert_with(Default::default).merge(
+                                director.on_weapon_fire(firing_weapon, PLAYER_REF_ID, scene, &esm,
+                                    &mut rpg, radiant, runtimes, player.foot_pos, hour));
+                        }
                         director.set_vats_shot(&mut rpg, Some(&shot), runtimes, player.foot_pos);
                         let (pfx, edid) = rpg
                             .equipped_weapon
@@ -15513,7 +15519,9 @@ fn main() {
                 let attack = openbryo_world::combat::PlayerAttack::equipped(&esm, &rpg, aiming, last_frame_movement);
                 let is_melee = attack.melee;
                 let max_range = attack.range;
-                if attack.consume(&esm, &mut rpg) {
+                if let Some(fired) = director.commit_player_attack(attack, scene, &esm, &mut rpg,
+                    radiant, runtimes, player.foot_pos, hour) {
+                    interaction_events.merge(fired);
                     fire_cooldown = (fire_cooldown + attack.cooldown).max(0.0);
                     let cam = camera_from_player(&player, &scene, aim_fov);
                     let (shot_pfx, shot_edid) = attack
@@ -15523,7 +15531,7 @@ fn main() {
                         .unwrap_or(("h2h", ""));
                     let cls_scale =
                         ViewmodelFeelSpring::weapon_class_scale(shot_pfx, shot_edid, is_melee);
-                    let cam_punch = vm_spring.trigger_shot(cls_scale, is_melee);
+                    let cam_punch = if attack.pellets == 0 { 0.0 } else { vm_spring.trigger_shot(cls_scale, is_melee) };
                     if cam_punch > 0.0 {
                         player.pitch_deg = (player.pitch_deg + cam_punch).clamp(-89.0, 89.0);
                     }
@@ -15543,7 +15551,13 @@ fn main() {
                         }
                     }
 
-                    if let Some(wid) = attack.explosive_throw(&esm) {
+                    if attack.pellets == 0 {
+                        // Use the device's own sound only. It has no muzzle, shell or physical shot.
+                        if let Some(sound) = attack.weapon.and_then(|id| esm.weapons.get(&id)).and_then(|w| w.fire_sound_id) {
+                            play_soun_or_path(&mut audio, &vfs, &esm, Some(sound), None, None, false,
+                                0.88, AudioBus::Sfx, make_audio_listener(player, hour));
+                        }
+                    } else if let Some(wid) = attack.explosive_throw(&esm) {
                         let dyn_proj = throw_explosive_from_esm(
                             &esm, wid, PLAYER_REF_ID, cam.pos, cam.forward(), attack.skill,
                         );
@@ -17476,6 +17490,10 @@ fn main() {
                 &mut rpg,
             );
 
+            for &(shooter, weapon) in &ai_events.scripted_shots {
+                interaction_events.merge(director.on_weapon_fire(Some(weapon), shooter, scene, &esm,
+                    &mut rpg, radiant, runtimes, player.foot_pos, hour));
+            }
             // Dispatch hits before the director drains OnDeath for this tick.
             for hit in &ai_events.npc_hits {
                 interaction_events.merge(director.on_hit_with_limb(

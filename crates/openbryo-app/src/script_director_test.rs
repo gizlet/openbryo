@@ -20,6 +20,7 @@ use openbryo_world::script::{get_quest_var, PLAYER_REF_ID};
 
 use crate::load_scene_any;
 
+mod firing;
 mod locker;
 mod messages;
 mod stages;
@@ -522,6 +523,7 @@ pub fn run_test_script_director(
     check_gate_access(esm)?;
     if packed.is_none_or(|p| p.manifest().version >= 35) {
         stages::check(esm)?;
+        firing::check(esm, &doc_scene)?;
         locker::check(packed, vfs, esm)?;
         messages::check(packed, vfs, esm)?;
     } else {
