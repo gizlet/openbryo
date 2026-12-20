@@ -288,6 +288,9 @@ impl Campaign {
         if let Some(&id) = plan.quests.get(e.index) {
             let q = &view.esm.quests[&id];
             let completed = done(id);
+            if q.edid == "VMS23" {
+                self.pilot.observe_lake(view, frame, previous)?;
+            }
             if q.edid == "VMS23" && w.current_cell == "NellisMuseum" {
                 // Proximity to a marker alone is not a spoken line. Keep
                 // both observations, including on idle and replay frames.
