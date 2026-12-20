@@ -945,8 +945,8 @@ pub struct ScriptDirector {
     fired_onload: HashSet<u32>,
     /// Active non-actor PlayGroup selections and their elapsed game seconds.
     pub object_groups: HashMap<u32, (u16, f32)>,
-    /// XPRM references whose models or activation targets were initialized in this window.
-    loaded_model_triggers: HashSet<u32>,
+    /// XPRM owners whose OnLoad ran while this reference remained in the loaded window.
+    loaded_script_triggers: HashSet<u32>,
     /// Currently playing multi-NPC `Say`/`SayTo` line.
     pub current_scene_line: Option<ActiveSceneLine>,
     /// Queued follow-up `Say`/`SayTo` scene lines.
@@ -2346,7 +2346,7 @@ impl ScriptDirector {
         self.fired_onload.clear();
         for id in self.object_groups.keys() { rpg.actor_anim_groups.remove(id); }
         self.object_groups.clear();
-        self.loaded_model_triggers.clear();
+        self.loaded_script_triggers.clear();
         self.pending_talking_activator = None;
         self.in_combat_actors.clear();
         self.stop_trespass(PLAYER_REF_ID, rpg);
@@ -2461,7 +2461,7 @@ impl ScriptDirector {
             if rpg.is_ref_enabled(esm, id) { *elapsed += dt; }
             true
         });
-        self.loaded_model_triggers.retain(|id| {
+        self.loaded_script_triggers.retain(|id| {
             if scene.triggers.iter().any(|tv| tv.form_id == *id) { return true; }
             self.trigger_inside.remove(id);
             false
@@ -3673,14 +3673,21 @@ impl ScriptDirector {
             // containment test, including at stream boundaries. A later
             // OnTriggerEnter can legitimately make the device usable again.
             let arriving = !self.trigger_inside.contains_key(&tv.form_id);
-            if (arriving || !self.object_groups.is_empty()) && !self.loaded_model_triggers.contains(&tv.form_id) {
+            if (arriving || !self.object_groups.is_empty()) && !self.loaded_script_triggers.contains(&tv.form_id) {
                 if let Some(sc) = esm.scripts.get(&tv.script_id).filter(|sc| {
                     self.object_groups.keys().any(|&id| sc.selects_model_on_load(id))
                         || (arriving && sc.gates_activation_on_load(|id| {
                             scene.activators.iter().any(|a| a.form_id == id)
                         }))
+                        || (arriving && esm.base_objects.get(&tv.base_id).is_some_and(|b| {
+                            &b.sig == b"ACTI" && b.model.is_none() && b.script_id == Some(tv.script_id)
+                        }) && sc.stages_actor_on_load(|actor, dest| {
+                            (esm.persistent_actors.contains_key(&actor)
+                                || scene.actors.iter().any(|a| a.form_id == actor))
+                                && scene.markers.iter().any(|m| m.form_id == dest)
+                        }))
                 }) {
-                    self.loaded_model_triggers.insert(tv.form_id);
+                    self.loaded_script_triggers.insert(tv.form_id);
                     let ctx = self.build_context(tv.form_id, tv.form_id, tv.base_id, tv.pos.to_array(),
                         player_pos, scene, runtimes, hour, 0.0, Some(BLOCK_ON_LOAD), None, None,
                         PLAYER_REF_ID, None);
@@ -7229,7 +7236,7 @@ mod tests {
             let (_, empty) = empty_test_world();
             dir.step(0.1, 12., Vec3::ZERO, &empty, &esm, &mut rpg, &mut ai, &mut []);
             assert!(dir.object_groups.is_empty() && !dir.fired_onload.contains(&model));
-            assert!(dir.loaded_model_triggers.is_empty() && !rpg.actor_anim_groups.contains_key(&model));
+            assert!(dir.loaded_script_triggers.is_empty() && !rpg.actor_anim_groups.contains_key(&model));
             dir.step(0.01, 12., Vec3::ZERO, &scene, &esm, &mut rpg, &mut ai, &mut []);
             assert_eq!(dir.object_groups[&model], (5, 0.));
         }
