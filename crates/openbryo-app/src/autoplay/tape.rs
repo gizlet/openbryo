@@ -1,0 +1,333 @@
+//! Versioned newline-delimited JSON. `[first,count]` denotes a run of idle
+//! samples. Pad rows are `[frame,lx,ly,rx,ry,lt,rt,buttons]`. Checkpoints refer
+//! to the state AFTER that frame. The final trailer also covers short sessions.
+use super::{InputFrame, View};
+use crate::{CliArgs, RuntimeDiagTracker};
+use std::collections::BTreeMap;
+use std::fs::File;
+use std::io::{BufRead, BufReader, BufWriter, Read, Write};
+use std::path::Path;
+
+pub(super) fn quote(s: &str) -> String {
+    let mut out = String::from("\"");
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c < ' ' => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+// FNV-1a for a stable cross-process diagnostic fingerprint.
+const OFFSET: u64 = 0xcbf29ce484222325;
+fn mix(h: u64, bytes: &[u8]) -> u64 {
+    bytes
+        .iter()
+        .fold(h, |h, &b| (h ^ b as u64).wrapping_mul(0x100000001b3))
+}
+pub(super) fn fingerprint(path: &Path) -> Result<u64, String> {
+    let mut src = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut hash = OFFSET;
+    let mut buf = [0u8; 65536];
+    loop {
+        let n = src.read(&mut buf).map_err(|e| e.to_string())?;
+        if n == 0 {
+            return Ok(hash);
+        }
+        hash = mix(hash, &buf[..n]);
+    }
+}
+
+pub(super) fn state_hash(v: &View<'_>) -> u64 {
+    let r = v.rpg;
+    let mut quests = r
+        .quests
+        .iter()
+        .map(|q| (q.quest_id, q.stage, q.completed))
+        .collect::<Vec<_>>();
+    quests.sort_unstable();
+    let mut shown: Vec<_> = r.displayed_objectives.iter().copied().collect();
+    shown.sort_unstable();
+    let mut done: Vec<_> = r.completed_objectives.iter().copied().collect();
+    done.sort_unstable();
+    let mut dead: Vec<_> = r.dead_actors.iter().copied().collect();
+    dead.sort_unstable();
+    let mut destroyed: Vec<_> = r.destroyed_refs.iter().copied().collect();
+    destroyed.sort_unstable();
+    let location = v.world.map(|w| {
+        let f = w.player.foot_pos;
+        (
+            &w.current_cell,
+            [
+                f.x.round() as i32,
+                f.y.round() as i32,
+                f.z.round() as i32,
+                w.player.yaw_deg.round() as i32,
+                w.player.pitch_deg.round() as i32,
+            ],
+            w.player.is_seated,
+        )
+    });
+    let overlay = RuntimeDiagTracker::overlay_tag(v.overlay);
+    let detail = match v.overlay {
+        crate::AppOverlay::Dialogue(s) => {
+            format!("{:?}/{}/{}", s.current_info_id, s.current_page, s.selected)
+        }
+        crate::AppOverlay::CharGen(c) => format!(
+            "{:?}/{}/{:?}/{}",
+            c.special, c.special_selected, c.tag_skills, c.skill_selected
+        ),
+        _ => String::new(),
+    };
+    mix(
+        OFFSET,
+        format!(
+            "{quests:?}{shown:?}{done:?}{location:?}{overlay}{detail}{dead:?}{destroyed:?}{:?}{}",
+            r.equipped_weapon,
+            r.hp.round()
+        )
+        .as_bytes(),
+    )
+}
+
+pub(super) fn pad_row(n: u64, f: InputFrame) -> String {
+    format!(
+        "[{n},{},{},{},{},{},{},{}]",
+        f.lx, f.ly, f.rx, f.ry, f.lt, f.rt, f.buttons
+    )
+}
+
+fn parse_frame(values: &[&str]) -> Result<InputFrame, String> {
+    if values.len() != 8 {
+        return Err("Invalid pad sample length".into());
+    }
+    let axis = |i: usize, low: f32| {
+        values[i]
+            .parse::<f32>()
+            .ok()
+            .filter(|n| (low..=1.0).contains(n))
+            .ok_or("Invalid or non-finite controller axis")
+    };
+    let buttons = values[7]
+        .parse::<u32>()
+        .map_err(|_| "Invalid controller buttons")?;
+    if buttons >= 1 << 15
+        || buttons & (1 << crate::CONTROLLER_BUTTON_START) != 0
+            && buttons & (1 << crate::CONTROLLER_BUTTON_BACK) != 0
+    {
+        return Err("Unsupported controller chord".into());
+    }
+    Ok(InputFrame {
+        lx: axis(1, -1.0)?,
+        ly: axis(2, -1.0)?,
+        rx: axis(3, -1.0)?,
+        ry: axis(4, -1.0)?,
+        lt: axis(5, 0.0)?,
+        rt: axis(6, 0.0)?,
+        buttons,
+    })
+}
+
+fn number<'a>(s: &'a str, key: &str) -> Result<&'a str, String> {
+    s.split_once(&format!("\"{key}\":"))
+        .and_then(|(_, b)| b.split([',', '}']).next())
+        .ok_or_else(|| format!("Missing {key} in recorded input"))
+}
+fn integer(s: &str, key: &str) -> Result<u64, String> {
+    number(s, key)?
+        .parse()
+        .map_err(|_| format!("Invalid {key} in recorded input"))
+}
+
+#[derive(Default)]
+pub(super) struct Tape {
+    writer: Option<BufWriter<File>>,
+    idle: u64,
+    frames: BTreeMap<u64, InputFrame>,
+    checkpoints: BTreeMap<u64, u64>,
+    pub length: Option<u64>,
+    pub outcome: Option<i32>,
+}
+
+impl Tape {
+    pub(super) fn open(args: &mut CliArgs) -> Result<Self, String> {
+        let opts = &mut args.autoplay;
+        if opts.record.is_none() && opts.replay.is_none() {
+            return Ok(Self::default());
+        }
+        let packed = args.data_dir.join(".openbryo");
+        let manifest = packed.join("pack.json");
+        let pack_hash = if manifest.is_file() {
+            fingerprint(&manifest)?
+        } else {
+            0
+        };
+        let idx = if pack_hash != 0 {
+            packed.join("index.obidx")
+        } else {
+            args.esm_override
+                .clone()
+                .unwrap_or_else(|| args.data_dir.join("FalloutNV.esm"))
+        };
+        let mut data_hash = fingerprint(&idx)?;
+        for plugin in &args.plugins {
+            data_hash = mix(data_hash, &fingerprint(plugin)?.to_le_bytes());
+        }
+        if let Some(path) = &opts.replay {
+            let mut lines = BufReader::new(File::open(path).map_err(|e| e.to_string())?).lines();
+            let head = lines
+                .next()
+                .ok_or("Empty replay")?
+                .map_err(|e| e.to_string())?;
+            if integer(&head, "version")? != 1
+                || integer(&head, "pack_manifest_hash")? != pack_hash
+                || integer(&head, "esm_hash")? != data_hash
+            {
+                return Err("Replay version or game data differs".into());
+            }
+            let step = number(&head, "fixed_dt")?
+                .parse::<f64>()
+                .map_err(|_| "Invalid recorded step")?;
+            let seed = integer(&head, "seed")?;
+            if opts.step.is_some_and(|s| s != step) || opts.seed.is_some_and(|s| s != seed) {
+                return Err("Replay seed or fixed step differs".into());
+            }
+            opts.step = Some(step);
+            opts.seed = Some(seed);
+            return Self::decode(lines);
+        }
+        let mut tape = Self::default();
+        if let Some(path) = &opts.record {
+            let mut writer = BufWriter::new(File::create(path).map_err(|e| e.to_string())?);
+            let ver = option_env!("GIT_SHA").unwrap_or("unknown");
+            let argv = std::env::args()
+                .skip(1)
+                .map(|s| quote(&s))
+                .collect::<Vec<_>>()
+                .join(",");
+            writeln!(writer,r#"{{"version":1,"git_sha":{},"pack_manifest_hash":{pack_hash},"esm_hash":{data_hash},"seed":{},"fixed_dt":{},"args":[{argv}]}}"#,quote(ver),opts.seed.unwrap(),opts.step.unwrap()).map_err(|e|e.to_string())?;
+            tape.writer = Some(writer);
+        }
+        Ok(tape)
+    }
+
+    fn decode(lines: impl Iterator<Item = std::io::Result<String>>) -> Result<Self, String> {
+        let mut tape = Self::default();
+        let mut count = 0u64;
+        for line in lines {
+            let row = line.map_err(|e| e.to_string())?;
+            if tape.length.is_some() {
+                return Err("Input after replay trailer".into());
+            }
+            if row.starts_with('{') {
+                let n = integer(&row, "frame")?;
+                if n != count {
+                    return Err(format!("Misplaced replay checkpoint at frame {n}"));
+                }
+                let hash = integer(&row, "state_hash")?;
+                if row.contains("\"exit\":") {
+                    tape.length = Some(n);
+                    tape.outcome = Some(match integer(&row, "exit")? {
+                        0 => 0,
+                        1 => 1,
+                        2 => 2,
+                        _ => return Err("Invalid recorded outcome".into()),
+                    });
+                }
+                if tape.checkpoints.insert(n, hash).is_some_and(|h| h != hash) {
+                    return Err("Conflicting replay checksums".into());
+                }
+                continue;
+            }
+            let v = row
+                .strip_prefix('[')
+                .and_then(|r| r.strip_suffix(']'))
+                .ok_or("Malformed replay sample")?
+                .split(',')
+                .collect::<Vec<_>>();
+            let n = v[0].parse::<u64>().map_err(|_| "Invalid frame number")?;
+            if count.checked_add(1) != Some(n) {
+                return Err(format!("Non-contiguous replay at frame {n}"));
+            }
+            if v.len() == 2 {
+                let idle = v[1].parse::<u64>().map_err(|_| "Invalid idle length")?;
+                if idle == 0 || idle > 300 {
+                    return Err("Invalid idle run".into());
+                }
+                count = count.checked_add(idle).ok_or("Replay length overflow")?;
+            } else {
+                tape.frames.insert(n, parse_frame(&v)?);
+                count = n;
+            }
+        }
+        if tape.length.is_none() {
+            return Err("Replay is truncated".into());
+        }
+        for n in (300..count).step_by(300) {
+            if !tape.checkpoints.contains_key(&n) {
+                return Err(format!("Missing checkpoint at frame {n}"));
+            }
+        }
+        Ok(tape)
+    }
+    pub(super) fn take(&mut self, n: u64) -> InputFrame {
+        self.frames.remove(&n).unwrap_or_default()
+    }
+    pub(super) fn record(&mut self, n: u64, pad: InputFrame) -> Result<(), String> {
+        if self.writer.is_none() {
+            return Ok(());
+        }
+        if pad == InputFrame::default() {
+            self.idle += 1;
+            return Ok(());
+        }
+        self.flush_idle(n - 1)?;
+        writeln!(self.writer.as_mut().unwrap(), "{}", pad_row(n, pad)).map_err(|e| e.to_string())
+    }
+    fn flush_idle(&mut self, n: u64) -> Result<(), String> {
+        if let Some(out) = &mut self.writer {
+            if self.idle > 0 {
+                writeln!(out, "[{},{}]", n + 1 - self.idle, self.idle)
+                    .map_err(|e| e.to_string())?;
+                self.idle = 0;
+            }
+        }
+        Ok(())
+    }
+    pub(super) fn verify(&mut self, n: u64, v: &View<'_>) -> Result<(), String> {
+        if n == 0 || (n % 300 != 0 && self.length != Some(n)) {
+            return Ok(());
+        }
+        let hash = state_hash(v);
+        if let Some(&expected) = self.checkpoints.get(&n) {
+            if hash != expected {
+                return Err(format!(
+                    "Replay diverged at frame {n}: expected {expected:016x}, got {hash:016x}"
+                ));
+            }
+        }
+        self.flush_idle(n)?;
+        if let Some(out) = &mut self.writer {
+            writeln!(out, r#"{{"frame":{n},"state_hash":{hash}}}"#)
+                .and_then(|_| out.flush())
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+    pub(super) fn finish(&mut self, n: u64, hash: u64, code: i32) -> Result<(), String> {
+        self.flush_idle(n)?;
+        if let Some(mut out) = self.writer.take() {
+            writeln!(out, r#"{{"frame":{n},"state_hash":{hash},"exit":{code}}}"#)
+                .and_then(|_| out.flush())
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+}

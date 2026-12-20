@@ -64,6 +64,7 @@ pub(super) struct Nav {
     anchor: Option<Vec3>,
     stationary: f32,
     tries: u32,
+    last_block: Option<Vec3>,
     escape: f32,
     pub repaths: u32,
     pub recoveries: u32,
@@ -186,14 +187,16 @@ impl Nav {
         if self.anchor.is_none_or(|a| dist(foot, a) > 10.0) {
             self.anchor = Some(foot);
             self.stationary = 0.0;
-            if self.escape <= 0.0 {
+            if self.last_block.is_some_and(|b| dist(foot, b) > 180.0) {
                 self.tries = 0;
+                self.last_block = None;
             }
         } else if pad.ly.abs() > 0.35 || pad.lx.abs() > 0.35 {
             self.stationary += dt;
         }
         if self.stationary > 1.5 {
             self.stationary = 0.0;
+            self.last_block = Some(foot);
             self.tries += 1;
             self.recoveries += 1;
             self.planned = None;

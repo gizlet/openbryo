@@ -1,5 +1,7 @@
 mod authentic_polish_test;
 pub mod autoplay;
+#[cfg(test)]
+mod autoplay_guard_tests;
 mod ch1_complete_test;
 mod engine_b1_test;
 mod engine_b2_test;
@@ -462,6 +464,8 @@ fn parse_args() -> Result<CliArgs, String> {
                 if args.next().as_deref() != Some("ch1") { return Err("expected --autoplay ch1".into()); }
                 autoplay.ch1 = true;
             }
+            "--record" => autoplay.record = Some(args.next().ok_or("missing record path")?.into()),
+            "--replay" => autoplay.replay = Some(args.next().ok_or("missing replay path")?.into()),
             "--autoplay-seed" => autoplay.seed = Some(args.next().ok_or("missing seed")?.parse().map_err(|_| "invalid seed")?),
             "--autoplay-timeout" => autoplay.timeout = Some(args.next().ok_or("missing timeout")?.parse().map_err(|_| "invalid timeout")?),
             "--autoplay-present" => autoplay.present = args.next().ok_or("missing interval")?.parse().map_err(|_| "invalid interval")?,
@@ -862,6 +866,14 @@ fn print_usage() {
            --save <FILE.json>      Save file path for Quick Save/Load (default: $GIZLET_SAVE_DIR/save0.json)\n\
            --save-dir <DIR>        Multi-slot saves & settings.json dir (default: $GIZLET_SAVE_DIR or ./saves)\n\
            --title-screen          Start on the Fallout Main Title Screen (default for interactive launch)\n\
+           --autoplay ch1          Play from New Game via a gamepad in a hidden window\n\
+           --fixed-dt <S>          Simulation seconds per frame (default 1/30)\n\
+           --autoplay-seed <N>     Reproducible RPG seed\n\
+           --autoplay-timeout <S>  Hard limit in simulation seconds (default 2400)\n\
+           --autoplay-present <N>  Present every N frames (default 0)\n\
+           --autoplay-report <P>   Write JSON results, including evidence on failure\n\
+           --record <P>            Record gamepad input and 300-frame checkpoints\n\
+           --replay <P>            Replay recorded input with checkpoint verification\n\
            --quick-start           Skip Main Title Screen and launch straight into --cell\n\
            --cheats                Enable optional F1 / L1+R1+Select / Pause Cheats & Trainer overlay\n\
            --esm <FILE.esm>        Override master ESM path while reading BSAs/Sound/Music from --data\n\
@@ -6925,11 +6937,11 @@ fn main() {
     };
 
     let t_start = Instant::now();
-    if let Err(e) = autoplay::prepare(&mut args) {
+    let mut driver = autoplay::prepare(&mut args).unwrap_or_else(|e| {
         eprintln!("error: {e}");
         process::exit(2);
-    }
-    let automated = args.autoplay.ch1;
+    });
+    let automated = driver.is_some();
     let is_cli_only = args.is_cli_only();
     let is_screenshot = args.screenshot.is_some();
     let is_interactive_gui = !is_cli_only && !is_screenshot && !automated;
@@ -8374,7 +8386,6 @@ fn main() {
     let mut mouse_captured = false;
     let mut saved_capture_before_modal = false;
     let mut input = autoplay::input::InputHub::default();
-    let mut driver = automated.then(autoplay::Driver::default);
     let mut autoplay_exit = 1;
     if automated { input.sim_time = Some(0.0); }
     let mut last_time = input.now_seconds(&window);
@@ -8526,9 +8537,9 @@ fn main() {
                 wakeup: wakeup_pov.is_some(), dialogue_camera: dialogue_cam.is_some(),
             };
             match driver.advance(&args.autoplay, &mut input, view()) {
-                Ok(present) => present,
-                Err(reason) => {
-                    autoplay_exit = driver.fail(&reason, view());
+                Ok(Some(present)) => present,
+                end => {
+                    autoplay_exit = driver.finish(&args.autoplay, end.err().as_deref(), view(), &mut renderer, hour);
                     break;
                 }
             }
