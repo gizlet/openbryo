@@ -1074,6 +1074,13 @@ pub fn run_test_engine_b3(
         if split_esm.package_dialogues != esm.package_dialogues {
             return Err("split-mount dialogue packages differ from input".into());
         }
+        let area_file = openbryo_pack::dialogue_areas::FILE_NAME;
+        if split_esm.dialogue_target_locations != esm.dialogue_target_locations
+            || ds.resolve_pack_file(area_file).try_exists().map_err(|e| e.to_string())?
+                != split_ds.resolve_pack_file(area_file).try_exists().map_err(|e| e.to_string())?
+        {
+            return Err("split-mount dialogue target locations differ from input".into());
+        }
         if split_esm.dialogue().shared_infos() != esm.dialogue().shared_infos()
             || split_esm.dialogue().topic_infos != esm.dialogue().topic_infos
         {
