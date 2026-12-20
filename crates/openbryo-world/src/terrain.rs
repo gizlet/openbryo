@@ -384,16 +384,23 @@ pub fn build_land_batches(
         _ => vec![[255, 255, 255]; GRID_VERTS * GRID_VERTS],
     };
 
-    // Determine fallback default landscape texture if a quadrant has no BTXT.
-    let fallback_tex = land
-        .base_textures
-        .first()
-        .and_then(|b| esm.resolve_ltex_diffuse(b.ltex_id))
-        .or_else(|| {
-            esm.land_textures
-                .values()
-                .find_map(|lt| esm.resolve_ltex_diffuse(lt.form_id))
+    // Keep the first usable local BTXT for unpainted quadrants. A LAND
+    // with no such layer uses the stock SDefaultLandDiffuseTexture from
+    // Fallout_default.ini when present. Break ties by remapped FormID.
+    let local = land.base_textures.iter().find_map(|b| esm.resolve_ltex_diffuse(b.ltex_id));
+    let (fallback_tex, fallback_normal) = if let Some(path) = local {
+        (Some(path), None)
+    } else {
+        let default = esm.land_textures.keys().filter_map(|&id| {
+            esm.resolve_ltex_diffuse(id).map(|path| (id, path))
+        }).min_by_key(|(id, path)| {
+            (!path.eq_ignore_ascii_case(r"textures\landscape\dirtwasteland01.dds"), *id)
         });
+        match default {
+            Some((id, path)) => (Some(path), esm.resolve_ltex_normal(id)),
+            None => (None, None),
+        }
+    };
 
     let mut out = Vec::new();
     let mut quad_ltex = [0u32; 4];
@@ -413,7 +420,9 @@ pub fn build_land_batches(
         let base_tex = base_ltex_id
             .and_then(|id| esm.resolve_ltex_diffuse(id))
             .or_else(|| fallback_tex.clone());
-        let base_normal = base_ltex_id.and_then(|id| esm.resolve_ltex_normal(id));
+        let base_normal = base_ltex_id
+            .and_then(|id| esm.resolve_ltex_normal(id))
+            .or_else(|| fallback_normal.clone());
 
         let mut verts = Vec::with_capacity(17 * 17);
         let mut aabb = Aabb::EMPTY;
@@ -603,6 +612,46 @@ fn compute_heightmap_normals(heights: &[f32]) -> Vec<[f32; 3]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_btxt_has_a_stable_visual_fallback_without_inventing_land_materials() {
+        use openbryo_formats::esm::{LandLayer, LandTexture, TextureSet};
+        let mut land = LandData {
+            form_id: 8, heights: Some(vec![0.0; GRID_VERTS * GRID_VERTS]), normals: None,
+            colors: None, base_textures: vec![], alpha_textures: vec![],
+        };
+        let mut esm = crate::rpg::test_dialogue_esm(Default::default());
+        let mut heights = TerrainHeightMap::default();
+        let mut variants = [(9, "other"), (4, "first"), (7, "DirtWasteland01")];
+        for _ in 0..3 {
+            esm.land_textures.clear();
+            for (id, name) in variants {
+                esm.land_textures.insert(id, LandTexture {
+                    form_id: id, edid: name.into(), txst_id: Some(id), icon_fallback: None,
+                    havok_material: 0, friction: 0, restitution: 0, grass_ids: vec![],
+                });
+                esm.texture_sets.insert(id, TextureSet {
+                    form_id: id, edid: name.into(), diffuse: Some(format!("landscape\\{name}.dds")),
+                    normal_map: Some(format!("landscape\\{name}_n.dds")), env_mask: None,
+                    glow_map: None, height_map: None, env_map: None,
+                });
+            }
+            let empty = build_land_batches(&esm, 0, 0, &land, &mut heights);
+            assert_eq!(empty.len(), 4);
+            assert!(empty.iter().all(|b| b.texture_path.as_deref() == Some(r"textures\landscape\dirtwasteland01.dds")
+                && b.material.normal_map.as_deref() == Some(r"textures\landscape\dirtwasteland01_n.dds")));
+            assert_eq!(heights.sample_ltex_id(0., 0.), None);
+            esm.land_textures.remove(&7);
+            assert_eq!(build_land_batches(&esm, 0, 0, &land, &mut heights)[0].texture_path.as_deref(),
+                Some(r"textures\landscape\first.dds"));
+            variants.rotate_left(1);
+        }
+        land.base_textures.push(LandLayer { ltex_id: 9, quadrant: 2, layer: -1, weights: vec![] });
+        let local = build_land_batches(&esm, 0, 0, &land, &mut heights);
+        assert!(local.iter().all(|b| b.texture_path.as_deref() == Some(r"textures\landscape\other.dds")));
+        assert!(local[0].material.normal_map.is_none());
+        assert_eq!(local[2].material.normal_map.as_deref(), Some(r"textures\landscape\other_n.dds"));
+    }
 
     #[test]
     fn height_map_bilinear_sampling_interpolates_cell_grid() {

@@ -4200,7 +4200,10 @@ fn merge_actor_batches(
         }
     };
 
-    let mut map: HashMap<Key, (MeshBatch, SkinBatchRig)> = HashMap::new();
+    // Retain the first NIF occurrence for equal diffuse paths. A bare map
+    // iteration permutes the material groups and their aligned skin rigs.
+    let mut slots: HashMap<Key, usize> = HashMap::new();
+    let mut pairs: Vec<(MeshBatch, SkinBatchRig)> = Vec::new();
     for (b, bind) in batches {
         let key = Key {
             tex: b.texture_path.clone(),
@@ -4210,7 +4213,8 @@ fn merge_actor_batches(
             mat: b.material.key(),
         };
         let rig = make_rig(&b, bind);
-        if let Some((existing, ex_rig)) = map.get_mut(&key) {
+        if let Some(&slot) = slots.get(&key) {
+            let (existing, ex_rig) = &mut pairs[slot];
             let base_v = existing.vertices.len() as u32;
             existing.vertices.extend_from_slice(&b.vertices);
             existing.indices.extend(b.indices.iter().map(|&i| base_v + i));
@@ -4247,10 +4251,10 @@ fn merge_actor_batches(
             ex_rig.bone_weights.extend(rig.bone_weights);
             ex_rig.body_part_mask.extend(rig.body_part_mask);
         } else {
-            map.insert(key, (b, rig));
+            slots.insert(key, pairs.len());
+            pairs.push((b, rig));
         }
     }
-    let mut pairs: Vec<(MeshBatch, SkinBatchRig)> = map.into_values().collect();
     pairs.sort_by(|a, b| a.0.texture_path.cmp(&b.0.texture_path));
     let mut out_batches = Vec::with_capacity(pairs.len());
     let mut out_rigs = Vec::with_capacity(pairs.len());
@@ -4783,6 +4787,41 @@ pub fn apply_facegen_to_head_meshes(
 #[cfg(test)]
 mod blend_tests {
     use super::*;
+
+    #[test]
+    fn actor_batch_ties_follow_source_order_with_their_original_rigs() {
+        let batch = |x: u8, tex: &str, alpha_mode, unlit| {
+            let p = Vec3::new(x as f32, 0., 0.);
+            let mesh = MeshBatch {
+                texture_path: Some(tex.into()), alpha_mode, double_sided: false, unlit,
+                vertices: vec![Vertex { pos: p.to_array(), normal: Vec3::Z.to_array(), uv: [0.; 2], color: [255; 4] }],
+                indices: vec![0, 0, 0], layer: 0, max_draw_dist: 0.,
+                aabb: Aabb { min: p, max: p }, material: MaterialProps::default(),
+            };
+            let rig = NifSkinBinding {
+                bones: vec![("root".into(), Transform::IDENTITY)],
+                src_positions: vec![p], src_normals: vec![Vec3::Z],
+                weights: vec![([0; 4], [255, 0, 0, 0])], body_part_mask: vec![x],
+            };
+            (mesh, Some(rig))
+        };
+        for _ in 0..12 {
+            let (out, rigs) = merge_actor_batches(vec![
+                batch(3, "b", AlphaMode::AlphaTest(80), false),
+                batch(2, "b", AlphaMode::Opaque, false),
+                batch(1, "a", AlphaMode::Opaque, false),
+                batch(4, "b", AlphaMode::Opaque, true),
+                batch(5, "b", AlphaMode::AlphaTest(80), false),
+            ]);
+            assert_eq!(out.len(), 4);
+            assert_eq!(rigs.len(), out.len());
+            assert_eq!(out[1].indices, [0, 0, 0, 1, 1, 1]);
+            for ((mesh, rig), expected) in out.iter().zip(&rigs).zip([&[1][..], &[3, 5], &[2], &[4]]) {
+                assert_eq!(rig.body_part_mask, expected);
+                assert!(mesh.vertices.iter().map(|v| v.pos).eq(rig.src_positions.iter().copied()));
+            }
+        }
+    }
 
     #[test]
     fn active_action_follows_the_resolved_clip_until_completion() {

@@ -177,7 +177,47 @@ pub(crate) fn compute_rebatch_bucket(
     }
 }
 
-pub(crate) fn sort_rebatched(out: &mut [MeshBatch]) {
+/// A stable draw sort can tie even on layer, texture and both XY minima.
+/// Keep the original first occurrence for those ties in both pack and load.
+/// HashMap iteration order would otherwise change the serialized OBCELL.
+pub(crate) struct RebatchGroups {
+    slots: HashMap<RebatchKey, usize>,
+    batches: Vec<MeshBatch>,
+}
+
+impl RebatchGroups {
+    pub(crate) fn new(capacity: usize) -> Self {
+        Self { slots: HashMap::with_capacity(capacity), batches: Vec::with_capacity(capacity) }
+    }
+
+    pub(crate) fn get_or_insert_with(&mut self, key: RebatchKey, build: impl FnOnce() -> MeshBatch) -> &mut MeshBatch {
+        let idx = *self.slots.entry(key).or_insert_with(|| {
+            self.batches.push(build());
+            self.batches.len() - 1
+        });
+        &mut self.batches[idx]
+    }
+
+    pub(crate) fn merge(&mut self, key: RebatchKey, batch: MeshBatch) {
+        if let Some(&idx) = self.slots.get(&key) {
+            let dst = &mut self.batches[idx];
+            let base = dst.vertices.len() as u32;
+            dst.vertices.extend_from_slice(&batch.vertices);
+            dst.indices.extend(batch.indices.iter().map(|i| base + i));
+            dst.aabb.merge(batch.aabb);
+        } else {
+            self.slots.insert(key, self.batches.len());
+            self.batches.push(batch);
+        }
+    }
+
+    pub(crate) fn finish(mut self) -> Vec<MeshBatch> {
+        sort_rebatched(&mut self.batches);
+        self.batches
+    }
+}
+
+fn sort_rebatched(out: &mut [MeshBatch]) {
     out.sort_by(|a, b| {
         let rank = |m: AlphaMode| match m {
             AlphaMode::Opaque => 0u8,
@@ -196,7 +236,7 @@ pub(crate) fn sort_rebatched(out: &mut [MeshBatch]) {
 }
 
 fn rebatch_static(batches: Vec<MeshBatch>, is_interior: bool) -> Vec<MeshBatch> {
-    let mut map: HashMap<RebatchKey, MeshBatch> = HashMap::with_capacity(batches.len());
+    let mut groups = RebatchGroups::new(batches.len());
 
     for mut b in batches {
         if b.indices.is_empty() || b.vertices.is_empty() {
@@ -220,25 +260,9 @@ fn rebatch_static(batches: Vec<MeshBatch>, is_interior: bool) -> Vec<MeshBatch> 
             material_key: b.material.key(),
         };
 
-        match map.get_mut(&key) {
-            Some(dst) => {
-                let base = dst.vertices.len() as u32;
-                dst.vertices.extend_from_slice(&b.vertices);
-                dst.indices.reserve(b.indices.len());
-                for &idx in &b.indices {
-                    dst.indices.push(base + idx);
-                }
-                dst.aabb.merge(b.aabb);
-            }
-            None => {
-                map.insert(key, b);
-            }
-        }
+        groups.merge(key, b);
     }
-
-    let mut out: Vec<MeshBatch> = map.into_values().collect();
-    sort_rebatched(&mut out);
-    out
+    groups.finish()
 }
 
 /// Optimize a single NIF-local static mesh batch before inserting it into `statics.obstm`.
@@ -481,6 +505,26 @@ mod tests {
         }
         for v in &batch.vertices {
             assert!(v.pos[0].is_finite() && v.pos[1].is_finite() && v.pos[2].is_finite());
+        }
+    }
+
+    #[test]
+    fn rebatching_equal_xy_terrain_groups_is_stable_including_normals() {
+        let mut first = make_bumpy_grid(2);
+        first.layer = -1;
+        let mut second = first.clone();
+        second.material.normal_map = Some("rock_n.dds".into());
+        let mut third = first.clone();
+        third.double_sided = true;
+        for _ in 0..12 {
+            let result = rebatch_static(vec![second.clone(), third.clone(), first.clone(), second.clone()], false);
+            assert_eq!(result.len(), 3);
+            assert_eq!(result[0].material.normal_map, second.material.normal_map);
+            assert!(result[1].double_sided);
+            assert!(result[2].material.normal_map.is_none() && !result[2].double_sided);
+            let n = second.vertices.len() as u32;
+            assert!(result[0].indices.iter().copied().eq(second.indices.iter().copied()
+                .chain(second.indices.iter().map(|i| n + i))));
         }
     }
 
