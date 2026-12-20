@@ -14,7 +14,7 @@ const VMS21: u32 = 0x0011_0a63;
 const VMS46: u32 = 0x0014_0c3b;
 
 fn has_ledger(v: &View<'_>) -> bool {
-    v.rpg.item_count(LEDGER) > 0 || v.rpg.notes.contains(&LEDGER)
+    v.rpg.has_note(v.esm, LEDGER)
 }
 
 pub(super) fn at_desk(v: &View<'_>) -> bool {
@@ -111,7 +111,7 @@ pub(super) fn observe(
             .find(|d| d.refr_form_id == ROOM)
             .map(|d| d.is_open),
         ledger: v.rpg.item_count(LEDGER),
-        note: v.rpg.notes.contains(&LEDGER),
+        note: has_ledger(v),
         dialogue: match v.overlay {
             crate::AppOverlay::Dialogue(d)
                 if matches!(
