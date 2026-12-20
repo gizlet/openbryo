@@ -357,6 +357,9 @@ pub struct PackedDataset {
     extra_data_dirs: Vec<PathBuf>,
     manifest: PackManifest,
     pack_file_map: HashMap<String, PathBuf>,
+    /// Older baked cells omitted NOTE items from CONT. Recover only directly
+    /// authored defaults from the loaded index, never from save-state inventories.
+    container_notes: OnceLock<HashMap<u32, Vec<(u32, u32)>>>,
     interior_by_edid_lower: HashMap<String, usize>,
     interior_by_name_lower: HashMap<String, usize>,
     cell_by_key_lower: HashMap<String, usize>,
@@ -575,6 +578,7 @@ impl PackedDataset {
             extra_data_dirs,
             manifest,
             pack_file_map,
+            container_notes: OnceLock::new(),
             interior_by_edid_lower,
             interior_by_name_lower,
             cell_by_key_lower,
@@ -827,7 +831,35 @@ impl PackedDataset {
         if let Some(path) = self.pack_file_map.get(crate::package_dialogue::FILE_NAME) {
             crate::package_dialogue::load(&mut esm, path)?;
         }
+        self.container_notes.get_or_init(|| {
+            let mut defaults = HashMap::new();
+            for (&base, cont) in &esm.containers {
+                for &(id, count) in &cont.items {
+                    if count <= 0 || !esm.is_note(id) { continue; }
+                    let rows: &mut Vec<(u32, u32)> = defaults.entry(base).or_default();
+                    let qty = count.min(50) as u32;
+                    if let Some((_, n)) = rows.iter_mut().find(|(item, _)| *item == id) {
+                        *n = n.saturating_add(qty);
+                    } else {
+                        rows.push((id, qty));
+                    }
+                }
+            }
+            defaults
+        });
         Ok(esm)
+    }
+
+    fn restore_container_notes(&self, containers: &mut [openbryo_world::scene::ContainerInstance]) {
+        let Some(defaults) = self.container_notes.get() else { return };
+        for c in containers {
+            let Some(notes) = defaults.get(&c.base_id) else { continue };
+            for &(id, count) in notes {
+                if !c.initial_items.iter().any(|&(item, _)| item == id) {
+                    c.initial_items.push((id, count));
+                }
+            }
+        }
     }
 
     /// Look up a pre-baked cell entry matching `target` in `world_edid` in O(1).
@@ -962,7 +994,9 @@ impl PackedDataset {
         };
         let path = self.resolve_pack_file(&format!("cells/{}.obcell", entry.key));
         let bytes = fs::read(path)?;
-        crate::obcell::decode_chunk(&bytes, self.statics.as_ref(), &is_enabled, (gx, gy)).map(Some)
+        let mut chunk = crate::obcell::decode_chunk(&bytes, self.statics.as_ref(), &is_enabled, (gx, gy))?;
+        self.restore_container_notes(&mut chunk.containers);
+        Ok(Some(chunk))
     }
 
     /// Open the requested exterior window, decoding the largest packed cells
@@ -1032,7 +1066,9 @@ impl PackedDataset {
     /// instances from `statics.obstm` when present, or decoding v13–v16 cells directly).
     pub fn load_scene_entry(&self, entry: &PackedCellEntry) -> Result<Scene> {
         let cell_path = self.resolve_pack_file(&format!("cells/{}.obcell", entry.key));
-        read_scene_file_with_statics(&cell_path, self.statics.as_ref())
+        let mut scene = read_scene_file_with_statics(&cell_path, self.statics.as_ref())?;
+        self.restore_container_notes(&mut scene.containers);
+        Ok(scene)
     }
 
     /// Load a pre-baked `Scene` while filtering v17+ `StaticMeshInstance` entries through `is_enabled`.
@@ -1042,7 +1078,9 @@ impl PackedDataset {
         is_enabled: F,
     ) -> Result<Scene> {
         let cell_path = self.resolve_pack_file(&format!("cells/{}.obcell", entry.key));
-        read_scene_file_with_statics_filtered(&cell_path, self.statics.as_ref(), is_enabled)
+        let mut scene = read_scene_file_with_statics_filtered(&cell_path, self.statics.as_ref(), is_enabled)?;
+        self.restore_container_notes(&mut scene.containers);
+        Ok(scene)
     }
 
     /// Inspect schema version & static mesh instance records of a packed cell without decoding geometry.

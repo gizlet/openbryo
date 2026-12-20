@@ -6962,11 +6962,9 @@ mod tests {
         assert_eq!(dec.ammo_effects[&0x7201].value, 15.0);
         assert_eq!(dec.faction_records[&0x7601].reactions[0].group_combat_reaction, 1);
 
-        // Verify live Pack v13 (`PackedData-zh-mojave`) backward compatibility if present locally!
-        let v13_pack = Path::new(
-            "/Users/idy/Claude/.local/sessions/194b992b-bfb9-4a0e-b979-893d4c5763df/pr20-verify/PackedData-zh-mojave",
-        );
-        if v13_pack.join(".openbryo/pack.json").is_file() {
+        if let Some(v13_pack) = std::env::var_os("OPENBRYO_PACK_V13") {
+            let v13_pack = PathBuf::from(v13_pack);
+            assert!(v13_pack.is_dir(), "OPENBRYO_PACK_V13 must name a pack directory");
             let ds = crate::runtime::PackedDataset::try_open(v13_pack).unwrap().unwrap();
             assert_eq!(ds.manifest().version, 13);
             let idx = ds.load_esm_index().unwrap();
@@ -7159,25 +7157,22 @@ mod tests {
         assert_eq!(w.parent_map_offset, [-20_500.0, 88_000.0]);
         assert!(dec.world_for_cell_id(0x0013_B309).is_some());
 
-        // Real legacy Pack v17 & v13 index.obidx backward compatibility check (when present locally).
-        for legacy in [
-            "/Users/idy/Claude/.local/sessions/194b992b-bfb9-4a0e-b979-893d4c5763df/pr28-verify/PackedData-zh-multiworld-v18/.openbryo/index.obidx",
-            "/Users/idy/Claude/.local/sessions/194b992b-bfb9-4a0e-b979-893d4c5763df/pr26-verify/PackedData-zh-mojave-v17/.openbryo/index.obidx",
-            "/Users/idy/Claude/.local/sessions/194b992b-bfb9-4a0e-b979-893d4c5763df/pr20-verify/PackedData-zh-mojave/.openbryo/index.obidx",
-        ] {
-            let p = Path::new(legacy);
-            if p.is_file() {
-                let ldec = read_esm_index_file(p, PathBuf::new()).expect("decode legacy obidx");
-                assert!(!ldec.worlds.is_empty());
-                assert_eq!(ldec.default_world().unwrap().edid, "WastelandNV");
-                assert!(ldec.enable_parents.is_empty());
-                assert!(ldec.initially_disabled_refs.is_empty());
-                let raw = fs::read(p).unwrap();
-                let ver = u32::from_le_bytes(raw[8..12].try_into().unwrap());
-                if ver < 18 {
-                    assert!((ldec.worlds[0].parent_map_scale - 1.0).abs() < 1e-5);
-                    assert_eq!(ldec.worlds[0].parent_world_id, None);
-                }
+        for expected in [18, 17, 13] {
+            let key = format!("OPENBRYO_PACK_V{expected}");
+            let Some(dir) = std::env::var_os(&key).map(PathBuf::from) else { continue };
+            assert!(dir.is_dir(), "{key} must name a pack directory");
+            let p = dir.join(".openbryo/index.obidx");
+            let ldec = read_esm_index_file(&p, PathBuf::new()).expect("decode legacy obidx");
+            assert!(!ldec.worlds.is_empty());
+            assert_eq!(ldec.default_world().unwrap().edid, "WastelandNV");
+            assert!(ldec.enable_parents.is_empty());
+            assert!(ldec.initially_disabled_refs.is_empty());
+            let raw = fs::read(p).unwrap();
+            let ver = u32::from_le_bytes(raw[8..12].try_into().unwrap());
+            assert_eq!(ver, expected);
+            if ver < 18 {
+                assert!((ldec.worlds[0].parent_map_scale - 1.0).abs() < 1e-5);
+                assert_eq!(ldec.worlds[0].parent_world_id, None);
             }
         }
     }

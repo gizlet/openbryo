@@ -595,15 +595,8 @@ pub fn run_test_m9_1(
     }
     let _ = std::fs::remove_dir_all(&tmp_dir);
 
-    // Verify backward compatibility with existing Pack v25 full-map pack if present on disk!
-    let v25_path = Path::new(
-        "/Users/idy/Claude/.local/sessions/194b992b-bfb9-4a0e-b979-893d4c5763df/m7b-fullpack/data",
-    );
-    let mut v25_msg = "not present locally".to_string();
-    if v25_path.is_dir() {
-        let ds = PackedDataset::try_open(v25_path)
-            .map_err(|e| format!("v25 try_open failed: {e}"))?
-            .ok_or("v25 path did not detect as PackedDataset")?;
+    let mut v25_msg = "not configured".to_string();
+    if let Some(ds) = crate::legacy_pack_test::open(25)? {
         let v25_ver = ds.manifest().version;
         let _v25_esm = ds
             .load_esm_index()

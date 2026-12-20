@@ -19,7 +19,7 @@
 //! 5. Long-Save v14 stress (50 sequential Save/Load round-trips across all 17 previously dropped
 //!    `RpgState` fields + companions + dismembered corpses + DLC refs), Load-Order permutation
 //!    remapping (`[Base, DLC_A, DLC_B]` -> `[Base, DLC_B, DLC_A]`), Save v13 backward compat,
-//!    and Pack v25 backward compat (`m7b-fullpack/data`).
+//!    and Pack v25 backward compat (`OPENBRYO_PACK_V25`).
 //! 6. 2 `640×480` Desktop verification screenshots (`gore_dismemberment_desktop.png` and
 //!    `mine_pgre_desktop.png`) saved when `OPENBRYO_M11_SHOTS_DIR` is set.
 
@@ -1799,19 +1799,9 @@ fn verify_pillar_5_save_v14_and_compat(esm: &EsmIndex) -> Result<(), String> {
         return Err("legacy SaveData v13 backward compat failed".into());
     }
 
-    // 5d. Pack v25 backward compat check (`m7b-fullpack/data`)
-    let legacy_pack_dir = std::env::var("OPENBRYO_M11_LEGACY_PACK")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| {
-            PathBuf::from(
-                "/Users/idy/Claude/.local/sessions/194b992b-bfb9-4a0e-b979-893d4c5763df/m7b-fullpack/data",
-            )
-        });
-    let mut v25_note = String::from("not present on disk");
-    if legacy_pack_dir.is_dir() {
-        let ds = PackedDataset::try_open(&legacy_pack_dir)
-            .map_err(|e| format!("Pack v25 open {}: {e}", legacy_pack_dir.display()))?
-            .ok_or("m7b-fullpack/data was not recognized as a PackedDataset")?;
+    // 5d. Verify saves against an original v25 installation when supplied.
+    let mut v25_note = String::from("not configured");
+    if let Some(ds) = crate::legacy_pack_test::open(25)? {
         let ver = ds.manifest().version;
         let idx = ds.load_esm_index().map_err(|e| format!("Pack v25 obidx: {e}"))?;
         let sc = ds

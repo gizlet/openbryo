@@ -6,6 +6,8 @@ Keep game files, generated packs, saves, logs, input recordings and screenshots 
 
 Use one commit and one data set per comparison. The `DATA` variable below points to a user-provided PC Data directory. `RUNS` points to a writable workspace with room for the pack, isolated profiles and evidence. On macOS, install SDL2 and use an active graphical login for controller and frame runs.
 
+For backward compatibility checks, point `OPENBRYO_PACK_V13`, `OPENBRYO_PACK_V17`, `OPENBRYO_PACK_V18`, `OPENBRYO_PACK_V25` and `OPENBRYO_PACK_V29` at the corresponding private pack roots before running the commands below. The first three exercise the historical index decoders in the workspace tests. The last two exercise installed assets in the component suite. A configured directory must contain the requested version. An unset variable leaves that sample untested. `OPENBRYO_M11_LEGACY_PACK` remains an alias for v25.
+
 ```sh
 export GIT_SHA="$(git rev-parse HEAD)"
 cargo test --locked --workspace --release

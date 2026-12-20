@@ -18,7 +18,7 @@
 //!    directional rotation + `PointLight::falloff`.
 //! 7. Pack v27 roundtrip (`obidx` `EFSH` + `TXST` `TX01..TX05`, `obcell` spare `0x40` flag for
 //!    non-default `MaterialProps` + 0-byte overhead when default + `PointLight::falloff`) and Pack
-//!    v25 backward compatibility against `m7b-fullpack/data`.
+//!    v25 backward compatibility against `OPENBRYO_PACK_V25`.
 
 use std::collections::HashSet;
 use std::path::Path;
@@ -593,21 +593,9 @@ pub fn run_test_m10a(
 
     // Verify backward compatibility with existing Pack v25 (m7b) AND Pack v29 (m11) full packs!
     let mut compat_msgs = Vec::new();
-    for (label, raw_path) in [
-        (
-            "v25",
-            "/Users/idy/Claude/.local/sessions/194b992b-bfb9-4a0e-b979-893d4c5763df/m7b-fullpack/data",
-        ),
-        (
-            "v29",
-            "/Users/idy/Claude/.local/sessions/194b992b-bfb9-4a0e-b979-893d4c5763df/m11-fullpack/data",
-        ),
-    ] {
-        let p = Path::new(raw_path);
-        if p.is_dir() {
-            let ds = PackedDataset::try_open(p)
-                .map_err(|e| format!("{label} try_open failed: {e}"))?
-                .ok_or_else(|| format!("{label} path did not detect as PackedDataset"))?;
+    for version in [25, 29] {
+        let label = format!("v{version}");
+        if let Some(ds) = crate::legacy_pack_test::open(version)? {
             let ver = ds.manifest().version;
             let _esm = ds
                 .load_esm_index()
@@ -627,7 +615,7 @@ pub fn run_test_m10a(
                 vm_count,
             ));
         } else {
-            compat_msgs.push(format!("{label}: not present locally"));
+            compat_msgs.push(format!("{label} not configured"));
         }
     }
 
