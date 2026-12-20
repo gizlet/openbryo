@@ -94,9 +94,16 @@ fn score(info: &DialogueInfo, view: &View<'_>, plan: &Plan, current: u32) -> Opt
     let mut other_route = false;
     let mut advances = false;
     for script in info.result_scripts.iter().chain(&info.end_scripts) {
-        if [FN_SHOW_BARTER_MENU, FN_SHOW_REPAIR_MENU]
-            .iter()
-            .any(|&op| scda_calls_function(&script.bytecode, op))
+        if [
+            FN_SHOW_BARTER_MENU,
+            FN_SHOW_REPAIR_MENU,
+            openbryo_world::script::FN_SHOW_CARAVAN_MENU,
+            openbryo_world::script::FN_SHOW_BLACKJACK_MENU_PARAMS,
+            openbryo_world::script::FN_SHOW_ROULETTE_MENU_PARAMS,
+            openbryo_world::script::FN_SHOW_SLOT_MACHINE_MENU_PARAMS,
+        ]
+        .iter()
+        .any(|&op| scda_calls_function(&script.bytecode, op))
         {
             return None;
         }
@@ -259,6 +266,40 @@ fn conversation(
                     }
                 }
             }
+            // Some main-story topics are only learned in conversation
+            // (INFO::NAME), or have an intermediate linked reply. Follow
+            // these edges in the ESM, without acting on unoffered replies.
+            if !plan.route.local() && rank < 8 && !leave {
+                let mut seen = s.visited_dials.clone();
+                let mut frontier = vec![info];
+                for depth in 1..=4 {
+                    let mut next = Vec::new();
+                    for src in frontier {
+                        for &dial in src.linked_topics.iter().chain(&src.add_topics) {
+                            if !seen.insert(dial) {
+                                continue;
+                            }
+                            for &index in dialogue.topic_infos.get(&dial).into_iter().flatten() {
+                                let linked = &dialogue.infos[index];
+                                if !eligible(linked)
+                                    || (linked.is_say_once()
+                                        && view.rpg.said_infos.contains(&linked.form_id))
+                                {
+                                    continue;
+                                }
+                                if let Some(value) = score(linked, view, plan, id) {
+                                    rank = rank.max(value.saturating_sub(depth));
+                                    next.push(linked);
+                                }
+                            }
+                        }
+                    }
+                    if next.is_empty() || rank >= 8 {
+                        break;
+                    }
+                    frontier = next;
+                }
+            }
             if c.skill_check.is_some() && rank >= 8 {
                 rank += 1;
             }
@@ -277,8 +318,16 @@ fn conversation(
         })?;
     if next == s.selected {
         println!(
-            "[route] speaker={} INFO={:?} choice={next}",
-            s.speaker_edid, s.choices[next].info_form_id
+            "[route] speaker={} INFO={:?} choice={next} topics={:?}",
+            s.speaker_edid,
+            s.choices[next].info_form_id,
+            s.choices
+                .iter()
+                .map(|c| dialogue
+                    .topics
+                    .get(&c.dial_id)
+                    .map_or("exit", |t| t.edid.as_str()))
+                .collect::<Vec<_>>()
         );
     }
     Ok(row(s.selected, next, CONTROLLER_BUTTON_A))
