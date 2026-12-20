@@ -7,7 +7,7 @@ repository.workspace = true
 
 [dependencies]
 game-kit-gfx.workspace = true
-game-kit-host.workspace = true
+game-kit-host = { workspace = true, features = ["sdl", "font", "audio"] }
 openbryo-formats.workspace = true
 openbryo-world.workspace = true
 openbryo-pack.workspace = true
