@@ -67,6 +67,15 @@ OPENBRYO_SOURCE_DATA="$DATA" OPENBRYO_DATA="$RUNS/packed" OPENBRYO_KING_SAVE="$S
   -- --ignored --nocapture --test-threads=1
 ```
 
+To check scripted greetings against older saves with pending dialogue packages, set `REGIS_RETURN` to the NCR autosave just outside the Great Khan Longhouse after taking Karl’s journal. Its sibling `autosave.json.bak` must be the preceding interior save. Set `VICTOR_RETURN` to the House autosave on returning to the Lucky 38 casino after the Fort. The tests read these saves without writing them. They check four exterior streaming crossings and a save restore for Regis, then a fresh activation and the elevator menu for Victor.
+
+```sh
+OPENBRYO_SOURCE_DATA="$DATA" OPENBRYO_DATA="$RUNS/packed" \
+  OPENBRYO_REGIS_SAVE="$REGIS_RETURN" OPENBRYO_VICTOR_SAVE="$VICTOR_RETURN" \
+  cargo test --locked --release -p openbryo-app --test scripted_greetings \
+  -- --ignored --nocapture --test-threads=1
+```
+
 The patrol check compares source and installed actions, linked references and repeat flags, then waits through four stops and nine recorded lines in each format. The breathing check exercises the reward, equipment changes, two 75-second dives and removal of the effect. The streaming check compares triangle placement, collision buckets, terrain, actor references and geometry with full per-tile decoding.
 
 ## Controller runs
