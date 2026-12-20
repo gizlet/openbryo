@@ -283,6 +283,31 @@ impl Pilot {
     ) -> Result<Option<(u32, Goal)>, String> {
         let Some(w) = v.world else { return Ok(None) };
         let id = q.form_id;
+        // The testimony completes VMQ01, but the hostage exchange can still
+        // be active. Resolve its actual Jessup and Monroe targets before the
+        // long walk to Freeside, and let the game issue the outcome reward.
+        if q.edid == "VMQTops" && obj.is_some_and(|o| matches!(o.index, 5 | 10)) {
+            if let Some(exchange) = v.esm.find_quest_by_edid("VMS20") {
+                let pending = exchange
+                    .objectives
+                    .iter()
+                    .find(|o| matches!(o.index, 15 | 70) && active(v, exchange.form_id, o.index));
+                if let Some(o) = pending {
+                    if o.index == 15 && v.rpg.skill(crate::Skill::Speech) < 45 {
+                        return Err(format!(
+                            "Insufficient Speech for the hostage release: {}/45, level {} XP {}/{}",
+                            v.rpg.skill(crate::Skill::Speech),
+                            v.rpg.level,
+                            v.rpg.xp,
+                            v.rpg.xp_next
+                        ));
+                    }
+                    return Ok(o.target_refs.iter().find_map(|&rid| {
+                        target(v, rid, false, false).map(|(goal, _)| (rid, goal))
+                    }));
+                }
+            }
+        }
         // Approach the first checkpoint on the road side of Primm's walls.
         // These are named landmarks in the player's data, used only for walking.
         let road =

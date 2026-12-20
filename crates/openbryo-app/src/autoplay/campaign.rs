@@ -158,6 +158,7 @@ pub(super) struct Campaign {
     pilot: pilot::Pilot,
     last_target: Option<(usize, u16, Option<i32>)>,
     last_hp: Option<f32>,
+    last_exchange: Option<(u16, bool, bool, bool)>,
     checks: Vec<String>,
     battle_frame: Option<u64>,
     faction_line: Option<(String, u64, u32)>,
@@ -260,6 +261,22 @@ impl Campaign {
         if let Some(&id) = plan.quests.get(e.index) {
             let q = &view.esm.quests[&id];
             let completed = done(id);
+            if q.edid == "VMQTops" {
+                if let Some(exchange) = view.esm.find_quest_by_edid("VMS20") {
+                    let qid = exchange.form_id;
+                    let state = (
+                        r.quest_stage(qid),
+                        active(view, qid, 15),
+                        active(view, qid, 70),
+                        done(qid),
+                    );
+                    if self.last_exchange != Some(state) {
+                        println!("[route] VMS20 f={frame} stage={} negotiate={} return={} done={} level={} xp={}/{} speech={} science={}",
+                            state.0,state.1,state.2,state.3,r.level,r.xp,r.xp_next,r.skill(crate::Skill::Speech),r.skill(crate::Skill::Science));
+                        self.last_exchange = Some(state);
+                    }
+                }
+            }
             if q.edid == "VMQTops" && r.quest_stage(id) == 20 && frame % 150 == 0 {
                 if let Some(trigger) = w
                     .scene

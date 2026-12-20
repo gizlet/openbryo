@@ -166,6 +166,27 @@ pub(super) fn check_persuasion(esm: &crate::EsmIndex) {
                 scda_calls_function(&script.bytecode, openbryo_world::script::FN_REWARD_XP)
             }));
     }
+    let release = speech(id("VFreeformBoulderCityBCJessupTopic042"), 45.);
+    let exchange = esm.find_quest_by_edid("VMS20").unwrap();
+    for (name, dest) in [
+        ("VFreeformBoulderCityBCJessupTopic022", release.dial_id),
+        (
+            "VFreeformBoulderCityBCLieutenantMonroeTopic015",
+            id("VFreeformBoulderCityBCLieutenantMonroeTopic031"),
+        ),
+    ] {
+        assert!(db.topic_infos[&id(name)]
+            .iter()
+            .any(|&i| db.infos[i].linked_topics.contains(&dest)));
+    }
+    let mut return_to_monroe = false;
+    for script in release.result_scripts.iter().chain(&release.end_scripts) {
+        effects(script, |op, quest, n| {
+            return_to_monroe |=
+                op == FN_SET_OBJECTIVE_DISPLAYED && quest == exchange.form_id && n == Some(70);
+        });
+    }
+    assert!(return_to_monroe);
     let question = id("VDialogueBennyBennyTopic012");
     let challenge = speech(id("VDialogueBennyBennyTopic022"), 35.);
     assert!(db.infos.iter().any(|i| {
@@ -268,6 +289,15 @@ pub(super) fn conversation(
             if view.esm.quests[&id].edid == "VMQTops" {
                 let edid = topic.map_or("", |t| t.edid.as_str());
                 rank = rank.max(match edid {
+                    // Ask for the hostages' release and honor the agreement.
+                    "VFreeformBoulderCityBCJessupTopic022"
+                    | "VFreeformBoulderCityBCJessupTopic042"
+                        if view.rpg.skill(crate::Skill::Speech) >= 45 =>
+                    {
+                        16
+                    }
+                    "VFreeformBoulderCityBCLieutenantMonroeTopic015"
+                    | "VFreeformBoulderCityBCLieutenantMonroeTopic031" => 16,
                     super::GREETER_TOPIC if view.rpg.skill(crate::Skill::Science) >= 80 => 12,
                     // The top-level list can also contain a skill reply from
                     // later in this chain. Ask the question before using it.

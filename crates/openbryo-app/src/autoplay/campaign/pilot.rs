@@ -231,10 +231,19 @@ impl Pilot {
             AppOverlay::LevelUp(lu)
                 if !plan.route.local() && lu.step == 0 && lu.points_remaining > 0 =>
             {
-                // Prioritize the Deputy's Speech reply and the Strip greeter's
-                // Science check using only points visible in the level-up menu.
+                // Earn Speech 40 in Primm and 45 for the hostage exchange.
+                // Spend the negotiated reward on Science at the next level.
+                let speech = if v
+                    .esm
+                    .find_quest_by_edid("VMS20")
+                    .is_some_and(|q| active(v, q.form_id, 15))
+                {
+                    45
+                } else {
+                    40
+                };
                 for (skill, needed) in [
-                    (Skill::Speech, 40),
+                    (Skill::Speech, speech),
                     (Skill::Science, 80),
                     (Skill::Speech, 100),
                 ] {
@@ -697,16 +706,20 @@ pub(super) fn check_route_metadata(esm: &crate::EsmIndex) {
         "Missing Novac perk-gated follow-up to Boulder City"
     );
 
-    // The Strip entrance remains locked until the game runs an eligible
-    // response. Check that the offered skill threshold is attainable at
-    // level four from the same SPECIAL and tag choices used in the menus.
+    // Check that the thresholds are attainable from the same SPECIAL and
+    // tag choices, including the next level after negotiating in Boulder City.
     let rules = openbryo_world::layer3::GmstRules::from_esm(esm);
     assert_eq!(MAIN_BUILD.iter().sum::<u8>(), 40);
     let tagged =
         |skill| openbryo_world::rpg::compute_base_skill(MAIN_BUILD, skill) + rules.tag_skill_bonus;
-    let cost =
-        40u8.saturating_sub(tagged(Skill::Speech)) + 80u8.saturating_sub(tagged(Skill::Science));
-    assert!(u32::from(cost) <= 3 * (rules.level_up_skill_base + u32::from(MAIN_BUILD[4]) / 2));
+    let budget = rules.level_up_skill_base + u32::from(MAIN_BUILD[4]) / 2;
+    let cost = |speech: u8, science: u8| {
+        u32::from(speech.saturating_sub(tagged(Skill::Speech)))
+            + u32::from(science.saturating_sub(tagged(Skill::Science)))
+    };
+    assert!(cost(40, 0) <= budget);
+    assert!(cost(45, 0) <= 3 * budget);
+    assert!(cost(50, 80) <= 4 * budget);
     assert!(dialogue.infos.iter().any(|i| {
         dialogue
             .topics
@@ -733,6 +746,7 @@ pub(super) fn check_route_metadata(esm: &crate::EsmIndex) {
         ("VMS16", &[5, 10, 20, 30, 40, 45, 50, 65][..]),
         ("VMS16b", &[20, 10, 15][..]),
         ("VMQ01", &[30, 34, 45, 60][..]),
+        ("VMS20", &[15, 70][..]),
         ("VMQTops", &[10][..]),
     ] {
         let q = esm.find_quest_by_edid(name).unwrap();
