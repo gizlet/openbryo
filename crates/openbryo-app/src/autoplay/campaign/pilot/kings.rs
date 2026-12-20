@@ -67,6 +67,21 @@ impl super::Pilot {
     }
 }
 
+// Pacer and his followers break with the Kings at the end of the argument.
+// Firing through the King's supporters can turn them against the courier.
+// Let the King defend the deal, then take the front exit for the report.
+pub(super) fn crossfire(v: &View<'_>, q: &QuestRecord) -> bool {
+    q.edid == "VMS29"
+        && v.rpg.completed_objectives.contains(&(q.form_id, 70))
+        && (active(v, q.form_id, 75) || active(v, q.form_id, 90))
+        && v.world.is_some_and(|w| {
+            w.scene
+                .swing_doors
+                .iter()
+                .any(|d| d.refr_form_id == STAGE_DOOR)
+        })
+}
+
 fn needs_admission(v: &View<'_>) -> bool {
     v.world.is_some_and(|w| {
         w.scene.swing_doors.iter().any(|door| {

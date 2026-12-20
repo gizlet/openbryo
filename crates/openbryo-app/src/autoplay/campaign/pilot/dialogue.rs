@@ -326,7 +326,16 @@ pub(super) fn conversation(
             if topic.is_some_and(|t| t.edid.to_ascii_lowercase().contains("debug")) {
                 return None;
             }
-            if s.visited_dials.contains(&c.dial_id) {
+            if s.visited_dials.contains(&c.dial_id)
+                && !(view.esm.quests[&id].edid == "VMQ05"
+                    && s.current_linked.contains(&c.dial_id)
+                    && super::republic::counteroffer(
+                        view,
+                        s.speaker_ref_id,
+                        s.current_info_id,
+                        c.info_form_id,
+                    ))
+            {
                 return None;
             }
             let info = c.info_idx.and_then(|index| dialogue.infos.get(index))?;
@@ -421,6 +430,7 @@ pub(super) fn conversation(
             }
             if view.esm.quests[&id].edid == "VMQ05" {
                 rank = rank.max(super::republic::priority(edid));
+                rank = rank.max(super::republic::offer(view, s.speaker_ref_id, info.form_id));
             }
             // Some of the casino's legitimate opportunities are with people
             // other than the marked target. Only consider the actual eligible
