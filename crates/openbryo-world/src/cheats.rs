@@ -6,8 +6,7 @@
 
 use openbryo_formats::esm::EsmIndex;
 
-use crate::actors::{ActorInstance, ActorRaidRole};
-use crate::rpg::{ActorAiState, ActorRuntime, RpgState, Skill, TownRecruitKind, BOBBY_PIN_FORM_ID};
+use crate::rpg::{RpgState, BOBBY_PIN_FORM_ID};
 
 /// `--cheats` Trainer helper: grants the full Chapter 1 weapons & supplies test kit
 /// (9mm Pistol, Varmint Rifle, 10mm Pistol, 10x Dynamite, 200 rounds each, 10 Stimpaks, 10 Bobby Pins).
@@ -105,99 +104,43 @@ pub fn new_game_with_test_kit(esm: &EsmIndex) -> RpgState {
     s
 }
 
-/// Test-only helper for legacy street-battle regression tests that stage synthetic raid squads
-/// without running the full `VMS16`/`VMS16b` ESM dialogue trees.
-pub fn sync_test_raid_actors(
-    actors: &[ActorInstance],
-    runtimes: &mut [ActorRuntime],
-    rpg: &RpgState,
-) {
-    for (actor, rt) in actors.iter().zip(runtimes.iter_mut()) {
-        if rt.state == ActorAiState::Dead || rpg.dead_actors.contains(&actor.form_id) {
-            continue;
-        }
-        let good_battle = rpg.gunfight_started && !rpg.gunfight_victory;
-        let evil_battle = rpg.evil_raid_started && !rpg.evil_raid_victory;
-        let any_battle = good_battle || evil_battle;
-        match actor.raid_role {
-            ActorRaidRole::Normal => {}
-            ActorRaidRole::RaidAttacker => {
-                if any_battle {
-                    if rt.state == ActorAiState::Inactive {
-                        rt.state = ActorAiState::Idle;
-                        rt.update_aabb_public(actor);
-                    }
-                    rt.hostile = good_battle;
-                } else {
-                    rt.state = ActorAiState::Inactive;
-                    rt.hostile = false;
-                }
-            }
-            ActorRaidRole::RaidDefender => {
-                if any_battle {
-                    if rt.state == ActorAiState::Inactive {
-                        rt.state = ActorAiState::Idle;
-                        rt.update_aabb_public(actor);
-                    }
-                    rt.hostile = evil_battle;
-                } else {
-                    rt.state = ActorAiState::Inactive;
-                    rt.hostile = false;
-                }
-            }
-            ActorRaidRole::CompanionFollower => {
-                if rpg.sunny_following && !any_battle {
-                    if rt.state == ActorAiState::Inactive {
-                        rt.state = ActorAiState::Follow;
-                        rt.following_player = true;
-                        rt.hostile = false;
-                        rt.update_aabb_public(actor);
-                    }
-                } else {
-                    rt.state = ActorAiState::Inactive;
-                    rt.following_player = false;
-                }
-            }
-        }
-    }
+/// Debug / screenshot helper: run a quest stage's real `QUST` result script by EDID
+/// (e.g. `VMS16` 70 starts *Ghost Town Gunfight* via its own `SetEnemy`/`SetAlly`/`Enable`).
+/// NEVER invoked by normal gameplay.
+pub fn debug_run_quest_stage(
+    esm: &EsmIndex,
+    rpg: &mut RpgState,
+    quest_edid: &str,
+    stage: i16,
+) -> Option<crate::script::ScriptExecReport> {
+    let q = esm.find_quest_by_edid(quest_edid)?;
+    Some(crate::script::run_quest_stage(esm, rpg, q.form_id, stage))
 }
 
-/// Test-only helper for legacy Goodsprings combat fixtures (NEVER invoked during normal gameplay).
-pub fn recruit_test_townsfolk(
-    rpg: &mut RpgState,
+/// Debug / screenshot helper: split living scene actors into those the data-driven faction
+/// model makes hostile to the player and non-creature actors allied/friendly to the player.
+pub fn debug_combat_sides(
     esm: &EsmIndex,
-    kind: TownRecruitKind,
-) -> Result<(), String> {
-    match kind {
-        TownRecruitKind::EasyPete => {
-            if rpg.skill(Skill::Explosives) < 25 {
-                return Err("Requires Explosives 25".into());
-            }
-            if !rpg.recruited_easy_pete {
-                rpg.recruited_easy_pete = true;
-                if let Some(d) = esm.find_weapon_by_edid("WeapNVDynamite") {
-                    rpg.add_item(esm, d.form_id, 5);
-                }
-            }
+    rpg: &RpgState,
+    actors: &[crate::actors::ActorInstance],
+    runtimes: &[crate::rpg::ActorRuntime],
+) -> (Vec<usize>, Vec<usize>) {
+    let env = crate::combat::CombatEnv::new(Some(esm), rpg, actors);
+    let mut hostile = Vec::new();
+    let mut allies = Vec::new();
+    for (i, (a, rt)) in actors.iter().zip(runtimes.iter()).enumerate() {
+        if !rt.is_alive_active() {
+            continue;
         }
-        TownRecruitKind::Chet => {
-            if rpg.skill(Skill::Barter) < 25 {
-                return Err("Requires Barter 25".into());
+        if env.attacks_player(i) {
+            hostile.push(i);
+        } else if !a.is_creature {
+            let p = env.profile(i);
+            let r = rpg.faction_runtime.reaction_between(Some(esm), &p.factions, &env.player_factions);
+            if r == openbryo_formats::factions::REACTION_ALLY || r == openbryo_formats::factions::REACTION_FRIEND {
+                allies.push(i);
             }
-            rpg.recruited_chet = true;
-        }
-        TownRecruitKind::DocMitchell => {
-            if rpg.skill(Skill::Medicine) < 25 {
-                return Err("Requires Medicine 25".into());
-            }
-            rpg.recruited_doc_mitchell = true;
-        }
-        TownRecruitKind::Trudy => {
-            if rpg.skill(Skill::Speech) < 25 {
-                return Err("Requires Speech 25".into());
-            }
-            rpg.recruited_trudy = true;
         }
     }
-    Ok(())
+    (hostile, allies)
 }

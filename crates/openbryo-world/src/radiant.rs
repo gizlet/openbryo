@@ -413,6 +413,17 @@ impl RadiantAiState {
         }
     }
 
+    /// Milestone M12: register a Radiant AI slot for an actor appended at `idx` (`PlaceAtMe`).
+    pub fn push_actor(&mut self, idx: usize, form_id: u32, pos: Vec3) {
+        while self.actors.len() < idx {
+            let i = self.actors.len();
+            self.actors.push(RadiantActorState::new(i, 0, pos));
+        }
+        if self.actors.len() == idx {
+            self.actors.push(RadiantActorState::new(idx, form_id, pos));
+        }
+    }
+
     /// Attach or override the `CellPortalGraph` used for cross-cell NPC portal walking.
     pub fn set_portal_graph(&mut self, graph: Arc<CellPortalGraph>) {
         self.portal_graph = Some(graph);
@@ -2003,7 +2014,6 @@ mod tests {
         PackageLocation, PackageSchedule,
     };
     use openbryo_formats::math::{Aabb, Transform};
-    use crate::actors::{ActorRaidRole, FactionGroup};
     use crate::scene::{CameraSpawn, SceneStats};
 
     fn make_flat_navmesh() -> NavMeshRecord {
@@ -2047,10 +2057,7 @@ mod tests {
             max_hp: 100.0,
             attack_damage: 10.0,
             dt: 0.0,
-            hostile_by_default: false,
-            faction: FactionGroup::Neutral,
             has_ranged_weapon: false, equipped_weapon_id: None, initially_dead: false,
-            raid_role: ActorRaidRole::Normal,
             loot_items: Vec::new(),
             transform: Transform {
                 translation: pos,

@@ -401,7 +401,6 @@ pub fn stage_follower_crosscell_portal(
     let sunny_ref_id = saloon_scene.actors[sunny_idx_saloon].form_id;
 
     // Activate follower/teammate state BEFORE building runtimes (same flag `SetPlayerTeammate 1` / `VCG02` Follow sets).
-    rpg.sunny_following = true;
     rpg.player_teammates.insert(sunny_ref_id);
     if let Some(ch) = saloon_scene
         .actors

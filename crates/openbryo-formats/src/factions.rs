@@ -33,6 +33,8 @@ pub struct FactionRuntime {
     pub memberships: HashMap<u32, Vec<(u32, i8)>>,
     /// References that ran `RemoveFromAllFactions` (base `SNAM` memberships are dropped).
     pub cleared: HashSet<u32>,
+    /// `SetFactionReaction` disposition modifiers `(from, to) -> modifier` (`GetFactionReaction`).
+    pub modifier_overrides: HashMap<(u32, u32), i32>,
 }
 
 impl FactionRuntime {
@@ -91,6 +93,17 @@ impl FactionRuntime {
             .and_then(|f| f.reactions.iter().find(|r| r.faction_id == to))
             .map(|r| (r.group_combat_reaction.min(3)) as u8)
             .unwrap_or(REACTION_NEUTRAL)
+    }
+
+    /// `GetFactionReaction`: `XNAM` disposition modifier of `from` toward `to` (runtime overrides first).
+    pub fn modifier(&self, esm: Option<&EsmIndex>, from: u32, to: u32) -> i32 {
+        if let Some(&v) = self.modifier_overrides.get(&(from, to)) {
+            return v;
+        }
+        esm.and_then(|e| e.faction_records.get(&from))
+            .and_then(|f| f.reactions.iter().find(|r| r.faction_id == to))
+            .map(|r| r.modifier)
+            .unwrap_or(0)
     }
 
     /// Combined reaction of an actor in `a` toward an actor in `b` (see module docs).

@@ -19,6 +19,10 @@ use openbryo_formats::factions::{
 use openbryo_formats::math::Vec3;
 
 use crate::actors::ActorInstance;
+use crate::radiant::RadiantAiState;
+use crate::scene::Scene;
+use openbryo_formats::esm::{ActorConditionState, WorldSnapshot};
+use std::collections::HashMap;
 use crate::rpg::{ActorAiState, ActorRuntime, RpgState};
 use crate::script::PLAYER_REF_ID;
 
@@ -27,6 +31,10 @@ use crate::script::PLAYER_REF_ID;
 /// `FalloutNV.esm` overrides no essential-recovery `GMST`, so this reuses the engine's companion
 /// knock-out duration (`companion::COMPANION_UNCONSCIOUS_DURATION`).
 pub const ESSENTIAL_UNCONSCIOUS_SECS: f32 = crate::companion::COMPANION_UNCONSCIOUS_DURATION;
+
+/// Fraction of max health an essential actor recovers with when getting back up
+/// (same convention as `CompanionManager::step_unconscious`).
+pub const ESSENTIAL_RECOVER_HEALTH_FRAC: f32 = 0.5;
 
 /// `script_locals` slot written by `SetEssential` (`0xFF03`).
 pub const SET_ESSENTIAL_SLOT: u16 = 0xFF03;
@@ -53,19 +61,27 @@ pub fn actor_profile(esm: Option<&EsmIndex>, actor: &ActorInstance) -> Option<Ac
 /// `true` when the actor cannot die: `SetEssential` override, else `ACBS` essential, plus
 /// companions outside Hardcore mode (FNV companions are essential unless Hardcore).
 pub fn actor_is_essential(esm: Option<&EsmIndex>, rpg: &RpgState, actor: &ActorInstance) -> bool {
-    if let Some(&v) = rpg.script_locals.get(&(actor.form_id, SET_ESSENTIAL_SLOT)) {
-        return v != 0.0;
+    // `SetEssential` targets the base object in the GECK; honor both ref and base overrides.
+    for key in [actor.form_id, actor.base_id] {
+        if let Some(&v) = rpg.script_locals.get(&(key, SET_ESSENTIAL_SLOT)) {
+            return v != 0.0;
+        }
     }
     if rpg.companions.is_companion(actor.form_id) && !rpg.is_hardcore {
         return true;
     }
-    actor_profile(esm, actor).map(|p| p.is_essential()).unwrap_or(false)
+    match actor_profile(esm, actor) {
+        Some(p) => p.is_essential(),
+        // Without an index, fall back to the live snapshot built from the ESM each tick.
+        None => rpg.world_snapshot.actors.get(&actor.form_id).map(|s| s.essential).unwrap_or(false),
+    }
 }
 
 /// Effective level of a scene actor (PC-level-mult aware).
 pub fn actor_level(esm: Option<&EsmIndex>, rpg: &RpgState, actor: &ActorInstance) -> u32 {
     actor_profile(esm, actor)
         .map(|p| p.effective_level(rpg.level.max(1)))
+        .or_else(|| rpg.world_snapshot.actors.get(&actor.form_id).map(|s| s.level).filter(|&l| l > 0))
         .unwrap_or(1)
 }
 
@@ -213,7 +229,10 @@ pub fn mark_actor_dead(
     if killer_ref == PLAYER_REF_ID {
         // Killing an evil actor (ACBS karma in the FNV "Evil" band, <= -250) grants
         // `fKarmaModKillingEvilActor`. No GMST covers killing good actors, so none is applied.
-        let victim_karma = actor_profile(esm, actor).map(|p| p.stats.karma).unwrap_or(0.0);
+        let victim_karma = actor_profile(esm, actor)
+            .map(|p| p.stats.karma)
+            .or_else(|| rpg.world_snapshot.actors.get(&actor.form_id).map(|s| s.karma))
+            .unwrap_or(0.0);
         if victim_karma <= -250.0 {
             karma_delta = gmst_f(esm, "fKarmaModKillingEvilActor", 100.0);
             let key = (PLAYER_REF_ID, 0xFF20);
@@ -232,6 +251,54 @@ pub fn mark_actor_dead(
     };
     rpg.pending_deaths.push(ev.clone());
     ev
+}
+
+/// `Kill` on an actor that is not loaded in the current scene: honors `ACBS` / `SetEssential`
+/// essential flags, records the death, killer, kill XP and queues `OnDeath`.
+pub fn kill_unloaded(esm: &EsmIndex, rpg: &mut RpgState, victim: u32, victim_base: u32, killer: u32) -> bool {
+    if rpg.dead_actors.contains(&victim) {
+        return false;
+    }
+    let profile = esm.actor_base_profile(victim_base);
+    let essential_override = [victim, victim_base]
+        .iter()
+        .find_map(|k| rpg.script_locals.get(&(*k, SET_ESSENTIAL_SLOT)).copied());
+    let essential = match essential_override {
+        Some(v) => v != 0.0,
+        None => profile.map(|p| p.is_essential()).unwrap_or(false),
+    };
+    if essential {
+        rpg.script_locals.insert((victim, UNCONSCIOUS_SLOT), 1.0);
+        return false;
+    }
+    rpg.dead_actors.insert(victim);
+    if victim_base != 0 {
+        rpg.dead_ref_bases.insert(victim, victim_base);
+    }
+    rpg.record_actor_killer(victim, victim_base, killer);
+    if let Some(p) = rpg.world_actors.placements.get_mut(&victim) {
+        p.is_dead = true;
+        p.hp = 0.0;
+    }
+    let mut xp_awarded = 0;
+    let mut level_up_toast = None;
+    if is_player_side(rpg, killer) {
+        let lvl = profile.map(|p| p.effective_level(rpg.level.max(1))).unwrap_or(1);
+        xp_awarded = kill_xp_reward(Some(esm), lvl, profile.map(|p| p.is_creature).unwrap_or(false));
+        if xp_awarded > 0 {
+            level_up_toast = rpg.award_xp(xp_awarded);
+        }
+    }
+    rpg.pending_deaths.push(ActorDeathEvent {
+        victim_ref: victim,
+        victim_base,
+        killer_ref: killer,
+        is_creature: profile.map(|p| p.is_creature).unwrap_or(false),
+        xp_awarded,
+        karma_delta: 0.0,
+        level_up_toast,
+    });
+    true
 }
 
 /// `Resurrect`: bring a dead actor back with full health.
@@ -275,7 +342,7 @@ pub struct ActorCombatProfile {
 }
 
 /// Faction / aggression / weapon context shared by every actor during one AI tick.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct CombatEnv<'a> {
     pub esm: Option<&'a EsmIndex>,
     pub factions: FactionRuntime,
@@ -305,7 +372,7 @@ impl<'a> CombatEnv<'a> {
             esm,
             factions: rpg.faction_runtime.clone(),
             pc_enemy_factions: rpg.pc_enemy_factions.clone(),
-            player_factions: rpg.faction_runtime.player_factions(PLAYER_REF_ID),
+            player_factions: player_factions_with_disguise(rpg),
             profiles,
             detects_player,
             rng: rpg.combat_rng_seed(),
@@ -426,6 +493,246 @@ fn build_profile(
     }
 }
 
+/// Player memberships: `PlayerFaction`, runtime edits, plus an intact faction disguise
+/// (FNV faction armor makes its wearer read as a member of that faction until seen through).
+pub fn player_factions_with_disguise(rpg: &RpgState) -> Vec<(u32, i8)> {
+    let mut f = rpg.faction_runtime.player_factions(PLAYER_REF_ID);
+    if let Some(d) = rpg.active_disguise_faction_id.filter(|_| !rpg.disguise_blown) {
+        if !f.iter().any(|(x, _)| *x == d) {
+            f.push((d, 0));
+        }
+    }
+    f
+}
+
+/// Collider line of sight between two eye points (`true` when nothing blocks the segment).
+pub fn has_los(collider: &crate::physics::SpatialCollider, from: Vec3, to: Vec3) -> bool {
+    let dv = to.sub(from);
+    let dl = dv.length();
+    if dl < 1.0 {
+        return true;
+    }
+    collider
+        .raycast_distance(from, dv.scale(1.0 / dl), (dl - 24.0).max(1.0))
+        .map(|wd| wd >= dl - 26.0)
+        .unwrap_or(true)
+}
+
+/// Eye point of a scene actor.
+pub fn actor_eye(actor: &ActorInstance, rt: &ActorRuntime) -> Vec3 {
+    Vec3::new(rt.pos.x, rt.pos.y, rt.pos.z + (actor.local_height * 0.82).max(40.0))
+}
+
+/// Per-observer player detection (`GetDetected`):
+/// - not sneaking: line of sight within `fSneakMaxDistance` (x `fSneakExteriorDistanceMult` outdoors);
+/// - sneaking: the light + noise + facing stealth model restricted to this observer.
+#[allow(clippy::too_many_arguments)]
+pub fn observer_detects_player(
+    esm: &EsmIndex,
+    rpg: &RpgState,
+    scene: &Scene,
+    actor: &ActorInstance,
+    rt: &ActorRuntime,
+    player_pos: Vec3,
+    los: bool,
+) -> bool {
+    if !rt.is_alive_active() || rt.unconscious_timer > 0.0 {
+        return false;
+    }
+    let mut max_d = gmst_f(Some(esm), "fSneakMaxDistance", 2500.0);
+    if !scene.is_interior {
+        max_d *= gmst_f(Some(esm), "fSneakExteriorDistanceMult", 2.0);
+    }
+    let d = player_pos.sub(rt.pos).length();
+    if d > max_d {
+        return false;
+    }
+    if !rpg.player_sneaking {
+        return los;
+    }
+    let peye = Vec3::new(player_pos.x, player_pos.y, player_pos.z + crate::physics::PLAYER_CROUCH_EYE);
+    let ev = crate::rpg::evaluate_stealth(&crate::rpg::StealthQuery {
+        crouching: true,
+        player_pos,
+        player_eye: peye,
+        sneak_skill: rpg.skill(crate::rpg::Skill::Sneak),
+        game_hour: rpg.game_hour,
+        is_interior: scene.is_interior,
+        pipboy_light_on: false,
+        movement: crate::rpg::StealthMovementKind::SneakWalk,
+        equipped_armor_weight: rpg.equipped_armor_weight(esm),
+        noise_events: &rpg.active_noise_events,
+        gmst: &rpg.gmst,
+        esm: Some(esm),
+        actors: std::slice::from_ref(actor),
+        runtimes: std::slice::from_ref(rt),
+        collider: &scene.collider,
+    });
+    // Witness evaluation applies to non-hostile observers too: force threat semantics off/on by state.
+    !matches!(ev.state, crate::rpg::StealthState::Hidden | crate::rpg::StealthState::Standing)
+}
+
+/// Build the live world snapshot consumed by `CTDA` evaluation and script opcodes.
+///
+/// Line of sight / detection are recomputed only when `refresh_perception` (4 Hz `GameMode`
+/// tick); other frames reuse `prev`'s perception bits.
+#[allow(clippy::too_many_arguments)]
+pub fn build_world_snapshot(
+    scene: &Scene,
+    runtimes: &[ActorRuntime],
+    radiant: &RadiantAiState,
+    esm: &EsmIndex,
+    rpg: &RpgState,
+    talking: &[u32],
+    player_pos: Vec3,
+    prev: &WorldSnapshot,
+    refresh_perception: bool,
+    worldspace_id: Option<u32>,
+) -> WorldSnapshot {
+    let mut actors: HashMap<u32, ActorConditionState> = HashMap::with_capacity(scene.actors.len());
+    let peye = Vec3::new(player_pos.x, player_pos.y, player_pos.z + crate::physics::PLAYER_STAND_EYE);
+    let detect_max = gmst_f(Some(esm), "fSneakMaxDistance", 2500.0);
+    let mut player_in_combat = false;
+    for (i, (a, rt)) in scene.actors.iter().zip(runtimes.iter()).enumerate() {
+        let profile = esm.actor_base_profile(a.base_id);
+        let base_f = esm.actor_base_factions(a.base_id);
+        let factions = rpg.faction_runtime.effective_factions(a.form_id, &base_f);
+        let rs = radiant.actor_snapshot(i);
+        let (pack, pack_type, seated) = rs
+            .as_ref()
+            .map(|r| (r.active_pack_id.unwrap_or(0), r.active_pack_id.map(|_| r.active_pack_type as i32).unwrap_or(-1), r.is_seated))
+            .unwrap_or((0, -1, false));
+        let alive = rt.is_alive_active();
+        let in_combat = alive
+            && rt.unconscious_timer <= 0.0
+            && matches!(rt.state, ActorAiState::Attack | ActorAiState::Chase)
+            && (rt.hostile || rt.combat_target.is_some());
+        let combat_target = rt
+            .combat_target
+            .unwrap_or(if in_combat && rt.hostile { PLAYER_REF_ID } else { 0 });
+        if in_combat && combat_target == PLAYER_REF_ID {
+            player_in_combat = true;
+        }
+        let (los_to_player, detects_player, los_refs) = if refresh_perception {
+            let eye = actor_eye(a, rt);
+            let los = alive && eye.sub(peye).length() <= detect_max * 2.0 && has_los(&scene.collider, eye, peye);
+            let det = observer_detects_player(esm, rpg, scene, a, rt, player_pos, los);
+            let mut refs = Vec::new();
+            if alive {
+                for (b, brt) in scene.actors.iter().zip(runtimes.iter()) {
+                    if b.form_id == a.form_id || !brt.is_alive_active() {
+                        continue;
+                    }
+                    let beye = actor_eye(b, brt);
+                    if beye.sub(eye).length() <= detect_max && has_los(&scene.collider, eye, beye) {
+                        refs.push(b.form_id);
+                    }
+                }
+            }
+            (los, det, refs)
+        } else {
+            prev.actors
+                .get(&a.form_id)
+                .map(|p| (p.los_to_player, p.detects_player, p.los_refs.clone()))
+                .unwrap_or((false, false, Vec::new()))
+        };
+        let weapon = a
+            .equipped_weapon_id
+            .or_else(|| esm.npcs.get(&a.base_id).and_then(|n| crate::actors::resolve_npc_equipped_weapon(esm, n)));
+        let items: Vec<(u32, u32)> = rpg
+            .actor_loot
+            .get(&a.form_id)
+            .map(|v| v.iter().map(|it| (it.form_id, it.count)).collect())
+            .unwrap_or_else(|| a.loot_items.clone());
+        let equipped = rpg
+            .actor_equipped
+            .get(&a.form_id)
+            .cloned()
+            .unwrap_or_else(|| weapon.into_iter().collect());
+        let st = ActorConditionState {
+            base_id: a.base_id,
+            is_creature: a.is_creature,
+            creature_type: profile.map(|p| p.stats.creature_type).unwrap_or(0),
+            pos: rt.pos.to_array(),
+            health: rt.hp,
+            max_health: rt.max_hp,
+            level: profile.map(|p| p.effective_level(rpg.level.max(1))).unwrap_or(1),
+            dead: rt.state == ActorAiState::Dead,
+            unconscious: rt.unconscious_timer > 0.0,
+            essential: actor_is_essential(Some(esm), rpg, a),
+            in_combat,
+            combat_target,
+            detects_player,
+            los_to_player,
+            los_refs,
+            sleeping: pack_type == openbryo_formats::esm::PACK_TYPE_SLEEP as i32 && seated,
+            sitting: if seated && pack_type != openbryo_formats::esm::PACK_TYPE_SLEEP as i32 { 3 } else { 0 },
+            current_package: pack,
+            current_package_type: pack_type,
+            knocked_state: rt.knocked_state(),
+            weapon_out: in_combat && weapon.is_some(),
+            alerted: in_combat || (detects_player && rt.hostile),
+            sneaking: rt.sneaking,
+            weapon_anim_type: weapon
+                .and_then(|w| esm.weapons.get(&w))
+                .map(|w| w.anim_type as i32)
+                .unwrap_or(-1),
+            aggression: profile.map(|p| p.aggression).unwrap_or(0),
+            confidence: profile.map(|p| p.stats.confidence).unwrap_or(0),
+            energy: profile.map(|p| p.stats.energy).unwrap_or(0),
+            responsibility: profile.map(|p| p.stats.responsibility).unwrap_or(0),
+            mood: profile.map(|p| p.stats.mood).unwrap_or(0),
+            assistance: profile.map(|p| p.stats.assistance).unwrap_or(0),
+            special: profile.map(|p| p.stats.special).unwrap_or([5; 7]),
+            skills: profile.map(|p| p.stats.skills).unwrap_or([0; 14]),
+            speed_mult: profile.map(|p| p.stats.speed_mult as f32).unwrap_or(100.0),
+            karma: profile.map(|p| p.stats.karma).unwrap_or(0.0),
+            limb_conditions: rt.limb_conditions,
+            items,
+            equipped,
+            factions,
+        };
+        actors.insert(a.form_id, st);
+    }
+    let mut locks = HashMap::new();
+    for d in &scene.doors {
+        locks.insert(d.form_id, rpg.lock_state(d.form_id, d.lock));
+    }
+    for d in &scene.swing_doors {
+        locks.insert(d.refr_form_id, rpg.lock_state(d.refr_form_id, d.lock));
+    }
+    for c in &scene.containers {
+        locks.insert(c.form_id, rpg.lock_state(c.form_id, c.lock));
+    }
+    let mut open_states = HashMap::new();
+    for d in &scene.swing_doors {
+        let st = if d.is_open {
+            if d.open_progress >= 0.999 { 1 } else { 2 }
+        } else if d.open_progress <= 0.001 {
+            3
+        } else {
+            4
+        };
+        open_states.insert(d.refr_form_id, st);
+    }
+    for d in &scene.doors {
+        open_states.entry(d.form_id).or_insert(3);
+    }
+    WorldSnapshot {
+        actors,
+        locks,
+        open_states,
+        player_pos: player_pos.to_array(),
+        player_sneaking: rpg.player_sneaking,
+        player_in_combat,
+        talking: talking.iter().copied().collect(),
+        loaded: true,
+        containers: scene.containers.iter().map(|c| (c.form_id, c.initial_items.clone())).collect(),
+        is_interior: scene.is_interior,
+        worldspace_id: if scene.is_interior { None } else { worldspace_id },
+    }
+}
+
 /// Damage multiplier from the governing skill: `fDamageSkillBase + fDamageSkillMult * skill / 100`.
 pub fn skill_damage_mult(esm: Option<&EsmIndex>, skill: f32) -> f32 {
     let base = gmst_f(esm, "fDamageSkillBase", 0.5);
@@ -524,6 +831,196 @@ pub fn ray_capsule(origin: Vec3, dir: Vec3, max_t: f32, foot: Vec3, radius: f32,
         Some(t)
     } else {
         None
+    }
+}
+
+/// Synthetic `EsmIndex` builders shared by M12 unit tests.
+#[cfg(test)]
+pub(crate) mod test_support {
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+
+    use openbryo_formats::esm::{
+        ActorBaseStats, EsmIndex, FactionReaction, FactionRecord, NpcRecord, WeaponCombatData, WeaponRecord,
+        ACBS_FLAG_ESSENTIAL,
+    };
+
+    pub const FAC_PG: u32 = 0x00A0_0001;
+    pub const FAC_TOWN: u32 = 0x00A0_0002;
+    pub const WEAP_PISTOL: u32 = 0x00B0_0001;
+
+    pub fn npc(form_id: u32, factions: &[u32], aggression: u8, essential: bool, weapon: Option<u32>) -> NpcRecord {
+        let mut stats = ActorBaseStats { parsed: true, ..Default::default() };
+        stats.skills[(openbryo_formats::esm::AV_GUNS - 32) as usize] = 50;
+        stats.assistance = 1;
+        NpcRecord {
+            form_id,
+            edid: format!("TestNpc{form_id:X}"),
+            full_name: format!("Test {form_id:X}"),
+            is_female: false,
+            acbs_flags: if essential { ACBS_FLAG_ESSENTIAL } else { 0 },
+            level: 5,
+            base_health: 50,
+            aggression,
+            services: 0,
+            race_id: None,
+            voice_type_id: None,
+            template_id: None,
+            hair_id: None,
+            hair_color: None,
+            eyes_id: None,
+            head_parts: Vec::new(),
+            skeleton_model: None,
+            inventory: weapon.into_iter().collect(),
+            item_counts: weapon.into_iter().map(|w| (w, 1)).collect(),
+            factions: factions.iter().map(|&f| (f, 0)).collect(),
+            packages: Vec::new(),
+            script_id: None,
+            combat_style_id: None,
+            class_id: None,
+            starts_dead: false,
+            repair_skill: 0,
+            fggs: None,
+            fgga: None,
+            fgts: None,
+            stats,
+        }
+    }
+
+    pub fn pistol() -> WeaponRecord {
+        WeaponRecord {
+            form_id: WEAP_PISTOL,
+            edid: "TestPistol".into(),
+            full_name: "Test Pistol".into(),
+            model: None,
+            ammo_id: None,
+            value: 100,
+            health: 150,
+            weight: 1.5,
+            base_damage: 16,
+            clip_size: 13,
+            anim_type: 3,
+            anim_mult: 1.0,
+            reach: 0.0,
+            min_spread: 0.0,
+            spread: 0.0,
+            fire_sound_id: None,
+            dry_fire_sound_id: None,
+            equip_sound_id: None,
+            projectile_id: None,
+            enchantment_id: None,
+            repair_list_id: None,
+            crit_damage: 16,
+            crit_mult: 1.0,
+            mod_ids: [None; 3],
+            mod_effects: [(0, 0.0); 3],
+            impact_data_set_id: None,
+            first_person_model_id: None,
+            reload_anim: 0,
+            attack_anim: 255,
+            fire_rate: 3.125,
+            embedded_ammo: None,
+            combat: WeaponCombatData {
+                parsed: true,
+                min_range: 256.0,
+                max_range: 768.0,
+                skill_av: openbryo_formats::esm::AV_GUNS as i32,
+                semi_auto_delay_max: 0.3,
+                anim_reload_time: 1.6,
+                ..Default::default()
+            },
+        }
+    }
+
+    pub fn fact(form_id: u32, reactions: &[(u32, u32)]) -> FactionRecord {
+        FactionRecord {
+            form_id,
+            edid: format!("TestFaction{form_id:X}"),
+            full_name: String::new(),
+            flags: 0,
+            reactions: reactions
+                .iter()
+                .map(|&(f, r)| FactionReaction { faction_id: f, modifier: 0, group_combat_reaction: r })
+                .collect(),
+        }
+    }
+
+    /// Index with `npcs`, the test pistol, and FACT records: Powder Gangers are enemies of the
+    /// player and of the town; the town is enemies with the Powder Gangers.
+    pub fn esm_with(npcs: Vec<NpcRecord>) -> EsmIndex {
+        let mut npc_map = HashMap::new();
+        for n in npcs {
+            npc_map.insert(n.form_id, n);
+        }
+        let mut weapons = HashMap::new();
+        weapons.insert(WEAP_PISTOL, pistol());
+        let mut facts = HashMap::new();
+        facts.insert(FAC_PG, fact(FAC_PG, &[(openbryo_formats::factions::PLAYER_FACTION_ID, 1), (FAC_TOWN, 1)]));
+        facts.insert(FAC_TOWN, fact(FAC_TOWN, &[(FAC_PG, 1), (openbryo_formats::factions::PLAYER_FACTION_ID, 2)]));
+        EsmIndex::from_parts(
+            PathBuf::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            npc_map,
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            weapons,
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            Vec::new(),
+            Vec::new(),
+            HashMap::new(),
+            None,
+            None,
+        )
+        .with_faction_records(facts)
+    }
+
+    pub fn actor(form_id: u32, pos: openbryo_formats::math::Vec3, weapon: Option<u32>) -> crate::actors::ActorInstance {
+        use openbryo_formats::math::{Aabb, Mat3, Transform, Vec3};
+        crate::actors::ActorInstance {
+            form_id,
+            base_id: form_id,
+            race_id: None,
+            name: format!("Actor {form_id:X}"),
+            edid: format!("Actor{form_id:X}"),
+            is_creature: false,
+            is_female: false,
+            services: 0,
+            max_hp: 80.0,
+            attack_damage: 0.0,
+            dt: 0.0,
+            has_ranged_weapon: weapon.is_some(),
+            equipped_weapon_id: weapon,
+            initially_dead: false,
+            loot_items: Vec::new(),
+            transform: Transform { translation: pos, rotation: Mat3::IDENTITY, scale: 1.0 },
+            local_aabb: Aabb { min: Vec3::new(-20.0, -20.0, 0.0), max: Vec3::new(20.0, 20.0, 120.0) },
+            local_height: 120.0,
+            aabb: Aabb {
+                min: pos.add(Vec3::new(-20.0, -20.0, 0.0)),
+                max: pos.add(Vec3::new(20.0, 20.0, 120.0)),
+            },
+            triangle_count: 0,
+            phase: 0.0,
+            batches: Vec::new(),
+            skin_rig: None,
+        }
     }
 }
 

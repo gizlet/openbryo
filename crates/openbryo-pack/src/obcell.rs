@@ -23,7 +23,7 @@ use openbryo_formats::nif::{
 };
 use openbryo_formats::{FormatError, Result};
 use openbryo_world::actors::{
-    ActorInstance, ActorRaidRole, ActorSkinRig, FactionGroup, SkinBatchRig,
+    ActorInstance, ActorSkinRig, SkinBatchRig,
 };
 use openbryo_world::effects::SceneParticleEmitter;
 use openbryo_world::gameplay::PlacedExplosive;
@@ -212,10 +212,12 @@ pub fn encode_scene_raw_v17(
         w.write_f32(a.max_hp);
         w.write_f32(a.attack_damage);
         w.write_f32(a.dt);
-        w.write_bool(a.hostile_by_default);
-        w.write_u8(a.faction.as_u8());
+        // Pack <= v31 `hostile_by_default` / `FactionGroup` / `ActorRaidRole` slots (retired in M12;
+        // hostility now comes from ESM faction data at runtime). Kept zeroed for layout compat.
+        w.write_bool(false);
+        w.write_u8(0);
         w.write_bool(a.has_ranged_weapon);
-        w.write_u8(a.raid_role.as_u8());
+        w.write_u8(0);
         w.write_u32(a.loot_items.len() as u32);
         for &(fid, qty) in &a.loot_items {
             w.write_u32(fid);
@@ -859,10 +861,11 @@ fn decode_scene_raw(
         let max_hp = r.read_f32()?;
         let attack_damage = r.read_f32()?;
         let dt = r.read_f32()?;
-        let hostile_by_default = r.read_bool()?;
-        let faction = FactionGroup::from_u8(r.read_u8()?);
+        // Retired Pack <= v31 glue slots (`hostile_by_default`, `FactionGroup`, `ActorRaidRole`).
+        let _legacy_hostile = r.read_bool()?;
+        let _legacy_faction = r.read_u8()?;
         let has_ranged_weapon = r.read_bool()?;
-        let raid_role = ActorRaidRole::from_u8(r.read_u8()?);
+        let _legacy_raid_role = r.read_u8()?;
         let loot_len = r.read_u32()? as usize;
         let mut loot_items = Vec::with_capacity(loot_len);
         for _ in 0..loot_len {
@@ -891,12 +894,9 @@ fn decode_scene_raw(
             max_hp,
             attack_damage,
             dt,
-            hostile_by_default,
-            faction,
             has_ranged_weapon,
             equipped_weapon_id: None,
             initially_dead: false,
-            raid_role,
             loot_items,
             transform,
             local_aabb,
@@ -3496,10 +3496,10 @@ mod tests {
             w.write_f32(a.max_hp);
             w.write_f32(a.attack_damage);
             w.write_f32(a.dt);
-            w.write_bool(a.hostile_by_default);
-            w.write_u8(a.faction.as_u8());
+            w.write_bool(false);
+            w.write_u8(0);
             w.write_bool(a.has_ranged_weapon);
-            w.write_u8(a.raid_role.as_u8());
+            w.write_u8(0);
             w.write_u32(0);
             w.write_transform(&a.transform);
             w.write_aabb(&a.local_aabb);

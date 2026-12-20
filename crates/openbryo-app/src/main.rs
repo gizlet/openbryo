@@ -171,7 +171,7 @@ use openbryo_world::radiant::{
 use openbryo_world::rpg::{
     actor_perception, collect_hostile_compass_bearings, compute_base_skill,
     compute_dialogue_camera_target, compute_stealth_state_full, evaluate_scene_cell_respawn,
-    fire_hitscan_shot, fire_hitscan_shot_with_esm, step_actors_ai, step_actors_ai_with_esm,
+    fire_hitscan_shot, fire_hitscan_shot_with_esm, step_actors_ai,
     sync_actor_enable_states, ActorAiState,
     ActorRenderPose, ActorRuntime, DialogueSession, ItemCategory, Perk, RpgState, ShotOutcome,
     Skill, StealthMovementKind, StealthState, StimpakOutcome, Trait, UseItemOutcome,
@@ -5219,10 +5219,11 @@ fn build_hud_state(
     let (target, prompt) = match look_hit {
         LookHit::Door(i) => {
             let d = &scene.doors[i];
-            let unlocked = rpg.unlocked_refs.contains(&d.form_id);
+            let eff_lock = rpg.effective_lock(d.form_id, d.lock);
+            let unlocked = eff_lock.is_none();
             let txt = if lang.is_zh() {
                 if !unlocked {
-                    if let Some(lock) = d.lock {
+                    if let Some(lock) = eff_lock {
                         if lock.is_locked() {
                             let dl = if lock.requires_key() { "需要钥匙" } else { lock_difficulty_label_localized(lock.level, lang) };
                             format!("[A/E] 撬锁 {} [{}]", d.name, dl)
@@ -5248,10 +5249,11 @@ fn build_hud_state(
         }
         LookHit::SwingDoor(i) => {
             let sd = &scene.swing_doors[i];
-            let unlocked = rpg.unlocked_refs.contains(&sd.refr_form_id);
+            let eff_lock = rpg.effective_lock(sd.refr_form_id, sd.lock);
+            let unlocked = eff_lock.is_none();
             let txt = if lang.is_zh() {
                 if !unlocked && !sd.is_open {
-                    if let Some(lock) = sd.lock.filter(|l| l.is_locked()) {
+                    if let Some(lock) = eff_lock.filter(|l| l.is_locked()) {
                         let dl = if lock.requires_key() { "需要钥匙" } else { lock_difficulty_label_localized(lock.level, lang) };
                         format!("[A/E] 撬锁 {} [{}]", sd.name, dl)
                     } else {
@@ -5291,8 +5293,9 @@ fn build_hud_state(
         }
         LookHit::Container(i) => {
             let c = &scene.containers[i];
-            let unlocked = rpg.unlocked_refs.contains(&c.form_id);
-            let is_locked = c.lock.map(|l| l.is_locked() && !unlocked).unwrap_or(false);
+            let eff_lock = rpg.effective_lock(c.form_id, c.lock);
+            let unlocked = eff_lock.is_none();
+            let is_locked = eff_lock.map(|l| l.is_locked() && !unlocked).unwrap_or(false);
             if !is_locked && is_container_stealing_with_rpg(c, scene, runtimes, rpg) {
                 (
                     CrosshairTarget::Steal,
@@ -5904,12 +5907,11 @@ fn run_headless_stats(
     );
     for a in &scene.actors {
         println!(
-            "  Actor:            {} ({}, {}, hp={:.0}, hostile={}) @ ({:.1}, {:.1}, {:.1}) -> {} tris",
+            "  Actor:            {} ({}, {}, hp={:.0}) @ ({:.1}, {:.1}, {:.1}) -> {} tris",
             a.name,
             a.edid,
             if a.is_creature { "CREA" } else { "NPC_" },
             a.max_hp,
-            a.hostile_by_default,
             a.transform.translation.x,
             a.transform.translation.y,
             a.transform.translation.z,
@@ -6384,10 +6386,12 @@ fn run_test_rpg(
     )
     .map_err(|e| format!("failed to load GoodspringsSource (-16,-5): {e}"))?;
 
+    let src_env = openbryo_world::combat::CombatEnv::new(Some(esm), &rpg, &src_scene.actors);
     let gecko_idx = src_scene
         .actors
         .iter()
-        .position(|a| is_gecko(&a.edid, a.base_id, &a.name) && a.hostile_by_default)
+        .enumerate()
+        .position(|(i, a)| is_gecko(&a.edid, a.base_id, &a.name) && src_env.attacks_player(i))
         .ok_or("no hostile Gecko found around GoodspringsSource (-16,-5) radius=1")?;
     let gecko = &src_scene.actors[gecko_idx];
     let mut runtimes = ActorRuntime::from_scene_actors(&src_scene.actors, &rpg);
@@ -6395,13 +6399,16 @@ fn run_test_rpg(
     // Place simulated player 220u from Gecko and step AI briefly so it enters Chase!
     let gpos = runtimes[gecko_idx].pos;
     let sim_player_foot = Vec3::new(gpos.x - 220.0, gpos.y, gpos.z);
-    let _ai_ev = step_actors_ai(
+    let _ai_ev = openbryo_world::rpg::step_actors_ai_rpg(
         0.05,
         sim_player_foot,
         rpg.player_dt(esm),
         &src_scene.actors,
         &mut runtimes,
         &src_scene.collider,
+        true,
+        Some(esm),
+        &mut rpg,
     );
     if runtimes[gecko_idx].state == ActorAiState::Idle {
         return Err("hostile Gecko failed to aggro/chase nearby player".into());
@@ -8898,24 +8905,9 @@ fn main() {
                 }
                 p
             }
-        } else if scene.name.eq_ignore_ascii_case("GSDocMitchellHouse") {
-            let doc_idx = scene
-                .actors
-                .iter()
-                .position(|a| is_doc_mitchell(&a.edid, a.base_id, &a.name));
-            doc_idx
-                .and_then(|idx| find_clean_actor_spawn(&scene, &runtimes, idx, 138.0, false))
-                .unwrap_or_else(|| {
-                    PlayerController::spawn_grounded(
-                        scene.default_camera.pos,
-                        scene.default_camera.yaw_deg,
-                        scene.default_camera.pitch_deg,
-                        false,
-                        true,
-                        &scene.collider,
-                    )
-                })
         } else {
+            // Milestone M12: normal loads start at the cell's default spawn; Doc Mitchell's
+            // bedside placement is driven by VCG00/VCG01 (`MoveTo` / `PositionCell`).
             let mut p = PlayerController::spawn_grounded(
                 scene.default_camera.pos,
                 scene.default_camera.yaw_deg,
@@ -10285,8 +10277,8 @@ fn main() {
             Some("gunfight-sneak") => {
                 rpg = cheats::new_game_with_test_kit(&esm);
                 rpg.skill_points_spent[Skill::Sneak.index()] = 60;
-                rpg.gunfight_started = true;
-                cheats::sync_test_raid_actors(&scene.actors, runtimes, &rpg);
+                let _ = cheats::debug_run_quest_stage(&esm, &mut rpg, "VMS16", 70);
+                sync_actor_enable_states(scene, &esm, &rpg, runtimes);
                 if let Some(vr) = esm.find_weapon_by_edid("WeapNVVarmintRifle") {
                     rpg.add_item(&esm, vr.form_id, 1);
                     rpg.equipped_weapon = Some(vr.form_id);
@@ -10308,9 +10300,7 @@ fn main() {
                     .iter()
                     .position(|a| a.edid.eq_ignore_ascii_case("GSJoeCobb"))
                     .or_else(|| {
-                        scene.actors.iter().position(|a| {
-                            a.raid_role == openbryo_world::actors::ActorRaidRole::RaidAttacker
-                        })
+                        cheats::debug_combat_sides(&esm, &rpg, &scene.actors, runtimes).0.first().copied()
                     });
                 let aim_pt = joe_idx
                     .map(|idx| runtimes[idx].world_aabb.center())
@@ -10345,27 +10335,16 @@ fn main() {
                 );
                 camera = camera_from_player(player, scene, 66.0);
                 // Show live tracers crisscrossing Goodsprings main street between Allies & Powder Gangers!
-                let mut defenders = Vec::new();
-                let mut attackers = Vec::new();
-                for (i, a) in scene.actors.iter().enumerate() {
-                    if !runtimes[i].is_alive_active() {
-                        continue;
-                    }
-                    let muzzle = Vec3::new(
+                let (hostile_idx, ally_idx) = cheats::debug_combat_sides(&esm, &rpg, &scene.actors, runtimes);
+                let muzzle_of = |i: usize| {
+                    Vec3::new(
                         runtimes[i].pos.x,
                         runtimes[i].pos.y,
-                        runtimes[i].pos.z + (a.local_height * 0.72).max(76.0),
-                    );
-                    match a.raid_role {
-                        openbryo_world::actors::ActorRaidRole::RaidDefender => {
-                            defenders.push((i, muzzle));
-                        }
-                        openbryo_world::actors::ActorRaidRole::RaidAttacker => {
-                            attackers.push((i, muzzle));
-                        }
-                        _ => {}
-                    }
-                }
+                        runtimes[i].pos.z + (scene.actors[i].local_height * 0.72).max(76.0),
+                    )
+                };
+                let defenders: Vec<(usize, Vec3)> = ally_idx.iter().map(|&i| (i, muzzle_of(i))).collect();
+                let attackers: Vec<(usize, Vec3)> = hostile_idx.iter().map(|&i| (i, muzzle_of(i))).collect();
                 for (k, &(_, dpos)) in defenders.iter().enumerate() {
                     if let Some(&(_, apos)) = attackers.get(k % attackers.len().max(1)) {
                         shot_vfx.tracers.push(TracerVfx {
@@ -10407,8 +10386,8 @@ fn main() {
             }
             Some("dynamite-boom") => {
                 rpg = cheats::new_game_with_test_kit(&esm);
-                rpg.gunfight_started = true;
-                cheats::sync_test_raid_actors(&scene.actors, runtimes, &rpg);
+                let _ = cheats::debug_run_quest_stage(&esm, &mut rpg, "VMS16", 70);
+                sync_actor_enable_states(scene, &esm, &rpg, runtimes);
                 if let Some(dw) = esm.find_weapon_by_edid("WeapNVDynamite") {
                     rpg.add_item(&esm, dw.form_id, 4);
                     rpg.equipped_weapon = Some(dw.form_id);
@@ -10430,9 +10409,10 @@ fn main() {
                     .map(|(i, _)| runtimes[i].pos)
                     .unwrap_or(Vec3::new(-68660.0, 2040.0, 8360.0));
                 let blast_center = Vec3::new(joe_pos.x + 25.0, joe_pos.y + 45.0, joe_pos.z + 65.0);
+                let boom_hostile = cheats::debug_combat_sides(&esm, &rpg, &scene.actors, runtimes).0;
                 // Apply real directional knockback/tumble to nearby hostile actors for physics framing.
                 for (ai, (actor, rt)) in scene.actors.iter().zip(runtimes.iter_mut()).enumerate() {
-                    if rt.is_alive_active() && (rt.hostile || actor.faction == openbryo_world::actors::FactionGroup::PowderGangers) {
+                    if rt.is_alive_active() && (rt.hostile || boom_hostile.contains(&ai)) {
                         let away = rt.pos.sub(blast_center);
                         if away.length() < 420.0 {
                             rt.apply_knockback(away, 13.5);
@@ -10604,8 +10584,8 @@ fn main() {
             Some("gunfight-polished") => {
                 rpg = cheats::new_game_with_test_kit(&esm);
                 rpg.skill_points_spent[Skill::Guns.index()] = 45;
-                rpg.gunfight_started = true;
-                cheats::sync_test_raid_actors(&scene.actors, runtimes, &rpg);
+                let _ = cheats::debug_run_quest_stage(&esm, &mut rpg, "VMS16", 70);
+                sync_actor_enable_states(scene, &esm, &rpg, runtimes);
                 if let Some(vr) = esm.find_weapon_by_edid("WeapNVVarmintRifle") {
                     rpg.add_item(&esm, vr.form_id, 1);
                     rpg.equipped_weapon = Some(vr.form_id);
@@ -10620,26 +10600,8 @@ fn main() {
                         args.compact_tex,
                     );
                 }
-                let attackers_idx: Vec<usize> = scene
-                    .actors
-                    .iter()
-                    .enumerate()
-                    .filter(|(i, a)| {
-                        runtimes[*i].is_alive_active()
-                            && a.raid_role == openbryo_world::actors::ActorRaidRole::RaidAttacker
-                    })
-                    .map(|(i, _)| i)
-                    .collect();
-                let defenders_idx: Vec<usize> = scene
-                    .actors
-                    .iter()
-                    .enumerate()
-                    .filter(|(i, a)| {
-                        runtimes[*i].is_alive_active()
-                            && a.raid_role == openbryo_world::actors::ActorRaidRole::RaidDefender
-                    })
-                    .map(|(i, _)| i)
-                    .collect();
+                let (attackers_idx, defenders_idx) =
+                    cheats::debug_combat_sides(&esm, &rpg, &scene.actors, runtimes);
                 for &idx in &attackers_idx {
                     runtimes[idx].state = ActorAiState::Attack;
                 }
@@ -11141,11 +11103,6 @@ fn main() {
             Some("reputation-banner") => {
                 // Good Route victory in sunlit Goodsprings with authentic Fallout Reputation Banner!
                 rpg = cheats::new_game_with_test_kit(&esm);
-                rpg.gunfight_started = true;
-                let _ = rpg.on_actor_killed("Joe Cobb");
-                for _ in 0..8 {
-                    let _ = rpg.on_actor_killed("Powder Ganger");
-                }
                 let banner = openbryo_world::director::apply_faction_reputation(
                     &esm,
                     &mut rpg,
@@ -11160,7 +11117,6 @@ fn main() {
                     false,
                     30.0,
                 );
-                cheats::sync_test_raid_actors(&scene.actors, runtimes, &rpg);
                 if args.cam_override.is_none() {
                     // Clean Goodsprings main street vantage framing Prospector Saloon neon + Mojave hills
                     let eye = Vec3::new(-68725.0, 2945.0, 8545.0);
@@ -11184,7 +11140,6 @@ fn main() {
             Some("evil-route-joe-cobb") => {
                 // Evil Route (*Run Goodsprings Run*) dialogue with Joe Cobb!
                 rpg = cheats::new_game_with_test_kit(&esm);
-                rpg.saloon_argument_seen = true;
                 rpg.weapon_holstered = true;
                 renderer.set_viewmodel_weapon(
                     &vfs,
@@ -17087,10 +17042,7 @@ fn main() {
                                     hour,
                                 );
                                 if shot.killed {
-                                    let _ = director.on_death(
-                                        act.form_id,
-                                        act.base_id,
-                                        openbryo_world::script::PLAYER_REF_ID,
+                                    let _ = director.dispatch_pending_deaths(
                                         scene,
                                         &esm,
                                         &mut rpg,
@@ -17861,10 +17813,7 @@ fn main() {
                                 }
                                 let q_msg = match ch.quest_idx % CHEATS_QUEST_PRESET_COUNT {
                                     0 => {
-                                        if let Some(q) = esm.find_quest_by_edid("VCG02") {
-                                            rpg.set_quest_stage(&esm, q.form_id, 10);
-                                        }
-                                        rpg.sunny_following = true;
+                                        let _ = cheats::debug_run_quest_stage(&esm, &mut rpg, "VCG02", 10);
                                         lang.pick(
                                             "Sunny Smiles tutorial active (VCG02)!",
                                             "已开启桑妮射击教学 (VCG02)！",
@@ -17872,10 +17821,7 @@ fn main() {
                                         .to_string()
                                     }
                                     1 => {
-                                        if let Some(q) = esm.find_quest_by_edid("VMS16") {
-                                            rpg.set_quest_stage(&esm, q.form_id, 30);
-                                        }
-                                        rpg.gunfight_started = true;
+                                        let _ = cheats::debug_run_quest_stage(&esm, &mut rpg, "VMS16", 70);
                                         lang.pick(
                                             "Ghost Town Gunfight (VMS16) started!",
                                             "已开启鬼镇枪战 (VMS16)，清泉镇守卫战即刻打响！",
@@ -17883,10 +17829,7 @@ fn main() {
                                         .to_string()
                                     }
                                     _ => {
-                                        if let Some(q) = esm.find_quest_by_edid("VMS16b") {
-                                            rpg.set_quest_stage(&esm, q.form_id, 20);
-                                        }
-                                        rpg.evil_raid_started = true;
+                                        let _ = cheats::debug_run_quest_stage(&esm, &mut rpg, "VMS16b", 70);
                                         lang.pick(
                                             "Run Goodsprings Run (VMS16b) started!",
                                             "已开启邪恶路线：占领清泉镇 (VMS16b)！",
@@ -17894,7 +17837,7 @@ fn main() {
                                         .to_string()
                                     }
                                 };
-                                cheats::sync_test_raid_actors(&scene.actors, runtimes, &rpg);
+                                sync_actor_enable_states(scene, &esm, &rpg, runtimes);
                                 renderer.set_viewmodel_weapon(
                                     &vfs,
                                     tex_pack,
@@ -20573,10 +20516,7 @@ fn main() {
                                         reputation_banner = Some((rb, now + 4.5));
                                     }
                                     if hit.killed {
-                                        let dir_death = director.on_death(
-                                            act.form_id,
-                                            act.base_id,
-                                            openbryo_world::script::PLAYER_REF_ID,
+                                        let dir_death = director.dispatch_pending_deaths(
                                             scene,
                                             &esm,
                                             &mut rpg,
@@ -20887,9 +20827,7 @@ fn main() {
                 match pre_hit {
                     LookHit::Door(door_idx) => {
                         let door = scene.doors[door_idx].clone();
-                        let locked = door
-                            .lock
-                            .filter(|l| l.is_locked() && !rpg.unlocked_refs.contains(&door.form_id));
+                        let locked = rpg.effective_lock(door.form_id, door.lock);
                         let mut blocked_by_lock = false;
                         if let Some(lock) = locked {
                             if let Some(key_id) = lock.key_form_id {
@@ -20901,7 +20839,7 @@ fn main() {
                                     ));
                                 }
                             }
-                            if !rpg.unlocked_refs.contains(&door.form_id) {
+                            if rpg.effective_lock(door.form_id, door.lock).is_some() {
                                 blocked_by_lock = true;
                                 if lock.requires_key() {
                                     toast_msg = Some((
@@ -21182,11 +21120,7 @@ fn main() {
                     }
                     LookHit::SwingDoor(sd_idx) => {
                         let sd = scene.swing_doors[sd_idx].clone();
-                        let locked = sd.lock.filter(|l| {
-                            !sd.is_open
-                                && l.is_locked()
-                                && !rpg.unlocked_refs.contains(&sd.refr_form_id)
-                        });
+                        let locked = rpg.effective_lock(sd.refr_form_id, sd.lock).filter(|_| !sd.is_open);
                         let mut blocked_by_lock = false;
                         if let Some(lock) = locked {
                             if let Some(key_id) = lock.key_form_id {
@@ -21198,7 +21132,7 @@ fn main() {
                                     ));
                                 }
                             }
-                            if !rpg.unlocked_refs.contains(&sd.refr_form_id) {
+                            if rpg.effective_lock(sd.refr_form_id, sd.lock).is_some() {
                                 blocked_by_lock = true;
                                 if lock.requires_key() {
                                     toast_msg = Some((
@@ -21350,9 +21284,7 @@ fn main() {
                     }
                     LookHit::Container(idx) => {
                         let cont = &scene.containers[idx];
-                        let locked = cont
-                            .lock
-                            .filter(|l| l.is_locked() && !rpg.unlocked_refs.contains(&cont.form_id));
+                        let locked = rpg.effective_lock(cont.form_id, cont.lock);
                         let mut blocked_by_lock = false;
                         if let Some(lock) = locked {
                             if let Some(key_id) = lock.key_form_id {
@@ -21364,7 +21296,7 @@ fn main() {
                                     ));
                                 }
                             }
-                            if !rpg.unlocked_refs.contains(&cont.form_id) {
+                            if rpg.effective_lock(cont.form_id, cont.lock).is_some() {
                                 blocked_by_lock = true;
                                 if lock.requires_key() {
                                     toast_msg = Some((
@@ -22429,15 +22361,18 @@ fn main() {
             }
 
             // Step Hostile, Allied Ranged Gunfire & CSTY Tactical Combat AI
-            let ai_events = step_actors_ai_with_esm(
+            rpg.player_sneaking = player.crouching;
+            let player_dt_now = rpg.player_dt(&esm);
+            let ai_events = openbryo_world::rpg::step_actors_ai_rpg(
                 dt_sim,
                 player.foot_pos,
-                rpg.player_dt(&esm),
+                player_dt_now,
                 &scene.actors,
                 runtimes,
                 &scene.collider,
                 radiant.navmesh.is_empty(),
                 Some(&esm),
+                &mut rpg,
             );
 
             // Step generic Radiant AI (`PACK` schedules, `NAVM` A* pathing, `AddScriptPackage`/`evp`,
@@ -22495,6 +22430,78 @@ fn main() {
                 runtimes,
             );
             dir_out.merge(rad_dir_out);
+            // Milestone M12: `SetOpenState` drives the real in-cell swing doors.
+            for &(door_ref, open) in &dir_out.open_state_changes {
+                if let Some(sd) = scene.swing_doors.iter_mut().find(|d| d.refr_form_id == door_ref) {
+                    sd.is_open = open;
+                }
+            }
+            // Milestone M12: instantiate `PlaceAtMe` / `PlaceLeveledActorAtMe` created refs.
+            let mut spawned_any_actor = false;
+            for req in std::mem::take(&mut dir_out.spawn_requests) {
+                let outcome = openbryo_world::portal::instantiate_spawn_request(
+                    &req,
+                    scene,
+                    runtimes,
+                    radiant,
+                    &esm,
+                    &mut rpg,
+                    &mut actor_templates,
+                    if packed.is_none() { Some(&vfs) } else { None },
+                    player.foot_pos,
+                    |aid, bid| {
+                        packed
+                            .as_ref()
+                            .and_then(|p| p.find_actor_instance_in_packed_cells(&esm, aid, bid))
+                    },
+                );
+                match outcome {
+                    openbryo_world::portal::SpawnOutcome::Actor(_) => spawned_any_actor = true,
+                    openbryo_world::portal::SpawnOutcome::Explosion { expl_id, pos } => {
+                        if let Some(ex) = esm.explosions.get(&expl_id) {
+                            let det = openbryo_world::gameplay::detonate_dynamite_ex(
+                                pos,
+                                ex.radius.max(1.0),
+                                ex.damage,
+                                ex.force,
+                                req.anchor_ref_id,
+                                scene,
+                                &scene.actors,
+                                runtimes,
+                                &mut rpg,
+                            );
+                            active_explosions.push(ExplosionEffect {
+                                pos: det.pos,
+                                max_radius: det.radius * 0.72,
+                                age: 0.0,
+                                duration: 0.65,
+                            });
+                            particle_pool.spawn_explosion_burst(det.pos, det.radius, max_particles);
+                        }
+                    }
+                    other => {
+                        eprintln!(
+                            "[spawn] PlaceAtMe base 0x{:08x} -> ref 0x{:08x}: {other:?}",
+                            req.base_id, req.new_ref_id
+                        );
+                    }
+                }
+            }
+            if spawned_any_actor {
+                actor_skin_bufs.clear();
+                upload_scene_and_water(&mut renderer, scene, &esm, &vfs, tex_pack, args.max_tex, args.compact_tex);
+                apply_kf_animations(
+                    scene,
+                    runtimes,
+                    &mut anim_lib,
+                    &vfs,
+                    &mut renderer,
+                    &mut actor_skin_bufs,
+                    player.eye_pos(),
+                    anim_clock,
+                    true,
+                );
+            }
             if rpg.equipped_weapon != pre_step_weap {
                 renderer.set_viewmodel_weapon(
                     &vfs,
@@ -23104,83 +23111,39 @@ fn main() {
                     last_npc_gun_sfx = now;
                 }
             }
-            for (ai_idx, fid, name) in ai_events.npc_kills {
-                if rpg.companions.is_companion(fid) {
-                    let knocked_out = rpg.companions.apply_damage(fid, 9999.0, rpg.is_hardcore);
-                    if knocked_out {
-                        if let Some(rt) = runtimes.get_mut(ai_idx) {
-                            rt.hp = 1.0;
-                            rt.state = ActorAiState::Idle;
-                            rt.hostile = false;
-                            rt.following_player = false;
-                        }
-                        let msg = if lang.is_zh() {
-                            format!("{name} 陷入昏迷！")
-                        } else {
-                            format!("{name} is unconscious!")
-                        };
-                        corner_notifs.push((msg.clone(), now + 3.6));
-                        toast_msg = Some((msg, now + 3.0));
-                        continue;
+            for &(_, ko_ref) in &ai_events.knocked_out {
+                if let Some(a) = scene.actors.iter().find(|a| a.form_id == ko_ref) {
+                    let nm = rpg.actor_display_name(a).to_string();
+                    let msg = if lang.is_zh() {
+                        format!("{nm} 陷入昏迷！")
                     } else {
-                        rpg.companions.dismiss(fid);
-                        let msg = if lang.is_zh() {
-                            format!("{name} 已阵亡！（硬核模式）")
-                        } else {
-                            format!("{name} has died! (Hardcore)")
-                        };
-                        corner_notifs.push((msg.clone(), now + 4.5));
-                        toast_msg = Some((msg, now + 3.6));
-                    }
+                        format!("{nm} is unconscious!")
+                    };
+                    corner_notifs.push((msg.clone(), now + 3.6));
+                    toast_msg = Some((msg, now + 3.0));
                 }
-                rpg.dead_actors.insert(fid);
-                if let Some(act) = scene.actors.get(ai_idx) {
-                    if let Some(cell_id) = scene.cell_form_id {
-                        rpg.record_actor_death_for_respawn(
-                            &esm,
-                            act.form_id,
-                            act.base_id,
-                            act.is_creature,
-                            cell_id,
-                        );
-                    }
-                    let dir_d = director.on_death(
-                        act.form_id,
-                        act.base_id,
-                        0,
-                        scene,
-                        &esm,
-                        &mut rpg,
-                        radiant,
-                        runtimes,
-                        player.foot_pos,
-                        hour,
-                    );
-                    for rb in dir_d.reputation_banners {
-                        reputation_banner = Some((rb, now + 4.8));
-                    }
-                }
-                let (killed_base_id, killed_edid) = scene
-                    .actors
-                    .get(ai_idx)
-                    .map(|a| (a.base_id, a.edid.as_str()))
-                    .unwrap_or((0, ""));
-                if let Some(qt) = rpg.on_actor_killed_ex(killed_base_id, killed_edid, &name) {
-                    if let Some(sfx) = quest_done_wav.as_deref() {
-                        audio.play_vfs_wav(&vfs, sfx, 0.88);
-                    }
-                    toast_msg = Some((qt, now + 4.5));
-                    trigger_autosave = true;
+            }
+            if !ai_events.npc_kills.is_empty() || !rpg.pending_deaths.is_empty() {
+                let dir_d = director.dispatch_pending_deaths(
+                    scene,
+                    &esm,
+                    &mut rpg,
+                    radiant,
+                    runtimes,
+                    player.foot_pos,
+                    hour,
+                );
+                for rb in dir_d.reputation_banners {
+                    reputation_banner = Some((rb, now + 4.8));
                 }
                 for rb in rpg.pending_reputation_banners.drain(..) {
                     reputation_banner = Some((rb, now + 4.8));
                 }
             }
-            if ai_events.player_damage_taken > 0.0 {
-                let limb_idx = ((elapsed * 13.0) as usize) % Limb::ALL.len();
-                let hit_limb = Limb::ALL[limb_idx];
-                let (taken, newly_crippled) =
-                    rpg.apply_player_damage_with_limbs(&esm, ai_events.player_damage_taken, hit_limb);
+            for ph in &ai_events.player_hits {
+                // Limb resolved geometrically from the NPC shot's ray vs the player capsule.
+                let hit_limb = ph.limb;
+                let (taken, newly_crippled) = rpg.apply_player_damage_with_limbs(&esm, ph.damage, hit_limb);
                 if taken > 0.0 {
                     damage_flash = 1.0;
                     if newly_crippled {
@@ -23775,8 +23738,7 @@ fn main() {
             let mut door_sfx_events: Vec<(String, [f32; 3])> = Vec::new();
             for sd in &mut scene.swing_doors {
                 // Lightweight NPC auto-open
-                let is_unlocked = sd.lock.map(|l| !l.is_locked()).unwrap_or(true)
-                    || rpg.unlocked_refs.contains(&sd.refr_form_id);
+                let is_unlocked = rpg.effective_lock(sd.refr_form_id, sd.lock).is_none();
                 if !sd.is_open && is_unlocked {
                     let dcenter = sd.aabb.center();
                     let npc_near = runtimes.iter().any(|rt| {

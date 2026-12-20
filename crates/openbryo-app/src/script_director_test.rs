@@ -9,7 +9,6 @@ use openbryo_formats::bsa::Vfs;
 use openbryo_formats::esm::EsmIndex;
 use openbryo_formats::math::Vec3;
 use openbryo_pack::runtime::PackedDataset;
-use openbryo_world::actors::ActorRaidRole;
 use openbryo_world::cheats;
 use openbryo_world::director::{
     apply_faction_reputation, collect_reputation_standings, ScriptDirector, REPU_GOODSPRINGS_ID,
@@ -106,7 +105,7 @@ pub fn run_test_script_director(
         &mut nif_cache,
     )
     .map_err(|e| format!("Failed loading GSGasStation: {e}"))?;
-    let mut gs_scene = load_scene_any(
+    let gs_scene = load_scene_any(
         packed,
         vfs,
         esm,
@@ -310,8 +309,6 @@ pub fn run_test_script_director(
     // 3. Good Route (*Ghost Town Gunfight*) REPU matrix verification
     // -------------------------------------------------------------------------
     let mut good_rpg = cheats::new_game_with_test_kit(esm);
-    good_rpg.gunfight_started = true;
-    good_rpg.gunfight_victory = true;
     let _ = apply_faction_reputation(esm, &mut good_rpg, REPU_GOODSPRINGS_ID, true, 15.0);
     let _ = apply_faction_reputation(esm, &mut good_rpg, REPU_POWDER_GANGERS_ID, false, 30.0);
     let good_standings = collect_reputation_standings(esm, &good_rpg);
@@ -354,7 +351,6 @@ pub fn run_test_script_director(
     if cobb_dlg.current_text().is_empty() {
         return Err("Joe Cobb ESM dialogue returned empty text".into());
     }
-    evil_rpg.evil_route_started = true;
 
     // 4b. Kill Ringo at Goodsprings Gas Station -> fires real GSRingoScript::OnDeath!
     let ringo_actor = gas_scene
@@ -387,13 +383,8 @@ pub fn run_test_script_director(
         gas_scene.default_camera.pos,
         15.0,
     );
-    let _ = evil_rpg.on_actor_killed_ex(
-        ringo_actor.base_id,
-        &ringo_actor.edid,
-        &ringo_actor.name,
-    );
-    if !evil_rpg.ringo_killed {
-        return Err("Killing Ringo must set evil_rpg.ringo_killed = true".into());
+    if !evil_rpg.dead_actors.contains(&ringo_actor.form_id) {
+        return Err("Killing Ringo must record his reference as dead".into());
     }
     if death_out.blocks_executed == 0 {
         return Err("GSRingoScript::Begin OnDeath must execute on Ringo's death".into());
@@ -413,40 +404,41 @@ pub fn run_test_script_director(
     if chet_dlg.current_text().is_empty() {
         return Err("Chet ESM dialogue returned empty text".into());
     }
-    evil_rpg.shakedown_chet_done = true;
-    evil_rpg.evil_raid_started = true;
-
-    if !gs_scene.actors.iter().any(|a| a.raid_role == ActorRaidRole::RaidAttacker) {
-        if let Some(base_a) = saloon_scene.actors.first().cloned() {
-            let mut att = base_a.clone();
-            att.form_id = 0x7E12_0001;
-            att.raid_role = ActorRaidRole::RaidAttacker;
-            let mut def = base_a;
-            def.form_id = 0x7E12_0002;
-            def.raid_role = ActorRaidRole::RaidDefender;
-            gs_scene.actors.push(att);
-            gs_scene.actors.push(def);
-        }
-    }
+    // Run Goodsprings Run: the real VMS16b stage 70 script flips factions
+    // (`SetEnemy PlayerFaction GoodspringsMilitiaFaction`, `SetAlly GoodspringsPowderGangFaction PlayerFaction`).
+    let _ = cheats::debug_run_quest_stage(esm, &mut evil_rpg, "VMS16b", 70);
     let mut gs_runtimes = ActorRuntime::from_scene_actors(&gs_scene.actors, &evil_rpg);
-    cheats::sync_test_raid_actors(&gs_scene.actors, &mut gs_runtimes, &evil_rpg);
-    let any_allied_pg = gs_scene
-        .actors
-        .iter()
-        .zip(gs_runtimes.iter())
-        .any(|(a, rt)| a.raid_role == ActorRaidRole::RaidAttacker && rt.is_alive_active() && !rt.hostile);
-    let any_hostile_def = gs_scene
-        .actors
-        .iter()
-        .zip(gs_runtimes.iter())
-        .any(|(a, rt)| a.raid_role == ActorRaidRole::RaidDefender && rt.is_alive_active() && rt.hostile);
-    if !any_allied_pg || !any_hostile_def {
+    openbryo_world::rpg::sync_actor_list_enable_states(&gs_scene.actors, esm, &evil_rpg, &mut gs_runtimes);
+    let pg_fac = esm
+        .faction_records
+        .values()
+        .find(|f| f.edid.eq_ignore_ascii_case("GoodspringsPowderGangFaction"))
+        .map(|f| f.form_id)
+        .ok_or("GoodspringsPowderGangFaction missing")?;
+    let militia_fac = esm
+        .faction_records
+        .values()
+        .find(|f| f.edid.eq_ignore_ascii_case("GoodspringsMilitiaFaction"))
+        .map(|f| f.form_id)
+        .ok_or("GoodspringsMilitiaFaction missing")?;
+    let player_f = openbryo_world::combat::player_factions_with_disguise(&evil_rpg);
+    let pg_to_player = evil_rpg.faction_runtime.reaction(Some(esm), pg_fac, openbryo_formats::factions::PLAYER_FACTION_ID);
+    let player_to_militia =
+        evil_rpg.faction_runtime.reaction(Some(esm), openbryo_formats::factions::PLAYER_FACTION_ID, militia_fac);
+    if pg_to_player != openbryo_formats::factions::REACTION_ALLY
+        || player_to_militia != openbryo_formats::factions::REACTION_ENEMY
+        || player_f.is_empty()
+    {
         return Err(format!(
-            "Evil Raid faction flip failed: allied_pg={any_allied_pg}, hostile_def={any_hostile_def}"
+            "Evil Raid faction flip failed: PG->Player reaction={pg_to_player}, Player->Militia reaction={player_to_militia}"
         ));
     }
+    let (hostile_now, _) = cheats::debug_combat_sides(esm, &evil_rpg, &gs_scene.actors, &gs_runtimes);
+    println!(
+        "  VMS16b stage 70 applied: PG->Player=Ally, Player->Militia=Enemy, {} loaded actors now hostile to the player",
+        hostile_now.len()
+    );
 
-    evil_rpg.evil_raid_victory = true;
     let _ = apply_faction_reputation(esm, &mut evil_rpg, REPU_POWDER_GANGERS_ID, true, 24.0);
     let _ = apply_faction_reputation(esm, &mut evil_rpg, REPU_GOODSPRINGS_ID, false, 15.0);
     let evil_standings = collect_reputation_standings(esm, &evil_rpg);
@@ -487,9 +479,8 @@ pub fn run_test_script_director(
     let json = save.to_json();
     let parsed = SaveData::from_json(&json).map_err(|e| format!("SaveData::from_json: {e}"))?;
     let restored = parsed.into_rpg_state(esm);
-    if !restored.evil_raid_victory
-        || !restored.ringo_killed
-        || !restored.shakedown_chet_done
+    if restored.faction_runtime != evil_rpg.faction_runtime
+        || !restored.dead_actors.contains(&ringo_actor.form_id)
         || restored.reputations.get(&REPU_GOODSPRINGS_ID)
             != evil_rpg.reputations.get(&REPU_GOODSPRINGS_ID)
         || restored.reputations.get(&REPU_POWDER_GANGERS_ID)

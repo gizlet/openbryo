@@ -12,7 +12,7 @@ use openbryo_formats::esm::{
 };
 use openbryo_formats::math::{Aabb, Mat3, Vec3};
 
-use crate::actors::{build_actor_instances, ActorInstance};
+use crate::actors::{build_actor_instances, build_actor_instances_for_level, ActorInstance};
 use crate::navmesh::NavMeshGraph;
 use crate::rpg::{ActorAiState, ActorRuntime, RpgState};
 use crate::scene::Scene;
@@ -694,6 +694,132 @@ where
 
     scene.stats.actors_loaded = scene.actors.len();
     (suppressed, spawned)
+}
+
+/// Milestone M12: outcome of instantiating one `PlaceAtMe`-family [`crate::script::SpawnRequest`].
+#[derive(Clone, Debug, PartialEq)]
+pub enum SpawnOutcome {
+    /// Actor appended to `scene.actors` (index) with a matching runtime and Radiant AI slot.
+    Actor(usize),
+    /// `EXPL` base: detonate at the position (caller applies damage/effects).
+    Explosion { expl_id: u32, pos: Vec3 },
+    /// Base type not instantiable in the scene yet (logged by the caller).
+    Unsupported,
+    /// Actor base whose geometry could not be built (missing assets / pack entry).
+    BuildFailed,
+}
+
+/// World position for a `PlaceAtMe` request: `distance` along `direction`
+/// (`0 = front, 1 = back, 2 = left, 3 = right`) of the anchor's heading.
+pub fn spawn_position(anchor: Vec3, anchor_yaw_rad: f32, distance: f32, direction: i32) -> Vec3 {
+    if distance.abs() < 1e-3 {
+        return anchor;
+    }
+    let (fx, fy) = (anchor_yaw_rad.sin(), anchor_yaw_rad.cos());
+    let (dx, dy) = match direction {
+        1 => (-fx, -fy),
+        2 => (-fy, fx),
+        3 => (fy, -fx),
+        _ => (fx, fy),
+    };
+    Vec3::new(anchor.x + dx * distance, anchor.y + dy * distance, anchor.z)
+}
+
+/// Instantiate a `PlaceAtMe` / `PlaceLeveledActorAtMe` created reference in the live scene:
+/// actors get a real `ActorInstance` (templates -> `vfs` build -> packed fallback), an
+/// `ActorRuntime`, a Radiant AI slot, and a `WorldActorRegistry` placement so they persist.
+#[allow(clippy::too_many_arguments)]
+pub fn instantiate_spawn_request<F>(
+    req: &crate::script::SpawnRequest,
+    scene: &mut Scene,
+    runtimes: &mut Vec<ActorRuntime>,
+    radiant: &mut crate::radiant::RadiantAiState,
+    esm: &EsmIndex,
+    rpg: &mut RpgState,
+    templates: &mut ActorTemplateCache,
+    vfs: Option<&Vfs>,
+    player_pos: Vec3,
+    mut packed_fallback: F,
+) -> SpawnOutcome
+where
+    F: FnMut(u32, u32) -> Option<ActorInstance>,
+{
+    let (anchor, anchor_yaw) = if req.anchor_ref_id == PLAYER_REF_ID {
+        (player_pos, 0.0)
+    } else if let Some(i) = scene.actors.iter().position(|a| a.form_id == req.anchor_ref_id) {
+        (runtimes.get(i).map(|r| r.pos).unwrap_or(scene.actors[i].transform.translation), runtimes.get(i).map(|r| r.yaw_rad).unwrap_or(0.0))
+    } else {
+        (req.anchor_pos.map(Vec3::from_array).unwrap_or(player_pos), 0.0)
+    };
+    let pos = snap_to_scene_ground(scene, spawn_position(anchor, anchor_yaw, req.distance, req.direction));
+    if esm.explosions.contains_key(&req.base_id) {
+        rpg.spawned_refs.remove(&req.new_ref_id);
+        return SpawnOutcome::Explosion { expl_id: req.base_id, pos };
+    }
+    let is_creature = esm.creatures.contains_key(&req.base_id);
+    if !is_creature && !esm.npcs.contains_key(&req.base_id) {
+        return SpawnOutcome::Unsupported;
+    }
+    let edid = esm
+        .npcs
+        .get(&req.base_id)
+        .map(|n| n.edid.clone())
+        .or_else(|| esm.creatures.get(&req.base_id).map(|c| c.edid.clone()))
+        .unwrap_or_default();
+    let (cell_id, cell_name, world_edid) = scene_cell_identity(scene, esm);
+    let placement = ActorWorldPlacement {
+        actor_ref_id: req.new_ref_id,
+        base_id: req.base_id,
+        is_creature,
+        edid: edid.clone(),
+        cell_id,
+        cell_name,
+        world_edid,
+        pos: pos.to_array(),
+        yaw_rad: anchor_yaw,
+        active_pack_id: None,
+        is_following_player: false,
+        is_dead: false,
+        hp: 0.0,
+    };
+    let built = templates
+        .get_for_placement(&placement)
+        .or_else(|| {
+            let v = vfs?;
+            let placed = PlacedActor {
+                form_id: req.new_ref_id,
+                is_creature,
+                edid: edid.clone(),
+                base_id: req.base_id,
+                pos: pos.to_array(),
+                rot: [0.0, 0.0, anchor_yaw],
+                scale: 1.0,
+                linked_ref_id: None,
+                patrol_idle_secs: None,
+                enable_parent_id: None,
+                enable_parent_flags: 0,
+                initially_disabled: false,
+                starts_dead: false,
+            };
+            build_actor_instances_for_level(v, esm, &[placed], &TerrainHeightMap::default(), rpg.level.max(1))
+                .into_iter()
+                .next()
+        })
+        .or_else(|| packed_fallback(req.new_ref_id, req.base_id));
+    let Some(mut inst) = built else {
+        return SpawnOutcome::BuildFailed;
+    };
+    inst.form_id = req.new_ref_id;
+    reposition_actor_instance(&mut inst, pos, anchor_yaw);
+    templates.insert(inst.clone());
+    let mut rts = ActorRuntime::from_scene_actors(std::slice::from_ref(&inst), rpg);
+    let idx = scene.actors.len();
+    scene.actors.push(inst);
+    runtimes.push(rts.remove(0));
+    radiant.push_actor(idx, req.new_ref_id, pos);
+    rpg.world_actors.record(placement);
+    scene.stats.actors_loaded = scene.actors.len();
+    SpawnOutcome::Actor(idx)
 }
 
 /// Apply persisted `WorldActorRegistry` runtime state (`hp`, `following_player`, `is_dead`,

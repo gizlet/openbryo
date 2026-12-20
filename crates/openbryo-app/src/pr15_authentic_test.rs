@@ -246,8 +246,8 @@ pub fn run_test_pr15_authentic(
         .ok_or("Sunny Smiles missing in Prospector Saloon")?;
 
     let _ = rpg.on_talked_to_npc(sunny.base_id, &sunny.name);
-    if rpg.sunny_following {
-        return Err("Closing Sunny Smiles dialogue must NOT auto-set sunny_following".into());
+    if rpg.player_teammates.contains(&sunny.form_id) {
+        return Err("Talking to Sunny Smiles must NOT auto-recruit her as a teammate".into());
     }
     let sunny_dlg = DialogueSession::start(
         esm,

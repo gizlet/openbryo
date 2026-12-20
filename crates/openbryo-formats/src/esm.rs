@@ -2622,6 +2622,14 @@ pub struct WorldSnapshot {
     pub player_pos: [f32; 3],
     pub player_sneaking: bool,
     pub player_in_combat: bool,
+    /// Actors currently speaking (`IsTalking`).
+    pub talking: std::collections::HashSet<u32>,
+    /// `true` once built from a loaded scene (vs. the empty default).
+    pub loaded: bool,
+    /// Loaded containers' initial contents (`ref -> [(item, count)]`) for lazy inventory init.
+    pub containers: HashMap<u32, Vec<(u32, u32)>>,
+    pub is_interior: bool,
+    pub worldspace_id: Option<u32>,
 }
 
 /// Key FNV CTDA function IDs.
@@ -2966,7 +2974,20 @@ fn eval_condition_inner(
     let val = match cond.func_id {
         CTDA_GET_DISTANCE => {
             if cond.param1 == 0 || cond.param1 == PLAYER_REF || eff_run_on == 1 {
-                ctx.distance_to_player.unwrap_or(1_000_000.0)
+                let dist3 = |a: [f32; 3], b: [f32; 3]| {
+                    let d = [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+                    (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt()
+                };
+                ctx.distance_to_player
+                    .or_else(|| {
+                        let who = if eff_run_on == 1 && cond.param1 != 0 && cond.param1 != PLAYER_REF {
+                            ctx.world.actors.get(&cond.param1)
+                        } else {
+                            subj_state
+                        };
+                        who.map(|s| dist3(s.pos, ctx.world.player_pos))
+                    })
+                    .unwrap_or(1_000_000.0)
             } else {
                 let a = if subj_is_player {
                     Some(ctx.world.player_pos)
@@ -3037,6 +3058,7 @@ fn eval_condition_inner(
         CTDA_GET_FACTION_COMBAT_REACTION => {
             ctx.faction_runtime.reaction(esm, cond.param1, cond.param2) as f32
         }
+        CTDA_GET_FACTION_REACTION => ctx.faction_runtime.modifier(esm, cond.param1, cond.param2) as f32,
         CTDA_GET_FACTION_RANK_DIFFERENCE => {
             let a = subj_factions();
             let other = if cond.param2 != 0 { cond.param2 } else { target_ref };

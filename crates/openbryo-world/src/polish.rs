@@ -9,8 +9,8 @@
 use openbryo_formats::esm::{EsmIndex, FurnitureKind};
 use openbryo_formats::math::Vec3;
 
-use crate::actors::{ActorInstance, FactionGroup};
-use crate::director::{ReputationBannerEvent, REPU_GOODSPRINGS_ID, REPU_POWDER_GANGERS_ID};
+use crate::actors::ActorInstance;
+use crate::director::{ReputationBannerEvent, REPU_GOODSPRINGS_ID};
 use crate::gameplay::PlacedExplosive;
 use crate::layer3::GmstRules;
 use crate::physics::{PlayerController, PLAYER_STAND_EYE};
@@ -719,6 +719,7 @@ pub fn commit_theft(
     let turned_hostile = rpg.local_theft_count >= 2;
     if turned_hostile {
         rt.hostile = true;
+        rt.combat_target = Some(crate::script::PLAYER_REF_ID);
         rt.state = ActorAiState::Chase;
     }
 
@@ -1257,16 +1258,12 @@ fn trigger_pickpocket_caught(
 
     // Emit witness alert noise & faction infamy (Powder Gangers vs Goodsprings / local town)
     rpg.push_noise_event(rt.pos, actor.form_id, 70.0, 3.0);
-    let rep_id = if actor.faction == FactionGroup::PowderGangers {
-        REPU_POWDER_GANGERS_ID
-    } else {
-        REPU_GOODSPRINGS_ID
-    };
-    let rep_banner = rpg.apply_reputation_simple(rep_id, false, 4.0);
-    let turned_hostile =
-        actor.faction == FactionGroup::PowderGangers || rpg.local_theft_count >= 2;
+    let rep_banner = rpg.apply_reputation_simple(REPU_GOODSPRINGS_ID, false, 4.0);
+    // FNV: a victim who catches the player pickpocketing turns on the thief.
+    let turned_hostile = true;
     if turned_hostile {
         rt.hostile = true;
+        rt.combat_target = Some(crate::script::PLAYER_REF_ID);
         rt.state = ActorAiState::Chase;
     }
 
@@ -1446,7 +1443,7 @@ mod tests {
     use super::*;
     use openbryo_formats::esm::{NavMeshRecord, NavMeshTriangle};
     use openbryo_formats::math::{Aabb, Mat3, Transform};
-    use crate::actors::{ActorInstance, ActorRaidRole, FactionGroup};
+    use crate::actors::ActorInstance;
     use crate::physics::SpatialCollider;
     use crate::scene::{CameraSpawn, DoorInstance, SceneStats};
 
@@ -1467,10 +1464,7 @@ mod tests {
             max_hp: 100.0,
             attack_damage: 8.0,
             dt: 0.0,
-            hostile_by_default: false,
-            faction: FactionGroup::Neutral,
             has_ranged_weapon: false, equipped_weapon_id: None, initially_dead: false,
-            raid_role: ActorRaidRole::Normal,
             loot_items: Vec::new(),
             transform: Transform {
                 translation: pos,

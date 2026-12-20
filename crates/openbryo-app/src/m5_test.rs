@@ -348,7 +348,8 @@ pub fn run_test_m5(
         .actors
         .iter()
         .position(|a| {
-            openbryo_world::identity::is_gecko(&a.edid, a.base_id, &a.name) && a.hostile_by_default
+            openbryo_world::identity::is_gecko(&a.edid, a.base_id, &a.name)
+                && esm.actor_base_profile(a.base_id).is_some_and(|p| p.aggression >= 1)
         })
         .ok_or("hostile Young Gecko missing in Goodsprings Source (-16,-5)")?;
     let gpos = src_runtimes[gecko_idx].pos;
@@ -372,13 +373,14 @@ pub fn run_test_m5(
             }
         }
     }
-    if !killed || (rpg.xp <= xp_before && rpg.level == level_before) || rpg.geckos_killed == 0 {
+    let gecko_ref = src_scene.actors[gecko_idx].form_id;
+    if !killed || (rpg.xp <= xp_before && rpg.level == level_before) || !rpg.dead_actors.contains(&gecko_ref) {
         return Err("defeating Young Gecko did not award XP or record kill".into());
     }
     println!(
-        "[PASS] Goodsprings Source Gecko Hunt: {} hostile compass ticks | geckos_killed={}",
+        "[PASS] Goodsprings Source Gecko Hunt: {} hostile compass ticks | gecko 0x{gecko_ref:08x} dead, +{} XP",
         hostile_ticks.len(),
-        rpg.geckos_killed
+        rpg.xp.saturating_sub(xp_before)
     );
 
     // 8. Save JSON persistence of weapon_holstered & tracked_quest_id

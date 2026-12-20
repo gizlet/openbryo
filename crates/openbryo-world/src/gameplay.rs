@@ -15,7 +15,7 @@ use crate::layer3::{
     DismemberOutcome, Limb,
 };
 use crate::rpg::{
-    apply_dismemberment_to_actor, compute_damage, ActorAiState, ActorRuntime, InventoryItem, Perk,
+    apply_dismemberment_to_actor, compute_damage, ActorRuntime, InventoryItem, Perk,
     RpgState, Skill,
 };
 use crate::stage2::{compute_damage_with_ammo, AmmoCombatModifiers};
@@ -551,13 +551,14 @@ impl VatsSession {
         let actor = &scene.actors[shot.actor_idx];
         let rt = &mut runtimes[shot.actor_idx];
         rt.hostile = true;
+        rt.combat_target = Some(crate::script::PLAYER_REF_ID);
 
         let mut dmg = 0.0f32;
         let mut crippled_legs = false;
         let mut killed = false;
         let mut xp_awarded = 0u32;
         let mut level_up_toast = None;
-        let mut quest_toast = None;
+        let quest_toast: Option<String> = None;
         let mut dismemberment = DismemberOutcome::None;
 
         if hit {
@@ -592,15 +593,16 @@ impl VatsSession {
                 }
             }
             if rt.hp <= 0.0 {
-                rt.state = ActorAiState::Dead;
-                rt.hostile = false;
-                rt.death_anim_time = 0.0;
-                killed = true;
-                rpg.dead_actors.insert(actor.form_id);
-                rpg.record_actor_killer(actor.form_id, actor.base_id, crate::script::PLAYER_REF_ID);
-                xp_awarded = 25;
-                level_up_toast = rpg.award_xp(xp_awarded);
-                quest_toast = rpg.on_actor_killed_ex(actor.base_id, &actor.edid, &actor.name);
+                match crate::combat::apply_lethal(Some(esm), rpg, actor, rt, crate::script::PLAYER_REF_ID) {
+                    crate::combat::LethalOutcome::Killed(ev) => {
+                        killed = true;
+                        xp_awarded = xp_awarded.saturating_add(ev.xp_awarded);
+                        if ev.level_up_toast.is_some() {
+                            level_up_toast = ev.level_up_toast;
+                        }
+                    }
+                    _ => {}
+                }
                 let mut rng_seed = self.rng_state as u64 ^ (actor.form_id as u64);
                 dismemberment = resolve_dismemberment(
                     esm,
@@ -2575,14 +2577,10 @@ pub fn detonate_dynamite_ex(
     let mut hits = Vec::new();
     let mut xp_awarded = 0u32;
     let mut level_up_toast = None;
-    let mut quest_toast = None;
+    let quest_toast: Option<String> = None;
 
     for (idx, (actor, rt)) in actors.iter().zip(runtimes.iter_mut()).enumerate() {
         if !rt.is_alive_active() {
-            continue;
-        }
-        // Protect friendly Goodsprings allies from accidental player splash during the street battle
-        if actor.faction == crate::actors::FactionGroup::PlayerAllies && !rt.hostile {
             continue;
         }
         let center = rt.world_aabb.center();
@@ -2598,24 +2596,22 @@ pub fn detonate_dynamite_ex(
         );
         rt.hp = (rt.hp - dmg).max(0.0);
         rt.hostile = true;
+        rt.combat_target = Some(crate::script::PLAYER_REF_ID);
         rt.hurt_flash = 1.0;
         rt.flinch_timer = 0.40;
         let away = center.sub(blast_pos);
         rt.apply_knockback(away, (blast_force * falloff).max(4.0));
         let mut killed = false;
         if rt.hp <= 0.0 {
-            rt.state = ActorAiState::Dead;
-            rt.hostile = false;
-            rt.death_anim_time = 0.0;
-            killed = true;
-            rpg.dead_actors.insert(actor.form_id);
-            rpg.record_actor_killer(actor.form_id, actor.base_id, crate::script::PLAYER_REF_ID);
-            xp_awarded = xp_awarded.saturating_add(25);
-            if let Some(lu) = rpg.award_xp(25) {
-                level_up_toast = Some(lu);
-            }
-            if let Some(qt) = rpg.on_actor_killed_ex(actor.base_id, &actor.edid, &actor.name) {
-                quest_toast = Some(qt);
+            match crate::combat::apply_lethal(None, rpg, actor, rt, crate::script::PLAYER_REF_ID) {
+                crate::combat::LethalOutcome::Killed(ev) => {
+                    killed = true;
+                    xp_awarded = xp_awarded.saturating_add(ev.xp_awarded);
+                    if ev.level_up_toast.is_some() {
+                        level_up_toast = ev.level_up_toast;
+                    }
+                }
+                _ => {}
             }
             if !rpg.gore_disabled && (rpg.cached_perk_mods.bloody_mess || dmg >= actor.max_hp.max(20.0) * 0.45) {
                 let bits = if rpg.cached_perk_mods.bloody_mess {
@@ -2796,16 +2792,13 @@ pub fn detonate_placed_explosive(
     let mut hits = Vec::new();
     let mut xp_awarded = 0u32;
     let mut level_up_toast = None;
-    let mut quest_toast = None;
+    let quest_toast: Option<String> = None;
 
     for (idx, (actor, rt)) in actors.iter().zip(runtimes.iter_mut()).enumerate() {
         if !rt.is_alive_active() {
             continue;
         }
         let is_attached = ex.attached_actor_ref_id == Some(actor.form_id);
-        if !is_attached && actor.faction == crate::actors::FactionGroup::PlayerAllies && !rt.hostile {
-            continue;
-        }
         let center = rt.world_aabb.center();
         let dist = center.sub(blast_pos).length();
         if !is_attached && dist > radius {
@@ -2822,25 +2815,25 @@ pub fn detonate_placed_explosive(
             false,
         );
         rt.hp = (rt.hp - dmg).max(0.0);
-        rt.hostile = true;
+        if ex.owner_ref_id != 0 && ex.owner_ref_id != actor.form_id {
+            rt.combat_target = Some(ex.owner_ref_id);
+            rt.hostile = ex.owner_ref_id == crate::script::PLAYER_REF_ID;
+        }
         rt.hurt_flash = 1.0;
         rt.flinch_timer = 0.45;
         let away = center.sub(blast_pos);
         rt.apply_knockback(away, (12.0 * falloff).max(4.0));
         let mut killed = false;
         if rt.hp <= 0.0 {
-            rt.state = ActorAiState::Dead;
-            rt.hostile = false;
-            rt.death_anim_time = 0.0;
-            killed = true;
-            rpg.dead_actors.insert(actor.form_id);
-            rpg.record_actor_killer(actor.form_id, actor.base_id, ex.owner_ref_id);
-            xp_awarded = xp_awarded.saturating_add(25);
-            if let Some(lu) = rpg.award_xp(25) {
-                level_up_toast = Some(lu);
-            }
-            if let Some(qt) = rpg.on_actor_killed_ex(actor.base_id, &actor.edid, &actor.name) {
-                quest_toast = Some(qt);
+            match crate::combat::apply_lethal(Some(esm), rpg, actor, rt, ex.owner_ref_id) {
+                crate::combat::LethalOutcome::Killed(ev) => {
+                    killed = true;
+                    xp_awarded = xp_awarded.saturating_add(ev.xp_awarded);
+                    if ev.level_up_toast.is_some() {
+                        level_up_toast = ev.level_up_toast;
+                    }
+                }
+                _ => {}
             }
             let mut rng_seed = (actor.form_id as u64)
                 .wrapping_mul(0x9E37_79B9_7F4A_7C15)
@@ -3338,8 +3331,7 @@ mod tests {
     #[test]
     fn dynamite_ballistic_arc_bounces_and_deals_aoe_splash_damage() {
         use openbryo_formats::math::{Aabb, Mat3, Transform};
-        use crate::actors::{ActorRaidRole, FactionGroup};
-        use crate::physics::SpatialCollider;
+            use crate::physics::SpatialCollider;
         use crate::scene::{CameraSpawn, SceneStats};
 
         let mut collider = SpatialCollider::default();
@@ -3365,10 +3357,7 @@ mod tests {
             max_hp: 65.0,
             attack_damage: 10.0,
             dt: 2.0,
-            hostile_by_default: true,
-            faction: FactionGroup::PowderGangers,
             has_ranged_weapon: true, equipped_weapon_id: None, initially_dead: false,
-            raid_role: ActorRaidRole::Normal,
             loot_items: Vec::new(),
             transform: Transform {
                 translation: Vec3::new(0.0, 420.0, 0.0),
@@ -3492,10 +3481,7 @@ mod tests {
             max_hp: 200.0,
             attack_damage: 10.0,
             dt: 0.0,
-            hostile_by_default: true,
-            faction: crate::actors::FactionGroup::PowderGangers,
             has_ranged_weapon: false, equipped_weapon_id: None, initially_dead: false,
-            raid_role: crate::actors::ActorRaidRole::Normal,
             loot_items: Vec::new(),
             transform: openbryo_formats::math::Transform {
                 translation: Vec3::new(0.0, 80.0, 0.0),

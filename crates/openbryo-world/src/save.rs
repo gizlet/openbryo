@@ -15,7 +15,7 @@ use crate::minigames::CasinoStanding;
 use crate::portal::{ActorWorldPlacement, WorldActorRegistry};
 use crate::rpg::{InventoryItem, Perk, QuestProgress, RpgState, Skill, Trait};
 
-pub const SAVE_FORMAT_VERSION: u32 = 14;
+pub const SAVE_FORMAT_VERSION: u32 = 15;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct SaveData {
@@ -61,7 +61,6 @@ pub struct SaveData {
     pub dead_actors: Vec<u32>,
     pub actor_loot: Vec<(u32, Vec<(u32, u32)>)>,
     pub talked_to_npcs: Vec<u32>,
-    pub geckos_killed: u32,
     pub has_pipboy: bool,
     pub is_hardcore: bool,
     pub discovered_locations: Vec<String>,
@@ -90,25 +89,8 @@ pub struct SaveData {
     pub broken_bottles: Vec<u32>,
     pub bottles_shot: u32,
     pub campfire_crafted: bool,
-    pub sunny_following: bool,
-    pub recruited_easy_pete: bool,
-    pub recruited_chet: bool,
-    pub recruited_doc_mitchell: bool,
-    pub recruited_trudy: bool,
-    pub powder_gangers_killed: u32,
-    pub joe_cobb_killed: bool,
-    pub gunfight_started: bool,
-    pub gunfight_victory: bool,
     /// PR #13: Faction reputations `(rep_id, fame, infamy)` and Script Director / Evil Route state.
     pub reputations: Vec<(u32, f32, f32)>,
-    pub saloon_argument_seen: bool,
-    pub evil_route_started: bool,
-    pub ringo_killed: bool,
-    pub shakedown_chet_done: bool,
-    pub shakedown_doc_done: bool,
-    pub evil_raid_started: bool,
-    pub evil_raid_victory: bool,
-    pub goodsprings_defenders_killed: u32,
     /// Route A Phase 2: `SCDA` world flags & persistent cross-cell actor placements.
     pub fast_travel_enabled: bool,
     pub shown_map_markers: Vec<u32>,
@@ -169,6 +151,18 @@ pub struct SaveData {
     pub loaded_plugins: Vec<String>,
     pub dismembered_actors: Vec<(u32, u8)>,
     pub gore_disabled: bool,
+    /// Milestone M12 (`SaveData` v15): runtime faction reactions `from -> [(to, reaction)]`,
+    /// memberships `ref -> [(faction, rank + 128)]`, `RemoveFromAllFactions` refs,
+    /// `PlaceAtMe` spawned refs `(ref, base)`, NPC equipped items and RNG state.
+    pub faction_reaction_overrides: Vec<(u32, Vec<(u32, u32)>)>,
+    pub faction_memberships: Vec<(u32, Vec<(u32, u32)>)>,
+    pub faction_cleared_refs: Vec<u32>,
+    /// `SetFactionReaction` modifiers `from -> [(to, modifier + 1_000_000)]`.
+    pub faction_modifier_overrides: Vec<(u32, Vec<(u32, u32)>)>,
+    pub spawned_refs: Vec<(u32, u32)>,
+    pub next_spawn_ref_id: u32,
+    pub actor_equipped: Vec<(u32, Vec<(u32, u32)>)>,
+    pub rng_seed: u64,
     pub stopped_quests: Vec<u32>,
     pub failed_quests: Vec<u32>,
     pub dead_ref_bases: Vec<(u32, u32)>,
@@ -471,6 +465,47 @@ impl SaveData {
         let mut dismembered_actors: Vec<(u32, u8)> =
             rpg.dismembered_actors.iter().map(|(&k, &v)| (k, v)).collect();
         dismembered_actors.sort_unstable_by_key(|(k, _)| *k);
+        let mut fr_by_from: HashMap<u32, Vec<(u32, u32)>> = HashMap::new();
+        for (&(from, to), &r) in &rpg.faction_runtime.reaction_overrides {
+            fr_by_from.entry(from).or_default().push((to, r as u32));
+        }
+        let mut faction_reaction_overrides: Vec<(u32, Vec<(u32, u32)>)> = fr_by_from
+            .into_iter()
+            .map(|(k, mut v)| {
+                v.sort_unstable();
+                (k, v)
+            })
+            .collect();
+        faction_reaction_overrides.sort_unstable_by_key(|(k, _)| *k);
+        let mut faction_memberships: Vec<(u32, Vec<(u32, u32)>)> = rpg
+            .faction_runtime
+            .memberships
+            .iter()
+            .map(|(&r, v)| (r, v.iter().map(|&(f, rank)| (f, (rank as i32 + 128) as u32)).collect()))
+            .collect();
+        faction_memberships.sort_unstable_by_key(|(k, _)| *k);
+        let mut fm_by_from: HashMap<u32, Vec<(u32, u32)>> = HashMap::new();
+        for (&(from, to), &m) in &rpg.faction_runtime.modifier_overrides {
+            fm_by_from.entry(from).or_default().push((to, (m + 1_000_000).max(0) as u32));
+        }
+        let mut faction_modifier_overrides: Vec<(u32, Vec<(u32, u32)>)> = fm_by_from
+            .into_iter()
+            .map(|(k, mut v)| {
+                v.sort_unstable();
+                (k, v)
+            })
+            .collect();
+        faction_modifier_overrides.sort_unstable_by_key(|(k, _)| *k);
+        let mut faction_cleared_refs: Vec<u32> = rpg.faction_runtime.cleared.iter().copied().collect();
+        faction_cleared_refs.sort_unstable();
+        let mut spawned_refs: Vec<(u32, u32)> = rpg.spawned_refs.iter().map(|(&a, &b)| (a, b)).collect();
+        spawned_refs.sort_unstable();
+        let mut actor_equipped: Vec<(u32, Vec<(u32, u32)>)> = rpg
+            .actor_equipped
+            .iter()
+            .map(|(&r, v)| (r, v.iter().map(|&i| (i, 1)).collect()))
+            .collect();
+        actor_equipped.sort_unstable_by_key(|(k, _)| *k);
 
         let mut stopped_quests: Vec<u32> = rpg.stopped_quests.iter().copied().collect();
         stopped_quests.sort_unstable();
@@ -604,7 +639,6 @@ impl SaveData {
             dead_actors,
             actor_loot,
             talked_to_npcs,
-            geckos_killed: rpg.geckos_killed,
             has_pipboy: rpg.has_pipboy,
             is_hardcore: rpg.is_hardcore,
             discovered_locations,
@@ -643,24 +677,7 @@ impl SaveData {
             broken_bottles,
             bottles_shot: rpg.bottles_shot,
             campfire_crafted: rpg.campfire_crafted,
-            sunny_following: rpg.sunny_following,
-            recruited_easy_pete: rpg.recruited_easy_pete,
-            recruited_chet: rpg.recruited_chet,
-            recruited_doc_mitchell: rpg.recruited_doc_mitchell,
-            recruited_trudy: rpg.recruited_trudy,
-            powder_gangers_killed: rpg.powder_gangers_killed,
-            joe_cobb_killed: rpg.joe_cobb_killed,
-            gunfight_started: rpg.gunfight_started,
-            gunfight_victory: rpg.gunfight_victory,
             reputations,
-            saloon_argument_seen: rpg.saloon_argument_seen,
-            evil_route_started: rpg.evil_route_started,
-            ringo_killed: rpg.ringo_killed,
-            shakedown_chet_done: rpg.shakedown_chet_done,
-            shakedown_doc_done: rpg.shakedown_doc_done,
-            evil_raid_started: rpg.evil_raid_started,
-            evil_raid_victory: rpg.evil_raid_victory,
-            goodsprings_defenders_killed: rpg.goodsprings_defenders_killed,
             fast_travel_enabled: rpg.fast_travel_enabled,
             shown_map_markers,
             pc_enemy_factions,
@@ -709,6 +726,14 @@ impl SaveData {
             loaded_plugins: Vec::new(),
             dismembered_actors,
             gore_disabled: rpg.gore_disabled,
+            faction_reaction_overrides,
+            faction_memberships,
+            faction_cleared_refs,
+            faction_modifier_overrides,
+            spawned_refs,
+            next_spawn_ref_id: rpg.next_spawn_ref_id,
+            actor_equipped,
+            rng_seed: rpg.rng_seed,
             stopped_quests,
             failed_quests,
             dead_ref_bases,
@@ -957,6 +982,34 @@ impl SaveData {
         for (aid, _) in &mut self.dismembered_actors {
             *aid = rm(*aid);
         }
+        for (from, tos) in &mut self.faction_reaction_overrides {
+            *from = rm(*from);
+            for (to, _) in tos.iter_mut() {
+                *to = rm(*to);
+            }
+        }
+        for (r, facs) in &mut self.faction_memberships {
+            *r = rm(*r);
+            for (f, _) in facs.iter_mut() {
+                *f = rm(*f);
+            }
+        }
+        rm_vec(&mut self.faction_cleared_refs);
+        for (from, tos) in &mut self.faction_modifier_overrides {
+            *from = rm(*from);
+            for (to, _) in tos.iter_mut() {
+                *to = rm(*to);
+            }
+        }
+        for (_, b) in &mut self.spawned_refs {
+            *b = rm(*b);
+        }
+        for (r, items) in &mut self.actor_equipped {
+            *r = rm(*r);
+            for (i, _) in items.iter_mut() {
+                *i = rm(*i);
+            }
+        }
         rm_vec(&mut self.stopped_quests);
         rm_vec(&mut self.failed_quests);
         for (k, v) in &mut self.dead_ref_bases {
@@ -1142,7 +1195,6 @@ impl SaveData {
             is_hardcore: self.is_hardcore,
             time_scale: 1.0,
             talked_to_npcs: self.talked_to_npcs.iter().copied().collect::<HashSet<_>>(),
-            geckos_killed: self.geckos_killed,
             globals,
             unlocked_refs: self.unlocked_refs.iter().copied().collect::<HashSet<_>>(),
             disabled_refs: self.disabled_refs.iter().copied().collect::<HashSet<_>>(),
@@ -1182,23 +1234,6 @@ impl SaveData {
             broken_bottles: self.broken_bottles.iter().copied().collect::<HashSet<_>>(),
             bottles_shot: self.bottles_shot,
             campfire_crafted: self.campfire_crafted,
-            sunny_following: self.sunny_following,
-            recruited_easy_pete: self.recruited_easy_pete,
-            recruited_chet: self.recruited_chet,
-            recruited_doc_mitchell: self.recruited_doc_mitchell,
-            recruited_trudy: self.recruited_trudy,
-            powder_gangers_killed: self.powder_gangers_killed,
-            joe_cobb_killed: self.joe_cobb_killed,
-            gunfight_started: self.gunfight_started,
-            gunfight_victory: self.gunfight_victory,
-            saloon_argument_seen: self.saloon_argument_seen,
-            evil_route_started: self.evil_route_started,
-            ringo_killed: self.ringo_killed,
-            shakedown_chet_done: self.shakedown_chet_done,
-            shakedown_doc_done: self.shakedown_doc_done,
-            evil_raid_started: self.evil_raid_started,
-            evil_raid_victory: self.evil_raid_victory,
-            goodsprings_defenders_killed: self.goodsprings_defenders_killed,
             pending_reputation_banners: Vec::new(),
             local_theft_count: 0,
             radio_states: self.radio_states.iter().copied().collect(),
@@ -1341,6 +1376,37 @@ impl SaveData {
                 .collect(),
             dismembered_actors: self.dismembered_actors.iter().copied().collect(),
             gore_disabled: self.gore_disabled,
+            faction_runtime: openbryo_formats::factions::FactionRuntime {
+                reaction_overrides: self
+                    .faction_reaction_overrides
+                    .iter()
+                    .flat_map(|(from, tos)| tos.iter().map(move |&(to, r)| ((*from, to), r.min(3) as u8)))
+                    .collect(),
+                memberships: self
+                    .faction_memberships
+                    .iter()
+                    .map(|(r, v)| (*r, v.iter().map(|&(f, rank)| (f, (rank as i32 - 128) as i8)).collect()))
+                    .collect(),
+                cleared: self.faction_cleared_refs.iter().copied().collect(),
+                modifier_overrides: self
+                    .faction_modifier_overrides
+                    .iter()
+                    .flat_map(|(from, tos)| tos.iter().map(move |&(to, m)| ((*from, to), m as i32 - 1_000_000)))
+                    .collect(),
+            },
+            world_snapshot: Default::default(),
+            pending_deaths: Vec::new(),
+            rng_seed: if self.rng_seed != 0 { self.rng_seed } else { RpgState::default().rng_seed },
+            rng_epoch: 0,
+            player_sneaking: false,
+            game_hour: 8.0,
+            next_spawn_ref_id: self.next_spawn_ref_id.max(RpgState::default().next_spawn_ref_id),
+            spawned_refs: self.spawned_refs.iter().copied().collect(),
+            actor_equipped: self
+                .actor_equipped
+                .iter()
+                .map(|(r, v)| (*r, v.iter().map(|&(i, _)| i).collect()))
+                .collect(),
         };
         if let Some(aid) = state.equipped_armor {
             if let Some(info) = crate::stage2::resolve_armor_disguise(esm, aid) {
@@ -1491,10 +1557,6 @@ impl SaveData {
         out.push_str(",\n");
         write_u32_list(&mut out, "talked_to_npcs", &self.talked_to_npcs);
         out.push_str(",\n");
-        let _ = std::fmt::Write::write_fmt(
-            &mut out,
-            format_args!("  \"geckos_killed\": {},\n", self.geckos_killed),
-        );
         write_nested_pair_list(&mut out, "container_contents", &self.container_contents);
         out.push_str(",\n");
         write_nested_pair_list(&mut out, "actor_loot", &self.actor_loot);
@@ -1615,26 +1677,9 @@ impl SaveData {
         let _ = std::fmt::Write::write_fmt(
             &mut out,
             format_args!(
-                ",\n  \"bottles_shot\": {},\n  \"campfire_crafted\": {},\n  \"sunny_following\": {},\n  \"recruited_easy_pete\": {},\n  \"recruited_chet\": {},\n  \"recruited_doc_mitchell\": {},\n  \"recruited_trudy\": {},\n  \"powder_gangers_killed\": {},\n  \"joe_cobb_killed\": {},\n  \"gunfight_started\": {},\n  \"gunfight_victory\": {},\n  \"saloon_argument_seen\": {},\n  \"evil_route_started\": {},\n  \"ringo_killed\": {},\n  \"shakedown_chet_done\": {},\n  \"shakedown_doc_done\": {},\n  \"evil_raid_started\": {},\n  \"evil_raid_victory\": {},\n  \"goodsprings_defenders_killed\": {},\n  \"fast_travel_enabled\": {},\n  \"pc_can_use_power_armor\": {},\n",
+                ",\n  \"bottles_shot\": {},\n  \"campfire_crafted\": {},\n  \"fast_travel_enabled\": {},\n  \"pc_can_use_power_armor\": {},\n",
                 self.bottles_shot,
                 self.campfire_crafted,
-                self.sunny_following,
-                self.recruited_easy_pete,
-                self.recruited_chet,
-                self.recruited_doc_mitchell,
-                self.recruited_trudy,
-                self.powder_gangers_killed,
-                self.joe_cobb_killed,
-                self.gunfight_started,
-                self.gunfight_victory,
-                self.saloon_argument_seen,
-                self.evil_route_started,
-                self.ringo_killed,
-                self.shakedown_chet_done,
-                self.shakedown_doc_done,
-                self.evil_raid_started,
-                self.evil_raid_victory,
-                self.goodsprings_defenders_killed,
                 self.fast_travel_enabled,
                 self.pc_can_use_power_armor,
             ),
@@ -1988,6 +2033,24 @@ impl SaveData {
         let _ = std::fmt::Write::write_fmt(
             &mut out,
             format_args!("],\n  \"gore_disabled\": {},\n", self.gore_disabled),
+        );
+        write_nested_pair_list(&mut out, "faction_reaction_overrides", &self.faction_reaction_overrides);
+        out.push_str(",\n");
+        write_nested_pair_list(&mut out, "faction_memberships", &self.faction_memberships);
+        out.push_str(",\n");
+        write_u32_list(&mut out, "faction_cleared_refs", &self.faction_cleared_refs);
+        out.push_str(",\n");
+        write_nested_pair_list(&mut out, "faction_modifier_overrides", &self.faction_modifier_overrides);
+        out.push_str(",\n");
+        write_pair_list(&mut out, "spawned_refs", &self.spawned_refs);
+        out.push_str(",\n");
+        write_nested_pair_list(&mut out, "actor_equipped", &self.actor_equipped);
+        let _ = std::fmt::Write::write_fmt(
+            &mut out,
+            format_args!(
+                ",\n  \"next_spawn_ref_id\": {},\n  \"rng_seed\": \"{}\",\n",
+                self.next_spawn_ref_id, self.rng_seed
+            ),
         );
         write_u32_list(&mut out, "stopped_quests", &self.stopped_quests);
         out.push_str(",\n");
@@ -2444,7 +2507,6 @@ impl SaveData {
             dead_actors: parse_u32s("dead_actors"),
             actor_loot: parse_nested_pairs("actor_loot"),
             talked_to_npcs: parse_u32s("talked_to_npcs"),
-            geckos_killed: get_u32("geckos_killed", 0),
             has_pipboy: has_pipboy_val,
             is_hardcore: get_bool("is_hardcore", false),
             discovered_locations,
@@ -2470,24 +2532,7 @@ impl SaveData {
             broken_bottles: parse_u32s("broken_bottles"),
             bottles_shot: get_u32("bottles_shot", 0),
             campfire_crafted: get_bool("campfire_crafted", false),
-            sunny_following: get_bool("sunny_following", false),
-            recruited_easy_pete: get_bool("recruited_easy_pete", false),
-            recruited_chet: get_bool("recruited_chet", false),
-            recruited_doc_mitchell: get_bool("recruited_doc_mitchell", false),
-            recruited_trudy: get_bool("recruited_trudy", false),
-            powder_gangers_killed: get_u32("powder_gangers_killed", 0),
-            joe_cobb_killed: get_bool("joe_cobb_killed", false),
-            gunfight_started: get_bool("gunfight_started", false),
-            gunfight_victory: get_bool("gunfight_victory", false),
             reputations,
-            saloon_argument_seen: get_bool("saloon_argument_seen", false),
-            evil_route_started: get_bool("evil_route_started", false),
-            ringo_killed: get_bool("ringo_killed", false),
-            shakedown_chet_done: get_bool("shakedown_chet_done", false),
-            shakedown_doc_done: get_bool("shakedown_doc_done", false),
-            evil_raid_started: get_bool("evil_raid_started", false),
-            evil_raid_victory: get_bool("evil_raid_victory", false),
-            goodsprings_defenders_killed: get_u32("goodsprings_defenders_killed", 0),
             fast_travel_enabled: get_bool("fast_travel_enabled", true),
             shown_map_markers: parse_u32s("shown_map_markers"),
             pc_enemy_factions: parse_u32s("pc_enemy_factions"),
@@ -2991,6 +3036,14 @@ impl SaveData {
                 out
             },
             gore_disabled: get_bool("gore_disabled", false),
+            faction_reaction_overrides: parse_nested_pairs("faction_reaction_overrides"),
+            faction_memberships: parse_nested_pairs("faction_memberships"),
+            faction_cleared_refs: parse_u32s("faction_cleared_refs"),
+            faction_modifier_overrides: parse_nested_pairs("faction_modifier_overrides"),
+            spawned_refs: parse_pairs("spawned_refs"),
+            next_spawn_ref_id: get_u32("next_spawn_ref_id", 0),
+            actor_equipped: parse_nested_pairs("actor_equipped"),
+            rng_seed: get_str("rng_seed", "0").parse::<u64>().unwrap_or(0),
             stopped_quests: parse_u32s("stopped_quests"),
             failed_quests: parse_u32s("failed_quests"),
             dead_ref_bases: parse_pairs("dead_ref_bases"),
@@ -3998,19 +4051,18 @@ mod tests {
         assert_eq!(legacy_parsed.courier_name, "Courier Six");
         assert!(legacy_parsed.traits.is_empty());
         assert!(legacy_parsed.reputations.is_empty());
-        assert!(!legacy_parsed.evil_route_started);
     }
 
     #[test]
-    fn save_json_roundtrips_reputations_and_evil_route_script_director_state() {
+    fn save_json_roundtrips_reputations_and_m12_faction_runtime() {
         let mut rpg = RpgState::default();
-        rpg.saloon_argument_seen = true;
-        rpg.evil_route_started = true;
-        rpg.ringo_killed = true;
-        rpg.shakedown_chet_done = true;
-        rpg.evil_raid_started = true;
-        rpg.evil_raid_victory = true;
-        rpg.goodsprings_defenders_killed = 3;
+        rpg.faction_runtime.set_enemy(0x0010_4C7E, 0x0001_B2A4, false, true);
+        rpg.faction_runtime.set_membership(0x0010_4C79, 0x0015_EC58, Some(1));
+        rpg.faction_runtime.set_membership(0x0010_4C79, 0x0010_4C6E, None);
+        rpg.faction_runtime.clear_all(0x0010_4C6D);
+        rpg.spawned_refs.insert(0xFF00_0801, 0x0010_4C0C);
+        rpg.next_spawn_ref_id = 0xFF00_0802;
+        rpg.actor_equipped.insert(0x0010_4C79, vec![0x000E_3778]);
         rpg.reputations
             .insert(crate::director::REPU_GOODSPRINGS_ID, (0.0, 15.0));
         rpg.reputations
@@ -4028,13 +4080,6 @@ mod tests {
         );
         let json = sd.to_json();
         let parsed = SaveData::from_json(&json).expect("round-trip PR13 save JSON");
-        assert!(parsed.saloon_argument_seen);
-        assert!(parsed.evil_route_started);
-        assert!(parsed.ringo_killed);
-        assert!(parsed.shakedown_chet_done);
-        assert!(parsed.evil_raid_started);
-        assert!(parsed.evil_raid_victory);
-        assert_eq!(parsed.goodsprings_defenders_killed, 3);
         assert_eq!(parsed.reputations.len(), 2);
 
         let esm = EsmIndex::from_parts(
@@ -4069,6 +4114,10 @@ mod tests {
             None,
         );
         let restored = parsed.into_rpg_state(&esm);
+        assert_eq!(restored.faction_runtime, rpg.faction_runtime);
+        assert_eq!(restored.spawned_refs.get(&0xFF00_0801), Some(&0x0010_4C0C));
+        assert_eq!(restored.next_spawn_ref_id, 0xFF00_0802);
+        assert_eq!(restored.actor_equipped.get(&0x0010_4C79), Some(&vec![0x000E_3778]));
         assert_eq!(
             restored.reputations.get(&crate::director::REPU_GOODSPRINGS_ID),
             Some(&(0.0, 15.0))
@@ -4077,7 +4126,6 @@ mod tests {
             restored.reputations.get(&crate::director::REPU_POWDER_GANGERS_ID),
             Some(&(28.0, 0.0))
         );
-        assert!(restored.evil_raid_victory);
     }
 
     #[test]

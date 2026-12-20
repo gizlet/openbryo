@@ -12,8 +12,8 @@ use openbryo_formats::esm::{
 };
 use openbryo_formats::math::Vec3;
 
-use crate::actors::{ActorInstance, FactionGroup};
-use crate::rpg::{compute_damage, ActorAiState, ActorRuntime, RpgState, Skill};
+use crate::actors::ActorInstance;
+use crate::rpg::{compute_damage, ActorRuntime, RpgState, Skill};
 use crate::scene::Scene;
 use crate::stage2::{
     compute_damage_with_ammo, compute_effective_weapon_stats, hardcore_stage_modifiers,
@@ -2206,7 +2206,7 @@ fn resolve_projectile_impact(
     let mut hits = Vec::new();
     let mut xp_awarded = 0u32;
     let mut level_up_toast = None;
-    let mut quest_toast = None;
+    let quest_toast: Option<String> = None;
     let mut bottles_shattered = Vec::new();
 
     if proj.explosion_radius > 1.0 {
@@ -2214,9 +2214,6 @@ fn resolve_projectile_impact(
         let base_expl = proj.explosion_damage.max(proj.base_damage);
         for (idx, (actor, rt)) in actors.iter().zip(runtimes.iter_mut()).enumerate() {
             if !rt.is_alive_active() {
-                continue;
-            }
-            if proj.from_player && actor.faction == FactionGroup::PlayerAllies && !rt.hostile {
                 continue;
             }
             let dist = rt.world_aabb.center().sub(imp_pos).length();
@@ -2233,25 +2230,23 @@ fn resolve_projectile_impact(
             let (_, hpct) = bptd_part_stats(esm, actor.base_id, actor.is_creature, limb);
             let crippled = apply_limb_damage(&mut rt.limb_conditions, limb, dmg, actor.max_hp, hpct, 1.0);
             rt.hp = (rt.hp - dmg).max(0.0);
-            rt.hostile = true;
+            if proj.from_player {
+                rt.hostile = true;
+                rt.combat_target = Some(crate::script::PLAYER_REF_ID);
+            }
             rt.hurt_flash = 1.0;
             rt.flinch_timer = 0.40;
             let mut killed = false;
             if rt.hp <= 0.0 {
-                rt.state = ActorAiState::Dead;
-                rt.hostile = false;
-                rt.death_anim_time = 0.0;
-                killed = true;
-                rpg.dead_actors.insert(actor.form_id);
-                if proj.from_player {
-                    rpg.record_actor_killer(actor.form_id, actor.base_id, crate::script::PLAYER_REF_ID);
-                }
-                xp_awarded = xp_awarded.saturating_add(25);
-                if let Some(lu) = rpg.award_xp(25) {
-                    level_up_toast = Some(lu);
-                }
-                if let Some(qt) = rpg.on_actor_killed_ex(actor.base_id, &actor.edid, &actor.name) {
-                    quest_toast = Some(qt);
+                match crate::combat::apply_lethal(Some(esm), rpg, actor, rt, if proj.from_player { crate::script::PLAYER_REF_ID } else { 0 }) {
+                    crate::combat::LethalOutcome::Killed(ev) => {
+                        killed = true;
+                        xp_awarded = xp_awarded.saturating_add(ev.xp_awarded);
+                        if ev.level_up_toast.is_some() {
+                            level_up_toast = ev.level_up_toast;
+                        }
+                    }
+                    _ => {}
                 }
             }
             hits.push(ProjectileActorHit {
@@ -2306,7 +2301,10 @@ fn resolve_projectile_impact(
             let dmg = base * part_mult * sneak_mult;
             let crippled = apply_limb_damage(&mut rt.limb_conditions, limb, dmg, actor.max_hp, hpct, 1.0);
             rt.hp = (rt.hp - dmg).max(0.0);
-            rt.hostile = true;
+            if proj.from_player {
+                rt.hostile = true;
+                rt.combat_target = Some(crate::script::PLAYER_REF_ID);
+            }
             rt.hurt_flash = 1.0;
             rt.flinch_timer = 0.34;
             if crippled && matches!(limb, Limb::LeftLeg | Limb::RightLeg) && rt.hp > 0.0 {
@@ -2314,17 +2312,16 @@ fn resolve_projectile_impact(
             }
             let mut killed = false;
             if rt.hp <= 0.0 {
-                rt.state = ActorAiState::Dead;
-                rt.hostile = false;
-                rt.death_anim_time = 0.0;
-                killed = true;
-                rpg.dead_actors.insert(actor.form_id);
-                if proj.from_player {
-                    rpg.record_actor_killer(actor.form_id, actor.base_id, crate::script::PLAYER_REF_ID);
+                match crate::combat::apply_lethal(Some(esm), rpg, actor, rt, if proj.from_player { crate::script::PLAYER_REF_ID } else { 0 }) {
+                    crate::combat::LethalOutcome::Killed(ev) => {
+                        killed = true;
+                        xp_awarded = xp_awarded.saturating_add(ev.xp_awarded);
+                        if ev.level_up_toast.is_some() {
+                            level_up_toast = ev.level_up_toast;
+                        }
+                    }
+                    _ => {}
                 }
-                xp_awarded = 25;
-                level_up_toast = rpg.award_xp(25);
-                quest_toast = rpg.on_actor_killed_ex(actor.base_id, &actor.edid, &actor.name);
             }
             hits.push(ProjectileActorHit {
                 actor_idx: idx,
@@ -2781,7 +2778,7 @@ mod tests {
     };
     use openbryo_formats::math::{Aabb, Mat3, Transform};
 
-    use crate::actors::{ActorInstance, ActorRaidRole, FactionGroup};
+    use crate::actors::ActorInstance;
     use crate::physics::SpatialCollider;
     use crate::save::{SaveData, SAVE_FORMAT_VERSION};
     use crate::scene::{CameraSpawn, SceneStats};
@@ -2992,8 +2989,8 @@ mod tests {
         let raider = ActorInstance {
             form_id: 0xF100, base_id: 0xF101, race_id: None, name: "Raider".into(), edid: "Raider".into(),
             is_creature: false, is_female: false, services: 0, max_hp: 80.0, attack_damage: 10.0, dt: 2.0,
-            hostile_by_default: true, faction: FactionGroup::PowderGangers, has_ranged_weapon: true, equipped_weapon_id: None, initially_dead: false,
-            raid_role: ActorRaidRole::Normal, loot_items: Vec::new(),
+            has_ranged_weapon: true, equipped_weapon_id: None, initially_dead: false,
+            loot_items: Vec::new(),
             transform: Transform { translation: Vec3::new(0.0, 240.0, 0.0), rotation: Mat3::IDENTITY, scale: 1.0 },
             local_aabb: Aabb { min: Vec3::new(-20.0, -20.0, 0.0), max: Vec3::new(20.0, 20.0, 120.0) },
             local_height: 120.0,

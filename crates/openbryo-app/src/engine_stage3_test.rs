@@ -678,7 +678,7 @@ pub fn run_test_engine_stage3(
         .actors
         .iter()
         .enumerate()
-        .find(|(i, a)| runtimes[*i].is_alive_active() && a.faction != openbryo_world::actors::FactionGroup::PlayerAllies)
+        .find(|(i, a)| runtimes[*i].is_alive_active() && !a.is_creature)
         .map(|(i, _)| i)
         .unwrap_or(0);
     if victim_idx >= runtimes.len() {
