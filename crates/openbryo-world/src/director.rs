@@ -915,8 +915,9 @@ pub struct ScriptDirector {
     pub scene_queue: VecDeque<ActiveSceneLine>,
     /// Queued `ShowMessage` `MESG` FormIDs waiting for UI modal/toast presentation.
     pub pending_mesg_queue: VecDeque<(u32, Option<u32>)>,
-    /// Placed TERM that issued the active MESG. Other placements may share the same script.
-    message_terminal: Option<u32>,
+    /// Placed reference or quest that issued the active MESG. Multiple
+    /// references can share a script and poll GetButtonPressed every tick.
+    message_source: Option<u32>,
     /// A delayed script Activate can request a terminal after a modal closes.
     pub pending_terminal: Option<u32>,
     /// Device awaiting the dialogue menu, independent of the remote actor's cell.
@@ -1100,8 +1101,11 @@ impl ScriptDirector {
 
     /// Pop the next `ShowMessage` `MESG` FormID queued by an `SCDA` script.
     pub fn pop_pending_mesg(&mut self) -> Option<u32> {
-        let (message, terminal) = self.pending_mesg_queue.pop_front()?;
-        self.message_terminal = terminal;
+        if self.has_unconsumed_button_press() {
+            return None;
+        }
+        let (message, source) = self.pending_mesg_queue.pop_front()?;
+        self.message_source = source;
         Some(message)
     }
 
@@ -2356,6 +2360,7 @@ impl ScriptDirector {
             // informational tutorial `ShowMessage`) so it cannot block future modals forever.
             if btn_at_tick_start.is_some() && self.last_button_pressed == btn_at_tick_start {
                 self.last_button_pressed = None;
+                self.message_source = None;
             }
             // GameMode runs at 4 Hz. Clearing on a render frame instead would
             // lose transitions between ticks or expose them to only one script.
@@ -3713,7 +3718,7 @@ impl ScriptDirector {
             last_hit_location: -1,
             seconds_passed,
             last_button_pressed: self.last_button_pressed.filter(|_| {
-                self.message_terminal == terminal.map(|t| t.form_id)
+                self.message_source == Some(self_ref_id)
             }),
             self_pos,
             player_pos: player_pos.to_array(),
@@ -3760,6 +3765,7 @@ impl ScriptDirector {
         out.terminal_back_steps += rep.terminal_back_steps;
         if rep.consumed_button_press {
             self.last_button_pressed = None;
+            self.message_source = None;
         }
         for patch in rep.control_patches {
             if patch.disable {
@@ -3798,8 +3804,7 @@ impl ScriptDirector {
             out.set_vats_target = rep.set_vats_target;
         }
         for (mid, source) in rep.queued_messages {
-            let terminal = scene.terminals.iter().find(|t| t.form_id == source).map(|t| t.form_id);
-            self.pending_mesg_queue.push_back((mid, terminal));
+            self.pending_mesg_queue.push_back((mid, (source != 0).then_some(source)));
             out.queued_messages.push(mid);
         }
         for hook in rep.chargen_hooks {
@@ -6359,6 +6364,40 @@ mod tests {
         ScriptVm::execute(&statement(FN_SET_TALKING_ACTIVATOR_ACTOR, &[]), &[], &esm, &mut rpg, &ctx);
         assert_eq!(rpg.talking_activator_actor(DEVICE), None);
         assert!(dir.take_talking_activator_dialogue(&scene, &esm, &mut rpg, 12.0).is_none());
+    }
+
+    #[test]
+    fn two_placements_sharing_a_script_only_consume_their_own_button() {
+        use crate::script::FN_GET_BUTTON_PRESSED;
+        let (mut esm, mut scene) = empty_test_world();
+        let bytecode = event_block(BLOCK_GAME_MODE, &[], &assign_call(b's', 2, FN_GET_BUTTON_PRESSED, &[]));
+        esm.scripts.insert(201, ScriptRecord {
+            form_id: 201, edid: String::new(), script_type: 0, ref_count: 0,
+            compiled_size: bytecode.len() as u32, var_count: 1, bytecode, vars: vec![], refs: vec![],
+        });
+        for form_id in [101, 102] {
+            scene.triggers.push(crate::scene::TriggerVolume {
+                form_id, base_id: 200, edid: String::new(), base_edid: String::new(),
+                script_id: 201, pos: Vec3::ZERO, rot: [0.0; 3], half_extents: [1.0; 3], prim_type: 1,
+            });
+        }
+        let mut dir = ScriptDirector::new();
+        let mut rpg = RpgState::default();
+        let mut ai = RadiantAiState::default();
+        let mut report = ScriptExecReport::default();
+        report.queued_messages.extend([(300, 102), (300, 101), (300, 999)]);
+        dir.apply_report(report, &scene, &esm, &mut rpg, &mut ai, &mut [], Vec3::ZERO, 12.0,
+            &mut DirectorTickOutput::default());
+        for (button, first, second) in [(1, -1.0, 1.0), (0, 0.0, -1.0), (3, -1.0, -1.0)] {
+            assert_eq!(dir.pop_pending_mesg(), Some(300));
+            dir.notify_mesg_button(button);
+            assert_eq!(dir.pop_pending_mesg(), None);
+            dir.step(0.01, 12.0, Vec3::ZERO, &scene, &esm, &mut rpg, &mut ai, &mut []);
+            assert_eq!(rpg.script_locals[&(101, 2)], first);
+            assert_eq!(rpg.script_locals[&(102, 2)], second);
+            assert!(!dir.has_unconsumed_button_press());
+            assert_eq!(dir.message_source, None);
+        }
     }
 
     #[test]
