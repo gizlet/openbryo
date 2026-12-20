@@ -1,14 +1,96 @@
 //! Lucky 38's quest markers point at the elevator doors. While Victor
 //! operates the lift, the conversation with him offers the floor selector.
-use super::{dist, row, target, Goal, InputFrame, Vec3, View};
+use super::{active, dist, row, target, Goal, InputFrame, Vec3, View};
 use openbryo_gfx::sdl::CONTROLLER_BUTTON_A;
 
 const CASINO: u32 = 0x0010_d512;
+const PENTHOUSE_SCREEN: u32 = 0x0012_64c5;
+const BASEMENT: u32 = 0x0012_21c4;
+const BASEMENT_SCREEN: u32 = 0x0017_1b46;
+const DEMONSTRATION: u32 = 0x0015_64f7;
 const CASINO_VICTOR: u32 = 0x0015_725f;
 const PENTHOUSE_VICTOR: u32 = 0x0015_7262;
 const PENTHOUSE_LANDING: u32 = 0x0011_6a55;
 const VICTOR_MENU: u32 = 0x0015_7263;
 const CHIP: u32 = 0x0011_64fb;
+
+// Rank only replies already offered for this speaker. Some player topics
+// point to the same INFO, including the direct offer to deliver the chip.
+pub(super) fn priority(v: &View<'_>, speaker: u32, info: u32) -> u8 {
+    if speaker != PENTHOUSE_SCREEN {
+        return 0;
+    }
+    match info {
+        0x120f26 | 0x120f0e if v.rpg.item_count(CHIP) > 0 => 26,
+        0x120f24 | 0x120efe if v.rpg.item_count(CHIP) > 0 => 24,
+        0x14b644 | 0x120f08 | 0x14b65c | 0x120f00 => 25,
+        0x120f17 | 0x120f0b => 24,
+        _ => 0,
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Demonstration {
+    objective: i32,
+    heard: std::collections::BTreeSet<(u32, u8)>,
+    quiet: f32,
+}
+
+impl Demonstration {
+    // Each floor change is scripted. In between, the player walks to the
+    // gallery marker, triggering the live SayTo sequence. Count new spoken
+    // responses as progress, retaining the 30s guard during any silence.
+    pub(super) fn watching(&mut self, v: &View<'_>, quest: u32, dt: f32) -> Result<bool, String> {
+        let Some(w) = v.world else { return Ok(false) };
+        if v.rpg.quest_stage(quest) != 25 {
+            return Ok(false);
+        }
+        let objective =
+            if !w.scene.is_interior && w.world_edid == "Lucky38World" && active(v, quest, 25) {
+                25
+            } else if w.scene.cell_form_id == Some(BASEMENT) && active(v, quest, 26) {
+                26
+            } else if w.scene.cell_form_id == Some(BASEMENT) && active(v, quest, 27) {
+                27
+            } else {
+                return Ok(false);
+            };
+        let response = w
+            .director
+            .current_scene_line
+            .as_ref()
+            .filter(|l| {
+                l.started && l.speaker_ref_id == BASEMENT_SCREEN && l.topic_id == DEMONSTRATION
+            })
+            .map(|l| (l.info_form_id, l.response_num));
+        self.observe(objective, response, dt)?;
+        Ok(true)
+    }
+
+    fn observe(
+        &mut self,
+        objective: i32,
+        response: Option<(u32, u8)>,
+        dt: f32,
+    ) -> Result<(), String> {
+        if self.objective != objective {
+            self.objective = objective;
+            self.quiet = 0.;
+        }
+        if let Some((info, number)) = response.filter(|&key| self.heard.insert(key)) {
+            println!("[route] Lucky 38 demonstration INFO={info:08X} response={number}");
+            self.quiet = 0.;
+        }
+        self.quiet += dt;
+        if self.quiet > 30. {
+            return Err(format!(
+                "No progress at Lucky 38 QOBJ {objective} after {} responses",
+                self.heard.len()
+            ));
+        }
+        Ok(())
+    }
+}
 
 // These are original button indices in Victor's message, before filtering.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -128,6 +210,21 @@ pub(super) fn check(esm: &crate::EsmIndex) {
         CASINO
     );
     assert!(esm.persistent_positions.contains_key(&PENTHOUSE_LANDING));
+    assert_eq!(
+        esm.find_interior_cell("Lucky38BasementFloorB2")
+            .unwrap()
+            .form_id,
+        BASEMENT
+    );
+    let screen = esm.persistent_actors[&BASEMENT_SCREEN].base_id;
+    assert_eq!(esm.persistent_actors[&PENTHOUSE_SCREEN].base_id, screen);
+    let dialogue = esm.dialogue();
+    for info in [0x1564fa, 0x15827c] {
+        assert!(dialogue.topic_infos[&DEMONSTRATION].iter().any(|&index| {
+            let line = &dialogue.infos[index];
+            line.form_id == info && line.speaker_id == Some(screen) && line.is_say_once()
+        }));
+    }
     for actor in [CASINO_VICTOR, PENTHOUSE_VICTOR] {
         assert!(delay_slot(esm, actor).is_some());
     }
@@ -165,4 +262,15 @@ fn floor_selection_requires_an_offered_button_and_matching_label() {
     assert_eq!(offered_floor(&m, &buttons, 2), None);
     m.buttons.truncate(1);
     assert_eq!(offered_floor(&m, &buttons, 2), None);
+}
+
+#[test]
+fn repeated_demonstration_lines_cannot_hide_a_stalled_quest() {
+    let mut demo = Demonstration::default();
+    for info in 1..=15 {
+        assert!(demo.observe(26, Some((info, 1)), 5.).is_ok());
+    }
+    assert!(demo.observe(26, None, 20.).is_ok());
+    assert!(demo.observe(26, Some((15, 1)), 6.).is_err());
+    assert!(demo.observe(27, None, 3.).is_ok());
 }

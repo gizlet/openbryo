@@ -121,7 +121,9 @@ impl Narration {
 pub(super) struct Evidence {
     pub(super) chapter: bool,
     pub(super) index: usize,
-    pub(super) objective: Option<i32>,
+    // One entry per position in the immutable quest itinerary. Several quests
+    // can have active objectives before the previous quest has finished.
+    objectives: Vec<Option<(i32, u64)>>,
     pub(super) battle: Vec<(i32, u64)>,
     pub(super) faction_slide: bool,
     pub(super) conclusion: bool,
@@ -156,7 +158,28 @@ impl Evidence {
         }
     }
 
-    pub(super) fn quest(&mut self, route: Route, sample: Sample) -> Result<(), String> {
+    pub(super) fn observed(&self, index: usize) -> Option<(i32, u64)> {
+        self.objectives.get(index).copied().flatten()
+    }
+
+    pub(super) fn record_live(&mut self, route: Route, index: usize, frame: u64, objective: i32) {
+        let len = route.quests().len();
+        // Battle evidence still begins only after every prerequisite quest.
+        if !self.chapter
+            || index < self.index
+            || index >= len
+            || (index + 1 == len && index != self.index)
+        {
+            return;
+        }
+        self.objectives.resize(len, None);
+        let entry = &mut self.objectives[index];
+        if entry.is_none_or(|(id, _)| id != objective) {
+            *entry = Some((objective, frame));
+        }
+    }
+
+    pub(super) fn quest(&mut self, route: Route, frame: u64, sample: Sample) -> Result<(), String> {
         let current = self.checkpoint(route);
         if sample.failed {
             return Err(format!("{current} failed"));
@@ -164,17 +187,19 @@ impl Evidence {
         if sample.completed {
             // Advance at most once per frame. The objective must have been
             // visible on an earlier frame while the quest was still live.
-            if !self.chapter || self.objective.is_none() || !sample.completion_stage {
+            if !self.chapter
+                || !sample.completion_stage
+                || self
+                    .observed(self.index)
+                    .is_none_or(|(_, first)| first >= frame)
+            {
                 return Err(format!(
                     "{current} completed without prior live objective or successful QSDT stage"
                 ));
             }
             self.index += 1;
-            self.objective = None;
-        } else if self.chapter {
-            if let Some(objective) = sample.active_objective {
-                self.objective = Some(objective);
-            }
+        } else if let Some(objective) = sample.active_objective {
+            self.record_live(route, self.index, frame, objective);
         }
         Ok(())
     }
@@ -270,10 +295,11 @@ mod tests {
             chapter: true,
             ..Default::default()
         };
-        for _ in route.quests() {
+        for frame in (0..route.quests().len() as u64).map(|i| 2 * i + 1) {
             evidence
                 .quest(
                     route,
+                    frame,
                     Sample {
                         active_objective: Some(10),
                         ..Default::default()
@@ -283,6 +309,7 @@ mod tests {
             evidence
                 .quest(
                     route,
+                    frame + 1,
                     Sample {
                         completed: true,
                         completion_stage: true,
@@ -323,11 +350,12 @@ mod tests {
             active_objective: Some(10),
             failed: false,
         };
-        assert!(e.quest(Route::Ncr, complete()).is_err());
+        assert!(e.quest(Route::Ncr, 7, complete()).is_err());
         e.chapter = true;
-        assert!(e.quest(Route::Ncr, complete()).is_err());
+        assert!(e.quest(Route::Ncr, 7, complete()).is_err());
         e.quest(
             Route::Ncr,
+            4,
             Sample {
                 active_objective: Some(10),
                 ..Default::default()
@@ -337,6 +365,7 @@ mod tests {
         assert!(e
             .quest(
                 Route::Ncr,
+                6,
                 Sample {
                     completed: true,
                     ..Default::default()
@@ -346,6 +375,7 @@ mod tests {
         assert!(e
             .quest(
                 Route::Ncr,
+                6,
                 Sample {
                     failed: true,
                     ..complete()
@@ -353,12 +383,39 @@ mod tests {
             )
             .is_err());
         assert_eq!(e.index, 0);
-        e.quest(Route::Ncr, complete()).unwrap();
+        e.quest(Route::Ncr, 7, complete()).unwrap();
         assert_eq!(e.checkpoint(Route::Ncr), "VMQTops");
-        assert!(e.quest(Route::Ncr, complete()).is_err());
+        assert!(e.quest(Route::Ncr, 7, complete()).is_err());
         assert!(e
             .ending(Route::Ncr, &[Route::Ncr], 61., true, None, true)
             .is_err());
+    }
+
+    #[test]
+    fn concurrent_objectives_require_an_earlier_frame_for_that_same_quest() {
+        let route = Route::House;
+        let mut e = Evidence::default();
+        let next = 3; // VMQHouse2 can start while VMQHouse1 is live.
+        e.record_live(route, next, 1, 32);
+        assert_eq!(e.observed(next), None);
+        e.chapter = true;
+        e.index = next - 1;
+        e.record_live(route, next, 20, 32);
+        e.record_live(route, route.quests().len() - 1, 21, 10);
+        assert_eq!(e.observed(route.quests().len() - 1), None);
+        let complete = || Sample {
+            completed: true,
+            completion_stage: true,
+            ..Default::default()
+        };
+        assert!(e.quest(route, 21, complete()).is_err());
+        e.record_live(route, next - 1, 22, 27);
+        assert!(e.quest(route, 22, complete()).is_err());
+        e.quest(route, 23, complete()).unwrap();
+        assert_eq!(e.observed(e.index), Some((32, 20)));
+        e.quest(route, 24, complete()).unwrap();
+        assert_eq!(e.checkpoint(route), "VMQHouse3");
+        assert!(e.quest(route, 25, complete()).is_err());
     }
 
     #[test]

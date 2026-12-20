@@ -335,6 +335,22 @@ pub(super) fn conversation(
                 return None;
             }
             let mut rank = score(info, view, plan, id)?;
+            if matches!(
+                view.esm.quests[&id].edid.as_str(),
+                "VMQHouse1" | "VMQHouse2"
+            ) {
+                rank = rank.max(super::lucky38::priority(
+                    view,
+                    s.speaker_ref_id,
+                    info.form_id,
+                ));
+            }
+            rank = rank.max(super::weather::priority(
+                view,
+                &view.esm.quests[&id],
+                s.speaker_ref_id,
+                info.form_id,
+            ));
             let edid = topic.map_or("", |t| t.edid.as_str());
             if s.speaker_ref_id == super::travel::FERRYMAN {
                 // Both offers run the same crossing quest. Only the outward

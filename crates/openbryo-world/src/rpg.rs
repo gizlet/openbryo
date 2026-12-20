@@ -3759,6 +3759,7 @@ impl DialogueSession {
             speaker_is_creature,
             cell_form_id,
             None,
+            None,
         );
         session.begin_greeting(esm, rpg, current_hour)
     }
@@ -3790,7 +3791,17 @@ impl DialogueSession {
         };
         let name = rpg.actor_full_names.get(&speaker).map(String::as_str).unwrap_or(name);
         let session = Self::start_inner(esm, rpg, speaker, base, name, race, creature,
-            scene.cell_form_id, Some(device));
+            scene.cell_form_id, Some(device), None);
+        session.current_info_id.map(|_| session)
+    }
+
+    /// An explicit PKDD topic has no generic greeting fallback. The normal
+    /// INFO hooks only run after the queued offer is accepted by the host.
+    pub(crate) fn package_topic(
+        esm: &EsmIndex, rpg: &RpgState, actor: &ActorInstance, cell: Option<u32>, topic: u32,
+    ) -> Option<Self> {
+        let session = Self::start_inner(esm, rpg, actor.form_id, actor.base_id, &actor.name,
+            actor.race_id, actor.is_creature, cell, None, Some(topic));
         session.current_info_id.map(|_| session)
     }
 
@@ -3851,6 +3862,7 @@ impl DialogueSession {
             speaker_is_creature,
             cell_form_id,
             None,
+            None,
         );
         s.rebuild_choices(esm, rpg);
         s
@@ -3867,6 +3879,7 @@ impl DialogueSession {
         speaker_is_creature: bool,
         cell_form_id: Option<u32>,
         talking_activator_ref: Option<u32>,
+        requested_topic: Option<u32>,
     ) -> Self {
         let db = esm.dialogue();
         let mut ctx = rpg.build_condition_context_for_actor(
@@ -3897,18 +3910,26 @@ impl DialogueSession {
         let mut greeting_end_scripts = Vec::new();
         let mut greeting_is_goodbye = false;
 
-        // Authentic Bethesda `GREETING` selection:
-        // 1. Filter to `GREETING` topic `INFO`s matching speaker (and not already spoken if `SayOnce`).
+        // A PKDD opener uses its own topic index, including any shared INFOs.
+        // Ordinary interactions retain the speaker's GREETING candidates.
         // 2. Sort by `(quest_running DESC, quest_priority DESC, esm_order ASC)`.
         // 3. Pick the first `INFO` whose `CTDA` conditions ALL pass!
-        if let Some(indices) = db.speaker_infos.get(&speaker_base_id) {
+        let indices = match requested_topic {
+            Some(id) => db.topic_infos.get(&id),
+            None => db.speaker_infos.get(&speaker_base_id),
+        };
+        if let Some(indices) = indices {
             let mut candidates: Vec<(bool, u8, usize, &DialogueInfo)> = Vec::new();
             for &idx in indices {
                 let info = &db.infos[idx];
-                let Some(topic) = db.topics.get(&info.dial_id) else {
+                let Some(topic) = db.topics.get(&requested_topic.unwrap_or(info.dial_id)) else {
                     continue;
                 };
-                if !topic.edid.eq_ignore_ascii_case("GREETING") {
+                if requested_topic.is_some() {
+                    if info.speaker_id.is_some_and(|base| base != speaker_base_id) {
+                        continue;
+                    }
+                } else if !topic.edid.eq_ignore_ascii_case("GREETING") {
                     continue;
                 }
                 if info.is_say_once() && rpg.said_infos.contains(&info.form_id) {
@@ -3960,7 +3981,7 @@ impl DialogueSession {
                 }
                 greeting_info_id = Some(info.form_id);
                 greeting_quest_id = info.quest_id;
-                greeting_dial_id = info.dial_id;
+                greeting_dial_id = requested_topic.unwrap_or(info.dial_id);
                 greeting_linked = info.linked_topics.clone();
                 greeting_follow_ups = info.follow_up_infos.clone();
                 greeting_end_scripts = info.end_scripts.clone();

@@ -38,6 +38,8 @@ use openbryo_world::{AlphaMode, MeshBatch, Vertex};
 
 use crate::binio::{BinReader, BinWriter};
 use crate::obcell::{read_mesh_batches_quantized, write_mesh_batches_quantized};
+
+mod motion;
 use crate::{is_supported_pack_schema_version, PACK_SCHEMA_VERSION};
 
 pub const OBSTM_MAGIC: &[u8; 8] = b"OBSTM01\0";
@@ -211,6 +213,7 @@ impl StaticMeshWriter {
                 }
             }
         }
+        motion::write(&mut w, &mesh.batches)?;
         let raw = w.into_bytes();
         let uncompressed_len = raw.len() as u32;
 
@@ -577,7 +580,8 @@ impl StaticMeshPack {
         } else {
             (false, Vec::new())
         };
-        if r.remaining() >= 4 && r.read_slice(4)? == b"SWAP" {
+        if raw[r.pos()..].starts_with(b"SWAP") {
+            r.read_slice(4)?;
             let count = r.read_u32()? as usize;
             if count > batches.len() {
                 return Err(FormatError::InvalidData("too many SwapTexture nodes".into()));
@@ -592,6 +596,7 @@ impl StaticMeshPack {
                 }));
             }
         }
+        motion::read(&raw[r.pos()..], &mut batches)?;
         let decoded = Arc::new(StaticMesh {
             aabb,
             batches,
@@ -804,6 +809,44 @@ mod tests {
             has_bhk: false,
             collision_tris: Vec::new(),
         }
+    }
+
+    #[test]
+    fn controlled_static_motion_roundtrips_alongside_swap_and_rejects_bad_indices() {
+        use openbryo_formats::kf::{BoneTrack, KfClip};
+        use openbryo_formats::math::Transform;
+        use openbryo_formats::nif::motion::{MotionBinding, MotionNode, ObjectRig};
+        let mut mesh = make_box_mesh(30., [0., 0.], [1., 1.], 2);
+        let node = MotionNode { name: "root".into(), parent: None, bind: Transform::IDENTITY };
+        let track = BoneTrack { trans_keys: vec![(0., Vec3::ZERO), (2., Vec3::Z)], ..Default::default() };
+        let clip = KfClip { name: "Idle".into(), cycle_type: 0, frequency: 1., duration: 2.,
+            tracks: HashMap::from([("root".into(), track)]), ..Default::default() };
+        let rig = Arc::new(ObjectRig { nodes: vec![node], clips: vec![clip] });
+        mesh.batches[0].material.motion = Some(Box::new(MotionBinding {
+            rig, node: 0, placement: Transform::IDENTITY,
+        }));
+        mesh.batches[0].material.texture_target = Some(Box::new(openbryo_world::TextureTarget {
+            node: "surface".into(), reference: 0,
+        }));
+        let mut writer = BinWriter::new();
+        motion::write(&mut writer, &mesh.batches).unwrap();
+        let mut tail = writer.into_bytes();
+        let mut copy = mesh.batches.clone();
+        copy[0].material.motion = None;
+        assert!(motion::read(&tail[..tail.len()-1], &mut copy).is_err());
+        let n = tail.len();
+        tail[n-2..].copy_from_slice(&1u16.to_le_bytes());
+        assert!(motion::read(&tail, &mut copy).is_err());
+        assert!(copy[0].material.motion.is_none());
+        let path = temp_obstm_path("controllers");
+        write_static_mesh_pack(&path, &[("test.nif".into(), 0, mesh)]).unwrap();
+        let loaded = StaticMeshPack::open(&path).unwrap().get(0).unwrap();
+        let material = &loaded.batches[0].material;
+        assert_eq!(material.texture_target.as_ref().unwrap().node, "surface");
+        let m = material.motion.as_ref().unwrap();
+        assert_eq!(m.sample(0, 3.).unwrap().translation.z, 0.5);
+        assert!(m.sample(3, 1.).is_none());
+        fs::remove_file(path).unwrap();
     }
 
     #[test]

@@ -445,13 +445,23 @@ impl ScriptRecord {
     /// Only an unqualified Enable in GameMode can start this initially disabled
     /// placement. A dotted command (including a local SCRV) enables another ref.
     pub fn self_enables_in_game_mode(&self) -> bool {
-        let mut game_mode = false;
+        self.calls_on_self(0, 0x1021)
+    }
+
+    /// An object's own OnLoad sets its initial animation and GameMode
+    /// subsequently advances it. A command addressing another ref is excluded.
+    pub fn has_model_groups(&self) -> bool {
+        self.calls_on_self(0x15, 0x1013) && self.calls_on_self(0, 0x1013)
+    }
+
+    fn calls_on_self(&self, event: u16, command: u16) -> bool {
+        let mut inside = false;
         let mut qualified = false;
         for (op, _, args) in scda_statements(&self.bytecode) {
             match op {
-                0x0010 => game_mode = args.len() >= 6 && args.starts_with(&[0, 0]),
-                0x0011 => game_mode = false,
-                0x1021 if game_mode && !qualified => return true,
+                0x0010 => inside = args.len() >= 6 && args.starts_with(&event.to_le_bytes()),
+                0x0011 => inside = false,
+                _ if inside && !qualified && op == command => return true,
                 _ => {}
             }
             qualified = op == 0x001C;
@@ -459,21 +469,54 @@ impl ScriptRecord {
         false
     }
 
-    /// Static, explicitly scripted `ref.Activate actor 1` destinations. Variable
-    /// targets are resolved at run time and cannot identify a missing placement.
+    /// Only literal SCRO operands can identify a placement before execution.
+    fn directed_commands(&self) -> impl Iterator<Item = (Option<u16>, u32, u16, &[u8])> {
+        let mut target = None;
+        let mut event = None;
+        scda_statements(&self.bytecode).filter_map(move |(op, word, args)| {
+            if op == 0x0010 {
+                event = (args.len() >= 6).then(|| u16::from_le_bytes([args[0], args[1]]));
+            } else if op == 0x0011 {
+                event = None;
+            }
+            if op == 0x001C {
+                target = word.checked_sub(1).and_then(|i| self.refs.get(i as usize)).copied()
+                    .filter(|&id| id != 0 && id & 0xffff_0000 != SCRV_REF_TAG);
+                None
+            } else {
+                target.take().map(|id| (event, id, op, args))
+            }
+        })
+    }
+
+    /// A loaded trigger can initialize a controlled model before entering it.
+    pub fn selects_model_on_load(&self, reference: u32) -> bool {
+        self.refs.contains(&reference) && self.directed_commands().any(|(event, id, op, args)| {
+            event == Some(0x15) && id == reference && op == 0x1013 && args.len() >= 4
+        })
+    }
+
+    /// A script which both enables and selects a group on a persistent object
+    /// needs that object's geometry even if its pivot is outside this tile.
+    fn controls_model(&self, reference: u32) -> bool {
+        if !self.refs.contains(&reference) { return false; }
+        let (mut enable, mut play) = (false, false);
+        for (_, id, op, args) in self.directed_commands() {
+            if id == reference {
+                enable |= op == 0x1021;
+                play |= op == 0x1013 && args.len() >= 4;
+            }
+        }
+        enable && play
+    }
+
     fn collect_scripted_activations(&self, dest: &mut HashSet<u32>) {
-        let mut slot = None;
-        for (op, word, args) in scda_statements(&self.bytecode) {
+        for (_, id, op, args) in self.directed_commands() {
             if op == 0x100D && args.len() == 10 && args.starts_with(&[2, 0, b'r'])
                 && args[5] == b'n' && u32_le(&args[6..10]) != 0
             {
-                if let Some(&id) = slot.and_then(|i: usize| self.refs.get(i)) {
-                    if id != 0 && id & 0xffff_0000 != SCRV_REF_TAG {
-                        dest.insert(id);
-                    }
-                }
+                dest.insert(id);
             }
-            slot = (op == 0x001C && word > 0).then(|| word as usize - 1);
         }
     }
 
@@ -2421,6 +2464,30 @@ pub struct PackageLocation {
     pub loc_type: i32,
     pub loc_id: u32,
     pub radius: i32,
+}
+
+/// FNV PACK::PKDD. The 32-bit field after the unused word distinguishes
+/// conversation (0) from Say To (1), independently of the DIAL category.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PackageDialogue {
+    pub fov: f32,
+    pub topic: Option<u32>,
+    pub flags: u32,
+    pub say_to: bool,
+}
+
+impl PackageDialogue {
+    fn parse(data: &[u8], remapper: Option<&FormIdRemapper>) -> Result<Self> {
+        if data.len() < 20 || !(0.0..=360.0).contains(&f32_le(data)) || u32_le(&data[16..]) > 1 {
+            return Err(FormatError::InvalidData("invalid PKDD dialogue data".into()));
+        }
+        Ok(Self {
+            fov: f32_le(data),
+            topic: remap_opt_nz(u32_le(&data[4..]), remapper),
+            flags: u32_le(&data[8..]),
+            say_to: u32_le(&data[16..]) == 1,
+        })
+    }
 }
 
 /// `PACK` `PTDT`/`PTD2` target subrecord.
@@ -5953,6 +6020,8 @@ pub struct EsmIndex {
     pub terminals: HashMap<u32, TerminalRecord>,
     pub factions: HashMap<u32, String>,
     pub packages: HashMap<u32, PackageRecord>,
+    /// Optional PKDD metadata, kept separate for published OBIDX layouts.
+    pub package_dialogues: HashMap<u32, PackageDialogue>,
     pub messages: HashMap<u32, MessageRecord>,
     pub reputations: HashMap<u32, ReputationRecord>,
     pub imads: HashMap<u32, ImadRecord>,
@@ -6300,6 +6369,7 @@ impl EsmIndex {
         let mut terminals = HashMap::new();
         let mut factions = HashMap::new();
         let mut packages = HashMap::new();
+        let mut package_dialogues = HashMap::new();
         let mut messages = HashMap::new();
         let mut reputations = HashMap::new();
         let mut imads = HashMap::new();
@@ -6477,7 +6547,7 @@ impl EsmIndex {
                     parse_loading_screens_buf(&data, &mut loading_screens)?;
                 } else if &label == b"PACK" {
                     let data = reader.read_span(pos + 24, group_size - 24)?;
-                    parse_packages_buf(&data, &mut packages, &mut enable_idx.patrol)?;
+                    parse_packages_buf(&data, &mut packages, &mut enable_idx.patrol, &mut package_dialogues)?;
                 } else if &label == b"MESG" {
                     let data = reader.read_span(pos + 24, group_size - 24)?;
                     parse_messages_buf(&data, &mut messages)?;
@@ -6834,6 +6904,7 @@ impl EsmIndex {
             terminals,
             factions,
             packages,
+            package_dialogues,
             messages,
             reputations,
             imads,
@@ -7116,6 +7187,7 @@ impl EsmIndex {
             terminals: HashMap::new(),
             factions: HashMap::new(),
             packages: HashMap::new(),
+            package_dialogues: HashMap::new(),
             messages: HashMap::new(),
             reputations: HashMap::new(),
             imads: HashMap::new(),
@@ -9382,6 +9454,26 @@ impl EsmIndex {
         Ok(out)
     }
 
+    /// Attach persistent PlayGroup objects to the tile holding their controlling
+    /// placement, without moving either reference or crossing worldspaces.
+    pub fn include_controlled_models(&self, refs: &mut Vec<PlacedRef>) -> usize {
+        let n = refs.len();
+        for (&id, target) in &self.scripted_disabled_refs {
+            if !self.resolve_object_script(target.base_id).and_then(|s| self.scripts.get(&s))
+                .is_some_and(ScriptRecord::has_model_groups) { continue; }
+            let Some(owner @ DoorOwner::World { .. }) = self.door_owners.get(&id) else { continue };
+            if refs.iter().any(|r| r.form_id == id) { continue; }
+            if refs[..n].iter().any(|r| {
+                self.door_owners.get(&r.form_id) == Some(owner)
+                    && self.resolve_object_script(r.base_id).and_then(|s| self.scripts.get(&s))
+                        .is_some_and(|script| script.controls_model(id))
+            }) {
+                refs.push(target.clone());
+            }
+        }
+        refs.len() - n
+    }
+
     /// Load persistent `REFR`s, `ACHR`/`ACRE` actors, and `PGRE` mines for a worldspace within XY bounds
     /// across both the base master (`world.persistent_grup`) and all plugin overlays (`world.overlay_persistent_grups`).
     pub fn load_persistent_in_bounds(
@@ -9618,7 +9710,8 @@ impl EsmIndex {
                 } else if &label == b"GLOB" {
                     apply_globals_plugin(data, &remapper, &mut self.globals, &mut report)?;
                 } else if &label == b"PACK" {
-                    apply_packages_plugin(data, &remapper, &mut self.packages, &mut self.patrol, &mut report)?;
+                    apply_packages_plugin(data, &remapper, &mut self.packages,
+                        &mut self.patrol, &mut self.package_dialogues, &mut report)?;
                 } else if &label == b"SCPT" {
                     apply_scripts_plugin(data, &remapper, &mut self.scripts, &mut report)?;
                 } else if &label == b"VTYP" {
@@ -12661,6 +12754,7 @@ fn apply_packages_plugin(
     remapper: &FormIdRemapper,
     out: &mut HashMap<u32, PackageRecord>,
     patrol: &mut PatrolData,
+    dialogues: &mut HashMap<u32, PackageDialogue>,
     report: &mut PluginApplyReport,
 ) -> Result<()> {
     walk_records(buf, |sig, flags, raw_id, raw| {
@@ -12671,6 +12765,7 @@ fn apply_packages_plugin(
         if (flags & REC_FLAG_DELETED) != 0 {
             out.remove(&form_id);
             patrol.repeatable.remove(&form_id);
+            dialogues.remove(&form_id);
             report.records_deleted += 1;
             return Ok(());
         }
@@ -12678,6 +12773,7 @@ fn apply_packages_plugin(
         let mut edid = String::new();
         let mut pkdt: Option<(u32, u8)> = None;
         let mut repeat = None;
+        let mut dialogue = None;
         let mut schedule: Option<PackageSchedule> = None;
         let mut location: Option<PackageLocation> = None;
         let mut location_alt: Option<PackageLocation> = None;
@@ -12688,6 +12784,7 @@ fn apply_packages_plugin(
             match &sub_sig {
                 b"EDID" => edid = read_cstr(sub_data),
                 b"PKPT" => repeat = sub_data.first().copied(),
+                b"PKDD" => dialogue = Some(sub_data),
                 b"PKDT" if sub_data.len() >= 5 => {
                     pkdt = Some((u32_le(&sub_data[0..4]), sub_data[4]));
                 }
@@ -12794,6 +12891,11 @@ fn apply_packages_plugin(
                     on_change_script: None,
                 },
             );
+        }
+        if out[&form_id].package_type != PACK_TYPE_DIALOGUE {
+            dialogues.remove(&form_id);
+        } else if let Some(data) = dialogue {
+            dialogues.insert(form_id, PackageDialogue::parse(data, Some(remapper))?);
         }
         // A partial plugin override can omit PKDT while replacing just PKPT.
         if out[&form_id].package_type != PACK_TYPE_PATROL {
@@ -18291,6 +18393,7 @@ fn parse_loading_screens_buf(buf: &[u8], out: &mut Vec<LoadingScreenRecord>) -> 
 
 fn parse_packages_buf(
     buf: &[u8], out: &mut HashMap<u32, PackageRecord>, patrol: &mut PatrolData,
+    dialogues: &mut HashMap<u32, PackageDialogue>,
 ) -> Result<()> {
     walk_records(buf, |sig, flags, form_id, raw| {
         if &sig != b"PACK" || (flags & REC_FLAG_DELETED) != 0 {
@@ -18300,6 +18403,7 @@ fn parse_packages_buf(
         let mut edid = String::new();
         let mut pk_flags = 0u32;
         let mut repeat = None;
+        let mut dialogue = None;
         let mut package_type = PACK_TYPE_SANDBOX;
         let mut schedule = PackageSchedule::default();
         let mut location: Option<PackageLocation> = None;
@@ -18341,6 +18445,7 @@ fn parse_packages_buf(
             match &sub_sig {
                 b"EDID" => edid = read_cstr(sub_data),
                 b"PKPT" => repeat = sub_data.first().copied(),
+                b"PKDD" => dialogue = Some(sub_data),
                 b"PKDT" if sub_data.len() >= 5 => {
                     pk_flags = u32_le(&sub_data[0..4]);
                     package_type = sub_data[4];
@@ -18446,6 +18551,9 @@ fn parse_packages_buf(
         // If PLDT has loc_type 3/2 with no ref but PLD2 specifies a concrete ref (like SunnyMeetPlayer),
         // prefer concrete location when location is None.
         let final_loc = location.or(location_alt);
+        if let Some(data) = dialogue.filter(|_| package_type == PACK_TYPE_DIALOGUE) {
+            dialogues.insert(form_id, PackageDialogue::parse(data, None)?);
+        }
         if let Some(flag) = repeat.filter(|_| package_type == PACK_TYPE_PATROL) {
             patrol.repeatable.insert(form_id, flag != 0);
         }
@@ -19704,9 +19812,11 @@ fn retain_scripted_placements(
     let mut kept = HashSet::new();
     for (&id, r) in refs.iter() {
         let Some(base) = bases.get(&r.base_id) else { continue };
-        if &base.sig != b"ACTI" || base.full_name.trim().is_empty() || base.model.is_none() { continue; }
+        if &base.sig != b"ACTI" || base.model.is_none() { continue; }
         let Some(script) = base.script_id.and_then(|sid| scripts.get(&sid)) else { continue };
-        if script.self_enables_in_game_mode() || forced.contains(&id) {
+        let device = !base.full_name.trim().is_empty()
+            && (script.self_enables_in_game_mode() || forced.contains(&id));
+        if device || (script.has_model_groups() && scripts.values().any(|s| s.controls_model(id))) {
             kept.insert(id);
             if let Some(link) = r.linked_ref_id.and_then(|target| refs.get(&target)) {
                 if bases.get(&link.base_id).is_some_and(|b| &b.sig == b"STAT") {
@@ -19716,6 +19826,7 @@ fn retain_scripted_placements(
         }
     }
     refs.retain(|id, _| kept.contains(id));
+    refs.shrink_to_fit();
 }
 
 fn parse_cell_children_buf(
@@ -23896,6 +24007,8 @@ mod tests {
             reference(104, 12, vec![]), // explicitly native Activate
             reference(105, 13, vec![]), // same STAT base as 102, unrelated
             reference(106, 11, sub(b"XESP", &107u32.to_le_bytes())),
+            reference(108, 14, vec![]), // explicitly targeted model
+            reference(109, 14, vec![]), // same model and script, never targeted
         ].concat();
         let acti = |id: u32, script: u32| rec(b"ACTI", 0, id, &[
             sub(b"FULL", b"Gate\0"), sub(b"MODL", b"gate.nif\0"), sub(b"SCRI", &script.to_le_bytes()),
@@ -23904,6 +24017,9 @@ mod tests {
         let enable = [0x21, 0x10, 2, 0, 0, 0];
         let end = [0x11, 0, 0, 0];
         let self_enable = [&game_mode[..], &enable, &end].concat();
+        let on_load = [0x10, 0, 6, 0, 0x15, 0, 12, 0, 0, 0];
+        let play = [0x13, 0x10, 4, 0, 1, 0, 3, 0];
+        let motion = [&on_load[..], &play, &end, &game_mode, &play, &end].concat();
         // OP_REF prefixes an Enable on another object. A payload containing
         // Enable bytes and a self Enable outside GameMode must also be ignored.
         let other = [&game_mode[..], &[0x1c, 0, 1, 0], &enable, &[0x15, 0, 6, 0], &enable,
@@ -23912,7 +24028,11 @@ mod tests {
             b'n', flag, 0, 0, 0];
         let scripts = [
             rec(b"SCPT", 0, 21, &sub(b"SCDA", &self_enable)),
-            rec(b"SCPT", 0, 22, &sub(b"SCDA", &other)),
+            rec(b"SCPT", 0, 22, &[
+                sub(b"SCDA", &[&other[..], &on_load, &[0x1c, 0, 1, 0], &play, &end].concat()),
+                sub(b"SCRO", &108u32.to_le_bytes()),
+            ].concat()),
+            rec(b"SCPT", 0, 24, &sub(b"SCDA", &motion)),
             rec(b"SCPT", 0, 23, &[
                 sub(b"SCDA", &[activate(1, 1), activate(2, 0)].concat()),
                 sub(b"SCRO", &103u32.to_le_bytes()), sub(b"SCRO", &104u32.to_le_bytes()),
@@ -23928,22 +24048,32 @@ mod tests {
         ].concat();
         let bytes = [
             rec(b"TES4", 0, 0, &[]), grup(b"SCPT", 0, &scripts),
-            grup(b"ACTI", 0, &[acti(11, 21), acti(12, 22)].concat()),
+            grup(b"ACTI", 0, &[acti(11, 21), acti(12, 22), rec(b"ACTI", 0, 14, &[
+                sub(b"MODL", b"test.nif\0"), sub(b"SCRI", &24u32.to_le_bytes()),
+            ].concat())].concat()),
             grup(b"STAT", 0, &rec(b"STAT", 0, 13, &sub(b"MODL", b"block.nif\0"))),
             grup(b"WRLD", 0, &world),
         ].concat();
         let tmp = std::env::temp_dir().join(format!("ob_disabled_{}.esm", std::process::id()));
         std::fs::write(&tmp, bytes).unwrap();
-        let esm = EsmIndex::open_at_path(&tmp).unwrap();
+        let mut esm = EsmIndex::open_at_path(&tmp).unwrap();
         assert!(esm.scripts[&21].self_enables_in_game_mode());
         assert!(!esm.scripts[&22].self_enables_in_game_mode());
         let selected: HashSet<_> = esm.scripted_disabled_refs.keys().copied().collect();
-        assert_eq!(selected, HashSet::from([101, 102, 103]));
+        assert_eq!(selected, HashSet::from([101, 102, 103, 108]));
         let refs = esm.load_persistent_refrs_in_bounds(&esm.worlds[0], -1., 1., -1., 1.).unwrap();
-        assert_eq!(refs.iter().map(|r| r.form_id).collect::<Vec<_>>(), [101, 102, 103, 106]);
+        assert_eq!(refs.iter().map(|r| r.form_id).collect::<Vec<_>>(), [101, 102, 103, 106, 108]);
         assert_eq!(refs[0].linked_ref_id, Some(102));
         assert_eq!(refs[3].enable_parent_id, Some(107));
         assert!(refs.iter().all(|r| r.initially_disabled));
+        let mut remote = vec![refs[2].clone()];
+        assert_eq!(esm.include_controlled_models(&mut remote), 1);
+        assert_eq!(remote[1].form_id, 108);
+        assert_eq!(remote[1].pos, refs[4].pos);
+        assert_eq!(esm.include_controlled_models(&mut remote), 0);
+        remote.pop();
+        esm.door_owners.insert(108, DoorOwner::World { world_idx: 1 });
+        assert_eq!(esm.include_controlled_models(&mut remote), 0);
         std::fs::remove_file(tmp).unwrap();
     }
 
@@ -24890,6 +25020,40 @@ mod tests {
     }
 
     #[test]
+    fn dialogue_pack_reads_pkdd_topic_mode_and_plugin_overrides() {
+        let id = 0x1100;
+        let mut packages = HashMap::new();
+        let mut patrol = PatrolData::default();
+        let mut dialogues = HashMap::new();
+        let body = |topic: u32, mode: u32| {
+            let mut data = [0; 24];
+            data[..4].copy_from_slice(&100.0f32.to_le_bytes());
+            data[4..8].copy_from_slice(&topic.to_le_bytes());
+            data[8..12].copy_from_slice(&0x100u32.to_le_bytes());
+            data[16..20].copy_from_slice(&mode.to_le_bytes());
+            data[20..].copy_from_slice(&2u32.to_le_bytes()); // Different field from mode.
+            [sub(b"PKDT", &[0, 0, 0, 0, PACK_TYPE_DIALOGUE]), sub(b"PKDD", &data)].concat()
+        };
+        parse_packages_buf(&rec(b"PACK", 0, id, &body(0, 0)), &mut packages, &mut patrol, &mut dialogues).unwrap();
+        assert_eq!(dialogues[&id], PackageDialogue { topic: None, flags: 0x100, fov: 100.0, say_to: false });
+        let mapper = FormIdRemapper { master_map: vec![0], plugin_slot: 5 };
+        for flags in [0, REC_FLAG_DELETED] {
+            let bytes = rec(b"PACK", flags, id, &body(0x0100_1234, 1));
+            apply_packages_plugin(&bytes, &mapper, &mut packages, &mut patrol, &mut dialogues,
+                &mut PluginApplyReport::default()).unwrap();
+            if flags == 0 {
+                assert_eq!(dialogues[&id].topic, Some(0x0500_1234));
+                assert!(dialogues[&id].say_to);
+            } else {
+                assert!(packages.is_empty() && dialogues.is_empty());
+            }
+        }
+        assert!(PackageDialogue::parse(&[0; 19], None).is_err());
+        assert!(parse_packages_buf(&rec(b"PACK", 0, id, &body(91, 2)), &mut packages,
+            &mut patrol, &mut dialogues).is_err());
+    }
+
+    #[test]
     fn esm_pack_navm_mesg_pkid_and_patrol_refr_parse_cleanly() {
         let mut esm_bytes = Vec::new();
         esm_bytes.extend_from_slice(&rec(b"TES4", 0, 0, &[]));
@@ -25161,7 +25325,7 @@ mod tests {
         for flags in [0, REC_FLAG_DELETED] {
             let body = rec(b"PACK", flags, 0x0016_addc, &sub(b"PKPT", &[1]));
             apply_packages_plugin(&body, &remapper, &mut esm.packages, &mut esm.patrol,
-                &mut PluginApplyReport::default()).unwrap();
+                &mut esm.package_dialogues, &mut PluginApplyReport::default()).unwrap();
             assert_eq!(esm.patrol.repeatable.get(&0x0016_addc), (flags == 0).then_some(&true));
         }
         let _ = std::fs::remove_file(&tmp);

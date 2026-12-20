@@ -17,6 +17,7 @@ mod lucky38;
 mod nellis;
 mod travel;
 mod warning;
+mod weather;
 use dialogue::conversation;
 use travel::objective;
 pub(super) use travel::target;
@@ -31,6 +32,7 @@ pub(super) struct Pilot {
     nav: Nav,
     combat: Combat,
     nellis: nellis::Nellis,
+    demo: lucky38::Demonstration,
     pub(super) returns: super::returns::Returns,
     delay: f32,
     waiting: f32,
@@ -157,6 +159,9 @@ impl Pilot {
         let Some(w) = v.world else {
             return Err("No world after chapter".into());
         };
+        if let Some(pad) = weather::prompt(v, &v.esm.quests[&id], self.goal)? {
+            return Ok(Some(pad));
+        }
         if let AppOverlay::PipBoy(pb) = v.overlay {
             if let Some(pad) = self.returns.menu(v, pb) {
                 return Ok(Some(pad));
@@ -462,6 +467,9 @@ impl Pilot {
         if self.delay > 0.0 || v.dialogue_camera || w.director.player_controls.movement_disabled {
             return Ok(Some(InputFrame::default()));
         }
+        if q.edid == "VMQHouse1" && self.demo.watching(v, id, dt)? {
+            return Ok(Some(InputFrame::default()));
+        }
         if q.edid == "VMS23" && self.nellis.listening(v, dt)? {
             return Ok(Some(InputFrame::default()));
         }
@@ -725,9 +733,14 @@ impl Pilot {
                 return Ok(Some(pad));
             }
         }
-        let mut pad = match lake_input {
-            Some(pad) => pad,
-            None => self.nav.approach(v, goal, dt)?,
+        let mut pad = match (lake_input, goal) {
+            (Some(pad), _) => pad,
+            (None, Goal::Reach(point))
+                if fort_bound && travelling && travel::canyon_bend(self.cove_leg) =>
+            {
+                self.nav.follow_bend(v, point, dt)?
+            }
+            _ => self.nav.approach(v, goal, dt)?,
         };
         if matches!(goal, Goal::Shoot(_)) {
             // Town raids and street ambushes can exhaust the player in a few
@@ -909,6 +922,7 @@ pub(super) fn check_route_metadata(esm: &crate::EsmIndex) {
     kings::check(esm);
     warning::check(esm);
     travel::check_strip_gates(esm);
+    weather::check(esm);
     let graph = CellPortalGraph::from_esm(esm);
     let mut from = PortalNode::Worldspace(esm.default_world().unwrap().form_id);
     for (name, indices) in [
