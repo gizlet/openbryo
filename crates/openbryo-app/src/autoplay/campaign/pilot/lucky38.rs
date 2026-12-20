@@ -12,6 +12,13 @@ const CASINO_VICTOR: u32 = 0x0015_725f;
 const PENTHOUSE_VICTOR: u32 = 0x0015_7262;
 const PENTHOUSE_LANDING: u32 = 0x0011_6a55;
 const VICTOR_MENU: u32 = 0x0015_7263;
+const DOOR_MENU: u32 = 0x0011_6a54;
+pub(super) const CASINO_LIFT: u32 = 0x0011_6a5b;
+const PENTHOUSE_LIFT: u32 = 0x0011_6a56;
+
+pub(super) fn lift_door(id: u32) -> bool {
+    matches!(id, CASINO_LIFT | PENTHOUSE_LIFT)
+}
 const CHIP: u32 = 0x0011_64fb;
 
 // Rank only replies already offered for this speaker. Some player topics
@@ -173,15 +180,30 @@ pub(super) fn prompt(
     operator: u32,
     m: &crate::MessageBoxState,
 ) -> Result<Option<InputFrame>, String> {
-    let floor = match operator {
-        CASINO_VICTOR => Floor::Penthouse as usize,
-        PENTHOUSE_VICTOR => Floor::Casino as usize,
+    // Victor and the door script present the same destinations in different
+    // orders. Check the physical operator before interpreting the row.
+    let Some(w) = v.world else { return Ok(None) };
+    let casino = w.scene.cell_form_id == Some(CASINO);
+    let penthouse = !w.scene.is_interior && w.world_edid == "Lucky38World";
+    let (message, floor) = match operator {
+        CASINO_VICTOR if casino => (VICTOR_MENU, Floor::Penthouse as usize),
+        PENTHOUSE_VICTOR if penthouse => (VICTOR_MENU, Floor::Casino as usize),
+        CASINO_LIFT if casino => (DOOR_MENU, 1),
+        PENTHOUSE_LIFT
+            if penthouse
+                && w.scene.swing_doors.iter().any(|d| {
+                    d.refr_form_id == operator
+                        && Some(&d.base_id) == v.esm.door_bases.get(&CASINO_LIFT)
+                }) =>
+        {
+            (DOOR_MENU, 4)
+        }
         _ => return Ok(None),
     };
     let record = v
         .esm
         .messages
-        .get(&VICTOR_MENU)
+        .get(&message)
         .ok_or("Missing Lucky 38 floor menu")?;
     if record.cleaned_desc() != m.body {
         return Ok(None);
@@ -195,7 +217,7 @@ pub(super) fn prompt(
         )
     })?;
     if choice == m.selected {
-        println!("[route] Lucky 38 operator={operator:08X} floor={floor} row={choice}");
+        println!("[route] Lucky 38 operator={operator:08X} message={message:08X} floor={floor} row={choice}");
     }
     Ok(Some(row(m.selected, choice, CONTROLLER_BUTTON_A)))
 }
@@ -252,9 +274,19 @@ pub(super) fn check(esm: &crate::EsmIndex) {
         assert!(delay_slot(esm, actor).is_some());
     }
     let record = &esm.messages[&VICTOR_MENU];
-    for floor in [Floor::Casino, Floor::Penthouse] {
+    let door = &esm.messages[&DOOR_MENU];
+    for (floor, index) in [(Floor::Casino, 4), (Floor::Penthouse, 1)] {
         assert!(!record.buttons[floor as usize].trim().is_empty());
+        assert_eq!(
+            record.buttons[floor as usize].trim(),
+            door.buttons[index].trim()
+        );
     }
+    // The XTEL sidecar is checked in verify_source_tables. Both placements
+    // share this script, including the upper leaf without its own portal.
+    let script = esm.resolve_object_script(0x112069).unwrap();
+    assert!(esm.scripts[&script].refs.contains(&DOOR_MENU));
+    assert!(esm.door_owners.contains_key(&PENTHOUSE_LIFT));
 }
 
 #[test]

@@ -71,6 +71,30 @@ fn stand_down(command: &openbryo_formats::esm::TerminalMenuItem, faction: u32) -
         && scda_calls_function(&command.result_script, FN_SET_ALLY)
 }
 
+pub(in super::super) fn play_words(
+    term: &crate::TerminalHackSession,
+) -> Result<InputFrame, String> {
+    let rid = term.terminal_ref_id;
+    // Only the HUD projection is passed to the puzzle policy. Language
+    // affects the instructions but not the words, clues or selected row.
+    let ui = crate::build_terminal_ui(term, crate::UiLang::En);
+    if ui.locked_out || ui.player_science < ui.required_science {
+        return Err(format!(
+            "Terminal {rid:08X} unavailable, Science {}/{} attempts={}",
+            ui.player_science, ui.required_science, ui.attempts_left
+        ));
+    }
+    let slot = puzzle_row(&ui.words, &ui.tried, &ui.history)
+        .ok_or("No displayed word matches the likeness clues")?;
+    if slot == ui.selected {
+        println!(
+            "[route] terminal={rid:08X} word row={slot} remaining={}",
+            ui.attempts_left
+        );
+    }
+    Ok(row(ui.selected, slot, CONTROLLER_BUTTON_A))
+}
+
 pub(super) fn controls(
     v: &View<'_>,
     rid: u32,
@@ -82,25 +106,8 @@ pub(super) fn controls(
     else {
         return Ok(None);
     };
-    // Only the HUD projection is passed to the puzzle policy. Language
-    // affects the instructions but not the words, clues or selected row.
-    let ui = crate::build_terminal_ui(term, crate::UiLang::En);
-    if ui.locked_out || ui.player_science < ui.required_science {
-        return Err(format!(
-            "Vault terminal {rid:08X} unavailable, Science {}/{} attempts={}",
-            ui.player_science, ui.required_science, ui.attempts_left
-        ));
-    }
-    if !ui.unlocked {
-        let slot = puzzle_row(&ui.words, &ui.tried, &ui.history)
-            .ok_or("No displayed word matches the likeness clues")?;
-        if slot == ui.selected {
-            println!(
-                "[route] vault terminal={rid:08X} word row={slot} remaining={}",
-                ui.attempts_left
-            );
-        }
-        return Ok(Some(row(ui.selected, slot, CONTROLLER_BUTTON_A)));
+    if !term.unlocked {
+        return play_words(term).map(Some);
     }
     if friendly(v, faction) {
         return Ok(Some(InputFrame::press(CONTROLLER_BUTTON_B)));
@@ -116,10 +123,10 @@ pub(super) fn controls(
                 .position(|&i| page.items.get(i).is_some_and(|m| stand_down(m, faction)))
         })
         .ok_or_else(|| format!("No visible stand-down command at {rid:08X}"))?;
-    if command == ui.selected_entry {
+    if command == term.selected_entry {
         println!("[route] vault terminal={rid:08X} stand down faction={faction:08X} row={command}");
     }
-    Ok(Some(row(ui.selected_entry, command, CONTROLLER_BUTTON_A)))
+    Ok(Some(row(term.selected_entry, command, CONTROLLER_BUTTON_A)))
 }
 
 #[cfg(test)]

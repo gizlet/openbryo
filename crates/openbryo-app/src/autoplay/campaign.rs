@@ -623,6 +623,8 @@ mod tests {
     fn verify_source_tables(esm: &EsmIndex) {
         assert_eq!(esm.door_bases.len(), esm.door_portals.len());
         assert_eq!(esm.door_bases.get(&0x12858d), Some(&0x1287e7));
+        assert_eq!(esm.door_bases.get(&0x116a5b), Some(&0x112069));
+        assert!(!esm.door_bases.contains_key(&0x116a56)); // upper leaf has no XTEL
         assert_eq!(esm.package_dialogues[&0x156420].topic, Some(0x1563ed));
         let dialogue = esm.dialogue();
         assert!(dialogue.shared_infos()[&0x11a0ec]
