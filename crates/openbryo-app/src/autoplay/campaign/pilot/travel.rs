@@ -478,6 +478,18 @@ impl Pilot {
                 return Ok(Some(waypoint));
             }
         }
+        if q.edid == "VMQYesMan02" {
+            let floor = match obj.map(|o| o.index) {
+                Some(20) if super::nellis::recruiting(v, q) => Some(super::lucky38::Floor::Casino),
+                Some(22) if active(v, id, 22) => Some(super::lucky38::Floor::Penthouse),
+                _ => None,
+            };
+            if let Some(floor) = floor {
+                if let Some(waypoint) = super::lucky38::elevator(v, floor)? {
+                    return Ok(Some(waypoint));
+                }
+            }
+        }
         if super::lucky38::investigating(v, q.form_id) {
             if let Some((rid, goal)) = super::republic::omertas::goal(v)? {
                 return Ok(strip_gate(v, goal).or(Some((rid, goal))));

@@ -440,6 +440,34 @@ pub(super) fn check(esm: &crate::EsmIndex) {
     assert!(perk.entries.iter().any(|e| matches!(e.kind, openbryo_formats::esm::PerkEntryKind::EntryPoint{entry_point: 10, function: 2, value} if value == 2.)));
     let db = esm.dialogue();
     let pledge = db.infos.iter().find(|i| i.form_id == 0x14392c).unwrap();
+    assert!(esm.find_map_marker_by_id(0x13a66a).is_some());
+    for (id, quest, objective, speaker) in [
+        (0x157c20, 0x157322, 22, 0x16a21e),
+        (0x1529c9, 0x129d14, 25, 0x121ff0),
+    ] {
+        let answer = db.infos.iter().find(|i| i.form_id == id).unwrap();
+        assert!(answer.allows_speaker(esm.persistent_actors[&speaker].base_id));
+        assert!(esm.quests[&quest]
+            .objectives
+            .iter()
+            .any(|o| { o.index == objective && o.target_refs.contains(&speaker) }));
+        let mut credit = false;
+        for script in answer.result_scripts.iter().chain(&answer.end_scripts) {
+            super::dialogue::effects(script, |op, q, index| {
+                credit |= op == openbryo_world::script::FN_SET_OBJECTIVE_COMPLETED
+                    && q == quest
+                    && index == Some(objective);
+            });
+        }
+        assert!(credit);
+    }
+    assert!(db.infos.iter().any(|i| i.form_id == 0x157c20
+        && i.conditions.iter().any(|c| {
+            c.func_id == openbryo_formats::esm::CTDA_GET_GLOBAL_VALUE
+                && c.param1 == 0x132f38
+                && c.comp_val == 1.
+                && c.cmp_op() == 0
+        })));
     let offered = |qid, index| {
         pledge.conditions.iter().any(|c| {
             c.func_id == openbryo_formats::esm::CTDA_GET_OBJECTIVE_DISPLAYED
