@@ -58,6 +58,8 @@ pub struct ConditionFrame {
     pub actors: HashMap<u32, ActorActivity>,
     pub first_person: Option<bool>,
     pub raining: Option<bool>,
+    /// Current use events expire when the director replaces the scene snapshot.
+    pub item_uses: HashMap<u32, ItemUse>,
     pub active_menu: Option<u32>,
     /// Runtime map marker visibility (1 visible, 2 discovered).
     pub map_markers: HashMap<u32, u8>,
@@ -96,6 +98,14 @@ pub struct ActorActivity {
     /// Body part enum (BPTD), not the engine's compact limb index.
     pub hit_location: Option<i32>,
     pub friend_hits: u32,
+    pub attacker: Option<u32>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ItemUse {
+    pub base: u32,
+    pub activated: bool,
+    pub added_lists: Vec<u32>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

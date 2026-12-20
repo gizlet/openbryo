@@ -999,6 +999,7 @@ pub fn apply_alch_effects(esm: &EsmIndex, form_id: u32, rpg: &mut RpgState) -> A
     let Some(alch) = esm.alchs.get(&form_id) else {
         return out;
     };
+    rpg.record_item_use(crate::script::PLAYER_REF_ID, form_id, false);
     let source_name = if !alch.full_name.is_empty() {
         alch.full_name.clone()
     } else {
@@ -2860,12 +2861,34 @@ mod tests {
         rpg.add_item(&esm, 0x202, 1);
         rpg.add_item(&esm, 0x401, 1);
 
+        // Distinguish AR from the item's DT when checking the equipment snapshot.
+        esm.armors.get_mut(&0x401).unwrap().ar = 12;
         let _ = rpg.equip_or_use(&esm, 0x201);
+        let condition = |rpg: &RpgState, func_id, param1, comp_val| {
+            use openbryo_formats::esm::{eval_condition_with_esm, Condition};
+            let ctx = rpg.build_condition_context(crate::polish::PLAYER_BASE_ID, None, false, None);
+            let c = Condition { func_id, param1, param2: 0, comp_val, operator: 0, run_on: 0, reference: 0 };
+            eval_condition_with_esm(&c, &ctx, &esm)
+        };
+        assert_eq!(condition(&rpg, 246, 0x201, 1.0), Some(true));
+        assert_eq!(condition(&rpg, 247, 0x2f, 1.0), Some(true));
+        assert_eq!(condition(&rpg, 259, 0, 0.0), Some(true));
         assert_eq!(rpg.effective_special()[0], str0 + 2);
         assert_eq!(rpg.active_effects.len(), 1);
 
         // Equip ENCH armor
         let _ = rpg.equip_or_use(&esm, 0x401);
+        assert_eq!(condition(&rpg, 81, 0, 12.0), Some(true));
+        {
+            use openbryo_formats::esm::{eval_condition_with_esm, ActorConditionState, Condition};
+            let mut npc = rpg.build_condition_context(201, None, false, None);
+            let state = ActorConditionState { equipped: vec![0x401], ..Default::default() };
+            std::sync::Arc::make_mut(&mut npc.world).actors.insert(201, state);
+            let rating = Condition { func_id: 81, param1: 0, param2: 0, comp_val: 12.0, operator: 0, run_on: 0, reference: 0 };
+            assert_eq!(eval_condition_with_esm(&rating, &npc, &esm), Some(true));
+        }
+        assert_eq!(condition(&rpg, 246, 0x201, 0.0), Some(true));
+        assert_eq!(condition(&rpg, 247, 0x18, 1.0), Some(true));
         assert_eq!(rpg.skill(Skill::Speech), speech0 + 5);
 
         // Radiation tiers: 220 -> Minor (-1 END), 620 -> Critical (-3 END, -2 AGI, -1 STR)

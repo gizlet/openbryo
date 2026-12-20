@@ -1547,6 +1547,7 @@ impl ScriptDirector {
         player_pos: Vec3,
         hour: f32,
     ) -> DirectorTickOutput {
+        rpg.record_item_use(actor_ref_id, item_base_id, false);
         let mut out = self.dispatch_item_lifecycle_block(
             BLOCK_ON_EQUIP,
             item_base_id,
@@ -2560,6 +2561,7 @@ impl ScriptDirector {
         player_pos: Vec3,
         hour: f32,
     ) -> DirectorTickOutput {
+        rpg.record_item_use(activator_id, base_id, true);
         let mut out = DirectorTickOutput::default();
         let Some(sid) = esm.resolve_object_script(base_id) else {
             return out;
@@ -2753,7 +2755,9 @@ impl ScriptDirector {
                 .and_then(|l| crate::layer3::bptd_part_entry(esm, victim_base_id, false, l))
                 .map(|p| i32::from(p.part_type));
             let frame = std::sync::Arc::make_mut(&mut rpg.world_snapshot).condition_frame_mut();
-            frame.actors.entry(PLAYER_REF_ID).or_default().hit_location = location;
+            let activity = frame.actors.entry(PLAYER_REF_ID).or_default();
+            activity.hit_location = location;
+            activity.attacker = (attacker_id != 0).then_some(attacker_id);
         } else if let Some(rt) = runtimes.iter().find(|rt| rt.form_id == victim_ref_id) {
             use openbryo_formats::factions::{REACTION_ALLY, REACTION_FRIEND};
             let before = rpg.world_snapshot.actors.get(&victim_ref_id);
@@ -2794,6 +2798,7 @@ impl ScriptDirector {
             }
             let activity = world.condition_frame_mut().actors.entry(victim_ref_id).or_default();
             activity.hit_location = part;
+            activity.attacker = (attacker_id != 0).then_some(attacker_id);
             activity.friend_hits = if friendly { activity.friend_hits.saturating_add(1) } else { 0 };
         }
         let mut out = DirectorTickOutput::default();
