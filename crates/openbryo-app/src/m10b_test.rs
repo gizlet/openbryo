@@ -20,7 +20,7 @@
 //! 7. STRICT MALI-G31 INVARIANT: `WORLD_HANDHELD_OPAQUE` & `WORLD_HANDHELD_SKINNED_OPAQUE` still
 //!    contain 0 `discard` / `OpKill` across GLSL 300 es, GLSL 330 core, and SPIR-V.
 //! 8. Pack v28 roundtrip (`obidx` GRAS/CAMS/CPTH/ADDN/LSCT/LTEX::GNAM/NPC FaceGen + `obcell`
-//!    `particle_emitters` & `grass_patches`) AND Pack v25 backward compat (`m7b-fullpack/data`).
+//!    `particle_emitters` & `grass_patches`) AND Pack v25 backward compat (`OPENBRYO_PACK_V25`).
 //! 9. Optional 5 `640x480` Desktop verification screenshots written when `OPENBRYO_M10B_SHOTS_DIR`
 //!    is set in the environment.
 
@@ -553,7 +553,7 @@ pub fn run_test_m10b(
     );
 
     // -------------------------------------------------------------------------
-    // 8. Pack v28 Roundtrip + Pack v25 Backward Compatibility (`m7b-fullpack/data`)
+    // 8. Pack v28 Roundtrip + Pack v25 Backward Compatibility (`OPENBRYO_PACK_V25`)
     // -------------------------------------------------------------------------
     let idx_bytes = encode_esm_index(esm);
     let rt_esm = decode_esm_index(&idx_bytes, esm.path().to_path_buf())
@@ -626,15 +626,8 @@ pub fn run_test_m10b(
         ));
     }
 
-    // Verify backward compatibility with Pack v25 full-map pack if present locally
-    let v25_path = Path::new(
-        "/Users/idy/Claude/.local/sessions/194b992b-bfb9-4a0e-b979-893d4c5763df/m7b-fullpack/data",
-    );
-    let mut v25_msg = "not present locally".to_string();
-    if v25_path.is_dir() {
-        let ds = PackedDataset::try_open(v25_path)
-            .map_err(|e| format!("v25 try_open failed: {e}"))?
-            .ok_or("v25 path did not detect as PackedDataset")?;
+    let mut v25_msg = "not configured".to_string();
+    if let Some(ds) = crate::legacy_pack_test::open(25)? {
         let v25_ver = ds.manifest().version;
         let _v25_esm = ds
             .load_esm_index()

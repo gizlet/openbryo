@@ -12,6 +12,7 @@ mod engine_stage4_test;
 mod frame_meter;
 mod frontend;
 mod frontend_test;
+mod legacy_pack_test;
 mod living_world_test;
 mod m4_test;
 mod m5_test;
