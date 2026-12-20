@@ -6112,6 +6112,139 @@ mod tests {
     }
 
     #[test]
+    fn talking_activator_routes_remote_speaker_and_restores_conditions_on_exit() {
+        use crate::scene::ActivatorInstance;
+        use crate::script::{FN_ACTIVATE, FN_LOCK, FN_SET_TALKING_ACTIVATOR_ACTOR, FN_UNLOCK};
+        use openbryo_formats::esm::{
+            BaseObject, Condition, DoorOwner, NpcRecord, PersistentActorMeta, TactRecord,
+            CTDA_GET_IS_ID, CTDA_GET_IS_REFERENCE, CTDA_GET_IS_VOICE_TYPE,
+            CTDA_IS_ACTOR_TALKING_THROUGH_ACTIVATOR,
+        };
+        const DEVICE: u32 = 501;
+        const BASE: u32 = 502;
+        const SPEAKER: u32 = 0x0500_0001; // cannot round-trip through an f32
+        const NPC: u32 = 504;
+        let (_, mut scene) = empty_test_world();
+        let mut db = DialogueDatabase::default();
+        for (id, name) in [(700, "GREETING"), (701, "Answer")] {
+            db.topics.insert(id, DialogueTopic {
+                form_id: id, edid: name.into(), full_name: name.into(), dialogue_type: 0, flags: 0,
+            });
+        }
+        let condition = |func_id, param1| Condition {
+            operator: 0, comp_val: 1.0, func_id, param1, param2: 0, run_on: 0, reference: 0,
+        };
+        let mut info = DialogueInfo {
+            form_id: 710, dial_id: 700, quest_id: 0, flags: 0, prev_info_id: None,
+            prompt_override: None, responses: vec!["Call".into()], response_numbers: vec![3],
+            response_sound_id: None, conditions: vec![
+                condition(CTDA_IS_ACTOR_TALKING_THROUGH_ACTIVATOR, 0),
+                condition(CTDA_GET_IS_ID, NPC), condition(CTDA_GET_IS_REFERENCE, SPEAKER),
+                condition(CTDA_GET_IS_VOICE_TYPE, 900),
+            ],
+            linked_topics: vec![701], follow_up_infos: vec![], add_topics: vec![], speaker_id: Some(NPC),
+            result_scripts: vec![CompiledScript { bytecode: statement(FN_UNLOCK, &[0, 0]), refs: vec![] }],
+            end_scripts: vec![],
+        };
+        db.infos.push(info.clone());
+        info.dial_id = 701;
+        info.form_id = 711;
+        info.flags = 1; // Goodbye
+        info.linked_topics.clear();
+        info.result_scripts.clear();
+        info.end_scripts.push(CompiledScript { bytecode: statement(FN_LOCK, &[0, 0]), refs: vec![] });
+        db.infos.push(info);
+        db.speaker_infos.insert(NPC, vec![0, 1]);
+        db.topic_infos.insert(700, vec![0]);
+        db.topic_infos.insert(701, vec![1]);
+        let mut esm = crate::rpg::test_dialogue_esm(db);
+        esm.npcs.insert(NPC, NpcRecord {
+            form_id: NPC, edid: "Remote".into(), full_name: "Operator".into(), is_female: false,
+            acbs_flags: 0, level: 1, base_health: 50, aggression: 0, services: 0,
+            race_id: None, voice_type_id: Some(900), template_id: None, hair_id: None,
+            hair_color: None, eyes_id: None, head_parts: vec![], skeleton_model: None, inventory: vec![],
+            item_counts: vec![], factions: vec![], packages: vec![], script_id: None, combat_style_id: None,
+            class_id: None, starts_dead: false, repair_skill: 0, fggs: None, fgga: None, fgts: None,
+            stats: Default::default(),
+        });
+        esm.persistent_actors.insert(SPEAKER, PersistentActorMeta {
+            ref_id: SPEAKER, base_id: NPC, is_creature: false, edid: String::new(),
+            home_owner: DoorOwner::Interior { cell_idx: 5 }, home_pos: [0.0; 3], home_rot_z: 0.0,
+        });
+        esm.voice_types.insert(900, "RemoteVoice".into());
+        esm.talking_activators.insert(BASE, TactRecord {
+            form_id: BASE, voice_type_id: Some(901), script_id: Some(600), ..Default::default()
+        });
+        esm.base_objects.insert(BASE, BaseObject {
+            form_id: BASE, sig: *b"TACT", edid: String::new(), full_name: "Handset".into(),
+            desc: String::new(), model: None, alt_textures: vec![], open_sound_id: None,
+            close_sound_id: None, script_id: Some(600), furn_marker_flags: 0,
+        });
+        scene.activators.push(ActivatorInstance {
+            form_id: DEVICE, base_id: BASE, edid: String::new(), name: "Handset".into(),
+            pos: Vec3::ZERO, aabb: Aabb::EMPTY, is_radio: false, radio_starts_on: false,
+        });
+        let bind = statement(FN_SET_TALKING_ACTIVATOR_ACTOR, &[1, 0, b'r', 1, 0]);
+        let bytecode = event_block(BLOCK_ON_ACTIVATE, &[], &bind);
+        esm.scripts.insert(600, ScriptRecord {
+            form_id: 600, edid: String::new(), script_type: 0, ref_count: 1,
+            compiled_size: bytecode.len() as u32, var_count: 0, bytecode, vars: vec![], refs: vec![SPEAKER],
+        });
+        let mut dir = ScriptDirector::new();
+        let mut ai = RadiantAiState::default();
+        let mut rpg = RpgState::default();
+        rpg.disabled_refs.insert(SPEAKER);
+        let activate = |dir: &mut ScriptDirector, ai: &mut RadiantAiState, rpg: &mut RpgState, esm: &EsmIndex| {
+            dir.on_activate(DEVICE, BASE, PLAYER_REF_ID, &scene, esm, rpg, ai, &mut [], Vec3::ZERO, 12.0)
+        };
+        assert!(activate(&mut dir, &mut ai, &mut rpg, &esm).activation_consumed);
+        assert_eq!(rpg.talking_activator_actor(DEVICE), Some(SPEAKER));
+        assert_eq!(dir.pending_talking_activator, None);
+        // Force the consuming OnActivate script, reject non-player calls, then
+        // bypass that script via plain Activate Player to invoke the native action.
+        for (actor, scripted, expected) in [(PLAYER_REF_ID, true, None), (777, false, None),
+            (PLAYER_REF_ID, false, Some(DEVICE))]
+        {
+            let mut report = ScriptExecReport::default();
+            report.activate_requests.push((DEVICE, actor, scripted));
+            dir.ingest_external_report(report, &scene, &esm, &mut rpg, &mut ai, &mut [], Vec3::ZERO, 12.0);
+            assert_eq!(dir.pending_talking_activator, expected);
+        }
+        let (mut session, report) = dir.take_talking_activator_dialogue(&scene, &esm, &mut rpg, 12.0).unwrap();
+        assert_eq!(report.unlocked_refs, [SPEAKER]);
+        assert_eq!(session.current_voice_line(), Some((0, 700, 710, 3)));
+        assert_eq!(session.speaker_ref_id, SPEAKER);
+        assert_eq!(session.speaker_name, "Operator");
+        assert_eq!(esm.resolve_actor_voice_type(session.speaker_base_id, false), Some("RemoteVoice"));
+        assert_eq!(session.choices[0].info_form_id, Some(711));
+        assert!(rpg.world_snapshot.talking.is_talking(DEVICE));
+        assert!(rpg.world_snapshot.talking.is_talking(SPEAKER));
+        assert!(!session.choose_selected_with_scripts(&esm, &mut rpg, 12.0).closed);
+        assert_eq!(session.current_info_id, Some(711));
+        let outcome = session.choose_selected_with_scripts(&esm, &mut rpg, 12.0);
+        assert!(outcome.closed);
+        assert_eq!(outcome.script_report.locked_refs[0].0, SPEAKER);
+        assert!(session.flush_end_scripts(&esm, &mut rpg, 12.0).locked_refs.is_empty());
+        dir.sample_dialogue(&mut rpg, None);
+        assert!(!rpg.world_snapshot.talking.is_talking(SPEAKER));
+        assert!(dir.take_talking_activator_dialogue(&scene, &esm, &mut rpg, 12.0).is_none());
+        let (local, _) = DialogueSession::start_interactive(&esm, &mut rpg, SPEAKER, NPC,
+            "Operator", None, false, scene.cell_form_id, 12.0);
+        assert_eq!(local.current_info_id, None);
+        // Physical activation that calls Activate on self passes through once.
+        esm.scripts.get_mut(&600).unwrap().bytecode = event_block(BLOCK_ON_ACTIVATE, &[],
+            &[bind, statement(FN_ACTIVATE, &[])].concat());
+        let event = activate(&mut dir, &mut ai, &mut rpg, &esm);
+        assert!(!event.activation_consumed);
+        assert_eq!(event.blocks_executed, 1);
+        assert_eq!(dir.pending_talking_activator, Some(DEVICE));
+        let ctx = ScriptContext { self_ref_id: DEVICE, ..Default::default() };
+        ScriptVm::execute(&statement(FN_SET_TALKING_ACTIVATOR_ACTOR, &[]), &[], &esm, &mut rpg, &ctx);
+        assert_eq!(rpg.talking_activator_actor(DEVICE), None);
+        assert!(dir.take_talking_activator_dialogue(&scene, &esm, &mut rpg, 12.0).is_none());
+    }
+
+    #[test]
     fn terminal_activation_uses_actor_and_routes_button_to_one_placement() {
         use crate::script::{FN_ACTIVATE, FN_GET_BUTTON_PRESSED, FN_IS_ACTION_REF, FN_SHOW_MESSAGE};
         use openbryo_formats::esm::BaseObject;
