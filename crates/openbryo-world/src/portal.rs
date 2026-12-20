@@ -1212,6 +1212,9 @@ pub fn transfer_followers_through_portal(
     rpg: &mut RpgState,
     templates: &mut ActorTemplateCache,
 ) -> Vec<u32> {
+    // Door travel, fast travel and cross-space teleports have already loaded
+    // the destination. Even the first follower's PACK must observe the transfer.
+    rpg.begin_player_space_entry();
     templates.absorb_scene(from_scene);
 
     // Resolve the active package even before the first AI tick after a load.
