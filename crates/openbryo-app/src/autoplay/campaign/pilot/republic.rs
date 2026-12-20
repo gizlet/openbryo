@@ -320,6 +320,14 @@ impl Road {
                 _ => Err(format!("No available Regis offer, talk={talk}")),
             };
         }
+        if step == 30
+            && self
+                .investigation
+                .as_ref()
+                .is_some_and(|i| i.fee_due.is_some())
+        {
+            return Ok(Some((JACK, Goal::Reach(w.player.foot_pos))));
+        }
         let who = match step {
             55 | 65 => PAPA,
             60 | 35 if journal == 0 => LOCKER,
