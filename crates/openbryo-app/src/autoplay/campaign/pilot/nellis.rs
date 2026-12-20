@@ -149,7 +149,7 @@ impl Nellis {
             .find_quest_by_edid("VMS15")
             .ok_or("Missing Volare quest")?;
         let stage = v.rpg.quest_stage(story.form_id);
-        let objective = [55, 50, 45, 40, 35, 30, 25]
+        let objective = [55, 50, 45, 43, 42, 40, 35, 30, 25]
             .into_iter()
             .find(|&i| active(v, story.form_id, i))
             .unwrap_or(0);
@@ -247,7 +247,14 @@ impl Nellis {
                     ));
                 }
             }
-            30 | 35 | 50 | 55 => return Ok(offered.into_iter().find_map(approach)),
+            30 | 35 | 42 | 43 | 50 | 55 => return Ok(offered.into_iter().find_map(approach)),
+            40 => {
+                let landing = v
+                    .esm
+                    .find_map_marker_by_id(0x0013_6a0e)
+                    .ok_or("Missing Callville Bay marker")?;
+                return Ok(approach(landing.form_id));
+            }
             _ => return Ok(None),
         };
         Ok(approach(rid))
@@ -256,8 +263,18 @@ impl Nellis {
 
 pub(super) fn dialogue_priority(topic: &str) -> u8 {
     match topic {
+        "VFreeformNellisNellisPearlTopic012" => 16,
         "VFreeformNellisNellisRaquelTopic000"
         | "VMS15NellisPearlTopic000"
+        | "VFreeformNellisNellisPearlTopic001"
+        | "VFreeformNellisNellisPearlTopic005"
+        | "VFreeformNellisNellisLoyalTopic006"
+        | "VFreeformNellisNellisLoyalTopic020"
+        | "VFreeformNellisNellisLoyalTopic022"
+        | "VFreeformNellisNellisLoyalTopic025"
+        | "VFreeformNellisNellisLoyalTopic013"
+        | "VFreeformNellisNellisJackTopic014"
+        | "VFreeformNellisNellisJackTopic039"
         | "VFreeformNellisNellisPearlTopic010"
         | "VFreeformNellisNellisPearlTopic016" => 14,
         "VFreeformNellisNellisArgyllTopic001" | "VFreeformNellisNellisArgyllTopic003" => 12,
@@ -297,8 +314,14 @@ pub(super) fn check(esm: &crate::EsmIndex) {
             .get(1)
             .is_some_and(|text| !text.trim().is_empty()));
     }
+    let perk = esm.find_perk_by_edid("Educated").unwrap();
+    assert_eq!(perk.min_level, 4);
+    assert!(perk.entries.iter().any(|e| matches!(e.kind, openbryo_formats::esm::PerkEntryKind::EntryPoint{entry_point: 10, function: 2, value} if value == 2.)));
     let db = esm.dialogue();
-    for id in [0x1048b4, 0xff779, 0x1050fd, 0x14392c, 0x1050ea] {
+    for id in [
+        0x1048b4, 0xff779, 0x1050fd, 0x1050fe, 0x14392c, 0x1050ea, 0x100a79, 0x100623, 0x105202,
+        0x105201, 0x1051fe, 0x107add, 0x107ae7, 0x100622, 0xffca5,
+    ] {
         let info = db.infos.iter().find(|i| i.form_id == id).unwrap();
         let topic = &db.topics[&info.dial_id];
         assert!(

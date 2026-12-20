@@ -280,10 +280,17 @@ impl Pilot {
                 return Ok(None);
             }
             AppOverlay::LevelUp(lu) if !plan.route.local() && lu.step == 1 => {
-                // Manny has a perk-gated reply about the Khans. Choose it at
-                // level two if offered, then use later perks for protection.
-                let next = ["ConfirmedBachelor", "Toughness"]
-                    .into_iter()
+                // The NCR route also needs earned Medicine points after the
+                // casino. Educated adds two points on each later level-up.
+                let wish: &[&str] = if plan.route == Route::Ncr && v.rpg.level == 5 {
+                    &["SwiftLearner", "Toughness"]
+                } else if plan.route == Route::Ncr {
+                    &["ConfirmedBachelor", "Educated", "Toughness"]
+                } else {
+                    &["ConfirmedBachelor", "Toughness"]
+                };
+                let next = wish
+                    .iter()
                     .find_map(|edid| {
                         lu.esm_perks.iter().position(|row| {
                             v.esm
