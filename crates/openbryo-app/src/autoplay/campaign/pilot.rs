@@ -310,7 +310,11 @@ impl Pilot {
                     (Skill::Speech, speech),
                     (
                         Skill::Science,
-                        if takeover::prepare(v, &v.esm.quests[&id]) {
+                        // Crocker's reward can be the last level before the
+                        // Lucky 38. Reserve the override skill on leaving him.
+                        if v.esm.quests[&id].edid == "VMQ05"
+                            || takeover::prepare(v, &v.esm.quests[&id])
+                        {
                             85
                         } else {
                             80
