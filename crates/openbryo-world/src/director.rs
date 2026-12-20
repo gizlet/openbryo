@@ -4730,6 +4730,7 @@ mod tests {
         runtimes[0].hp = 50.0;
         let shot = crate::gameplay::VatsShotEvent {
             actor_idx: 0,
+            hit_point: runtimes[0].pos,
             actor_name: String::new(),
             part: crate::gameplay::VatsBodyPart::Legs,
             hit: true,

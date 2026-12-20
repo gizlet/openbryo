@@ -390,11 +390,23 @@ pub fn run_test_engine_stage1(
     };
     let _ = ScriptVm::execute(&b_wl.build(), &[], esm, &mut rpg, &p_ctx);
     let wh1 = *rpg.script_locals.get(&(0xAA02, 10)).unwrap_or(&0.0);
-    let limb_gone = *rpg.script_locals.get(&(0xAA02, 11)).unwrap_or(&0.0);
+    let crippled_only = rpg.script_locals.get(&(0xAA02, 11)).copied().ok_or("missing IsLimbGone result")?;
+    // A zero-condition limb remains attached until a separate dismemberment event.
+    let mut detached = ScdaBuilder::new();
+    detached.set_local_from_call(13, FN_IS_LIMB_GONE, &limb_p);
+    let head = openbryo_formats::esm::body_part_type_to_limb_bit(1);
+    let old = rpg.dismembered_actors.insert(PLAYER_REF_ID, head);
+    let _ = ScriptVm::execute(&detached.build(), &[], esm, &mut rpg, &p_ctx);
+    if let Some(mask) = old {
+        rpg.dismembered_actors.insert(PLAYER_REF_ID, mask);
+    } else {
+        rpg.dismembered_actors.remove(&PLAYER_REF_ID);
+    }
+    let limb_gone = rpg.script_locals.get(&(0xAA02, 13)).copied().ok_or("missing detached limb result")?;
     let wh2 = *rpg.script_locals.get(&(0xAA02, 12)).unwrap_or(&0.0);
-    if (wh1 - 55.0).abs() > 0.5 || (wh2 - 80.0).abs() > 0.5 || limb_gone < 0.5 {
+    if (wh1 - 55.0).abs() > 0.5 || (wh2 - 80.0).abs() > 0.5 || crippled_only != 0.0 || limb_gone != 1.0 {
         return Err(format!(
-            "GetWeaponHealthPerc / IsLimbGone failed: wh1={wh1}, wh2={wh2}, limb_gone={limb_gone}"
+            "GetWeaponHealthPerc / IsLimbGone failed: wh1={wh1}, wh2={wh2}, crippled_only={crippled_only}, limb_gone={limb_gone}"
         ));
     }
 

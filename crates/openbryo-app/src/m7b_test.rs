@@ -979,6 +979,7 @@ pub fn run_test_m7b(
             items: vec![TerminalMenuItem {
                 label: "Open".into(), result_text: "OK".into(), note_id: None,
                 flags: 1, item_id: Some(3), sub_menu_id: Some(4), result_script: vec![1, 2, 3, 4],
+                ..Default::default()
             }],
         },
     );

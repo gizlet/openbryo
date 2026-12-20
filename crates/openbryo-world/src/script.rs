@@ -1749,7 +1749,7 @@ fn eval_rpn(
             b'Z' if pos + 3 <= n => {
                 let idx = u16_le(expr, pos + 1);
                 pos += 3;
-                stack.push(resolve_scro_with_rpg(refs, idx, rpg, ctx.owner_id).unwrap_or(0) as f64);
+                stack.push(resolve_scro_with_rpg(refs, idx, rpg, ctx.owner_id).map(f64::from));
             }
             b'r' if pos + 3 <= n => {
                 let scro_idx = u16_le(expr, pos + 1);
@@ -6809,7 +6809,7 @@ mod tests {
                     &mut ScriptExecReport::default(),
                     &mut 1
                 ),
-                expected
+                Some(expected)
             );
         }
     }
@@ -7478,6 +7478,7 @@ mod tests {
                 display_time: 0,
                 icon_id: None,
                 buttons: Vec::new(),
+                button_conditions: Vec::new(),
             },
         );
         let mut rpg = RpgState::default();

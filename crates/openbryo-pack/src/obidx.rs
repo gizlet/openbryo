@@ -621,6 +621,8 @@ pub fn encode_esm_index(esm: &EsmIndex) -> Vec<u8> {
             w.write_opt_u32(it.sub_menu_id);
             w.write_u32(it.result_script.len() as u32);
             w.write_bytes(&it.result_script);
+            write_u32_vec(&mut w, &it.result_refs);
+            write_conditions(&mut w, &it.conditions);
         }
     }
 
@@ -683,8 +685,9 @@ pub fn encode_esm_index(esm: &EsmIndex) -> Vec<u8> {
         w.write_opt_u32(m.icon_id);
         w.write_u32(m.display_time);
         w.write_u32(m.buttons.len() as u32);
-        for b in &m.buttons {
+        for (index, b) in m.buttons.iter().enumerate() {
             w.write_str(b);
+            write_conditions(&mut w, m.button_conditions.get(index).map(Vec::as_slice).unwrap_or(&[]));
         }
     }
 
@@ -3115,6 +3118,12 @@ pub fn decode_esm_index(bytes: &[u8], fallback_esm_path: PathBuf) -> Result<EsmI
             } else {
                 (0, None, None, Vec::new())
             };
+            // Through v32 only the instruction bytes were stored, with no operand table.
+            let (result_refs, conditions) = if version >= 33 {
+                (read_u32_vec(&mut r)?, read_conditions(&mut r, version)?)
+            } else {
+                (Vec::new(), Vec::new())
+            };
             items.push(TerminalMenuItem {
                 label,
                 result_text,
@@ -3123,6 +3132,8 @@ pub fn decode_esm_index(bytes: &[u8], fallback_esm_path: PathBuf) -> Result<EsmI
                 item_id,
                 sub_menu_id,
                 result_script,
+                result_refs,
+                conditions,
             });
         }
         terminals.insert(
@@ -3216,8 +3227,10 @@ pub fn decode_esm_index(bytes: &[u8], fallback_esm_path: PathBuf) -> Result<EsmI
         let display_time = r.read_u32()?;
         let bn = r.read_u32()? as usize;
         let mut buttons = Vec::with_capacity(bn);
+        let mut button_conditions = Vec::with_capacity(bn);
         for _ in 0..bn {
             buttons.push(r.read_str()?);
+            button_conditions.push(if version >= 33 { read_conditions(&mut r, version)? } else { Vec::new() });
         }
         messages.insert(
             form_id,
@@ -3228,6 +3241,7 @@ pub fn decode_esm_index(bytes: &[u8], fallback_esm_path: PathBuf) -> Result<EsmI
                 desc,
                 flags,
                 buttons,
+                button_conditions,
                 icon_id,
                 display_time,
             },
@@ -6263,6 +6277,15 @@ mod tests {
                 desc: "Press [B / Tab] to open your Pip-Boy.".into(),
                 flags: 1,
                 buttons: vec!["OK".into()],
+                button_conditions: vec![vec![Condition {
+                    operator: 0x60,
+                    comp_val: 1.0,
+                    func_id: openbryo_formats::esm::CTDA_GET_ITEM_COUNT,
+                    param1: 0x1234,
+                    param2: 0,
+                    run_on: 0,
+                    reference: 0,
+                }]],
                 icon_id: None,
                 display_time: 10,
             },
@@ -6324,6 +6347,7 @@ mod tests {
             decoded.find_message_by_edid("CGTutorialPipboy").unwrap().title,
             "Pip-Boy"
         );
+        assert_eq!(decoded.messages, esm.messages);
         assert_eq!(decoded.base_objects[&0x1234].script_id, Some(0x4001));
         assert_eq!(decoded.npcs[&0x104C78].script_id, Some(0x4001));
         assert_eq!(decoded.scripts[&0x4001].compiled_size, 4);
@@ -7283,6 +7307,16 @@ mod tests {
                     item_id: Some(0x0010_CC02),
                     sub_menu_id: Some(0x0010_BB02),
                     result_script: vec![0x1D, 0x00, 0x04, 0x00, 0x22, 0x10],
+                    result_refs: vec![openbryo_formats::esm::SCRV_REF_TAG | 1, 0x0010_CC02],
+                    conditions: vec![Condition {
+                        operator: 0x20,
+                        comp_val: 1.0,
+                        func_id: openbryo_formats::esm::CTDA_GET_LOCKED,
+                        param1: 0,
+                        param2: 0,
+                        run_on: 2,
+                        reference: 0x0010_CC02,
+                    }],
                 }],
             },
         );
@@ -7308,6 +7342,7 @@ mod tests {
         assert_eq!(dec.npcs[&0x0010_AA01].repair_skill, 100);
         assert_eq!(dec.npcs[&0x0010_AA01].services, 0x0002_0000);
         let it = &dec.terminals[&0x0010_BB01].items[0];
+        assert_eq!(it, &esm.terminals[&0x0010_BB01].items[0]);
         assert_eq!(it.flags, 0x03);
         assert_eq!(it.item_id, Some(0x0010_CC02));
         assert_eq!(it.sub_menu_id, Some(0x0010_BB02));
@@ -7317,6 +7352,21 @@ mod tests {
         assert_eq!(note.full_name, "密码便签");
         assert_eq!(note.note_type, 1);
         assert_eq!(note.text, "大门密码：101");
+
+        // Reconstruct the sole entry as v32 stored it. The following NOTE must stay aligned.
+        let mut legacy = bytes;
+        let mut extra = BinWriter::with_capacity(64);
+        write_u32_vec(&mut extra, &it.result_refs);
+        write_conditions(&mut extra, &it.conditions);
+        let extra = extra.into_bytes();
+        let pos = legacy.windows(extra.len()).position(|w| w == extra).unwrap();
+        legacy.drain(pos..pos + extra.len());
+        legacy[8..12].copy_from_slice(&32u32.to_le_bytes());
+        let old = decode_esm_index(&legacy, PathBuf::new()).unwrap();
+        let entry = &old.terminals[&0x0010_BB01].items[0];
+        assert_eq!(entry.result_script, it.result_script);
+        assert!(entry.result_refs.is_empty() && entry.conditions.is_empty());
+        assert_eq!(&old.notes[&0x0010_CC01], note);
     }
 
     /// Pack v32: the M12 extension block round-trips NPC_/CREA stats, WEAP combat data and

@@ -1673,7 +1673,7 @@ pub struct MiscRecord {
     pub weight: f32,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Debug, PartialEq, Default)]
 pub struct TerminalMenuItem {
     pub label: String,
     pub result_text: String,
@@ -1686,10 +1686,14 @@ pub struct TerminalMenuItem {
     pub sub_menu_id: Option<u32>,
     /// `SCDA` compiled result-script bytecode attached to this terminal entry.
     pub result_script: Vec<u8>,
+    /// One-based SCRO/SCRV table local to this entry, in subrecord order.
+    pub result_refs: Vec<u32>,
+    /// Visibility and eligibility of this command, in CTDA evaluation order.
+    pub conditions: Vec<Condition>,
 }
 
 /// Bethesda `TERM` computer terminal record (`EDID`, `FULL`, `DESC`, `DNAM`, `ITXT`/`RNAM`).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct TerminalRecord {
     pub form_id: u32,
     pub edid: String,
@@ -2358,7 +2362,7 @@ pub struct PackageRecord {
 }
 
 /// Bethesda `MESG` message box & corner notification record (`EDID`, `FULL`, `DESC`, `DNAM`, `ITXT`, `INAM`, `TNAM`).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct MessageRecord {
     pub form_id: u32,
     pub edid: String,
@@ -2367,11 +2371,21 @@ pub struct MessageRecord {
     /// `DNAM`: bit 0 (`0x01`) = Modal MessageBox (vs corner toast), bit 1 (`0x02`) = Auto-display.
     pub flags: u32,
     pub buttons: Vec<String>,
+    /// Each ITXT retains its original button index even when hidden by CTDA.
+    pub button_conditions: Vec<Vec<Condition>>,
     pub icon_id: Option<u32>,
     pub display_time: u32,
 }
 
 impl MessageRecord {
+    /// GetButtonPressed uses the ITXT index in the record, including hidden buttons.
+    pub fn visible_button_indices(&self, esm: &EsmIndex, ctx: &ConditionContext) -> Vec<usize> {
+        self.buttons.iter().enumerate().filter_map(|(index, label)| {
+            let conditions = self.button_conditions.get(index).map(Vec::as_slice).unwrap_or(&[]);
+            (!label.trim().is_empty() && eval_conditions_with_esm(conditions, ctx, esm)).then_some(index)
+        }).collect()
+    }
+
     pub fn is_message_box(&self) -> bool {
         (self.flags & 0x01) != 0
     }
@@ -2468,6 +2482,8 @@ pub struct ConditionContext {
     pub target_ref_id: u32,
     /// Target (`CTDA run_on == 1`) base FormID (`0` resolves the target reference).
     pub target_base_id: u32,
+    /// XLKR of the calling reference, for CTDA Run On Linked Reference.
+    pub linked_ref_id: Option<u32>,
     pub current_cell_id: Option<u32>,
     pub current_worldspace_id: Option<u32>,
     pub is_interior: bool,
@@ -3113,7 +3129,9 @@ fn eval_condition_inner(
             }
             resolve_ref(target)
         }
-        4 => resolve_ref(*ctx.world.condition_frame()?.linked_refs.get(&ctx.speaker_ref_id)?),
+        4 => resolve_ref(ctx.linked_ref_id.or_else(|| {
+            ctx.world.condition_frame()?.linked_refs.get(&ctx.speaker_ref_id).copied()
+        })?),
         // A missing reference or unknown selector is never the speaker.
         _ => return None,
     };
@@ -7525,7 +7543,7 @@ impl EsmIndex {
     }
 
     /// Resolve attached `SCRI` script FormID for any base object (`ACTI`/`CONT`/`DOOR`/`WEAP`/
-    /// `MISC`/`ALCH`/`FURN`/`NPC_`/`CREA`), following up to 3 `TPLT` template hops for actors.
+    /// `MISC`/`ALCH`/`TERM`/`FURN`/`NPC_`/`CREA`), following up to 3 `TPLT` template hops for actors.
     pub fn resolve_object_script(&self, base_id: u32) -> Option<u32> {
         if let Some(b) = self.base_objects.get(&base_id) {
             if b.script_id.is_some() {
@@ -9519,7 +9537,7 @@ fn apply_base_objects_plugin(
             b"AMMO" => merge_ammo_record(form_id, &body, remapper, &mut esm.ammos),
             b"MISC" => merge_misc_record(form_id, &body, &mut esm.miscs),
             b"CONT" => merge_container_record(form_id, &body, remapper, &mut esm.containers),
-            b"TERM" => merge_terminal_record(form_id, &body, remapper, &mut esm.terminals),
+            b"TERM" => merge_terminal_record(form_id, &body, Some(remapper), &mut esm.terminals),
             b"NOTE" => {
                 let rec = parse_note_single(form_id, &body, Some(remapper));
                 esm.notes.insert(form_id, rec);
@@ -10402,9 +10420,13 @@ fn merge_container_record(
 fn merge_terminal_record(
     form_id: u32,
     body: &[u8],
-    remapper: &FormIdRemapper,
+    remapper: Option<&FormIdRemapper>,
     out: &mut HashMap<u32, TerminalRecord>,
 ) {
+    let map_ref = |bytes: &[u8]| {
+        let id = u32_le(&bytes[..4]);
+        remapper.map_or(id, |rm| rm.remap(id))
+    };
     let mut edid = String::new();
     let mut full_name = String::new();
     let mut desc = String::new();
@@ -10439,20 +10461,30 @@ fn merge_terminal_record(
             }
             b"INAM" if sub_data.len() >= 4 => {
                 if let Some(last) = items.last_mut() {
-                    let nid = remapper.remap_nz(u32_le(&sub_data[0..4]));
-                    last.item_id = nid;
-                    if last.note_id.is_none() {
-                        last.note_id = nid;
-                    }
+                    let id = map_ref(sub_data);
+                    last.item_id = (id != 0).then_some(id);
+                    last.note_id = last.item_id;
                 }
             }
             b"TNAM" if sub_data.len() >= 4 => {
                 if let Some(last) = items.last_mut() {
-                    let tid = remapper.remap_nz(u32_le(&sub_data[0..4]));
-                    last.sub_menu_id = tid;
-                    if last.note_id.is_none() {
-                        last.note_id = tid;
-                    }
+                    let id = map_ref(sub_data);
+                    last.sub_menu_id = (id != 0).then_some(id);
+                }
+            }
+            b"SCRO" if sub_data.len() >= 4 => {
+                if let Some(last) = items.last_mut() {
+                    last.result_refs.push(map_ref(sub_data));
+                }
+            }
+            b"SCRV" if sub_data.len() >= 4 => {
+                if let Some(last) = items.last_mut() {
+                    last.result_refs.push(SCRV_REF_TAG | (u32_le(&sub_data[..4]) & 0xffff));
+                }
+            }
+            b"CTDA" => {
+                if let (Some(last), Some(c)) = (items.last_mut(), parse_ctda_subrecord(sub_data)) {
+                    last.conditions.push(remapper.map_or(c, |rm| rm.remap_condition(c)));
                 }
             }
             b"SCDA" if !sub_data.is_empty() => {
@@ -11710,6 +11742,7 @@ fn apply_messages_plugin(
         let mut desc = String::new();
         let mut dnam_flags = None;
         let mut buttons = Vec::new();
+        let mut button_conditions = Vec::new();
         let mut icon_id = None;
         let mut display_time = None;
 
@@ -11725,9 +11758,12 @@ fn apply_messages_plugin(
                 }
                 b"TNAM" if sub_data.len() >= 4 => display_time = Some(u32_le(&sub_data[0..4])),
                 b"ITXT" => {
-                    let label = read_cstr(sub_data);
-                    if !label.is_empty() {
-                        buttons.push(label);
+                    buttons.push(read_cstr(sub_data));
+                    button_conditions.push(Vec::new());
+                }
+                b"CTDA" => {
+                    if let (Some(button), Some(c)) = (button_conditions.last_mut(), parse_ctda_subrecord(sub_data)) {
+                        button.push(remapper.remap_condition(c));
                     }
                 }
                 _ => {}
@@ -11749,6 +11785,7 @@ fn apply_messages_plugin(
             }
             if !buttons.is_empty() {
                 existing.buttons = buttons;
+                existing.button_conditions = button_conditions;
             }
             if let Some(ic) = icon_id {
                 existing.icon_id = Some(ic);
@@ -11766,6 +11803,7 @@ fn apply_messages_plugin(
                     desc,
                     flags: dnam_flags.unwrap_or(0),
                     buttons,
+                    button_conditions,
                     icon_id,
                     display_time: display_time.unwrap_or(0),
                 },
@@ -17573,82 +17611,7 @@ fn parse_terminals_buf(buf: &[u8], out: &mut HashMap<u32, TerminalRecord>) -> Re
             return Ok(());
         }
         let body = maybe_decompress(flags, raw)?;
-        let mut edid = String::new();
-        let mut full_name = String::new();
-        let mut desc = String::new();
-        let mut difficulty = 0u8;
-        let mut tflags = 0u8;
-        let mut items: Vec<TerminalMenuItem> = Vec::new();
-        for (sub_sig, sub_data) in SubrecordIter::new(&body) {
-            match &sub_sig {
-                b"EDID" => edid = read_cstr(sub_data),
-                b"FULL" => full_name = read_cstr(sub_data),
-                b"DESC" => desc = read_cstr(sub_data),
-                b"DNAM" if !sub_data.is_empty() => {
-                    difficulty = sub_data[0];
-                    if sub_data.len() >= 2 {
-                        tflags = sub_data[1];
-                    }
-                }
-                b"ITXT" => {
-                    let label = read_cstr(sub_data);
-                    items.push(TerminalMenuItem {
-                        label,
-                        ..Default::default()
-                    });
-                }
-                b"RNAM" => {
-                    if let Some(last) = items.last_mut() {
-                        last.result_text = read_cstr(sub_data);
-                    }
-                }
-                b"ANAM" if !sub_data.is_empty() => {
-                    if let Some(last) = items.last_mut() {
-                        last.flags = sub_data[0];
-                    }
-                }
-                b"INAM" if sub_data.len() >= 4 => {
-                    if let Some(last) = items.last_mut() {
-                        let nid = u32_le(&sub_data[0..4]);
-                        if nid != 0 {
-                            last.item_id = Some(nid);
-                            if last.note_id.is_none() {
-                                last.note_id = Some(nid);
-                            }
-                        }
-                    }
-                }
-                b"TNAM" if sub_data.len() >= 4 => {
-                    if let Some(last) = items.last_mut() {
-                        let tid = u32_le(&sub_data[0..4]);
-                        if tid != 0 {
-                            last.sub_menu_id = Some(tid);
-                            if last.note_id.is_none() {
-                                last.note_id = Some(tid);
-                            }
-                        }
-                    }
-                }
-                b"SCDA" if !sub_data.is_empty() => {
-                    if let Some(last) = items.last_mut() {
-                        last.result_script = sub_data.to_vec();
-                    }
-                }
-                _ => {}
-            }
-        }
-        out.insert(
-            form_id,
-            TerminalRecord {
-                form_id,
-                edid,
-                full_name,
-                desc,
-                difficulty,
-                flags: tflags,
-                items,
-            },
-        );
+        merge_terminal_record(form_id, &body, None, out);
         Ok(())
     })
 }
@@ -17979,6 +17942,7 @@ fn parse_messages_buf(buf: &[u8], out: &mut HashMap<u32, MessageRecord>) -> Resu
         let mut desc = String::new();
         let mut dnam_flags = 0u32;
         let mut buttons = Vec::new();
+        let mut button_conditions = Vec::new();
         let mut icon_id = None;
         let mut display_time = 0u32;
 
@@ -17997,9 +17961,12 @@ fn parse_messages_buf(buf: &[u8], out: &mut HashMap<u32, MessageRecord>) -> Resu
                 }
                 b"TNAM" if sub_data.len() >= 4 => display_time = u32_le(&sub_data[0..4]),
                 b"ITXT" => {
-                    let label = read_cstr(sub_data);
-                    if !label.is_empty() {
-                        buttons.push(label);
+                    buttons.push(read_cstr(sub_data));
+                    button_conditions.push(Vec::new());
+                }
+                b"CTDA" => {
+                    if let (Some(button), Some(c)) = (button_conditions.last_mut(), parse_ctda_subrecord(sub_data)) {
+                        button.push(c);
                     }
                 }
                 _ => {}
@@ -18014,6 +17981,7 @@ fn parse_messages_buf(buf: &[u8], out: &mut HashMap<u32, MessageRecord>) -> Resu
                 desc,
                 flags: dnam_flags,
                 buttons,
+                button_conditions,
                 icon_id,
                 display_time,
             },
@@ -23964,6 +23932,44 @@ mod tests {
     }
 
     #[test]
+    fn terminal_compiled_entries_keep_separate_operands_and_remap_forms() {
+        let mut cond = [0; 28];
+        cond[8..10].copy_from_slice(&CTDA_GET_QUEST_VARIABLE.to_le_bytes());
+        cond[12..16].copy_from_slice(&0x0100_1001u32.to_le_bytes());
+        cond[16..20].copy_from_slice(&7u32.to_le_bytes());
+        cond[20..24].copy_from_slice(&2u32.to_le_bytes());
+        cond[24..28].copy_from_slice(&0x0100_1002u32.to_le_bytes());
+        let body = [
+            sub(b"ITXT", b"Link\0"),
+            sub(b"TNAM", &0x0100_1003u32.to_le_bytes()),
+            sub(b"SCDA", &[1, 2]),
+            sub(b"SCRO", &0u32.to_le_bytes()),
+            sub(b"SCRV", &2u32.to_le_bytes()),
+            sub(b"SCRO", &0x0100_1004u32.to_le_bytes()),
+            sub(b"CTDA", &cond),
+            sub(b"ITXT", b"Read\0"),
+            sub(b"INAM", &0x0100_1005u32.to_le_bytes()),
+        ].concat();
+        let mut terms = HashMap::new();
+        parse_terminals_buf(&rec(b"TERM", 0, 1234, &body), &mut terms).unwrap();
+        let items = &terms[&1234].items;
+        assert_eq!(items[0].result_refs, [0, SCRV_REF_TAG | 2, 0x0100_1004]);
+        assert_eq!(items[0].conditions[0].reference, 0x0100_1002);
+        let mapper = FormIdRemapper { master_map: vec![0], plugin_slot: 8 };
+        merge_terminal_record(1234, &body, Some(&mapper), &mut terms);
+        let items = &terms[&1234].items;
+        assert_eq!(items[0].result_script, [1, 2]);
+        assert_eq!(items[0].result_refs, [0, SCRV_REF_TAG | 2, 0x0800_1004]);
+        assert_eq!(items[0].sub_menu_id, Some(0x0800_1003));
+        assert_eq!(items[0].note_id, None);
+        assert_eq!(items[0].conditions[0].param1, 0x0800_1001);
+        assert_eq!(items[0].conditions[0].param2, 7);
+        assert_eq!(items[0].conditions[0].reference, 0x0800_1002);
+        assert_eq!(items[1].item_id, Some(0x0800_1005));
+        assert!(items[1].conditions.is_empty() && items[1].result_refs.is_empty());
+    }
+
+    #[test]
     fn esm_term_fact_and_xlkr_parse_cleanly() {
         let mut esm_bytes = Vec::new();
         esm_bytes.extend_from_slice(&rec(b"TES4", 0, 0, &[]));
@@ -24093,6 +24099,7 @@ mod tests {
             sub(b"INAM", &0x0006_0c28u32.to_le_bytes()),
             sub(b"TNAM", &10u32.to_le_bytes()),
             sub(b"ITXT", b"Got it\0"),
+            sub(b"CTDA", &ctda),
             sub(b"ITXT", b"More Help\0"),
         ]
         .concat();
@@ -24243,6 +24250,9 @@ mod tests {
         assert!(mesg.is_message_box());
         assert_eq!(mesg.title, "Pip-Boy 3000");
         assert_eq!(mesg.buttons, vec!["Got it", "More Help"]);
+        assert_eq!(mesg.visible_button_indices(&esm, &ctx), [1]);
+        ctx.speaker_voice_type_id = Some(0x0010_512e);
+        assert_eq!(mesg.visible_button_indices(&esm, &ctx), [0, 1]);
         assert!(mesg.cleaned_desc().contains("[B / Tab]"));
 
         assert_eq!(
