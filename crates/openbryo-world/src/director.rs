@@ -2113,6 +2113,10 @@ impl ScriptDirector {
         player_pos: Vec3,
         hour: f32,
     ) -> DirectorTickOutput {
+        if esm.destruction_statics.contains_key(&ref_id) && (scene.collider.is_ref_disabled(ref_id)
+            || destruction::loaded_base(ref_id, scene, esm, runtimes) != Some(base_id)) {
+            return DirectorTickOutput::default();
+        }
         let Some(stage) = destruction::damage(esm, rpg, ref_id, base_id, damage, false) else {
             return DirectorTickOutput::default();
         };
@@ -6365,6 +6369,90 @@ mod tests {
         let mut payload = vec![kind, slot, 0, expression.len() as u8, 0];
         payload.extend(expression);
         statement(0x15, &payload)
+    }
+
+    #[test]
+    fn destructive_geometry_needs_owner_and_live_triangles_for_impacts_and_timers() {
+        use crate::layer3::ObjectHit;
+        use crate::script::{FN_CLEAR_DESTRUCTION, FN_DAMAGE_OBJECT};
+        use openbryo_formats::esm::{BaseObject, CellMeta, DestructionPlacement, DestructionProfile,
+            DestructionStage, DestructionStatic, DoorOwner, FurnitureKind};
+        let (mut esm, mut scene) = empty_test_world();
+        esm.interior_cells.push(CellMeta {
+            form_id: 1, edid: "Room".into(), full_name: String::new(), is_interior: true, flags: 1,
+            water_height: None, grid: None, lighting: None, world_form_id: None, child_grup: None,
+            overlay_child_grups: vec![], owner_id: None, owner_rank: None, music_type_id: None,
+            lighting_template_id: None, inherit_flags: 0, water_id: None, region_ids: vec![],
+            image_space_id: None, encounter_zone_id: None, acoustic_space_id: None, ref_count: 1,
+        });
+        esm.base_objects.insert(101, BaseObject {
+            form_id: 101, sig: *b"MSTT", edid: String::new(), full_name: String::new(), desc: String::new(),
+            model: Some("fixture.nif".into()), alt_textures: vec![], open_sound_id: None, close_sound_id: None,
+            script_id: None, furn_marker_flags: 0,
+        });
+        esm.destruction.insert(101, DestructionProfile { health: 10, flags: 0, stages: vec![
+            DestructionStage { health_percent: 90, self_damage_per_second: 2, ..Default::default() },
+            DestructionStage { index: 1, flags: DestructionStage::DESTROY, ..Default::default() },
+        ] });
+        let row = DestructionStatic { base_id: 101, cell_id: 1 };
+        esm.destruction_statics.insert(201, row);
+        esm.destruction_refs.insert(202, DestructionPlacement { base_id: 101, linked_ref_id: None });
+        esm.door_owners.insert(202, DoorOwner::Interior { cell_idx: 0 });
+        let mut second = esm.interior_cells[0].clone();
+        second.form_id = 2;
+        esm.interior_cells.push(second);
+        let mut dir = ScriptDirector::new();
+        let mut ai = RadiantAiState::new(&scene, &esm);
+        let mut rpg = RpgState::default();
+        let hit = |id, dir: &mut ScriptDirector, scene: &Scene, esm: &EsmIndex, rpg: &mut RpgState, ai: &mut RadiantAiState| {
+            let event = ObjectHit { reference: id, attacker: PLAYER_REF_ID, damage: 1.0, weapon: None };
+            dir.on_object_hit(event, scene, esm, rpg, ai, &mut [], Vec3::ZERO, 12.0)
+        };
+        let tick = |dir: &mut ScriptDirector, scene: &Scene, esm: &EsmIndex, rpg: &mut RpgState, ai: &mut RadiantAiState| {
+            dir.step_destruction(0.25, 12.0, Vec3::ZERO, scene, esm, rpg, ai, &mut [], &mut DirectorTickOutput::default())
+        };
+        for id in [201, 202] {
+            scene.markers.push(crate::scene::SceneMarker {
+                form_id: id, edid: String::new(), pos: Vec3::ZERO, rot_z: 0.0, is_furniture: false,
+                furniture_kind: FurnitureKind::Other, linked_ref_id: None, patrol_idle_secs: None, is_patrol_point: false,
+            });
+            hit(id, &mut dir, &scene, &esm, &mut rpg, &mut ai);
+            assert!(!rpg.destruction_stages.contains_key(&id));
+            scene.collider.add_triangle_tagged(Vec3::ZERO, Vec3::X, Vec3::Y, 0, id);
+            for cell in [None, Some(2)] {
+                scene.cell_form_id = cell;
+                hit(id, &mut dir, &scene, &esm, &mut rpg, &mut ai);
+                assert!(!rpg.destruction_stages.contains_key(&id));
+            }
+            scene.cell_form_id = Some(1);
+            hit(id, &mut dir, &scene, &esm, &mut rpg, &mut ai);
+            assert_eq!(rpg.destruction_stages[&id], (1.0, 1));
+            scene.collider.set_ref_disabled(id, true);
+            tick(&mut dir, &scene, &esm, &mut rpg, &mut ai);
+            scene.collider.set_ref_disabled(id, false);
+            scene.cell_form_id = Some(2);
+            tick(&mut dir, &scene, &esm, &mut rpg, &mut ai);
+            scene.cell_form_id = Some(1);
+            let collider = std::mem::take(&mut scene.collider);
+            tick(&mut dir, &scene, &esm, &mut rpg, &mut ai);
+            assert_eq!(rpg.destruction_stages[&id], (1.0, 1));
+            scene.collider = collider;
+            tick(&mut dir, &scene, &esm, &mut rpg, &mut ai);
+            assert_eq!(rpg.destruction_stages[&id], (1.5, 1));
+        }
+        let before = rpg.destruction_stages[&201];
+        let ctx = ScriptContext { self_ref_id: 201, self_base_id: 101, ..Default::default() };
+        for code in [statement(FN_DAMAGE_OBJECT, &[1,0,b'n',10,0,0,0]), statement(FN_CLEAR_DESTRUCTION, &[])] {
+            ScriptVm::execute(&code, &[], &esm, &mut rpg, &ctx);
+            assert_eq!(rpg.destruction_stages[&201], before);
+        }
+        esm.base_objects.get_mut(&101).unwrap().sig = *b"STAT";
+        hit(201, &mut dir, &scene, &esm, &mut rpg, &mut ai);
+        esm.base_objects.get_mut(&101).unwrap().sig = *b"MSTT";
+        esm.base_objects.get_mut(&101).unwrap().script_id = Some(400);
+        hit(201, &mut dir, &scene, &esm, &mut rpg, &mut ai);
+        tick(&mut dir, &scene, &esm, &mut rpg, &mut ai);
+        assert_eq!(rpg.destruction_stages[&201], before);
     }
 
     #[test]

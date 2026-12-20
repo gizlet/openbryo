@@ -1,12 +1,15 @@
 //! Optional destruction profiles for standalone packs, independent of the cell schema.
 use crate::binio::{BinReader, BinWriter};
 use flate2::Crc;
-use openbryo_formats::esm::{DestructionPlacement, DestructionProfile, DestructionStage, EsmIndex};
+use openbryo_formats::esm::{CellMeta, DestructionPlacement, DestructionProfile, DestructionStage, DestructionStatic, EsmIndex};
 use openbryo_formats::{FormatError, Result};
 use std::{collections::HashMap, path::Path};
 
 pub const FILE_NAME: &str = "destruction.bin";
 const MAGIC: &[u8; 8] = b"OBDST01\0";
+// v2 appends a count and (REFR, NAME, CELL) triples before the checksum.
+const MAGIC_STATICS: &[u8; 8] = b"OBDST02\0";
+const MAX_STATICS: usize = 131_072;
 // A corrupt companion must not consume the handheld's entire memory budget.
 const MAX_BYTES: usize = 16 * 1024 * 1024;
 
@@ -30,10 +33,43 @@ fn bind(esm: &EsmIndex, id: u32, crc: &mut Crc) -> Result<()> {
     Ok(())
 }
 
+// The world uses a sliding exterior window. Bind the exact host CELL and its
+// WRLD/grid in OBIDX, so duplicate, missing or moved cells cannot acquire IDs.
+fn static_cells(esm: &EsmIndex) -> HashMap<u32, Option<&CellMeta>> {
+    let mut cells = HashMap::new();
+    let interiors = esm.interior_cells.iter().filter(|c| c.is_interior && c.world_form_id.is_none());
+    let exteriors = esm.worlds.iter().flat_map(|w| w.cells.iter().filter(move |c| {
+        !c.is_interior && w.form_id != 0 && c.world_form_id == Some(w.form_id) && c.grid.is_some()
+    }));
+    for cell in interiors.chain(exteriors) {
+        cells.entry(cell.form_id).and_modify(|entry| *entry = None).or_insert(Some(cell));
+    }
+    cells
+}
+
+fn bind_static(
+    esm: &EsmIndex, cells: &HashMap<u32, Option<&CellMeta>>, id: u32,
+    row: DestructionStatic, crc: &mut Crc,
+) -> Result<()> {
+    let model = esm.destruction_static_model(id, row.base_id).ok_or_else(invalid)?;
+    let cell = cells.get(&row.cell_id).copied().flatten().filter(|c| c.form_id != 0).ok_or_else(invalid)?;
+    crc.update(&(model.len() as u32).to_le_bytes());
+    crc.update(model.as_bytes());
+    crc.update(&cell.world_form_id.unwrap_or_default().to_le_bytes());
+    if let Some((x, y)) = cell.grid {
+        crc.update(&x.to_le_bytes());
+        crc.update(&y.to_le_bytes());
+    }
+    Ok(())
+}
+
 pub fn encode(esm: &EsmIndex) -> Result<Vec<u8>> {
     let mut w = BinWriter::new();
     let mut crc = Crc::new();
-    w.write_bytes(MAGIC);
+    if esm.destruction_statics.len() > MAX_STATICS {
+        return Err(invalid());
+    }
+    w.write_bytes(if esm.destruction_statics.is_empty() { MAGIC } else { MAGIC_STATICS });
     w.write_u32(esm.destruction.len() as u32);
     for (id, profile) in sorted(&esm.destruction) {
         bind(esm, id, &mut crc)?;
@@ -68,6 +104,19 @@ pub fn encode(esm: &EsmIndex) -> Result<Vec<u8>> {
         w.write_u32(placed.base_id);
         w.write_u32(placed.linked_ref_id.unwrap_or_default());
     }
+    if !esm.destruction_statics.is_empty() {
+        let cells = static_cells(esm);
+        w.write_u32(esm.destruction_statics.len() as u32);
+        for (id, &row) in sorted(&esm.destruction_statics) {
+            if esm.destruction_profile(row.base_id).is_none() || esm.destruction_refs.contains_key(&id) {
+                return Err(invalid());
+            }
+            bind_static(esm, &cells, id, row, &mut crc)?;
+            w.write_u32(id);
+            w.write_u32(row.base_id);
+            w.write_u32(row.cell_id);
+        }
+    }
     let mut bytes = w.into_bytes();
     crc.update(&bytes);
     bytes.extend_from_slice(&crc.sum().to_le_bytes());
@@ -84,7 +133,8 @@ pub fn apply(esm: &mut EsmIndex, bytes: &[u8]) -> Result<()> {
     }
     let (payload, tail) = bytes.split_at(bytes.len() - 4);
     let mut r = BinReader::new(payload);
-    if r.read_slice(8)? != MAGIC {
+    let magic = r.read_slice(8)?;
+    if magic != MAGIC && magic != MAGIC_STATICS {
         return Err(invalid());
     }
     let mut crc = Crc::new();
@@ -131,7 +181,7 @@ pub fn apply(esm: &mut EsmIndex, bytes: &[u8]) -> Result<()> {
         }
     }
     let count = r.read_u32()? as usize;
-    if count > esm.door_owners.len() || count.checked_mul(12) != Some(r.remaining()) {
+    if count > esm.door_owners.len() || count > r.remaining() / 12 {
         return Err(invalid());
     }
     let mut placements = HashMap::with_capacity(count);
@@ -147,12 +197,33 @@ pub fn apply(esm: &mut EsmIndex, bytes: &[u8]) -> Result<()> {
             return Err(invalid());
         }
     }
+    let mut statics = HashMap::new();
+    if magic == MAGIC_STATICS {
+        let count = r.read_u32()? as usize;
+        if !(1..=MAX_STATICS).contains(&count) || count.checked_mul(12) != Some(r.remaining()) {
+            return Err(invalid());
+        }
+        let cells = static_cells(esm);
+        for _ in 0..count {
+            let id = r.read_u32()?;
+            let row = DestructionStatic { base_id: r.read_u32()?, cell_id: r.read_u32()? };
+            if !profiles.get(&row.base_id).is_some_and(DestructionProfile::is_damageable)
+                || placements.contains_key(&id) || statics.insert(id, row).is_some() {
+                return Err(invalid());
+            }
+            bind_static(esm, &cells, id, row, &mut crc)?;
+        }
+    }
+    if r.remaining() != 0 {
+        return Err(invalid());
+    }
     crc.update(payload);
     if tail != crc.sum().to_le_bytes() {
         return Err(invalid());
     }
     esm.destruction = profiles;
     esm.destruction_refs = placements;
+    esm.destruction_statics = statics;
     Ok(())
 }
 
