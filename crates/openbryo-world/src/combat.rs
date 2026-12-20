@@ -392,22 +392,14 @@ impl<'a> CombatEnv<'a> {
         self.profiles.get(idx).cloned().unwrap_or_default()
     }
 
+    pub(crate) fn player_reaction(&self, idx: usize) -> u8 {
+        reaction_toward_player(&self.factions, self.esm, &self.profiles[idx].factions,
+            &self.player_factions, &self.pc_enemy_factions)
+    }
+
     /// Faction-model decision: does actor `idx` initiate combat with the player on detection?
     pub fn attacks_player(&self, idx: usize) -> bool {
-        let Some(p) = self.profiles.get(idx) else {
-            return false;
-        };
-        if p.is_teammate {
-            return false;
-        }
-        let reaction = reaction_toward_player(
-            &self.factions,
-            self.esm,
-            &p.factions,
-            &self.player_factions,
-            &self.pc_enemy_factions,
-        );
-        aggression_attacks(p.aggression, reaction)
+        self.profiles.get(idx).is_some_and(|p| !p.is_teammate && aggression_attacks(p.aggression, self.player_reaction(idx)))
     }
 
     /// Faction-model decision: does actor `i` initiate combat with actor `j`?
@@ -418,8 +410,11 @@ impl<'a> CombatEnv<'a> {
         if a.is_teammate && b.is_teammate {
             return false;
         }
-        let reaction = self.factions.reaction_between(self.esm, &a.factions, &b.factions);
-        aggression_attacks(a.aggression, reaction)
+        aggression_attacks(a.aggression, self.actor_reaction(i, j))
+    }
+
+    pub(crate) fn actor_reaction(&self, i: usize, j: usize) -> u8 {
+        self.factions.reaction_between(self.esm, &self.profiles[i].factions, &self.profiles[j].factions)
     }
 
     /// `AIDT` assistance: does `helper` defend `victim` (`1` = allies, `2` = allies and friends)?
@@ -1518,6 +1513,36 @@ mod tests {
         };
         assert_eq!(ev.xp_awarded, 0);
         assert_eq!(ev.killer_ref, PG);
+    }
+
+    #[test]
+    fn authored_self_reactions_and_directed_assistance_respect_friends_and_overrides() {
+        use openbryo_formats::factions::{REACTION_ENEMY, REACTION_NEUTRAL};
+        let mut esm = esm_with(vec![npc(1, &[111, 300], 1, false, None), npc(2, &[112, 300], 1, false, None)]);
+        let actors = [actor(1, Vec3::ZERO, None), actor(2, Vec3::Y.scale(300.0), None)];
+        let mut rpg = RpgState::default();
+        esm.faction_records.insert(300, test_support::fact(300, &[]));
+        assert!(CombatEnv::new(Some(&esm), &rpg, &actors).assists(0, 1));
+        for r in [REACTION_FRIEND, REACTION_NEUTRAL, REACTION_ALLY] {
+            esm.faction_records.insert(300, test_support::fact(300, &[(300, r as u32)]));
+            let env = CombatEnv::new(Some(&esm), &rpg, &actors);
+            assert_eq!(env.actor_reaction(0, 1), r);
+            assert_eq!(env.assists(0, 1), r == REACTION_ALLY);
+        }
+        rpg.faction_runtime.set_enemy(111, 112, false, false);
+        // An authored allegiance remains stronger than an enemy pair elsewhere.
+        assert!(CombatEnv::new(Some(&esm), &rpg, &actors).assists(0, 1));
+        esm.faction_records.insert(300, test_support::fact(300, &[]));
+        let env = CombatEnv::new(Some(&esm), &rpg, &actors);
+        assert_eq!(env.actor_reaction(0, 1), REACTION_ENEMY);
+        assert!(env.attacks_actor(0, 1) && !env.assists(0, 1));
+        rpg.faction_runtime.set_ally(111, 112, true, false);
+        let env = CombatEnv::new(Some(&esm), &rpg, &actors);
+        assert!(!env.assists(0, 1) && env.assists(1, 0));
+        rpg.script_locals.insert((1, 0x8000 | 57), 2.0);
+        assert!(CombatEnv::new(Some(&esm), &rpg, &actors).assists(0, 1));
+        rpg.script_locals.insert((1, 0x8000 | 57), 0.0);
+        assert!(!CombatEnv::new(Some(&esm), &rpg, &actors).assists(0, 1));
     }
 
     #[test]

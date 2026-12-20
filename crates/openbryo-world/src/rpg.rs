@@ -5614,6 +5614,7 @@ pub fn step_actors_ai_rpg(
 ) -> CombatTickEvents {
     use crate::combat::{gmst_f, has_los, CombatEnv};
     use crate::script::PLAYER_REF_ID;
+    use openbryo_formats::factions::{aggression_attacks, REACTION_ALLY, REACTION_FRIEND};
     let dt = dt.clamp(0.0001, 0.05);
     let mut events = CombatTickEvents::default();
     let mut env = CombatEnv::new(esm, rpg, actors);
@@ -5733,7 +5734,9 @@ pub fn step_actors_ai_rpg(
         let actor_visible = |j: usize| {
             snap[j].pos.sub(rt.pos).length_sq() <= detect_max * detect_max && has_los(collider, eye, snap[j].eye)
         };
-        let attacks_player = env.attacks_player(i);
+        let friendly = |reaction| matches!(reaction, REACTION_ALLY | REACTION_FRIEND);
+        let player_reaction = env.player_reaction(i);
+        let attacks_player = !profile.is_teammate && aggression_attacks(profile.aggression, player_reaction);
         // Resolve allies once per helper, outside the candidate loop.
         let mut assisted = HashSet::new();
         if !profile.is_teammate && profile.assistance > 0 {
@@ -5751,7 +5754,7 @@ pub fn step_actors_ai_rpg(
                 }
             }
         }
-        let ally_in_combat = assisted.contains(&PLAYER_REF_ID);
+        let ally_in_combat = assisted.contains(&PLAYER_REF_ID) && !friendly(player_reaction);
         let engage = |j: usize| {
             let other_target = snap[j].target;
             if profile.is_teammate {
@@ -5766,9 +5769,15 @@ pub fn step_actors_ai_rpg(
                         && !rpg.player_sneaking
                         && (env.attacks_player(j) || env.attacks_actor(i, j)));
             }
-            env.attacks_actor(i, j) || assisted.contains(&snap[j].id)
-                || (profile.assistance > 0 && other_target.and_then(idx_of)
-                    .is_some_and(|k| snap[k].active && env.assists(i, k)))
+            // Check both sides from this helper's perspective. Copying an
+            // ally's target and defending an ally under attack must never
+            // turn a third friend into an enemy. Frenzy, direct orders and
+            // retaliation are independent of voluntary assistance.
+            let reaction = env.actor_reaction(i, j);
+            aggression_attacks(profile.aggression, reaction)
+                || (!friendly(reaction) && (assisted.contains(&snap[j].id)
+                    || (profile.assistance > 0 && other_target.and_then(idx_of)
+                        .is_some_and(|k| snap[k].active && env.assists(i, k)))))
         };
         // Script orders and retaliation take precedence. Recheck faction-acquired targets so
         // an alliance, disguise or companion stance change takes effect during combat.
@@ -8580,6 +8589,49 @@ mod tests {
         }
         assert_eq!(rts[0].last_known_pos, Vec3::ZERO);
         assert_eq!(rts[0].combat_target, None);
+    }
+
+    #[test]
+    fn helpers_do_not_choose_between_friends_but_can_defend_them_against_outsiders() {
+        use openbryo_formats::factions::PLAYER_FACTION_ID;
+        let esm = ts::esm_with(vec![
+            ts::npc(1, &[101], 0, false, None),
+            ts::npc(2, &[102], 0, false, None),
+            ts::npc(3, &[103], 0, false, None),
+        ]);
+        let actors: Vec<_> = (1..=3).map(|id| ts::actor(id, Vec3::X.scale(id as f32 * 225.0), None)).collect();
+        let tick = |rpg: &mut RpgState, rts: &mut [ActorRuntime]| {
+            step_actors_ai_rpg(1.0/30.0, Vec3::Y.scale(500.0), 0.0, &actors, rts,
+                &SpatialCollider::default(), false, Some(&esm), rpg);
+        };
+        for (source, target) in [(1, 3), (2, 2)] {
+            // Test both copying an ally's target and noticing an attacker aiming at an ally.
+            let mut rpg = RpgState::default();
+            rpg.faction_runtime.set_ally(101, 102, false, true);
+            let mut rts = ActorRuntime::from_scene_actors(&actors, &rpg);
+            rts[source].combat_target = Some(target);
+            tick(&mut rpg, &mut rts);
+            assert_eq!(rts[0].combat_target, Some(3), "defend a real ally from a neutral outsider");
+            rpg.faction_runtime.set_ally(101, 103, true, false);
+            tick(&mut rpg, &mut rts);
+            assert_eq!(rts[0].combat_target, None, "drop an automatic target after a new friendship");
+            rpg.faction_runtime.set_ally(101, 103, false, false);
+            tick(&mut rpg, &mut rts);
+            assert_eq!(rts[0].combat_target, None, "both are allies");
+            rts[0].combat_target = Some(3);
+            tick(&mut rpg, &mut rts);
+            assert_eq!(rts[0].combat_target, Some(3), "direct orders take priority");
+        }
+        let mut rpg = RpgState::default();
+        rpg.faction_runtime.set_ally(101, 102, false, false);
+        rpg.faction_runtime.set_ally(101, PLAYER_FACTION_ID, true, false);
+        let mut rts = ActorRuntime::from_scene_actors(&actors, &rpg);
+        rts[1].combat_target = Some(PLAYER_REF_ID);
+        tick(&mut rpg, &mut rts);
+        assert_eq!(rts[0].combat_target, None);
+        rpg.pc_enemy_factions.insert(101);
+        tick(&mut rpg, &mut rts);
+        assert_eq!(rts[0].combat_target, Some(PLAYER_REF_ID));
     }
 
     #[test]
