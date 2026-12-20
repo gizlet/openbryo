@@ -623,6 +623,7 @@ impl Pilot {
             self.last_terminal = None;
             self.attempts = 0;
         }
+        self.nav.enable_detours();
         let mut pad = self.nav.approach(v, goal, dt)?;
         if matches!(goal, Goal::Shoot(_)) {
             pad = self.combat.engage(v, pad, dt)?;
