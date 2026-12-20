@@ -55,6 +55,26 @@ fn capture(
 }
 
 impl Driver {
+    pub(crate) fn on_quit(
+        &mut self,
+        config: &Options,
+        v: View<'_>,
+        renderer: &mut Renderer,
+        hour: f32,
+    ) -> i32 {
+        let err = if self.recording_live() {
+            None
+        } else if self.tape.human
+            && self.tape.length == Some(self.frame)
+            && self.tape.outcome == Some(0)
+        {
+            self.tape.verify(self.frame, &v).err()
+        } else {
+            Some("Interrupted before completion".to_owned())
+        };
+        self.finish(config, err.as_deref(), v, renderer, hour)
+    }
+
     pub(crate) fn finish(
         &mut self,
         config: &Options,
@@ -116,6 +136,8 @@ impl Driver {
         let input_path = input.map_or_else(|| "null".into(), |p| quote(&p.to_string_lossy()));
         let mode = if config.replay.is_some() {
             "replay"
+        } else if self.tape.human {
+            "record"
         } else {
             "autoplay"
         };

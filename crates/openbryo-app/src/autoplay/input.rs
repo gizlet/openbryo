@@ -50,11 +50,26 @@ impl InputFrame {
 pub struct InputHub {
     frame: Option<InputFrame>,
     events: VecDeque<SdlEvent>,
+    keys: Vec<usize>,
+    capturing: bool,
     pub sim_time: Option<f64>,
 }
 
 impl InputHub {
+    pub(super) fn set_human(
+        &mut self,
+        frame: InputFrame,
+        live: super::live::Live,
+        capturing: bool,
+    ) {
+        self.frame = Some(frame);
+        self.events = live.events.into();
+        self.keys = live.keys;
+        self.capturing = capturing;
+    }
     pub fn set_frame(&mut self, frame: InputFrame) {
+        self.keys.clear();
+        self.capturing = false;
         let old = self.frame.replace(frame).unwrap_or_default();
         self.events.clear();
         let mut changed = old.buttons ^ frame.buttons;
@@ -80,6 +95,9 @@ impl InputHub {
         if let Some(event) = self.events.pop_front() {
             return Some(event);
         }
+        if self.capturing {
+            return None;
+        }
         // Pump OS events even with a hidden window, but never mix local key or
         // mouse input into a recorded controller run.
         while let Some(event) = window.poll_event() {
@@ -91,7 +109,11 @@ impl InputHub {
     }
 
     pub fn key_down(&self, window: &SdlWindow, scancode: usize) -> bool {
-        self.frame.is_none() && window.key_down(scancode)
+        if self.frame.is_none() {
+            window.key_down(scancode)
+        } else {
+            self.keys.contains(&scancode)
+        }
     }
 
     pub fn controller_button(&self, window: &SdlWindow, button: i32) -> bool {
