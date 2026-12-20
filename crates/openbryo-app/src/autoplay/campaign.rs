@@ -224,8 +224,11 @@ impl Campaign {
             view.world.is_some(),
         )?;
         self.pilot.returns.observe(view, frame)?;
-        if matches!(route, Route::House | Route::YesMan) {
+        if matches!(route, Route::House | Route::YesMan | Route::Legion) {
             self.pilot.custody.observe(view, frame)?;
+        }
+        if route == Route::Legion {
+            self.pilot.observe_regulators(view, frame, previous)?;
         }
         let Some(w) = view.world else { return Ok(()) };
         let r = view.rpg;
