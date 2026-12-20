@@ -29,7 +29,7 @@ pub(super) struct Pilot {
     waiting: f32,
     attempts: usize,
     last_terminal: Option<(u32, usize)>,
-    goal: Option<(u32, i32, u32)>,
+    pub(super) goal: Option<(u32, i32, u32)>,
 }
 
 fn row(current: usize, wanted: usize, accept: i32) -> InputFrame {
