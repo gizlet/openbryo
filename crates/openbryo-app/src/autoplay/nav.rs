@@ -144,6 +144,15 @@ impl Nav {
                 s.furniture[i].aabb.center(),
                 crate::FURNITURE_INTERACT_REACH - 30.0,
             ),
+            Goal::Actor(i) if self.detours && p.crouching && s.actors[i].is_creature => {
+                // A large robot's actual Talk prompt may be in reach well
+                // before its center. Only A on the exact LookHit can talk.
+                let bounds = w.runtimes[i].world_aabb;
+                let mut aim = bounds.center();
+                aim.z = p.eye_pos().z.clamp(bounds.min.z, bounds.max.z);
+                let radius = dist(bounds.min, bounds.max) * 0.5;
+                (aim, crate::ACTOR_INTERACT_REACH + radius)
+            }
             Goal::Actor(i) => (
                 w.runtimes[i].world_aabb.center(),
                 crate::ACTOR_INTERACT_REACH - 40.0,
