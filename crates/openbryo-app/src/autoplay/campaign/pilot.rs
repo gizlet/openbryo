@@ -81,6 +81,8 @@ fn effects(script: &CompiledScript, mut visit: impl FnMut(u16, u32, Option<i32>)
 fn score(info: &DialogueInfo, view: &View<'_>, plan: &Plan, current: u32) -> Option<u8> {
     let mut rank = if info.quest_id == current { 3 } else { 1 };
     let mut reject = false;
+    let mut other_route = false;
+    let mut advances = false;
     for script in info.result_scripts.iter().chain(&info.end_scripts) {
         effects(script, |op, id, number| {
             let Some(q) = view.esm.quests.get(&id) else {
@@ -97,9 +99,10 @@ fn score(info: &DialogueInfo, view: &View<'_>, plan: &Plan, current: u32) -> Opt
                 return;
             }
             if !on_path {
-                reject |= matches!(q.edid.as_str(), "VMS16" | "VMS16b") && plan.route.local()
+                other_route |= matches!(q.edid.as_str(), "VMS16" | "VMS16b") && plan.route.local()
                     || plan.battles.iter().any(|(_, battle)| *battle == id);
             } else if id == current {
+                advances = true;
                 // During the good branch collect help before telling Ringo to start.
                 if plan.route == Route::Goodsprings
                     && op == FN_SET_STAGE
@@ -109,6 +112,12 @@ fn score(info: &DialogueInfo, view: &View<'_>, plan: &Plan, current: u32) -> Opt
                         .any(|&i| !view.rpg.completed_objectives.contains(&(id, i)))
                 {
                     reject = true;
+                }
+                if plan.route == Route::Goodsprings
+                    && op == FN_SET_OBJECTIVE_DISPLAYED
+                    && matches!(number, Some(20 | 30 | 40 | 45))
+                {
+                    rank = rank.max(10);
                 }
                 rank = rank.max(match op {
                     FN_SET_OBJECTIVE_COMPLETED => 9,
@@ -120,7 +129,9 @@ fn score(info: &DialogueInfo, view: &View<'_>, plan: &Plan, current: u32) -> Opt
             }
         });
     }
-    (!reject).then_some(rank)
+    // Several INFO results branch over House and Independent outcomes in
+    // the same script. The VM decides which branch actually applies.
+    (!reject && (!other_route || advances)).then_some(rank)
 }
 
 fn conversation(

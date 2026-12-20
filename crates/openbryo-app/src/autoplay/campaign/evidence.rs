@@ -25,8 +25,8 @@ impl Route {
         }
     }
 
-    /// One concrete route per faction. VMQ02 is Caesar's quest, not a shared
-    /// prerequisite. The NCR's battle is the controller quest itself.
+    /// One concrete route per faction. VMQ02 belongs to Caesar. The NCR
+    /// battle uses the controller quest itself.
     pub(super) fn quests(self) -> &'static [&'static str] {
         match self {
             Self::Ncr => &[
@@ -66,6 +66,19 @@ impl Route {
 
     pub(super) fn finale(self) -> &'static str {
         self.quests().last().unwrap()
+    }
+
+    /// Ordered QOBJs for the chosen paths. Inner arrays express authored
+    /// alternatives (e.g. the two resolutions of the Legion confrontation).
+    pub(super) fn battle(self) -> &'static [&'static [i32]] {
+        match self {
+            Self::Ncr => &[&[10], &[45]],
+            Self::Legion => &[&[10], &[20], &[40, 41]],
+            Self::House => &[&[10], &[20], &[30], &[40], &[50], &[90]],
+            Self::YesMan => &[&[10], &[20, 25], &[30], &[40], &[50], &[90]],
+            Self::Goodsprings => &[&[10], &[50], &[60], &[65], &[70]],
+            Self::Powder => &[&[10], &[60], &[70]],
+        }
     }
 
     pub(super) fn local(self) -> bool {
@@ -109,6 +122,7 @@ pub(super) struct Evidence {
     pub(super) chapter: bool,
     pub(super) index: usize,
     pub(super) objective: Option<i32>,
+    pub(super) battle: Vec<(i32, u64)>,
     pub(super) faction_slide: bool,
     pub(super) conclusion: bool,
     pub(super) done: bool,
@@ -161,6 +175,30 @@ impl Evidence {
             if let Some(objective) = sample.active_objective {
                 self.objective = Some(objective);
             }
+        }
+        Ok(())
+    }
+
+    pub(super) fn battle(
+        &mut self,
+        route: Route,
+        frame: u64,
+        visible: impl Fn(i32) -> bool,
+        completed: bool,
+    ) -> Result<(), String> {
+        let Some((next, later)) = route.battle()[self.battle.len()..].split_first() else {
+            return Ok(());
+        };
+        if completed
+            || later
+                .iter()
+                .any(|choices| choices.iter().any(|&o| visible(o)))
+        {
+            return Err(format!("{} skipped live QOBJ {next:?}", route.finale()));
+        }
+        if let Some(&index) = next.iter().find(|&&o| visible(o)) {
+            self.battle.push((index, frame));
+            println!("[route] f={frame} {} QOBJ {index}", route.finale());
         }
         Ok(())
     }
@@ -254,6 +292,26 @@ mod tests {
                 .unwrap();
         }
         evidence
+    }
+
+    #[test]
+    fn a_late_battle_objective_cannot_cover_a_skipped_one() {
+        for route in ENDINGS
+            .into_iter()
+            .chain([Route::Goodsprings, Route::Powder])
+        {
+            let mut e = Evidence::default();
+            let last = route.battle().last().unwrap()[0];
+            assert!(e.battle(route, 1, |o| o == last, false).is_err());
+            assert!(e.battle(route, 2, |_| false, true).is_err());
+            for (i, choices) in route.battle().iter().enumerate() {
+                let objective = *choices.last().unwrap();
+                e.battle(route, i as u64 + 3, |o| o == objective, false)
+                    .unwrap();
+            }
+            e.battle(route, 100, |_| false, true).unwrap();
+            assert_eq!(e.battle.len(), route.battle().len());
+        }
     }
 
     #[test]

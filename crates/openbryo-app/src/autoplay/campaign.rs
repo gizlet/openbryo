@@ -51,6 +51,13 @@ impl Plan {
             {
                 return Err(format!("{name} has no objectives or successful QSDT stage"));
             }
+            if name == route.finale() {
+                for &index in route.battle().iter().copied().flatten() {
+                    if !q.objectives.iter().any(|o| o.index == index) {
+                        return Err(format!("Missing battle QOBJ {name} {index}"));
+                    }
+                }
+            }
             quests.push(qid);
         }
         let mut battles = Vec::new();
@@ -230,6 +237,9 @@ impl Campaign {
                 );
                 self.last_target = Some(target);
             }
+            if e.chapter && e.index + 1 == plan.quests.len() {
+                e.battle(route, frame, |index| active(view, id, index), completed)?;
+            }
             let seen = e.objective;
             e.quest(
                 route,
@@ -351,8 +361,15 @@ impl Campaign {
                 )
             },
         );
+        let battle = self
+            .evidence
+            .battle
+            .iter()
+            .map(|(objective, frame)| format!(r#"{{"objective":{objective},"frame":{frame}}}"#))
+            .collect::<Vec<_>>()
+            .join(",");
         format!(
-            r#"{{"complete":{},"checkpoint":"{}","quests":[{}],"ending":{ending},"town":{town}}}"#,
+            r#"{{"complete":{},"checkpoint":"{}","quests":[{}],"battle_objectives":[{battle}],"ending":{ending},"town":{town}}}"#,
             self.evidence.done,
             self.checkpoint(),
             self.checks.join(",")

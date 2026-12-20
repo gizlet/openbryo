@@ -371,6 +371,29 @@ mod tests {
         Tape::decode(s.lines().map(|s| Ok(s.into())))
     }
     #[test]
+    fn replay_route_is_an_explicit_validated_header_field() {
+        assert_eq!(
+            recorded_route(r#"{"version":1,"args":["--autoplay","ncr"]}"#).unwrap(),
+            "ch1"
+        );
+        assert_eq!(
+            recorded_route(r#"{"version":1,"route":"legion"}"#).unwrap(),
+            "legion"
+        );
+        for invalid in [
+            r#"{"route":"skip"}"#,
+            r#"{"route":1}"#,
+            r#"{"route":"ncr","route":"house"}"#,
+        ] {
+            assert!(recorded_route(invalid).is_err());
+        }
+        let mut opts = super::super::Options::default();
+        opts.select_route("ncr").unwrap();
+        assert!(opts.select_route("house").is_err());
+        assert_eq!(opts.route(), "ncr");
+    }
+
+    #[test]
     fn controller_samples_and_idle_runs_round_trip() {
         let pad = InputFrame {
             lx: 0.9475,
