@@ -782,6 +782,7 @@ impl RadiantAiState {
                         .or_else(|| target_ref_id.filter(|&id| self.is_furniture_ref(id, scene)));
                     let dest = self
                         .resolve_ref_position(loc_ref_id, &actor_positions, scene)
+                        .or_else(|| chosen_pack.and_then(|p| Self::persistent_travel_goal(p, scene, esm)))
                         .or_else(|| self.resolve_ref_position(target_ref_id, &actor_positions, scene))
                         .unwrap_or(rt.home_pos);
                     // Furniture meshes carry solid Havok/visual collision & NavMesh carve-outs,
@@ -841,6 +842,7 @@ impl RadiantAiState {
                 PACK_TYPE_ESCORT => {
                     let dest = self
                         .resolve_ref_position(loc_ref_id, &actor_positions, scene)
+                        .or_else(|| chosen_pack.and_then(|p| Self::persistent_travel_goal(p, scene, esm)))
                         .or_else(|| self.resolve_ref_position(target_ref_id, &actor_positions, scene))
                         .unwrap_or(rt.home_pos);
                     let arrived = self.step_travel_or_escort(
@@ -918,6 +920,7 @@ impl RadiantAiState {
                         } else {
                             let dest = self
                                 .resolve_ref_position(loc_ref_id, &actor_positions, scene)
+                                .or_else(|| chosen_pack.and_then(|p| Self::persistent_travel_goal(p, scene, esm)))
                                 .unwrap_or(rt.home_pos);
                             self.step_travel_or_escort(
                                 i,
@@ -1158,7 +1161,7 @@ impl RadiantAiState {
                 },
             };
 
-            if target_in_scene {
+            if target_in_scene || Self::persistent_travel_goal(pack, scene, esm).is_some() {
                 return Some(pack);
             }
             if let Some(hop) = self.resolve_cross_cell_first_hop(pack, scene, actor.transform.translation, esm) {
@@ -1178,6 +1181,21 @@ impl RadiantAiState {
         }
 
         fallback_out_of_scene.or(fallback_sleep)
+    }
+
+    /// A travel marker beyond the streaming window is still reachable on foot.
+    /// Never mix coordinates from another world or an interior with this scene.
+    fn persistent_travel_goal(pack: &PackageRecord, scene: &Scene, esm: &EsmIndex) -> Option<Vec3> {
+        if scene.is_interior || !matches!(pack.package_type, PACK_TYPE_TRAVEL | PACK_TYPE_ESCORT | PACK_TYPE_DIALOGUE) {
+            return None;
+        }
+        let loc = pack.location.filter(|loc| loc.loc_type == 0 && loc.loc_id != 0)?;
+        let pos = *esm.persistent_positions.get(&loc.loc_id)?;
+        let owner = PortalNode::from_owner(esm, *esm.door_owners.get(&loc.loc_id)?)?;
+        if !matches!(owner, PortalNode::Worldspace(_)) || Some(owner) != PortalNode::from_scene(scene, esm) {
+            return None;
+        }
+        pos.iter().all(|x| x.is_finite()).then(|| Vec3::from_array(pos))
     }
 
     /// If `pack` targets a location in a DIFFERENT cell that is reachable through `self.portal_graph`,
