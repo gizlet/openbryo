@@ -38,6 +38,16 @@ pub(super) fn offer(v: &View<'_>, speaker: u32, info: u32) -> u8 {
         (TROIKE, 0x119458 | 0x11a980 | 0x11a981 | 0x11a97d) if active(v, VMS21, 32) => 20,
         (TROIKE, 0x11a97b) if active(v, VMS21, 57) => 20,
         (CACHINO, 0x11bc73) if active(v, VMS21, 62) => 21,
+        // His Speech response assigns Cachino's role in its End script.
+        // Ask the linked follow-up before agreeing to the meeting. The
+        // first menu still offers the version where the courier acts alone.
+        (CACHINO, 0x11c21e)
+            if v.rpg.completed_objectives.contains(&(VMS21, 62))
+                && matches!(v.overlay, crate::AppOverlay::Dialogue(s)
+                    if s.current_info_id == Some(0x11c222)) =>
+        {
+            23
+        }
         (CACHINO, 0x11bc69 | 0x11c21f | 0x11c222 | 0x11c22a)
             if v.rpg.completed_objectives.contains(&(VMS21, 62)) && !active(v, VMS21, 66) =>
         {
@@ -168,7 +178,8 @@ pub(super) fn check(esm: &crate::EsmIndex) {
         (0x11a980, 0x11a97d),
         (0x11bc69, 0x11c21f),
         (0x11c21f, 0x11c222),
-        (0x11c222, 0x11c22a),
+        (0x11c222, 0x11c21e),
+        (0x11c21e, 0x11c22a),
         (0x11c22d, 0x11c543),
     ] {
         assert!(
@@ -195,6 +206,25 @@ pub(super) fn check(esm: &crate::EsmIndex) {
         });
     }
     assert!(report, "Cachino finishes the report in his End script");
+    assert!(info(0x11c222)
+        .end_scripts
+        .iter()
+        .any(|s| s.refs.contains(&VMS21)));
+    assert_eq!(info(0x11c229).dial_id, info(0x11c22a).dial_id);
+    for (reply, task) in [(0x11c229, 64), (0x11c22a, 66)] {
+        let mut shown = false;
+        for script in &info(reply).end_scripts {
+            super::super::super::dialogue::effects(script, |op, id, number| {
+                shown |= op == openbryo_world::script::FN_SET_OBJECTIVE_DISPLAYED
+                    && id == VMS21
+                    && number == Some(task);
+            });
+        }
+        assert!(
+            shown,
+            "Meeting reply {reply:08X} must lead to objective {task}"
+        );
+    }
     assert!(info(0x11a97d)
         .result_scripts
         .iter()
