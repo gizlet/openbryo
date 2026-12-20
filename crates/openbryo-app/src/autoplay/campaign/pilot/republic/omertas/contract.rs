@@ -1,5 +1,5 @@
 //! Cash in the ledger with Cachino, negotiate Troike's release, and take
-//! responsibility for his assignment. Stay on the active NCR investigation.
+//! responsibility for his assignment while How Little We Know is active.
 use super::{active, target, Goal, View, CACHINO, VMS21};
 use openbryo_formats::esm::QuestObjective;
 use openbryo_world::script::get_quest_var;
