@@ -4402,7 +4402,18 @@ fn eval_condition_inner(
                 0.0
             }
         }
-        CTDA_GET_DESTRUCTION_STAGE => f32::from(*frame?.destruction_stages.get(&subj_ref).unwrap_or(&0)),
+        CTDA_GET_DESTRUCTION_STAGE => {
+            if let Some(&stage) = frame?.destruction_stages.get(&subj_ref) {
+                f32::from(stage)
+            } else {
+                // Only a known placed destructible can be confirmed intact.
+                let idx = esm?;
+                let base = idx.destruction_refs.get(&subj_ref).map(|r| r.base_id)
+                    .or_else(|| subj_state.map(|a| a.base_id))?;
+                idx.destruction_profile(base)?;
+                0.0
+            }
+        }
         CTDA_IS_IN_LIST => {
             let in_list = esm
                 .and_then(|e| e.form_lists.get(&cond.param1))
@@ -23662,6 +23673,47 @@ mod tests {
 
     fn condition(func_id: u16, param1: u32, comp_val: f32) -> Condition {
         Condition { operator: 0, comp_val, func_id, param1, param2: 0, run_on: 0, reference: 0 }
+    }
+
+    #[test]
+    fn destruction_profiles_validate_stage_identity_and_remap_plugin_links() {
+        let header = sub(b"DEST", &[50, 0, 0, 0, 1, 0xd9, 0, 0]);
+        let mut data = vec![45, 0, 5, 0x05];
+        for value in [10u32, 0x0100_1201, 0x0000_1202, 3] { data.extend(value.to_le_bytes()); }
+        let body = [header.clone(), sub(b"DSTD", &data), sub(b"DMDL", b"Clutter\\Broken.nif\0"),
+            sub(b"DMDT", &[2, 7]), sub(b"DSTF", &[])].concat();
+        let mut table = HashMap::new();
+        for (idx, sig) in [b"ACTI", b"CONT", b"MSTT", b"CREA", b"NPC_", b"WEAP", b"PROJ", b"DOOR", b"IMOD", b"CHIP"]
+            .into_iter().enumerate() {
+            let id = 0x1000 + idx as u32;
+            destruction::index_profiles(&rec(sig, REC_FLAG_COMPRESSED, id, &body), None, &mut table).unwrap();
+            assert_eq!(table[&id].health, 50);
+            assert_eq!(table[&id].flags, 0xd9);
+            assert_eq!(table[&id].stages[0].damage_stage, 5);
+        }
+        let mapper = FormIdRemapper { master_map: vec![0], plugin_slot: 5 };
+        let id = 0x0500_1111;
+        let record = |flags, bytes: &[u8]| rec(b"ACTI", flags, 0x0100_1111, bytes);
+        destruction::index_profiles(&record(0, &body), Some(&mapper), &mut table).unwrap();
+        let row = &table[&id].stages[0];
+        assert_eq!((row.explosion_id, row.debris_id, row.debris_count), (Some(0x0500_1201), Some(0x1202), 3));
+        assert_eq!(row.replacement_model.as_deref(), Some("Clutter\\Broken.nif"));
+        assert_eq!(row.model_data, [2, 7]);
+        destruction::index_profiles(&record(0, &sub(b"FULL", b"Localized\0")), Some(&mapper), &mut table).unwrap();
+        assert!(table[&id].is_damageable());
+        destruction::index_profiles(&record(REC_FLAG_DELETED, &[]), Some(&mapper), &mut table).unwrap();
+        assert!(!table.contains_key(&id));
+        for bad in [header.clone(), [header.clone(), sub(b"DSTD", &data)].concat(),
+            [header.clone(), sub(b"DSTD", &[0; 19]), sub(b"DSTF", &[])].concat()] {
+            destruction::index_profiles(&record(0, &bad), Some(&mapper), &mut table).unwrap();
+            assert!(!table.contains_key(&id));
+        }
+        for (percent, index, flags) in [(101, 0, 0), (44, 1, 0), (50, 0, 8)] {
+            data[..4].copy_from_slice(&[percent, index, 0, flags]);
+            let bad = [header.clone(), sub(b"DSTD", &data), sub(b"DSTF", &[])].concat();
+            destruction::index_profiles(&record(0, &bad), Some(&mapper), &mut table).unwrap();
+            assert!(!table.get(&id).is_some_and(DestructionProfile::is_damageable));
+        }
     }
 
     #[test]

@@ -67,7 +67,7 @@ pub(crate) fn damage(
 }
 
 /// A saved id alone is not evidence that the reference is currently loaded.
-fn loaded_base(id: u32, scene: &Scene, esm: &EsmIndex, runtimes: &[ActorRuntime]) -> Option<u32> {
+pub(super) fn loaded_base(id: u32, scene: &Scene, esm: &EsmIndex, runtimes: &[ActorRuntime]) -> Option<u32> {
     scene
         .activators
         .iter()
@@ -78,7 +78,10 @@ fn loaded_base(id: u32, scene: &Scene, esm: &EsmIndex, runtimes: &[ActorRuntime]
         .or_else(|| scene.world_items.iter().find(|a| a.form_id == id).map(|a| a.base_id))
         .or_else(|| scene.furniture.iter().find(|a| a.form_id == id).map(|a| a.base_id))
         .or_else(|| scene.swing_doors.iter().find(|a| a.refr_form_id == id).map(|a| a.base_id))
-        .or_else(|| scene.doors.iter().find(|a| a.form_id == id)?.activation_base(esm))
+        .or_else(|| {
+            scene.doors.iter().find(|a| a.form_id == id)?;
+            esm.door_bases.get(&id).copied().or_else(|| esm.destruction_refs.get(&id).map(|r| r.base_id))
+        })
         .or_else(|| scene.target_bottles.iter().find(|a| a.form_id == id).map(|a| a.base_id))
         .or_else(|| scene.triggers.iter().find(|a| a.form_id == id).map(|a| a.base_id))
         .or_else(|| {
@@ -123,7 +126,17 @@ impl ScriptDirector {
             .iter()
             .filter_map(|(&id, &(_, stage))| {
                 let idx = stage.checked_sub(1)? as usize;
-                let base = loaded_base(id, scene, esm, runtimes)?;
+                let placed = esm.destruction_refs.get(&id);
+                if let Some(r) = placed {
+                    // Avoid rescanning a scene for finished and inert saved objects.
+                    let p = esm.destruction_profile(r.base_id)?;
+                    if idx + 1 >= p.stages.len() || p.stages[idx].self_damage_per_second == 0 { return None; }
+                }
+                let base = loaded_base(id, scene, esm, runtimes).or_else(|| {
+                    // Persistent movable statics need not be interactive entries.
+                    let r = placed?;
+                    scene.collider.raw_triangles().iter().any(|t| t.refr_form_id == id).then_some(r.base_id)
+                })?;
                 let profile = esm.destruction_profile(base)?;
                 let rate = profile.stages.get(idx)?.self_damage_per_second;
                 (rate > 0 && idx + 1 < profile.stages.len()).then_some((id, base, stage, rate))

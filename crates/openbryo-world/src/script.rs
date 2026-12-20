@@ -4059,7 +4059,13 @@ fn exec_builtin_call(
             if ctx.block_filter == Some(BLOCK_ON_DESTRUCTION_STAGE_CHANGE) && effective_target == ctx.self_ref_id {
                 if let Some(stage) = ctx.event_param_id { return f64::from(stage); }
             }
-            rpg.destruction_stages.get(&effective_target).map_or(0.0, |&(_, stage)| f64::from(stage))
+            if let Some(&(_, stage)) = rpg.destruction_stages.get(&effective_target) {
+                return f64::from(stage);
+            }
+            let base = esm.destruction_refs.get(&effective_target).map(|r| r.base_id)
+                .or_else(|| rpg.spawned_refs.get(&effective_target).copied())
+                .or_else(|| state.map(|a| a.base_id)).unwrap_or(target_base_id);
+            if esm.destruction_profile(base).is_some() { 0.0 } else { f64::NAN }
         }
         FN_CLEAR_DESTRUCTION => {
             let base = esm.destruction_refs.get(&effective_target).map_or(target_base_id, |r| r.base_id);

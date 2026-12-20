@@ -1407,6 +1407,40 @@ mod tests {
     }
 
     #[test]
+    fn destruction_sidecar_requires_matching_bases_and_rejects_corruption_atomically() {
+        use openbryo_formats::esm::{BaseObject, DestructionPlacement, DestructionProfile, DestructionStage, DoorOwner};
+        let mut esm = empty_index();
+        assert!(esm.destruction_profile(101).is_none());
+        esm.base_objects.insert(101, BaseObject {
+            form_id: 101, sig: *b"ACTI", edid: String::new(), full_name: String::new(), desc: String::new(),
+            model: None, alt_textures: vec![], open_sound_id: None, close_sound_id: None,
+            script_id: Some(301), furn_marker_flags: 0,
+        });
+        esm.destruction.insert(101, DestructionProfile { health: 20, flags: 1, stages: vec![DestructionStage {
+            health_percent: 50, damage_stage: 4, flags: 0x05, self_damage_per_second: 1,
+            replacement_model: Some("object.nif".into()), model_data: vec![4, 9], ..Default::default()
+        }] });
+        esm.door_owners.insert(201, DoorOwner::Interior { cell_idx: 0 });
+        esm.destruction_refs.insert(201, DestructionPlacement { base_id: 101, linked_ref_id: Some(202) });
+        let bytes = crate::destruction::encode(&esm).unwrap();
+        let profiles = std::mem::take(&mut esm.destruction);
+        let refs = std::mem::take(&mut esm.destruction_refs);
+        assert!(crate::destruction::apply(&mut esm, &bytes[..bytes.len()-1]).is_err());
+        for offset in [0, 8, 12, 18, 22, 25, bytes.len() - 5, bytes.len() - 1] {
+            let mut bad = bytes.clone();
+            bad[offset] ^= 1;
+            assert!(crate::destruction::apply(&mut esm, &bad).is_err());
+            assert!(esm.destruction.is_empty() && esm.destruction_refs.is_empty());
+        }
+        crate::destruction::apply(&mut esm, &bytes).unwrap();
+        assert_eq!(crate::destruction::encode(&esm).unwrap(), bytes);
+        esm.base_objects.get_mut(&101).unwrap().script_id = None;
+        assert!(crate::destruction::apply(&mut esm, &bytes).is_err());
+        assert_eq!(esm.destruction, profiles);
+        assert_eq!(esm.destruction_refs, refs);
+    }
+
+    #[test]
     fn package_dialogue_sidecar_checks_target_identity_and_bounds_before_install() {
         use openbryo_formats::esm::{PackageDialogue, PackageRecord, PackageTarget, PACK_TYPE_DIALOGUE};
         let mut esm = empty_index();
