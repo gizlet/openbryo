@@ -668,19 +668,32 @@ pub fn run_test_phase_b(
         return Err("thrown Dynamite failed to hit any Powder Gangers with AOE splash".into());
     }
 
-    // Finish surviving raiders with real player hitscan shots (no forged deaths).
+    // Exercise a real unobstructed firing ray for each target. Animals and
+    // architecture can move into the originally assumed direction during AI ticks.
     for &i in &raiders {
         for _ in 0..16 {
             if !gs_runtimes[i].is_alive_active() {
                 break;
             }
             let target = gs_runtimes[i].world_aabb.center();
-            let origin = target.add(Vec3::new(0.0, 95.0, 12.0));
+            let origin = (0..16).map(|j| {
+                let (x, y) = (std::f32::consts::TAU * j as f32 / 16.0).sin_cos();
+                target.add(Vec3::new(95.0 * x, 95.0 * y, 12.0))
+            }).find(|&p| openbryo_world::combat::has_los(&gs_scene.collider, p, target)
+                && gs_runtimes.iter().enumerate().all(|(j, other)| {
+                    let ray = target.sub(p);
+                    j == i || !other.is_alive_active() || other.world_aabb
+                        .intersects_ray(p, ray.normalize_or_z(), ray.length()).is_none()
+                }))
+                .ok_or_else(|| format!("no clear firing position on {:08x}", gs_scene.actors[i].form_id))?;
             let dir = target.sub(origin).normalize_or_z();
-            let _ = fire_hitscan_shot_ex(origin, dir, 38.0, 400.0, false, &gs_scene, &mut gs_runtimes, &mut rpg);
+            match fire_hitscan_shot_ex(origin, dir, 38.0, 400.0, false, &gs_scene, &mut gs_runtimes, &mut rpg) {
+                ShotOutcome::Actor(hit) if hit.actor_idx == i => {}
+                other => return Err(format!("wrong hit on {:08x}: {other:?}", gs_scene.actors[i].form_id)),
+            }
         }
     }
-    let raiders_dead = raiders.iter().filter(|&&i| !gs_runtimes[i].is_alive_active()).count();
+    let raiders_dead = raiders.iter().filter(|&&i| rpg.dead_actors.contains(&gs_scene.actors[i].form_id)).count();
     if raiders.is_empty() || raiders_dead < raiders.len() {
         return Err(format!(
             "Ghost Town Gunfight incomplete: {raiders_dead}/{} hostile actors dead",
