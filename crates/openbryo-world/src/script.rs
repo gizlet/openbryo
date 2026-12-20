@@ -107,6 +107,7 @@ pub const FN_GET_STAGE_DONE: u16 = 0x103B;
 pub const FN_GET_SHOULD_ATTACK: u16 = 0x1042;
 pub const FN_GET_IN_CELL: u16 = 0x1043;
 pub const FN_GET_IN_CELL_PARAM: u16 = 0x10E6;
+pub const FN_IS_WATER_OBJECT: u16 = 0x1130;
 pub const FN_GET_IS_SEX: u16 = 0x1046;
 pub const FN_GET_IN_FACTION: u16 = 0x1047;
 pub const FN_GET_IS_CLASS: u16 = 0x1044;
@@ -4737,6 +4738,9 @@ fn exec_builtin_call(
                 0.0
             }
         }
+        FN_IS_WATER_OBJECT => frame.and_then(|f| f.item_uses.get(&effective_target))
+            .and_then(|event| esm.is_water_object(event, &rpg.enabled_refs, &rpg.disabled_refs, &rpg.destroyed_refs))
+            .map_or(f64::NAN, |water| u8::from(water) as f64),
         FN_GET_IN_CELL | FN_GET_IN_CELL_PARAM | FN_GET_IN_WORLDSPACE => {
             let Some(id) = args.first().map(|a| a.as_u32()).filter(|&id| id != 0) else {
                 return f64::NAN;
@@ -5845,6 +5849,7 @@ pub fn is_opcode_implemented(op: u16) -> bool {
             | FN_GET_SHOULD_ATTACK
             | FN_GET_IN_CELL
             | FN_GET_IN_CELL_PARAM
+            | FN_IS_WATER_OBJECT
             | FN_GET_IS_SEX
             | FN_GET_IN_FACTION
             | FN_GET_IS_CLASS
@@ -7116,7 +7121,7 @@ mod tests {
         assert_eq!(eval(b" 0 == 1 ||"), Some(1.0));
         assert_eq!(eval(b" 2 + 0 &&"), Some(0.0));
         assert_eq!(report.unknown_opcodes, vec![0x1fff; 5]);
-        for op in UNAVAILABLE_QUERIES.into_iter().chain([FN_GET_OWNER_LAST_TARGET, FN_GET_ANIM_ACTION]) {
+        for op in UNAVAILABLE_QUERIES.into_iter().chain([FN_GET_OWNER_LAST_TARGET, FN_GET_ANIM_ACTION, FN_IS_WATER_OBJECT]) {
             let mut expr = query(op, &[]);
             expr.extend_from_slice(b" 0 ==");
             assert_eq!(eval_rpn(&expr, &[], &esm, &mut rpg, &ctx, &mut report, &mut 0), None);

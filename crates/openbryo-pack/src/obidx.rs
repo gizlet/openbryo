@@ -5918,7 +5918,7 @@ fn read_dialogue_db(r: &mut BinReader<'_>, version: u32) -> Result<DialogueDatab
     })
 }
 
-fn write_conditions(w: &mut BinWriter, conds: &[Condition]) {
+pub(crate) fn write_conditions(w: &mut BinWriter, conds: &[Condition]) {
     w.write_u32(conds.len() as u32);
     for c in conds {
         w.write_u8(c.operator);
@@ -5931,7 +5931,7 @@ fn write_conditions(w: &mut BinWriter, conds: &[Condition]) {
     }
 }
 
-fn read_conditions(r: &mut BinReader<'_>, version: u32) -> Result<Vec<Condition>> {
+pub(crate) fn read_conditions(r: &mut BinReader<'_>, version: u32) -> Result<Vec<Condition>> {
     let n = r.read_u32()? as usize;
     let width = if version >= 20 { 23 } else { 19 };
     if n > r.remaining() / width {

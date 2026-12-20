@@ -3172,13 +3172,17 @@ impl RpgState {
 
     /// Publish an actual action before its scripts and effect conditions are evaluated.
     pub(crate) fn record_item_use(&mut self, actor: u32, base: u32, activated: bool) {
+        self.record_use(actor, base, activated, None);
+    }
+
+    pub(crate) fn record_use(&mut self, actor: u32, base: u32, activated: bool, activation_ref: Option<u32>) {
         if actor == 0 || base == 0 {
             return;
         }
         let added_lists = self.dynamic_form_lists.iter()
             .filter_map(|(&id, items)| items.contains(&base).then_some(id))
             .collect();
-        let event = openbryo_formats::factions::ItemUse { base, activated, added_lists };
+        let event = openbryo_formats::factions::ItemUse { base, activated, activation_ref, added_lists };
         std::sync::Arc::make_mut(&mut self.world_snapshot).condition_frame_mut().item_uses.insert(actor, event);
     }
 
