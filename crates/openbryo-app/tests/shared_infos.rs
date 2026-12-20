@@ -56,7 +56,69 @@ fn choose(esm: &EsmIndex, rpg: &mut RpgState, d: &mut DialogueSession, topic: u3
     assert!(d.visited_dials.contains(&topic));
 }
 
+/// The original suite robot is the second of two permitted subjects for a
+/// linked follow-up. Start with an isolated menu and let the conversation
+/// reveal each next topic. Never pre-populate the player's learned topics.
+fn check_bunker_offer(esm: &EsmIndex) {
+    const OFFER: u32 = 0x1588ce;
+    const RESULT: u32 = 0x132f3c;
+    const FIND_BUNKER: (u32, i32) = (0x16a161, 40);
+    let mut state = RpgState::new_game(esm);
+    let actor = &esm.persistent_actors[&0x1164fa];
+    assert_eq!(actor.base_id, 0x1164f9);
+    let (mut menu, greeting) = DialogueSession::start_interactive(
+        esm,
+        &mut state,
+        0x1164fa,
+        actor.base_id,
+        "",
+        None,
+        true,
+        Some(0x10e429),
+        12.,
+    );
+    assert!(greeting.unknown_opcodes.is_empty());
+    for (topic, reply) in [
+        (0x1164e5, 0x1164ee),
+        (0x1164df, 0x1164f0),
+        (0x1164e2, 0x1164ec),
+        (0x1164e3, 0x1164e6),
+        (0x1164dd, 0x1164f5),
+        (0x157c16, 0x157c46),
+        (0x157c15, 0x157c37),
+        (0x1588cf, 0x1588d4),
+    ] {
+        assert!(!menu.choices.iter().any(|c| c.dial_id == OFFER));
+        assert!(
+            menu.choices.iter().any(|c| c.dial_id == topic),
+            "missing {topic:08X} after {:?} in {:?}",
+            menu.current_info_id,
+            menu.choices
+        );
+        choose(esm, &mut state, &mut menu, topic, reply);
+    }
+    assert!(!state.displayed_objectives.contains(&FIND_BUNKER));
+    while menu.advance_page() {}
+    let mut stale = menu.clone();
+    let mut changed = state.clone();
+    changed.globals.insert(RESULT, 1.);
+    stale.selected = stale
+        .choices
+        .iter()
+        .position(|c| c.dial_id == OFFER)
+        .unwrap();
+    stale.choose_selected_with_scripts(esm, &mut changed, 12.);
+    assert!(!changed.displayed_objectives.contains(&FIND_BUNKER));
+    assert!(!stale.choices.iter().any(|c| c.dial_id == OFFER));
+    choose(esm, &mut state, &mut menu, OFFER, 0x1588d3);
+    let report = menu.flush_end_scripts(esm, &mut state, 12.);
+    assert!(report.unknown_opcodes.is_empty());
+    assert!(state.displayed_objectives.contains(&FIND_BUNKER));
+    assert!(!state.completed_objectives.contains(&FIND_BUNKER));
+}
+
 fn check_paths(esm: &EsmIndex) {
+    check_bunker_offer(esm);
     let db = esm.dialogue();
     assert_eq!(db.shared_infos().len(), 1791);
     assert_eq!(
