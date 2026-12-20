@@ -356,6 +356,12 @@ pub(super) fn conversation(
                 return None;
             }
             let mut rank = score(info, view, plan, id)?;
+            rank = rank.max(super::dam::priority(
+                view,
+                &view.esm.quests[&id],
+                s,
+                info.form_id,
+            )?);
             if matches!(
                 view.esm.quests[&id].edid.as_str(),
                 "VMQHouse1"
