@@ -2653,7 +2653,8 @@ impl ScriptDirector {
             Some(VatsConditionState {
                 target_ref: Some(rt.form_id),
                 target_height: (height.is_finite() && height > 0.0).then_some(height),
-                weapon: Some(rpg.equipped_weapon.unwrap_or(0)),
+                weapon: shot.weapon,
+                action: shot.action,
                 target_base: before.map(|s| s.base_id),
                 distance: Some(rt.pos.sub(player_pos).length()),
                 target_part_av: Some(u32::from(limb.actor_value())),
@@ -2663,7 +2664,6 @@ impl ScriptDirector {
                 exploded: Some(matches!(shot.dismemberment, DismemberOutcome::Exploded { .. })),
                 dismembered: Some(shot.dismemberment.is_dismembered()),
                 crippled,
-                ..Default::default()
             })
         });
         if rpg.world_snapshot.condition_frame().is_some() {
@@ -5455,6 +5455,8 @@ mod tests {
         runtimes[0].limb_conditions[Limb::LeftLeg.index()] -= 5.0;
         runtimes[0].hp = 50.0;
         let shot = crate::gameplay::VatsShotEvent {
+            weapon: None,
+            action: None,
             actor_idx: 0,
             hit_point: runtimes[0].pos,
             actor_name: String::new(),
@@ -5471,6 +5473,7 @@ mod tests {
         };
         dir.set_vats_shot(&mut rpg, Some(&shot), &runtimes, Vec3::ZERO);
         let vats = rpg.world_snapshot.condition_frame().unwrap().vats.unwrap();
+        assert_eq!((vats.weapon, vats.action), (None, None));
         assert_eq!(vats.target_part_av, Some(29));
         assert_eq!(vats.crippled, Some(false));
         assert_eq!(vats.fatal, Some(false));

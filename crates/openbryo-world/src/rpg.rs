@@ -8330,6 +8330,93 @@ mod tests {
     }
 
     #[test]
+    fn vats_shot_keeps_action_across_onfire_swap_and_clears_on_dry_fire() {
+        use crate::director::ScriptDirector;
+        use crate::radiant::RadiantAiState;
+        use crate::script::{BLOCK_ON_FIRE, FN_EQUIP_ITEM};
+        use openbryo_formats::esm::{eval_condition_with_esm, BaseObject, Condition, ScriptRecord, CTDA_GET_VATS_VALUE};
+        let (mut esm, mut rpg) = test_weapon();
+        let fired = ts::WEAP_PISTOL;
+        let replacement = fired + 1;
+        let mut rifle = ts::pistol();
+        rifle.form_id = replacement;
+        rifle.anim_type = 6;
+        esm.weapons.insert(replacement, rifle);
+        esm.base_objects.insert(fired, BaseObject {
+            form_id: fired, sig: *b"WEAP", edid: String::new(), full_name: String::new(),
+            desc: String::new(), model: None, alt_textures: vec![], open_sound_id: None,
+            close_sound_id: None, script_id: Some(501), furn_marker_flags: 0,
+        });
+        // Begin OnFire / Player.EquipItem replacement / End
+        let mut bytecode = vec![0x10, 0, 6, 0];
+        bytecode.extend(BLOCK_ON_FIRE.to_le_bytes());
+        bytecode.extend(17u32.to_le_bytes());
+        bytecode.extend([0x1c, 0, 1, 0]);
+        bytecode.extend(FN_EQUIP_ITEM.to_le_bytes());
+        bytecode.extend([5, 0, 1, 0, b'r', 2, 0, 0x11, 0, 0, 0]);
+        esm.scripts.insert(501, ScriptRecord { form_id: 501, edid: String::new(), script_type: 0,
+            ref_count: 2, compiled_size: bytecode.len() as u32, var_count: 0, bytecode,
+            vars: vec![], refs: vec![PLAYER_REF_ID, replacement] });
+        rpg.add_item(&esm, replacement, 1);
+        rpg.ammo_in_clip.insert(fired, 1);
+        rpg.ap = 100.;
+        rpg.rng_seed = 1;
+        let scene = combat_scene(vec![ts::actor(55, Vec3::Y.scale(180.), None)]);
+        let mut actors = ActorRuntime::from_scene_actors(&scene.actors, &rpg);
+        let mut ai = RadiantAiState::new(&scene, &esm);
+        let mut director = ScriptDirector::new();
+        let eye = Vec3::Z.scale(80.);
+        director.refresh_world_snapshot(&scene, &esm, &mut rpg, &ai, &actors, eye, false);
+        let query = |rpg: &RpgState, selector, arg, expected| {
+            let ctx = rpg.build_condition_context(crate::polish::PLAYER_BASE_ID, None, false, None);
+            eval_condition_with_esm(&Condition { operator: 0, comp_val: expected,
+                func_id: CTDA_GET_VATS_VALUE, param1: selector, param2: arg, run_on: 0, reference: 0 }, &ctx, &esm)
+        };
+        assert_eq!(query(&rpg, 6, 18, 0.), None);
+        let mut session = VatsSession::try_open(eye, Vec3::Y, &esm, &scene, &actors, &rpg).unwrap();
+        let queued = session.queue_selected_with_esm(Some(&esm), eye, &scene, &actors, &rpg).unwrap();
+        assert!(session.start_execution());
+        let hp = actors[0].hp;
+        let (event, done) = session.step_execution(0.1, &esm, &scene, &mut actors, &mut rpg);
+        let shot = event.unwrap();
+        assert!(done && shot.hit && !shot.killed);
+        assert_eq!(rpg.ammo_in_clip[&fired], 0);
+        assert_eq!((shot.weapon, shot.action), (Some(fired), Some(3)));
+        let out = director.on_weapon_fire(shot.weapon, PLAYER_REF_ID, &scene, &esm, &mut rpg,
+            &mut ai, &mut actors, eye, 12.);
+        assert_eq!(out.blocks_executed, 1);
+        assert_eq!(rpg.equipped_weapon, Some(replacement));
+        director.set_vats_shot(&mut rpg, Some(&shot), &actors, eye);
+        assert_eq!(query(&rpg, 0, fired, 1.), Some(true));
+        assert_eq!(query(&rpg, 0, replacement, 1.), Some(false));
+        assert_eq!(query(&rpg, 15, 3, 1.), Some(true));
+        assert_eq!(query(&rpg, 6, 3, 1.), Some(true));
+        assert_eq!(query(&rpg, 6, 4, 1.), Some(false));
+        assert_eq!(query(&rpg, 6, 18, 0.), Some(true));
+        for selector in [9, 10, 16, 17, 99] { assert_eq!(query(&rpg, selector, 0, 0.), None); }
+        director.refresh_world_snapshot(&scene, &esm, &mut rpg, &ai, &actors, eye, false);
+        assert_eq!(query(&rpg, 6, 3, 1.), Some(true));
+        director.set_vats_shot(&mut rpg, None, &actors, eye);
+        director.refresh_world_snapshot(&scene, &esm, &mut rpg, &ai, &actors, eye, false);
+        assert_eq!(query(&rpg, 6, 18, 0.), None);
+        assert_eq!(actors[0].hp, hp-shot.damage);
+        assert_eq!(rpg.ap, 100.-queued.ap_cost);
+        assert_eq!(director.block_type_counts[&BLOCK_ON_FIRE], 1);
+
+        // Losing the last round between queueing and execution must not emit a shot.
+        rpg.ammo_in_clip.insert(replacement, 1);
+        let mut dry = VatsSession::try_open(eye, Vec3::Y, &esm, &scene, &actors, &rpg).unwrap();
+        dry.queue_selected_with_esm(Some(&esm), eye, &scene, &actors, &rpg).unwrap();
+        rpg.ammo_in_clip.insert(replacement, 0);
+        let before = (rpg.ap, rpg.rng_seed, rpg.equipped_weapon_condition(), actors[0].hp);
+        assert!(dry.start_execution());
+        let (event, done) = dry.step_execution(0.1, &esm, &scene, &mut actors, &mut rpg);
+        assert!(done && event.is_none());
+        assert_eq!(query(&rpg, 6, 4, 0.), None);
+        assert_eq!(before, (rpg.ap, rpg.rng_seed, rpg.equipped_weapon_condition(), actors[0].hp));
+    }
+
+    #[test]
     fn vats_part_cover_ap_and_damage_match_execution() {
         let (mut esm, mut rpg) = test_weapon();
         let w = esm.weapons.get_mut(&ts::WEAP_PISTOL).unwrap();
