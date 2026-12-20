@@ -677,9 +677,6 @@ impl Pilot {
         // Chasing the alarm reinforcements leaves the player exposed in the hall.
         let evacuating = regulators::evacuating(v, q);
         let crossfire = kings::crossfire(v, q);
-        if crossfire && active(v, id, 75) {
-            return Ok(Some(InputFrame::default()));
-        }
         let threat = w
             .runtimes
             .iter()
