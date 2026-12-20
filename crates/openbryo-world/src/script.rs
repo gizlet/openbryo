@@ -7186,6 +7186,7 @@ mod tests {
                 display_time: 0,
                 icon_id: None,
                 buttons: Vec::new(),
+                button_conditions: Vec::new(),
             },
         );
         let mut rpg = RpgState::default();

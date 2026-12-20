@@ -3285,6 +3285,7 @@ impl RpgState {
             speaker_factions: Vec::new(),
             target_ref_id: 0x0000_0014,
             target_base_id: 0x0000_0007,
+            linked_ref_id: None,
             player_is_female: self.player_is_female,
             current_cell_id,
             current_worldspace_id: snap.worldspace_id,
