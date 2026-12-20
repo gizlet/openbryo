@@ -529,7 +529,7 @@ impl WorldActorRegistry {
 
     /// Determine whether a tracked placement belongs inside `scene`:
     /// - Interior: exact `cell_id` (or case-insensitive `cell_name`) match.
-    /// - Exterior: matching exterior worldspace AND within `9800u` horizontally of `scene`'s center.
+    /// - Exterior: same world and loaded terrain tile. Use spawn distance only on maps without LAND.
     pub fn placement_matches_scene(
         placement: &ActorWorldPlacement,
         scene: &Scene,
@@ -564,9 +564,17 @@ impl WorldActorRegistry {
         if scene.is_interior {
             true
         } else {
-            let center = scene.default_camera.pos;
             let p = Vec3::from_array(placement.pos);
-            horiz_dist(center, p) <= 9800.0
+            if !placement.pos.iter().all(|v| v.is_finite()) {
+                return false;
+            }
+            // The chosen camera may be a door on the opposite side of the grid.
+            let tiles = scene.collider.terrain().cells();
+            if tiles.is_empty() {
+                horiz_dist(scene.default_camera.pos, p) <= 9800.0
+            } else {
+                tiles.contains_key(&crate::streaming::world_pos_to_grid(p.x, p.y))
+            }
         }
     }
 
@@ -1391,14 +1399,14 @@ fn snap_to_scene_ground(scene: &Scene, p: Vec3) -> Vec3 {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use openbryo_formats::esm::{CellMeta, DoorPortalRecord, WorldMeta};
 
     const WASTELAND_NV_WORLD_ID: u32 = 0x000D_A726;
     use std::path::PathBuf;
 
-    fn make_two_interior_esm() -> EsmIndex {
+    pub(crate) fn make_two_interior_esm() -> EsmIndex {
         let doc_cell = CellMeta {
             form_id: 0x0010_4C18,
             edid: "GSDocMitchellHouse".into(),

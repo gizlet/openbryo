@@ -2139,6 +2139,104 @@ mod tests {
     }
 
     #[test]
+    fn exterior_walkers_keep_their_pose_across_loaded_tiles() {
+        use crate::portal::{reconcile_scene_actors, ActorTemplateCache, ActorWorldPlacement};
+        use crate::streaming::WorldStreamer;
+        use crate::terrain::TerrainHeightMap;
+        use openbryo_formats::esm::{DoorOwner, PersistentActorMeta, WorldMeta};
+        let mut esm = crate::portal::tests::make_two_interior_esm();
+        let world = esm.worlds[0].form_id;
+        let cell = esm.worlds[0].cells[0].form_id;
+        esm.worlds.push(WorldMeta { form_id: 77, edid: "Other".into(), ..Default::default() });
+        let start = Vec3::new(-72000.0, 6100.0, 0.0);
+        let end = Vec3::new(-72000.0, 30.0, 0.0);
+        let mut scene = make_test_scene("first", vec![make_test_actor(81, 82, "Traveler", "Traveler", start)], vec![]);
+        scene.cell_form_id = Some(world);
+        scene.is_interior = false;
+        let mut rpg = RpgState::default();
+        let mut live = ActorRuntime::from_scene_actors(&scene.actors, &rpg);
+        live[0].state = ActorAiState::Walk;
+        live[0].hp = 31.0;
+        live[0].pos = end;
+        live[0].yaw_rad = 1.25;
+        live[0].combat_target = Some(42);
+        let reg = &mut rpg.world_actors;
+        reg.capture_exterior_walkers(&scene, &live, &esm);
+        assert!(reg.is_empty());
+        esm.persistent_actors.insert(81, PersistentActorMeta {
+            ref_id: 81, base_id: 82, is_creature: false, edid: "Traveler".into(),
+            home_owner: DoorOwner::World { world_idx: 0 }, home_pos: start.to_array(), home_rot_z: 0.0,
+        });
+        reg.capture_exterior_walkers(&scene, &live, &esm);
+        assert_eq!(reg.get(81).unwrap().cell_id, cell);
+        let stale = ActorWorldPlacement { pos: start.to_array(), cell_id: world,
+            active_pack_id: Some(74), ..reg.get(81).unwrap().clone() };
+        reg.record(stale.clone());
+        for mut invalid in [live[0].clone(), live[0].clone(), live[0].clone()].into_iter().enumerate() {
+            match invalid.0 {
+                0 => invalid.1.state = ActorAiState::Inactive,
+                1 => invalid.1.pos.x = f32::NAN,
+                _ => invalid.1.form_id += 1,
+            }
+            reg.capture_exterior_walkers(&scene, &[invalid.1], &esm);
+            assert_eq!(reg.get(81), Some(&stale));
+        }
+        for other in [77, esm.interior_cells[0].form_id] {
+            let moved = ActorWorldPlacement { cell_id: other, ..stale.clone() };
+            reg.record(moved.clone());
+            reg.capture_exterior_walkers(&scene, &live, &esm);
+            assert_eq!(reg.get(81), Some(&moved));
+        }
+        reg.record(stale);
+        reg.capture_exterior_walkers(&scene, &live, &esm);
+        let placed = reg.get(81).unwrap();
+        assert_eq!(placed.pos, end.to_array());
+        assert_eq!((placed.hp, placed.yaw_rad, placed.active_pack_id), (31.0, 1.25, Some(74)));
+        let mut next = make_test_scene("next", vec![], vec![]);
+        next.is_interior = false;
+        next.cell_form_id = Some(cell);
+        let mut terrain = TerrainHeightMap::default();
+        terrain.insert(-18, 0, vec![0.0; 33 * 33]);
+        next.collider.set_terrain(terrain);
+        let mut cache = ActorTemplateCache::new();
+        cache.absorb_scene(&scene);
+        assert_eq!(reconcile_scene_actors(&mut next, &esm, &rpg, &mut cache, None, |_, _| None), (0, 1));
+        assert_eq!(reconcile_scene_actors(&mut next, &esm, &rpg, &mut cache, None, |_, _| None), (0, 0));
+        let kept = WorldStreamer::preserve_actor_runtimes(&live, &next, &rpg);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].pos, end);
+        assert_eq!(kept[0].combat_target, Some(42));
+    }
+
+    #[test]
+    fn distant_travel_uses_only_same_world_finite_marker_coordinates() {
+        use openbryo_formats::esm::{DoorOwner, WorldMeta};
+        let mut esm = crate::portal::tests::make_two_interior_esm();
+        esm.worlds.push(WorldMeta { form_id: 77, edid: "Other".into(), ..Default::default() });
+        let mut scene = make_test_scene("outside", vec![], vec![]);
+        scene.cell_form_id = Some(esm.worlds[0].form_id);
+        scene.is_interior = false;
+        let pack = PackageRecord {
+            form_id: 78, edid: "Walk".to_string(), package_type: PACK_TYPE_TRAVEL,
+            flags: 0, schedule: PackageSchedule::default(),
+            location: Some(PackageLocation { loc_type: 0, loc_id: 79, radius: 0 }),
+            target: None, conditions: vec![], on_begin_script: None,
+            on_end_script: None, on_change_script: None,
+        };
+        let goal = |esm: &EsmIndex| RadiantAiState::persistent_travel_goal(&pack, &scene, esm);
+        assert_eq!(goal(&esm), None);
+        esm.persistent_positions.insert(79, [16000.0, -8100.0, 2.0]);
+        for owner in [DoorOwner::World { world_idx: 1 }, DoorOwner::Interior { cell_idx: 0 }] {
+            esm.door_owners.insert(79, owner);
+            assert_eq!(goal(&esm), None);
+        }
+        esm.door_owners.insert(79, DoorOwner::World { world_idx: 0 });
+        assert_eq!(goal(&esm), Some(Vec3::new(16000.0, -8100.0, 2.0)));
+        esm.persistent_positions.insert(79, [f32::NAN, -8100.0, 2.0]);
+        assert_eq!(goal(&esm), None);
+    }
+
+    #[test]
     fn patrol_circuit_and_head_tracking_and_hello_bark_work() {
         let m1 = SceneMarker {
             form_id: 0x0020_0001,
