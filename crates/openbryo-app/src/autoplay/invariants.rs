@@ -34,6 +34,7 @@ pub(super) struct Watch {
     wakeup: Timer,
     sitting: Timer,
     seated_lock: Timer,
+    idle: Timer,
     escort: Option<(u32, u16, Vec3, f32)>,
     objective: Option<(u16, usize, usize)>,
     dialogue: Option<(u32, Option<u32>, usize, usize)>,
@@ -160,7 +161,22 @@ impl Watch {
             self.dialogue = None;
             self.turns = 0;
         }
-        let escort = match super::goals::objective(v) {
+        let goal = super::goals::objective(v);
+        self.idle.check(
+            goal.is_none()
+                && !v.quest_done("VCG02")
+                && !busy
+                && !d.player_controls.movement_disabled
+                && !p.is_seated
+                && !v.wakeup
+                && d.scene_queue.is_empty()
+                && d.pending_chargen_hooks.is_empty()
+                && d.pending_mesg_queue.is_empty(),
+            dt,
+            20.0,
+            "No active objective, scene or prompt",
+        )?;
+        let escort = match goal {
             Some(Goal::Follow(i)) if !busy && dist(w.runtimes[i].pos, f) < 300.0 => {
                 Some(&w.runtimes[i])
             }
@@ -187,5 +203,25 @@ impl Watch {
             self.escort = None;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn watchdog_counts_contiguous_ticks_and_retains_peak() {
+        let mut t = Timer::default();
+        t.check(true, 0.5, 1.0, "idle").unwrap();
+        t.check(false, 0.5, 1.0, "idle").unwrap();
+        assert_eq!(t.high, 0.5);
+        for _ in 0..2 {
+            t.check(true, 0.5, 1.0, "idle").unwrap();
+        }
+        assert!(t
+            .check(true, 0.5, 1.0, "idle")
+            .unwrap_err()
+            .contains("idle"));
+        assert_eq!(t.high, 1.5);
     }
 }
