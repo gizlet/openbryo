@@ -29,6 +29,8 @@ pub(super) struct Pilot {
     waiting: f32,
     attempts: usize,
     vats_wait: f32,
+    level_menu_attempts: u8,
+    bought_supplies: bool,
     primm_leg: usize,
     first_exit: Option<Vec3>,
     returning_to_town: bool,
@@ -607,7 +609,74 @@ impl Pilot {
             return Err("No world after chapter".into());
         };
         match v.overlay {
+            AppOverlay::Dialogue(s)
+                if !self.bought_supplies
+                    && v.esm.quests[&id].edid == "VMQ01"
+                    && active(v, id, 34)
+                    && !s.has_more_pages() =>
+            {
+                if let Some(i) = s.choices.iter().position(|c| {
+                    c.is_barter_shortcut
+                        || c.info_idx
+                            .and_then(|index| v.esm.dialogue().infos.get(index))
+                            .is_some_and(|info| {
+                                info.result_scripts
+                                    .iter()
+                                    .chain(&info.end_scripts)
+                                    .any(|rs| {
+                                        scda_calls_function(&rs.bytecode, FN_SHOW_BARTER_MENU)
+                                    })
+                            })
+                }) {
+                    return Ok(Some(row(s.selected, i, CONTROLLER_BUTTON_A)));
+                }
+                return conversation(v, plan, id, s).map(Some);
+            }
+            AppOverlay::Barter { session, .. } => {
+                let stock = session.merchant_stock(v.rpg);
+                if let Some(i) = stock.iter().position(|item| {
+                    openbryo_world::rpg::is_engine_stimpak(v.esm, item.form_id)
+                        && item.count > 0
+                        && session.buy_price(v.esm, v.rpg, item.form_id) <= v.rpg.caps
+                }) {
+                    return Ok(Some(row(session.merchant_selected, i, CONTROLLER_BUTTON_A)));
+                }
+                self.bought_supplies = true;
+                println!(
+                    "[route] supplies caps={} stimpaks={}",
+                    v.rpg.caps,
+                    v.rpg
+                        .inventory
+                        .iter()
+                        .filter(|item| openbryo_world::rpg::is_engine_stimpak(v.esm, item.form_id))
+                        .map(|i| i.count)
+                        .sum::<u32>()
+                );
+                return Ok(Some(InputFrame::press(CONTROLLER_BUTTON_B)));
+            }
             AppOverlay::Dialogue(s) => return conversation(v, plan, id, s).map(Some),
+            AppOverlay::PipBoy(pb) if !plan.route.local() && v.rpg.has_pending_level_up() => {
+                let button = if pb.tab == crate::PipBoyTab::Stats {
+                    CONTROLLER_BUTTON_A
+                } else {
+                    CONTROLLER_BUTTON_LEFTSHOULDER
+                };
+                return Ok(Some(InputFrame::press(button)));
+            }
+            AppOverlay::LevelUp(lu) if !plan.route.local() && lu.step == 1 => {
+                // Prefer a defensive perk if one of the eligible rows offers it.
+                let next = lu
+                    .esm_perks
+                    .iter()
+                    .position(|row| {
+                        v.esm
+                            .perks
+                            .get(&row.form_id)
+                            .is_some_and(|p| p.edid.eq_ignore_ascii_case("Toughness"))
+                    })
+                    .unwrap_or(0);
+                return Ok(Some(row(lu.perk_selected, next, CONTROLLER_BUTTON_A)));
+            }
             AppOverlay::Vats { session, .. } => {
                 if session.executing {
                     return Ok(Some(InputFrame::default()));
@@ -729,9 +798,40 @@ impl Pilot {
         if self.delay > 0.0 || v.dialogue_camera || w.director.player_controls.movement_disabled {
             return Ok(Some(InputFrame::default()));
         }
+        // Approach hostile rooms from stealth. Return to a standing posture
+        // for the deputy's dialogue once immediate threats are gone.
+        let eye = w.player.eye_pos();
+        let visible = |a: &openbryo_world::rpg::ActorRuntime| {
+            let aabb = a.world_aabb;
+            let mut aim = aabb.center();
+            aim.z += (aabb.max.z - aabb.min.z) * 0.12;
+            let ray = aim.sub(eye);
+            let direction = ray.normalize_or_z();
+            let reach = aabb
+                .intersects_ray(eye, direction, ray.length())
+                .unwrap_or(ray.length());
+            w.scene
+                .collider
+                .raycast_distance(eye, direction, reach)
+                .is_none()
+        };
+        let sneak = q.edid == "VMQ01"
+            && active(v, id, 34)
+            && w.scene.is_interior
+            && w.runtimes.iter().any(|a| {
+                a.hostile
+                    && a.is_alive_active()
+                    && dist(a.pos, w.player.foot_pos) < 1500.0
+                    && (visible(a)
+                        || !w.runtimes.iter().any(|rt| {
+                            rt.is_alive_active()
+                                && !rt.hostile
+                                && dist(rt.pos, w.player.foot_pos) < crate::ACTOR_INTERACT_REACH
+                        }))
+            });
         // A crouched interaction with a friendly NPC opens their pockets.
         // Leave the tutorial's sneak stance before approaching townspeople.
-        if w.player.crouching && !w.director.player_controls.sneaking_disabled {
+        if w.player.crouching != sneak && !w.director.player_controls.sneaking_disabled {
             return Ok(Some(InputFrame::press(CONTROLLER_BUTTON_LEFTSTICK)));
         }
         self.vats_wait -= dt;
@@ -739,11 +839,32 @@ impl Pilot {
         let threat = w
             .runtimes
             .iter()
-            .filter(|a| a.hostile && a.is_alive_active() && dist(a.pos, w.player.foot_pos) < 1000.)
+            .filter(|a| {
+                a.hostile
+                    && a.is_alive_active()
+                    && dist(a.pos, w.player.foot_pos) < if sneak { 1500. } else { 1000. }
+                    && (!sneak || visible(a))
+            })
             .min_by(|a, b| {
                 dist(a.pos, w.player.foot_pos).total_cmp(&dist(b.pos, w.player.foot_pos))
             })
             .map(|rt| (rt.form_id, Goal::Shoot(rt.world_aabb.center())));
+        if q.edid == "VMQ01"
+            && w.scene.is_interior
+            && threat.is_none()
+            && v.rpg.has_pending_level_up()
+            && !w.director.player_controls.pipboy_disabled
+        {
+            if self.level_menu_attempts > 6 {
+                return Err("Could not assign earned skill points via Pip-Boy".into());
+            }
+            self.level_menu_attempts += 1;
+            println!(
+                "[route] Pip-Boy level {} points={}",
+                v.rpg.level, v.rpg.pending_skill_points
+            );
+            return Ok(Some(InputFrame::press(CONTROLLER_BUTTON_B)));
+        }
         // Approach the first checkpoint on the road side of Primm's walls.
         // These are named landmarks in the player's data, used only for walking.
         let road =
