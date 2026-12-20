@@ -11,7 +11,8 @@ from unittest.mock import Mock, patch
 
 from acceptance import autosave_state, faction_data, parse_sample, validate_replay, validate_report, validate_tape
 from verify_cells import (archive_headers, campaign_tables, read_activation_index, read_destruction_index,
-                          read_dialogue_table, read_door_index, read_global_index, read_patrol_index, validate_cell)
+                          read_dialogue_areas, read_dialogue_table, read_door_index, read_global_index,
+                          read_patrol_index, validate_cell)
 
 
 class AcceptanceTests(unittest.TestCase):
@@ -81,6 +82,37 @@ class AcceptanceTests(unittest.TestCase):
         for bad in [share[:-1], share + b'?', make(b'OBINF01\0', [bytes(16)])]:
             with self.assertRaises(ValueError):
                 read_dialogue_table(bad, False)
+
+    def test_optional_dialogue_areas_check_order_operands_and_crc(self):
+        def table(rows):
+            data = struct.pack('<8sI', b'OBPLA01\0', len(rows))
+            data += b''.join(struct.pack('<IiIi', *row) for row in rows)
+            data += struct.pack('<I', 99)  # Runtime compares this to OBIDX.
+            return data + struct.pack('<I', zlib.crc32(data))
+
+        rows = [(11, 0, 0xa46cc, 0), (12, 1, 200, 0), (13, 2, 0, 512), (14, 3, 0, 123),
+                (15, 4, 20, 50), (16, 5, 28, 0), (17, 6, 0, 1200), (18, 7, 0, 0)]
+        good = table(rows)
+        self.assertEqual(read_dialogue_areas(good), len(rows))
+        self.assertEqual(read_dialogue_areas(table([])), 0)
+        for row in ((0, 0, 1, 0), (8, 0, 0, 256), (8, 1, 0, 256), (8, 4, 0, 256),
+                    (8, 5, 29, 256), (8, 6, 1, 256), (8, -1, 0, 256), (8, 8, 0, 256), (8, 0, 3, -1)):
+            with self.assertRaises(ValueError):
+                read_dialogue_areas(table([row]))
+        for bad in (table(rows[::-1]), table(rows[:1] * 2), good[0:10], good[0:-1], good + b'x',
+                    good.replace(b'OBPLA01', b'OBPLA02'), good[:8] + bytes([255])*4 + good[12:],
+                    good[:-1] + bytes([good[-1] ^ 1])):
+            with self.assertRaises(ValueError):
+                read_dialogue_areas(bad)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            file = root / 'dialogue_areas.bin'
+            self.assertNotIn(file.name, campaign_tables(root))
+            file.write_bytes(good)
+            self.assertEqual(campaign_tables(root)[file.name], len(rows))
+            file.write_bytes(good[:-4])
+            with self.assertRaises(ValueError):
+                campaign_tables(root)
 
     def test_destruction_table_requires_ordered_stages_and_exact_placement_base(self):
         def table(slot=0, base=51, length=3):

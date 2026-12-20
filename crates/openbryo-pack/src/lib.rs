@@ -4,6 +4,7 @@
 pub mod activation;
 pub mod binio;
 pub mod destruction;
+pub mod dialogue_areas;
 pub mod door_bases;
 pub use game_kit_pack::etc2;
 pub mod gzla;
