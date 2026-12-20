@@ -720,6 +720,17 @@ pub struct SpawnRequest {
     pub direction: i32,
 }
 
+/// Membership commands can be followed immediately by GetFactionRelation or
+/// an alarm. Keep a loaded actor's sampled affiliations coherent until the next
+/// perception update. Never create a snapshot actor for an unloaded reference.
+fn refresh_factions(rpg: &mut RpgState, id: u32) {
+    let Some(actor) = rpg.world_snapshot.actors.get(&id) else { return };
+    let factions = rpg.faction_runtime.effective_factions(id, &actor.factions);
+    if actor.factions != factions {
+        std::sync::Arc::make_mut(&mut rpg.world_snapshot).actors.get_mut(&id).unwrap().factions = factions;
+    }
+}
+
 /// Effective faction memberships of `ref_id` (player, loaded actor snapshot, or ESM base + runtime).
 pub fn script_ref_factions(esm: &EsmIndex, rpg: &RpgState, ref_id: u32, base_hint: u32) -> Vec<(u32, i8)> {
     if ref_id == PLAYER_REF_ID || ref_id == 0 {
@@ -3146,6 +3157,7 @@ fn exec_builtin_call(
         }
         FN_REMOVE_FROM_ALL_FACTIONS => {
             rpg.faction_runtime.clear_all(effective_target);
+            refresh_factions(rpg, effective_target);
             // Only clear faction range `0xC000..=0xFEFF`; never touch `0xFF00..=0xFFFF` synthetic flags.
             rpg.script_locals.retain(|&(owner, slot), _| {
                 !(owner == effective_target && (0xC000..=0xFEFF).contains(&slot))
@@ -3172,13 +3184,14 @@ fn exec_builtin_call(
         FN_GET_IGNORE_CRIME => {
             *rpg.script_locals.get(&(effective_target, 0xFF22)).unwrap_or(&0.0) as f64
         }
-        FN_ADD_TO_FACTION => {
+        FN_ADD_TO_FACTION | FN_SET_FACTION_RANK => {
             let fac_id = args.first().map(|a| a.as_u32()).unwrap_or(0);
             let rank = args.get(1).map(|a| a.as_i32().clamp(-128, 127) as i8).unwrap_or(0);
             if fac_id != 0 {
                 let slot = openbryo_formats::esm::faction_local_slot(fac_id);
                 rpg.faction_runtime
                     .set_membership(effective_target, fac_id, (rank >= 0).then_some(rank));
+                refresh_factions(rpg, effective_target);
                 if rank < 0 {
                     rpg.script_locals.insert((effective_target, slot), -1.0);
                     report
@@ -3200,6 +3213,7 @@ fn exec_builtin_call(
                 // Store `-1.0` tombstone so static ESM base factions are also hidden.
                 let slot = openbryo_formats::esm::faction_local_slot(fac_id);
                 rpg.faction_runtime.set_membership(effective_target, fac_id, None);
+                refresh_factions(rpg, effective_target);
                 rpg.script_locals.insert((effective_target, slot), -1.0);
                 report
                     .faction_memberships
@@ -3216,28 +3230,6 @@ fn exec_builtin_call(
             let memberships = script_ref_factions(esm, rpg, actor, target_base_id);
             let rank = rpg.faction_runtime.rank_for_query(actor, fac_id, &rpg.script_locals, &memberships);
             if rank >= 0 { 1.0 } else { 0.0 }
-        }
-        FN_SET_FACTION_RANK => {
-            let fac_id = args.first().map(|a| a.as_u32()).unwrap_or(0);
-            let rank = args.get(1).map(|a| a.as_i32().clamp(-128, 127) as i8).unwrap_or(0);
-            if fac_id != 0 {
-                let slot = openbryo_formats::esm::faction_local_slot(fac_id);
-                rpg.faction_runtime
-                    .set_membership(effective_target, fac_id, (rank >= 0).then_some(rank));
-                if rank < 0 {
-                    rpg.script_locals.insert((effective_target, slot), -1.0);
-                    report
-                        .faction_memberships
-                        .push((effective_target, fac_id, None));
-                } else {
-                    rpg.script_locals
-                        .insert((effective_target, slot), (rank as f32) + 1.0);
-                    report
-                        .faction_memberships
-                        .push((effective_target, fac_id, Some(rank)));
-                }
-            }
-            0.0
         }
         FN_SET_ENEMY => {
             // `SetEnemy Faction1 Faction2 [F1toF2] [F2toF1]` (`0 = Enemy`, `1 = Neutral`).
@@ -6904,6 +6896,45 @@ mod tests {
         assert_eq!(run(&ctx, &mut rpg, activator, FN_GET_IN_WORLDSPACE, esm.worlds[0].form_id), 0.0);
         assert_eq!(run(&ctx, &mut rpg, activator, FN_IS_IN_INTERIOR_REAL, 0), 1.0);
         assert_eq!(run(&ctx, &mut rpg, PLAYER_REF_ID, FN_IS_IN_INTERIOR_REAL, 0), 0.0);
+    }
+
+    #[test]
+    fn scripted_faction_edits_reach_actor_queries_before_the_next_world_snapshot() {
+        use openbryo_formats::esm::{eval_condition_with_esm, ActorConditionState, Condition, CTDA_GET_FACTION_RELATION};
+        use openbryo_formats::factions::{REACTION_ALLY, REACTION_ENEMY};
+        let esm = empty_esm();
+        let mut rpg = RpgState::default();
+        let world = std::sync::Arc::make_mut(&mut rpg.world_snapshot);
+        world.loaded = true;
+        for (id, factions) in [(91, vec![(10, 0), (30, 0)]), (92, vec![(20, 0), (30, 0)])] {
+            world.actors.insert(id, ActorConditionState { base_id: id + 100, factions, ..Default::default() });
+        }
+        let old = rpg.world_snapshot.clone();
+        let ctx = ScriptContext { owner_id: 91, self_ref_id: 91, self_base_id: 191, ..Default::default() };
+        let refs = [92, 10, 20, 30];
+        let call = |rpg: &mut RpgState, id, op, args: &[u8]| {
+            exec_builtin_call(op, args, Some(id), &refs, &esm, rpg, &ctx, &mut ScriptExecReport::default(), &mut 0)
+        };
+        let verify = |rpg: &mut RpgState, reaction| {
+            assert_eq!(call(rpg, 91, FN_GET_FACTION_RELATION, &[1,0,b'r',1,0]), reaction as f64);
+            let cond = Condition { operator: 0, comp_val: reaction as f32, func_id: CTDA_GET_FACTION_RELATION,
+                param1: 92, param2: 0, run_on: 2, reference: 91 };
+            assert_eq!(eval_condition_with_esm(&cond, &rpg.build_condition_context(0, None, false, None), &esm), Some(true));
+        };
+        verify(&mut rpg, REACTION_ALLY);
+        call(&mut rpg, 92, FN_REMOVE_FROM_FACTION, &[1,0,b'r',4,0]);
+        call(&mut rpg, 91, FN_SET_ENEMY, &[2,0,b'r',2,0,b'r',3,0]);
+        verify(&mut rpg, REACTION_ENEMY);
+        assert_eq!(old.actors[&92].factions, [(20, 0), (30, 0)]);
+        assert_eq!(rpg.world_snapshot.actors[&92].factions, [(20, 0)]);
+        call(&mut rpg, 92, FN_REMOVE_FROM_ALL_FACTIONS, &[]);
+        assert!(rpg.world_snapshot.actors[&92].factions.is_empty());
+        call(&mut rpg, 92, FN_ADD_TO_FACTION, &[1,0,b'r',2,0]);
+        verify(&mut rpg, REACTION_ALLY);
+        call(&mut rpg, 92, FN_SET_FACTION_RANK, &[2,0,b'r',2,0,b'n',3,0,0,0]);
+        assert_eq!(rpg.world_snapshot.actors[&92].factions, [(10, 3)]);
+        call(&mut rpg, 93, FN_ADD_TO_FACTION, &[1,0,b'r',2,0]);
+        assert!(!rpg.world_snapshot.actors.contains_key(&93));
     }
 
     #[test]

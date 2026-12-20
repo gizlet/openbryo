@@ -8,9 +8,10 @@
 //! - `SetPCEnemyOfFaction` / `SendAssaultAlarm` (`pc_enemy_factions`),
 //! - `AIDT` aggression (`0=Unaggressive, 1=Aggressive, 2=Very Aggressive, 3=Frenzied`).
 //!
-//! Combining multiple faction pairs: two actors sharing a faction are allies; otherwise the most
-//! favourable reaction among all `(from_faction, to_faction)` pairs wins (`Ally > Friend > Enemy >
-//! Neutral`), so dedicated "ally" factions can override broader enemy relations.
+//! Combat relationships are directional, including a faction's own `XNAM`.
+//! Use the most favourable declared pair (`Ally > Friend > Enemy > Neutral`).
+//! Shared membership without a self row is an implicit alliance only when
+//! scripts have not specified a reaction between these actors' factions.
 
 use std::collections::{HashMap, HashSet};
 
@@ -246,18 +247,16 @@ impl FactionRuntime {
         effective_faction_rank(actor, faction, locals, Some(memberships))
     }
 
+    fn authored_reaction(esm: Option<&EsmIndex>, from: u32, to: u32) -> Option<u8> {
+        esm?.faction_records.get(&from)?.reactions.iter().find(|r| r.faction_id == to)
+            .map(|r| r.group_combat_reaction.min(3) as u8)
+    }
+
     /// Directional combat reaction of `from` faction members toward `to` faction members.
     pub fn reaction(&self, esm: Option<&EsmIndex>, from: u32, to: u32) -> u8 {
-        if from == to {
-            return REACTION_ALLY;
-        }
-        if let Some(&v) = self.reaction_overrides.get(&(from, to)) {
-            return v;
-        }
-        esm.and_then(|e| e.faction_records.get(&from))
-            .and_then(|f| f.reactions.iter().find(|r| r.faction_id == to))
-            .map(|r| (r.group_combat_reaction.min(3)) as u8)
-            .unwrap_or(REACTION_NEUTRAL)
+        self.reaction_overrides.get(&(from, to)).copied()
+            .or_else(|| Self::authored_reaction(esm, from, to))
+            .unwrap_or(if from == to && from != 0 { REACTION_ALLY } else { REACTION_NEUTRAL })
     }
 
     /// `GetFactionReaction`: `XNAM` disposition modifier of `from` toward `to` (runtime overrides first).
@@ -273,9 +272,6 @@ impl FactionRuntime {
 
     /// Combined reaction of an actor in `a` toward an actor in `b` (see module docs).
     pub fn reaction_between(&self, esm: Option<&EsmIndex>, a: &[(u32, i8)], b: &[(u32, i8)]) -> u8 {
-        if a.iter().any(|&(fa, _)| b.iter().any(|&(fb, _)| fa == fb)) {
-            return REACTION_ALLY;
-        }
         let rank = |r: u8| match r {
             REACTION_ALLY => 3,
             REACTION_FRIEND => 2,
@@ -283,15 +279,28 @@ impl FactionRuntime {
             _ => 0,
         };
         let mut best = REACTION_NEUTRAL;
-        for &(fa, _) in a {
-            for &(fb, _) in b {
-                let r = self.reaction(esm, fa, fb);
-                if rank(r) > rank(best) {
-                    best = r;
-                }
+        let mut implicit_ally = false;
+        let mut scripted = false;
+        for &(fa, ra) in a {
+            if fa == 0 || ra < 0 { continue; }
+            for &(fb, rb) in b {
+                if fb == 0 || rb < 0 { continue; }
+                let r = if let Some(&value) = self.reaction_overrides.get(&(fa, fb)) {
+                    scripted = true;
+                    value
+                } else if let Some(value) = Self::authored_reaction(esm, fa, fb) {
+                    value
+                } else {
+                    // A shared dialogue or idle group can survive a scripted
+                    // split. Its missing self row must not hide SetEnemy.
+                    implicit_ally |= fa == fb;
+                    continue;
+                };
+                if r == REACTION_ALLY { return r; }
+                if rank(r) > rank(best) { best = r; }
             }
         }
-        best
+        if implicit_ally && !scripted { REACTION_ALLY } else { best }
     }
 
     /// Apply `SetEnemy f1 f2 [f1to2 f2to1]` (`0 = Enemy`, `1 = Neutral`).
@@ -500,10 +509,37 @@ mod tests {
         rt.set_ally(100, 300, false, true);
         assert_eq!(rt.reaction(None, 100, 300), REACTION_ALLY);
         assert_eq!(rt.reaction(None, 300, 100), REACTION_FRIEND);
-        // Friendliest pair wins; shared faction is always ally.
+        // Friendliest declared pair wins. Legacy shared membership remains available.
         assert_eq!(rt.reaction_between(None, &[(100, 0)], &[(200, 0), (300, 0)]), REACTION_ALLY);
         assert_eq!(rt.reaction_between(None, &[(100, 0)], &[(200, 0)]), REACTION_ENEMY);
         assert_eq!(rt.reaction_between(None, &[(7, 0)], &[(7, 2)]), REACTION_ALLY);
+    }
+
+    #[test]
+    fn shared_membership_does_not_hide_a_directional_runtime_split() {
+        let mut rt = FactionRuntime::default();
+        let a = [(10, 0), (30, 0)];
+        let b = [(30, 0), (20, 2)];
+        let relation = |rt: &FactionRuntime, a: &[(u32, i8)], b: &[(u32, i8)]| rt.reaction_between(None, a, b);
+        assert_eq!(relation(&rt, &a, &b), REACTION_ALLY);
+        rt.set_enemy(10, 99, false, false);
+        assert_eq!(relation(&rt, &a, &b), REACTION_ALLY); // unrelated edit
+        rt.set_enemy(10, 20, false, true);
+        assert_eq!(relation(&rt, &a, &b), REACTION_ENEMY);
+        assert_eq!(relation(&rt, &[a[1], a[0]], &[b[1], b[0]]), REACTION_ENEMY);
+        assert_eq!(relation(&rt, &b, &a), REACTION_NEUTRAL);
+        assert_eq!(relation(&rt, &[(10, -1), (30, 0)], &b), REACTION_ALLY);
+        assert_eq!(relation(&rt, &[(0, 0)], &[(0, 0)]), REACTION_NEUTRAL);
+        assert_eq!(relation(&rt, &[(30, -1)], &b), REACTION_NEUTRAL);
+        rt.set_ally(10, 20, true, false);
+        assert_eq!(relation(&rt, &a, &b), REACTION_FRIEND);
+        assert_eq!(relation(&rt, &b, &a), REACTION_ALLY);
+        rt.set_enemy(30, 30, false, false);
+        assert_eq!(rt.reaction(None, 30, 30), REACTION_ENEMY);
+        assert_eq!(relation(&rt, &[(30, 0)], &[(30, 0)]), REACTION_ENEMY);
+        assert_eq!(relation(&rt, &a, &b), REACTION_FRIEND);
+        rt.set_ally(30, 30, false, false);
+        assert_eq!(relation(&rt, &a, &b), REACTION_ALLY);
     }
 
     #[test]
