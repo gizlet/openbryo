@@ -23884,6 +23884,70 @@ mod tests {
     }
 
     #[test]
+    fn disabled_activators_preserve_only_authored_placements_and_exact_links() {
+        let reference = |id: u32, base: u32, extra: Vec<u8>| {
+            let body = [sub(b"NAME", &base.to_le_bytes()), sub(b"DATA", &[0; 24]), extra].concat();
+            rec(b"REFR", REC_FLAG_PERSISTENT | REC_FLAG_INITIALLY_DISABLED, id, &body)
+        };
+        let refs = [
+            reference(101, 11, sub(b"XLKR", &102u32.to_le_bytes())),
+            reference(102, 13, vec![]),
+            reference(103, 12, vec![]), // direct scripted Activate
+            reference(104, 12, vec![]), // explicitly native Activate
+            reference(105, 13, vec![]), // same STAT base as 102, unrelated
+            reference(106, 11, sub(b"XESP", &107u32.to_le_bytes())),
+        ].concat();
+        let acti = |id: u32, script: u32| rec(b"ACTI", 0, id, &[
+            sub(b"FULL", b"Gate\0"), sub(b"MODL", b"gate.nif\0"), sub(b"SCRI", &script.to_le_bytes()),
+        ].concat());
+        let game_mode = [0x10, 0, 6, 0, 0, 0, 10, 0, 0, 0];
+        let enable = [0x21, 0x10, 2, 0, 0, 0];
+        let end = [0x11, 0, 0, 0];
+        let self_enable = [&game_mode[..], &enable, &end].concat();
+        // OP_REF prefixes an Enable on another object. A payload containing
+        // Enable bytes and a self Enable outside GameMode must also be ignored.
+        let other = [&game_mode[..], &[0x1c, 0, 1, 0], &enable, &[0x15, 0, 6, 0], &enable,
+            &end, &enable].concat();
+        let activate = |slot, flag| vec![0x1c, 0, slot, 0, 0x0d, 0x10, 10, 0, 2, 0, b'r', 3, 0,
+            b'n', flag, 0, 0, 0];
+        let scripts = [
+            rec(b"SCPT", 0, 21, &sub(b"SCDA", &self_enable)),
+            rec(b"SCPT", 0, 22, &sub(b"SCDA", &other)),
+            rec(b"SCPT", 0, 23, &[
+                sub(b"SCDA", &[activate(1, 1), activate(2, 0)].concat()),
+                sub(b"SCRO", &103u32.to_le_bytes()), sub(b"SCRO", &104u32.to_le_bytes()),
+                sub(b"SCRO", &20u32.to_le_bytes()),
+            ].concat()),
+        ].concat();
+        let world = [
+            rec(b"WRLD", 0, 31, &sub(b"EDID", b"World\0")),
+            grup(&31u32.to_le_bytes(), 1, &[
+                rec(b"CELL", 0, 32, &sub(b"DATA", &[0])),
+                grup(&32u32.to_le_bytes(), 6, &grup(&32u32.to_le_bytes(), 8, &refs)),
+            ].concat()),
+        ].concat();
+        let bytes = [
+            rec(b"TES4", 0, 0, &[]), grup(b"SCPT", 0, &scripts),
+            grup(b"ACTI", 0, &[acti(11, 21), acti(12, 22)].concat()),
+            grup(b"STAT", 0, &rec(b"STAT", 0, 13, &sub(b"MODL", b"block.nif\0"))),
+            grup(b"WRLD", 0, &world),
+        ].concat();
+        let tmp = std::env::temp_dir().join(format!("ob_disabled_{}.esm", std::process::id()));
+        std::fs::write(&tmp, bytes).unwrap();
+        let esm = EsmIndex::open_at_path(&tmp).unwrap();
+        assert!(esm.scripts[&21].self_enables_in_game_mode());
+        assert!(!esm.scripts[&22].self_enables_in_game_mode());
+        let selected: HashSet<_> = esm.scripted_disabled_refs.keys().copied().collect();
+        assert_eq!(selected, HashSet::from([101, 102, 103]));
+        let refs = esm.load_persistent_refrs_in_bounds(&esm.worlds[0], -1., 1., -1., 1.).unwrap();
+        assert_eq!(refs.iter().map(|r| r.form_id).collect::<Vec<_>>(), [101, 102, 103, 106]);
+        assert_eq!(refs[0].linked_ref_id, Some(102));
+        assert_eq!(refs[3].enable_parent_id, Some(107));
+        assert!(refs.iter().all(|r| r.initially_disabled));
+        std::fs::remove_file(tmp).unwrap();
+    }
+
+    #[test]
     fn menu_icon_resolves_relative_and_qualified_paths_once() {
         for (src, expected) in [
             ("TypeIcons/Example.dds", "textures/interface/icons/typeicons/example.dds"),

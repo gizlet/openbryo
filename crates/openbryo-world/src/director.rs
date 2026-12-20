@@ -6475,6 +6475,84 @@ mod tests {
     }
 
     #[test]
+    fn disabled_activators_wake_only_themselves_and_keep_forced_activation_separate() {
+        use crate::scene::{ActivatorInstance, SceneMarker};
+        use crate::script::{FN_ENABLE, FN_GET_LINKED_REF, FN_SET_DESTROYED, FN_UNLOCK};
+        use openbryo_formats::esm::{BaseObject, FurnitureKind, SCRV_REF_TAG};
+        let (mut esm, mut scene) = empty_test_world();
+        let destroyed = |flag| statement(FN_SET_DESTROYED, &[1, 0, b'n', flag, 0, 0, 0]);
+        let enable = statement(FN_ENABLE, &[0, 0]);
+        let linked = assign_call(b'f', 1, FN_GET_LINKED_REF, &[]);
+        let load = event_block(BLOCK_ON_LOAD, &[], &destroyed(1));
+        let game = event_block(BLOCK_GAME_MODE, &[], &[
+            enable.clone(), destroyed(0), linked, vec![0x1c, 0, 1, 0], enable.clone(),
+        ].concat());
+        let activate = event_block(BLOCK_ON_ACTIVATE, &[], &statement(FN_UNLOCK, &[0, 0]));
+        let dotted = event_block(BLOCK_GAME_MODE, &[], &[vec![0x1c, 0, 1, 0], enable].concat());
+        for (base, bytecode) in [(11, [load.clone(), game].concat()), (12, [load, dotted, activate].concat())] {
+            esm.base_objects.insert(base, BaseObject {
+                form_id: base, sig: *b"ACTI", edid: String::new(), full_name: "Relay".into(),
+                desc: String::new(), model: None, alt_textures: vec![], open_sound_id: None,
+                close_sound_id: None, script_id: Some(base + 10), furn_marker_flags: 0,
+            });
+            esm.scripts.insert(base + 10, ScriptRecord {
+                form_id: base + 10, edid: String::new(), script_type: 0, ref_count: 1,
+                compiled_size: bytecode.len() as u32, var_count: 1, bytecode, vars: vec![],
+                refs: vec![SCRV_REF_TAG | 1],
+            });
+        }
+        for (id, base) in [(101, 11), (102, 11), (103, 11), (104, 12)] {
+            scene.activators.push(ActivatorInstance {
+                form_id: id, base_id: base, edid: String::new(), name: "Relay".into(),
+                pos: Vec3::ZERO, aabb: Aabb::EMPTY, is_radio: false, radio_starts_on: false,
+            });
+            scene.markers.push(SceneMarker {
+                form_id: id, edid: String::new(), pos: Vec3::ZERO, rot_z: 0.,
+                is_furniture: false, furniture_kind: FurnitureKind::Other, linked_ref_id: Some(id + 100),
+                is_patrol_point: false, patrol_idle_secs: None,
+            });
+            esm.initially_disabled_refs.extend([id, id + 100]);
+        }
+        esm.initially_disabled_refs.insert(900);
+        esm.enable_parents.insert(102, (900, false));
+        for streamed in [false, true] {
+            let mut dir = ScriptDirector::new();
+            let mut ai = RadiantAiState::default();
+            let mut rpg = RpgState::default();
+            rpg.disabled_refs.insert(103);
+            if !streamed {
+                dir.on_enter_cell(&scene, &esm, &mut rpg, &mut ai, &mut [], Vec3::ZERO, 12.0);
+                assert_eq!(rpg.destroyed_refs, HashSet::from([101]));
+            }
+            dir.step(0.25, 12.0, Vec3::ZERO, &scene, &esm, &mut rpg, &mut ai, &mut []);
+            assert!(dir.fired_onload.contains(&101));
+            assert!(rpg.destroyed_refs.is_empty());
+            assert_eq!(rpg.enabled_refs, HashSet::from([101, 201]));
+            rpg.set_ref_enabled(&esm, 101, false);
+            dir.step(0.25, 12.0, Vec3::ZERO, &scene, &esm, &mut rpg, &mut ai, &mut []);
+            assert!(!rpg.is_ref_enabled(&esm, 101));
+            dir.on_activate(104, 12, PLAYER_REF_ID, &scene, &esm, &mut rpg, &mut ai,
+                &mut [], Vec3::ZERO, 12.0);
+            assert!(rpg.unlocked_refs.is_empty());
+            let mut request = |rpg: &mut RpgState, scripted| {
+                let mut report = ScriptExecReport::default();
+                report.activate_requests.push((104, PLAYER_REF_ID, scripted));
+                dir.ingest_external_report(report, &scene, &esm, rpg, &mut ai, &mut [], Vec3::ZERO, 12.0);
+            };
+            request(&mut rpg, false);
+            assert!(rpg.unlocked_refs.is_empty());
+            request(&mut rpg, true);
+            assert!(rpg.unlocked_refs.remove(&104));
+            rpg.destroyed_refs.insert(104);
+            request(&mut rpg, true);
+            rpg.destroyed_refs.remove(&104);
+            rpg.disabled_refs.insert(104);
+            request(&mut rpg, true);
+            assert!(rpg.unlocked_refs.is_empty());
+        }
+    }
+
+    #[test]
     fn swap_texture_applies_the_last_command_for_each_reference_and_node() {
         use crate::script::FN_SWAP_TEXTURE;
         let (esm, scene) = empty_test_world();
