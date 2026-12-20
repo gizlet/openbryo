@@ -2361,7 +2361,9 @@ pub(crate) fn collect_unique_nif_paths(esm: &EsmIndex, refrs: &[PlacedRef]) -> V
 }
 
 fn is_pickable_item_sig(sig: &[u8; 4]) -> bool {
-    matches!(sig, b"WEAP" | b"ARMO" | b"ALCH" | b"AMMO" | b"MISC" | b"BOOK" | b"INGR")
+    // A modeled NOTE belongs to its placed reference, just like a loose book.
+    // emit_refr still requires a real mesh and retains the ordinary enable/owner checks.
+    matches!(sig, b"WEAP" | b"ARMO" | b"ALCH" | b"AMMO" | b"MISC" | b"BOOK" | b"NOTE" | b"INGR")
 }
 
 pub(crate) fn try_build_container(

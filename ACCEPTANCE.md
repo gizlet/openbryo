@@ -57,6 +57,8 @@ Use `OPENBRYO_DATA="$RUNS/packed" cargo test --locked --release -p openbryo-app 
 
 Run `OPENBRYO_SOURCE_DATA="$DATA" OPENBRYO_DATA="$RUNS/packed" cargo test --locked --release -p openbryo-app --test destruction -- --ignored --nocapture --test-threads=1` to compare the vault and the car at Hunter's Farm. The car test requires a fresh `OBDST02` table. It checks the owning cell, surface hit, timed damage and suspension when the collision unloads. `OBDST01` only covers persistent placements. The split mount must preserve all three collections of profiles, persistent placements and temporary placements.
 
+To verify the physical doors, set `OPENBRYO_STATION_SAVE` to a return from the vault, `OPENBRYO_LIFT_SAVE` to the casino after Victor retires and `OPENBRYO_PRIVATE_LIFT_SAVE` to the penthouse just after the second terminal unlocks the inner elevator. Run `OPENBRYO_DATA="$DATA" cargo test --locked --release -p openbryo-app --bin openbryo door_state_tests:: -- --ignored --nocapture --test-threads=1` with those variables exported. Repeat against the standalone pack. The two lifts use different messages and filter the floor buttons according to the current room. Both checks require the owning script to request each move.
+
 To exercise the control-room panel in isolation, pass an original save with an active request from the Independent, Legion or NCR route. Use `OPENBRYO_CONTROL_SAVE="$CASINO_ARRIVAL" OPENBRYO_DATA="$DATA" cargo test --locked --release -p openbryo-app --test control_room -- --ignored --nocapture` and repeat with the standalone pack. This loads the room directly. The actor's load script must enable the first offer. The confirmation starts the original timer, and the interface command must remain hidden until that timer opens the second menu. Verify the selected route's objective, the live actor and the source save afterwards. The elevator, security and journey still require a separate controller run.
 
 To check the crossing separately, set `OPENBRYO_FERRY_SAVE` to a save made after the invitation while VMQ02 objective 1 is still active. Run `cargo test --locked --release -p openbryo-app --test river_crossing -- --ignored --nocapture` with that variable and `OPENBRYO_DATA` set. The check loads the departure area directly, selects the boatman's offered reply, follows the destination requested by his quest and checks that entering the trigger advances the objective once. It does not cover the walk to the dock.
@@ -75,6 +77,15 @@ To check scripted greetings against older saves with pending dialogue packages, 
 OPENBRYO_SOURCE_DATA="$DATA" OPENBRYO_DATA="$RUNS/packed" \
   OPENBRYO_REGIS_SAVE="$REGIS_RETURN" OPENBRYO_VICTOR_SAVE="$VICTOR_RETURN" \
   cargo test --locked --release -p openbryo-app --test scripted_greetings \
+  -- --ignored --nocapture --test-threads=1
+```
+
+To replay the school fight, set `KINGS_BEFORE` to the VMS29 objective 70 arrival save and `KINGS_AFTER` to the historical save where the singer killed the King and the NCR captain killed Pacer. The check uses the latter as a read-only record of the faction changes. It starts the encounter from the former, takes the offered Hsu reply and follows the five-line argument. It checks the resulting targets and hits in both data sets with the player standing still.
+
+```sh
+OPENBRYO_SOURCE_DATA="$DATA" OPENBRYO_DATA="$RUNS/packed" \
+  OPENBRYO_KINGS_BEFORE="$KINGS_BEFORE" OPENBRYO_KINGS_AFTER="$KINGS_AFTER" \
+  cargo test --locked --release -p openbryo-app --test faction_assist \
   -- --ignored --nocapture --test-threads=1
 ```
 

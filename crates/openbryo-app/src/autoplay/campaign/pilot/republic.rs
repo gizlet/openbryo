@@ -12,6 +12,7 @@ const CITY: u32 = travel::BOULDER[2];
 const DELTA: u32 = 0x0011_24b4;
 const DAM: u32 = 0x0013_5e5f;
 const DECK: u32 = 0x0013_155f;
+const LUCKY_ENTRANCE: u32 = 0x0011_8e76;
 const CAMP: u32 = 0x000f_3775;
 const HQ: u32 = 0x0010_43da;
 const GAS: u32 = 0x0015_5a59;
@@ -240,10 +241,15 @@ impl Road {
                 }
             }
         }
-        if o.index == 27 && !w.scene.is_interior && w.world_edid == "WastelandNV" {
-            // The map marker outside the Strip was visited on the way to the
-            // Tops. The active quest itself points to the Freeside entrance.
-            return Ok(approach(super::debrief::STRIP_GATE));
+        let strip_bound = o.index == 27 || (o.index == 40 && eligible.contains(&LUCKY_ENTRANCE));
+        if strip_bound && !w.scene.is_interior {
+            // Both Strip assignments leave via the previously visited map
+            // marker in Freeside. Cross the actual gate to reach the Strip.
+            match w.world_edid.as_str() {
+                "WastelandNV" => return Ok(approach(super::debrief::STRIP_GATE)),
+                "FreesideWorld" => return Ok(approach(travel::STRIP_GATE)),
+                _ => {}
+            }
         }
         if o.index == 30 {
             return omertas::goal(v);
@@ -426,7 +432,7 @@ pub(super) fn check(esm: &crate::EsmIndex) {
         landmark(esm, id).unwrap();
     }
     let story = esm.find_quest_by_edid("VMQ05").unwrap();
-    for (task, id) in [(10, DECK), (20, KHANS)] {
+    for (task, id) in [(10, DECK), (20, KHANS), (40, LUCKY_ENTRANCE)] {
         assert!(story
             .objectives
             .iter()

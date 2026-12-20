@@ -216,7 +216,7 @@ pub(super) fn prompt(
         return Ok(None);
     }
     let record = v.esm.messages.get(&message).ok_or("Missing chip prompt")?;
-    if m.body != record.cleaned_desc() {
+    if !m.matches_record(record) {
         return Ok(None);
     }
     let index = m

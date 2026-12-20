@@ -403,6 +403,18 @@ pub(super) fn conversation(
                     // before departing. The original follow-up offers the task.
                     "VMQTopsVMQTopsYesManTopic014" if active(view, 0x157321, 15) => 26,
                     "VMQTopsVMQTopsYesManTopic015" if active(view, 0x157321, 15) => 27,
+                    // Once the original control panel has disconnected House,
+                    // ask the mobile robot to meet us upstairs. The return
+                    // greeting may already have completed objective 36.
+                    "VMQTopsVMQTopsYesManTopic011" | "VMQTopsVMQTopsYesManTopic049"
+                        if id == 0x157321
+                            && view.rpg.completed_objectives.contains(&(id, 50))
+                            && !view.rpg.displayed_objectives.contains(&(id, 60))
+                            && view.rpg.get_global(view.esm, 0x136fce) > 0.
+                            && view.rpg.item_count(0x1164fb) > 0 =>
+                    {
+                        28
+                    }
                     _ => 0,
                 });
             }

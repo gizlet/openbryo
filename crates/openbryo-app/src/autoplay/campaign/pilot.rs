@@ -315,8 +315,13 @@ impl Pilot {
                     40
                 };
                 let q = &v.esm.quests[&id];
-                let (science, medicine) =
-                    nellis::skill_targets(&q.edid, takeover::prepare(v, q), recruiting(v, q));
+                // Crocker's reward can be the last level before the
+                // Lucky 38. Reserve the override skill on leaving him.
+                let (science, medicine) = nellis::skill_targets(
+                    &q.edid,
+                    q.edid == "VMQ05" || takeover::prepare(v, q),
+                    recruiting(v, q),
+                );
                 for (skill, needed) in [
                     (Skill::Speech, speech),
                     (Skill::Science, science),
