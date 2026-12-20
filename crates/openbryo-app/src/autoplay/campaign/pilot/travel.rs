@@ -68,7 +68,7 @@ fn gate_slot(esm: &crate::EsmIndex) -> Option<u16> {
 
 // The dock at the Fort and the dock at Cottonwood share a worldspace. Two
 // routes keep the same objective until the player actually obtains the chip.
-fn arrived_at_fort(v: &View<'_>) -> bool {
+pub(super) fn arrived_at_fort(v: &View<'_>) -> bool {
     if gate_slot(v.esm).and_then(|slot| v.rpg.script_locals.get(&(FERRYMAN, slot))) == Some(&1.0) {
         return true;
     }
@@ -379,6 +379,9 @@ impl Pilot {
     ) -> Result<Option<(u32, Goal)>, String> {
         let Some(w) = v.world else { return Ok(None) };
         let id = q.form_id;
+        if let Some(waypoint) = super::weather::goal(v, q)? {
+            return Ok(Some(waypoint));
+        }
         if q.edid == "VMQHouse1" {
             if let Some(waypoint) = super::lucky38::house_goal(v, obj.map_or(-1, |o| o.index))? {
                 return Ok(Some(waypoint));
