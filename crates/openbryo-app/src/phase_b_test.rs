@@ -390,7 +390,7 @@ pub fn run_test_phase_b(
         "[PASS 5/9] Campfire & Herbs verified | Crafted Healing Powder & Gecko Steak -> 'By a Campfire on the Trail' completed (+50 XP)!"
     );
 
-    // 6. Ringo ESM Dialogue + All 4 Townsfolk Allies Recruitment!
+    // 6. Ringo dialogue and forced raid fixture
     let ringo_dlg = DialogueSession::start(
         esm,
         &rpg,
@@ -404,7 +404,7 @@ pub fn run_test_phase_b(
         return Err("Ringo ESM dialogue returned empty greeting".into());
     }
 
-    // Raise skills to pass all 4 recruitment checks (Easy Pete, Chet, Doc Mitchell, Trudy)
+    // Legacy fixture skill values. Recruitment is a separate controller test.
     rpg.skill_points_spent[Skill::Explosives.index()] = 25;
     rpg.skill_points_spent[Skill::Barter.index()] = 25;
     rpg.skill_points_spent[Skill::Medicine.index()] = 25;
@@ -412,7 +412,7 @@ pub fn run_test_phase_b(
     rpg.skill_points_spent[Skill::Sneak.index()] = 65;
 
     // M13: townsfolk recruitment is earned through VMS16 dialogue; legacy flags retired in M12.
-    // Ghost Town Gunfight starts through the real VMS16 stage 70 result script.
+    // Force stage 70 for the combat fixture.
     let _ = cheats::debug_run_quest_stage(esm, &mut rpg, "VMS16", 70);
     openbryo_world::rpg::sync_actor_list_enable_states(&gs_scene.actors, esm, &rpg, &mut gs_runtimes);
     println!(

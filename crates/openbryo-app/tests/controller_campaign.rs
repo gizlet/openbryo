@@ -23,6 +23,7 @@ fn play(route: &str, finale: &str) {
         .arg("--data")
         .arg(data)
         .args(["--autoplay", route])
+        .args(["--bitmap-font", "--width", "640", "--height", "480"])
         .arg("--save-dir")
         .arg(output.join("saves"))
         .arg("--record")

@@ -1,9 +1,6 @@
-//! End-to-end verification suite for PR #13 (`--test-script-director`):
-//! Verifies real Goodsprings `SCPT` bytecode, `QUST` stage result scripts, `XPRM` TriggerVolumes,
-//! `REPU` faction reputations, live `GameMode`/`OnTriggerEnter`/`OnDeath`/`SayTo` ticks, the
-//! automatic Prospector Saloon **Joe Cobb vs. Trudy** argument (with real `.ogg` voice & facing!),
-//! Good Route (*Ghost Town Gunfight*) AND Evil Route (*Run Goodsprings Run*) end-to-end on BOTH
-//! Raw `Data/` and Standalone `PackedData` v7!
+//! Script director fixtures (`--test-script-director`). The scene exercise
+//! dispatches real saloon scripts. Reputation checks supply faction changes
+//! directly, and the Powder Ganger fixture forces the VMS16b raid stage.
 
 use openbryo_formats::bsa::Vfs;
 use openbryo_formats::esm::EsmIndex;
@@ -34,7 +31,7 @@ pub fn run_test_script_director(
     } else {
         "Raw Data/"
     };
-    println!("=== OpenBryo PR #13 Script Director E2E Verification ({mode_tag}) ===");
+    println!("=== OpenBryo PR #13 script director fixtures ({mode_tag}) ===");
 
     let mut nif_cache = NifCache::new();
 
@@ -327,7 +324,7 @@ pub fn run_test_script_director(
         ));
     }
     println!(
-        "[PASS 3/5] Good Route REPU: Goodsprings={} ({}), Powder Gangers={} ({})",
+        "[PASS 3/5] Goodsprings reputation fixture: Goodsprings={} ({}), Powder Gangers={} ({})",
         gs_good.title_en, gs_good.title_zh, pg_good.title_en, pg_good.title_zh
     );
 
@@ -459,7 +456,7 @@ pub fn run_test_script_director(
         ));
     }
     println!(
-        "[PASS 4/5] Evil Route (GSRingoScript::OnDeath blocks={}): Powder Gangers={} ({}), Goodsprings={} ({})",
+        "[PASS 4/5] Forced VMS16b raid fixture (GSRingoScript::OnDeath blocks={}): Powder Gangers={} ({}), Goodsprings={} ({})",
         death_out.blocks_executed, pg_evil.title_en, pg_evil.title_zh, gs_evil.title_en, gs_evil.title_zh
     );
 
@@ -521,6 +518,6 @@ pub fn run_test_script_director(
         gs_dir.total_ticks, gs_dir.total_blocks_executed, gs_dir.unknown_opcode_count
     );
 
-    println!("=== ALL 5 PR #13 SCRIPT DIRECTOR CHECKS PASSED ({mode_tag})! ===");
+    println!("=== 5 SCRIPT DIRECTOR FIXTURES PASSED ({mode_tag})! ===");
     Ok(())
 }

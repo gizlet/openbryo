@@ -899,11 +899,11 @@ fn print_usage() {
            --test-m4               Run automated M4 SCPT VM, .kf, VATS, Barter, Lockpick & Streaming tests\n\
            --test-m5               Run automated M5 Intro, Quest Waypoint Compass, Holster & Controls tests\n\
            --test-phase-a          Run automated Phase A Vigor Tester, Skills, Voice, Radio & CJK Font tests\n\
-           --test-phase-b          Run automated Phase B Goodsprings Coverage, Terminal, Stealth, Campfire & Ghost Town Gunfight tests\n\
+           --test-phase-b          Check Goodsprings components including forced-stage combat\n\
            --test-frontend         Run automated Front-End MainMenu, Intro, LSCR, Multi-Slot Saves & Settings tests\n\
           --test-ch1-complete     Check Chapter 1 component fixtures with a forced raid stage\n\
           --test-living-world     Run automated Living World NAVM, Radiant AI, MESG & Progression tests\n\
-          --test-script-director  Run automated PR #13 Script Director, XPRM, SayTo, REPU & Evil Route tests\n\
+          --test-script-director  Check script director fixtures including forced VMS16b combat\n\
           --test-authentic-polish Run automated PR #14 Bed Wake-Up, Local Map, XOWN Stealing, FURN & Obvid tests\n\
           --test-route-a-phase1   Check clinic scripts and staged quest waypoints\n\
           --test-route-a-phase4   Run automated Route A Phase 4 Mojave World Map, Per-Tile Streaming & Companion Wheel tests\n\
@@ -7379,7 +7379,7 @@ fn main() {
             &esm,
             &args.world,
         ) {
-            eprintln!("Script Director E2E verification FAILED: {e}");
+            eprintln!("Script director fixtures FAILED: {e}");
             process::exit(1);
         }
         return;

@@ -507,6 +507,11 @@ impl Pilot {
         if self.delay > 0.0 || v.dialogue_camera || w.director.player_controls.movement_disabled {
             return Ok(Some(InputFrame::default()));
         }
+        // A crouched interaction with a friendly NPC opens their pockets.
+        // Leave the tutorial's sneak stance before approaching townspeople.
+        if w.player.crouching && !w.director.player_controls.sneaking_disabled {
+            return Ok(Some(InputFrame::press(CONTROLLER_BUTTON_LEFTSTICK)));
+        }
         let q = &v.esm.quests[&id];
         let obj = objective(v, q);
         let threat = w
