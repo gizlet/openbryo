@@ -20,6 +20,16 @@ pub(super) fn lift_door(id: u32) -> bool {
     matches!(id, CASINO_LIFT | PENTHOUSE_LIFT)
 }
 const CHIP: u32 = 0x0011_64fb;
+const HOUSE_FOUR: u32 = 0x0014_7888;
+const INVESTIGATION: u32 = 0x0011_0a63;
+
+// House's assignment also opens the receptionist's lead in How Little We
+// Know. Continue with that quest's own live markers after the first talk.
+pub(super) fn investigating(v: &View<'_>, id: u32) -> bool {
+    id == HOUSE_FOUR
+        && active(v, id, 50)
+        && (active(v, INVESTIGATION, 1) || v.rpg.completed_objectives.contains(&(INVESTIGATION, 1)))
+}
 
 // Rank only replies already offered for this speaker. Some player topics
 // point to the same INFO, including the direct offer to deliver the chip.
@@ -37,6 +47,8 @@ pub(super) fn priority(v: &View<'_>, speaker: u32, info: u32) -> u8 {
         0x14b644 | 0x120f08 | 0x14b65c | 0x120f00 => 25,
         0x120f17 | 0x120f0b => 24,
         0x14188f if active(v, 0x147887, 45) => 26,
+        0x14ead3 if investigating(v, HOUSE_FOUR) => 26,
+        0x14188e if active(v, HOUSE_FOUR, 52) => 26,
         _ => 0,
     }
 }
@@ -118,8 +130,8 @@ pub(super) enum Floor {
 
 fn house_destination(objective: i32, has_chip: bool) -> Option<Floor> {
     match objective {
-        5 | 45 | 47 => Some(Floor::Penthouse),
-        40 | 42 => Some(Floor::Casino),
+        5 | 45 | 47 | 52 | 53 => Some(Floor::Penthouse),
+        40 | 42 | 50 => Some(Floor::Casino),
         10 | 20 if has_chip => Some(Floor::Penthouse),
         10 | 12 if !has_chip => Some(Floor::Casino),
         _ => None,
@@ -288,6 +300,27 @@ pub(super) fn check(esm: &crate::EsmIndex) {
         });
     }
     assert!(assigned);
+    let briefing = info(0x1418c2);
+    for (quest, task) in [(HOUSE_FOUR, 50), (INVESTIGATION, 1)] {
+        let mut assigned = false;
+        for script in briefing.result_scripts.iter().chain(&briefing.end_scripts) {
+            super::dialogue::effects(script, |op, q, index| {
+                assigned |= op == openbryo_world::script::FN_SET_OBJECTIVE_DISPLAYED
+                    && q == quest
+                    && index == Some(task);
+            });
+        }
+        assert!(assigned);
+        let objective = esm.quests[&quest]
+            .objectives
+            .iter()
+            .find(|o| o.index == task)
+            .unwrap();
+        assert!(objective.target_refs.contains(&0x127954));
+        assert!(objective.target_refs.contains(&PENTHOUSE_LIFT));
+    }
+    assert!(info(0x14188f).follow_up_infos.contains(&0x1418c2));
+    assert!(briefing.linked_topics.contains(&info(0x14ead3).dial_id));
     for info in [0x1564fa, 0x15827c] {
         assert!(dialogue.topic_infos[&DEMONSTRATION].iter().any(|&index| {
             let line = &dialogue.infos[index];
@@ -324,6 +357,8 @@ fn the_house_meeting_precedes_chip_recovery_and_return() {
     assert_eq!(house_destination(25, false), None);
     assert_eq!(house_destination(40, true), Some(Floor::Casino));
     assert_eq!(house_destination(45, false), Some(Floor::Penthouse));
+    assert_eq!(house_destination(50, false), Some(Floor::Casino));
+    assert_eq!(house_destination(52, false), Some(Floor::Penthouse));
 }
 
 #[test]

@@ -39,6 +39,7 @@ pub(super) struct Pilot {
     combat: Combat,
     nellis: nellis::Nellis,
     republic: republic::Road,
+    house_investigation: Option<republic::omertas::Investigation>,
     kings: Option<kings::Observation>,
     demo: lucky38::Demonstration,
     visit: fort::Visit,
@@ -82,6 +83,10 @@ fn row(current: usize, wanted: usize, accept: i32) -> InputFrame {
 }
 
 impl Pilot {
+    pub(super) fn observe_omertas(&mut self, v: &View<'_>, frame: u64) -> Result<(), String> {
+        republic::omertas::observe(v, frame, &mut self.house_investigation)
+    }
+
     pub(super) fn decide(
         &mut self,
         plan: &Plan,
@@ -252,7 +257,7 @@ impl Pilot {
                 if let Some((_, _, rid)) = self.goal.filter(|(qid, _, _)| *qid == id) {
                     if matches!(
                         q.edid.as_str(),
-                        "VMQHouse1" | "VMQHouse3" | "VMQYesMan01" | "VMQ02" | "VMQ05"
+                        "VMQHouse1" | "VMQHouse3" | "VMQHouse4" | "VMQYesMan01" | "VMQ02" | "VMQ05"
                     ) {
                         if let Some(pad) = lucky38::prompt(v, rid, m)? {
                             return Ok(Some(pad));
@@ -422,9 +427,10 @@ impl Pilot {
                         (id, v.rpg.container_contents.get(&id))
                     }
                 };
-                if let Some(item) =
-                    republic::journal(rid).filter(|_| v.esm.quests[&id].edid == "VMQ05")
-                {
+                if let Some(item) = republic::journal(rid).filter(|_| {
+                    v.esm.quests[&id].edid == "VMQ05"
+                        || (lucky38::investigating(v, id) && rid == republic::omertas::DESK)
+                }) {
                     if !self.goal.is_some_and(|(_, _, target)| target == rid)
                         || loot.active_pane != 0
                         || v.rpg.item_count(item) != 0
@@ -636,6 +642,7 @@ impl Pilot {
             });
         let sneak = crawl
             || republic::looking_for_journal(v, q)
+            || (lucky38::investigating(v, id) && republic::omertas::at_desk(v))
             || (q.edid == "VMQ01"
                 && active(v, id, 34)
                 && w.scene.is_interior
