@@ -16032,8 +16032,7 @@ fn main() {
                                         make_audio_listener(player, hour),
                                     );
                                 }
-                                // Quest progress (VCG02) comes from the object / quest scripts run by
-                                // `on_destruction_damage`; only the hit feedback is shown here.
+                                // The object script owns progression. The HUD only reports the impact.
                                 let msg = if lang.is_zh() { "目标已击碎".to_string() } else { toast };
                                 hitmarker = Some((msg.clone(), false, false, now + 0.55));
                                 toast_msg = Some((msg, now + 2.8));

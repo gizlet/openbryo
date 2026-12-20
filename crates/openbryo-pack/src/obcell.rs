@@ -3262,7 +3262,10 @@ mod tests {
                 owner_id: None,
                 markers: Vec::new(),
             }],
-            target_bottles: Vec::new(),
+            target_bottles: vec![TargetBottleInstance {
+                form_id: 90, base_id: 42, name: "test prop".into(), pos: Vec3::ZERO,
+                aabb: Aabb::EMPTY, batches: Vec::new(),
+            }],
             navmeshes: vec![NavMeshRecord {
                 form_id: 0x0010_8724,
                 version: 11,
@@ -3326,6 +3329,8 @@ mod tests {
         assert_eq!(stored_len, raw_bytes.len());
         let dec = decode_scene(&bytes).unwrap();
         assert_eq!(dec.name, "TestCell");
+        assert_eq!(dec.target_bottles[0].form_id, 90);
+        assert_eq!(dec.target_bottles[0].base_id, 42);
         assert_eq!(dec.batches.len(), 1);
         assert_eq!(dec.batches[0].indices, vec![0, 1, 2]);
         assert_eq!(dec.doors.len(), 1);
