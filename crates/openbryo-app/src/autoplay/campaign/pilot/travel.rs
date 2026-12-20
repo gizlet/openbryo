@@ -47,6 +47,13 @@ fn caravan(
                     0.0
                 };
         }
+        // Get all the way to the western shoulder before turning north-east.
+        // Cutting this bend early exposes the player to fire at the pumps.
+        let radius = if rid == BOULDER[0] {
+            radius.min(160.)
+        } else {
+            radius
+        };
         if dist(w.player.foot_pos, pos) >= radius {
             return Ok(Some((rid, Goal::Reach(pos))));
         }

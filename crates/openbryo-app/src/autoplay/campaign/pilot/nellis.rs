@@ -9,6 +9,52 @@ const GUARD: u32 = 0x000f_f57c;
 const RAQUEL: u32 = 0x000f_f269;
 const PEARL: u32 = 0x000f_f26b;
 const DOCTOR: u32 = 0x000f_f267;
+const PETE: u32 = 0x000f_f26c;
+// (actor, successful prompt, minimum Medicine). Low-skill attempts use
+// different messages and are never treated as valid operations.
+const PATIENTS: [(u32, u32, u8); 3] = [
+    (0x0010_09f6, 0x0010_09d0, 40),
+    (0x0010_09f5, 0x0010_09fe, 50),
+    (0x0010_09f4, 0x0010_09ff, 60),
+];
+
+fn local(v: &View<'_>, actor: u32, name: &str) -> Option<f32> {
+    let placed = v.esm.persistent_actors.get(&actor)?;
+    let script = v.esm.resolve_object_script(placed.base_id)?;
+    let slot = v.esm.scripts.get(&script)?.find_var_index(name)?;
+    Some(
+        v.rpg
+            .script_locals
+            .get(&(actor, slot))
+            .copied()
+            .unwrap_or_default(),
+    )
+}
+
+pub(super) fn prompt(
+    v: &View<'_>,
+    target: u32,
+    m: &crate::MessageBoxState,
+) -> Option<super::InputFrame> {
+    use openbryo_gfx::sdl::CONTROLLER_BUTTON_A;
+    let &(_, message, threshold) = PATIENTS.iter().find(|&&(rid, _, _)| rid == target)?;
+    let record = v.esm.messages.get(&message)?;
+    if v.rpg.skill(crate::Skill::Medicine) < threshold
+        || local(v, target, "PlayerMayAttempt") != Some(1.)
+        || record.cleaned_desc() != m.body
+        || local(v, target, "BoomerHealed") != Some(0.)
+    {
+        return None;
+    }
+    let choice = m.button_indices.iter().position(|&id| id == 1)?;
+    if m.buttons.get(choice) != record.buttons.get(1) {
+        return None;
+    }
+    if choice == m.selected {
+        println!("[route] clinic patient={target:08X} message={message:08X} skill={threshold}");
+    }
+    Some(super::row(m.selected, choice, CONTROLLER_BUTTON_A))
+}
 
 #[derive(Default)]
 pub(super) struct Nellis {
@@ -84,7 +130,31 @@ impl Nellis {
             return Ok(None);
         }
         let rid = match objective {
-            25 => DOCTOR,
+            25 => {
+                let side = v
+                    .esm
+                    .find_quest_by_edid("VFreeformNellis")
+                    .ok_or("Missing Nellis dialogue")?;
+                let access = super::super::variable(v.esm, side.form_id, "iMedicineManActive")?;
+                let medicine = v.rpg.skill(crate::Skill::Medicine);
+                if v.rpg
+                    .script_locals
+                    .get(&access)
+                    .copied()
+                    .unwrap_or_default()
+                    == 0.
+                {
+                    DOCTOR
+                } else if let Some(&(patient, _, _)) = PATIENTS.iter().find(|&&(actor, _, need)| {
+                    medicine >= need
+                        && local(v, actor, "BoomerHealed") == Some(0.)
+                        && !v.rpg.dead_actors.contains(&actor)
+                }) {
+                    patient
+                } else {
+                    PETE
+                }
+            }
             30 | 55 => PEARL,
             35 | 50 => 0x000f_f26a, // Loyal
             _ => return Ok(None),
@@ -100,6 +170,7 @@ pub(super) fn dialogue_priority(topic: &str) -> u8 {
         | "VFreeformNellisNellisPearlTopic010"
         | "VFreeformNellisNellisPearlTopic016" => 14,
         "VFreeformNellisNellisArgyllTopic001" | "VFreeformNellisNellisArgyllTopic003" => 12,
+        "VFreeformNellisNellisPeteTopic001" | "VFreeformNellisNellisPeteTopic005" => 12,
         _ => 0,
     }
 }
@@ -116,6 +187,16 @@ pub(super) fn check(esm: &crate::EsmIndex) {
         .objectives
         .iter()
         .any(|o| o.index == 25 && o.target_refs.contains(&DOCTOR)));
+    for (actor, prompt, _) in PATIENTS {
+        let npc = &esm.persistent_actors[&actor];
+        let script = &esm.scripts[&esm.resolve_object_script(npc.base_id).unwrap()];
+        assert!(script.find_var_index("BoomerHealed").is_some());
+        assert!(script.find_var_index("PlayerMayAttempt").is_some());
+        assert!(esm.messages[&prompt]
+            .buttons
+            .get(1)
+            .is_some_and(|text| !text.trim().is_empty()));
+    }
     let db = esm.dialogue();
     for id in [0x1048b4, 0xff779, 0x1050fd, 0x14392c, 0x1050ea] {
         let info = db.infos.iter().find(|i| i.form_id == id).unwrap();
