@@ -25,6 +25,19 @@ Use raw data or a fresh v35 bake for campaign acceptance. Verify `door_bases.bin
 
 Install a v35-capable runtime before switching data. Keep the previous pack and saves for rollback. The runtime reads v13–34 but cannot recover fields absent from an older bake. v34 introduced NPC and creature death-item lists (`INAM`) and placed talking activators in baked scenes. For example, v33 introduced terminal result operands, menu and message conditions, race flags and actor seek directories. Some v33 indexes have an optional `OBEMO01` response table. Without it, the corresponding emotion queries remain unavailable. Rebuild from the original assets to exercise the complete data path.
 
+## Isolated device checks
+
+Use raw input and repeat with a fresh standalone bake. Packs created before scripted placements were retained can have the same v35 number but lack both linked objects.
+
+```sh
+OPENBRYO_DATA="$DATA" cargo test --locked --release -p openbryo-app \
+  --test linked_devices -- --ignored --nocapture
+OPENBRYO_DATA="$RUNS/packed" OPENBRYO_BALLAST_SAVE="$BEFORE_DEPLOYMENT" \
+  cargo test --locked --release -p openbryo-app --test linked_devices -- --ignored --nocapture
+```
+
+For the second run, set `BEFORE_DEPLOYMENT` to an unmodified save with objective 40 of VMS15 active, both ballasts and the detonator. The test reads the save and uses its inventory. Without a save, it constructs a test inventory after checking that an empty one cannot activate the devices. Both runs load two tiles directly, decline the first prompt, confirm both placements, round-trip the state through save serialization and test the firing trigger on both sides of its boundary. They verify the scripts and placement geometry. Dive controls, the visible animation and campaign progression require separate controller runs.
+
 ## Controller runs
 
 ```sh

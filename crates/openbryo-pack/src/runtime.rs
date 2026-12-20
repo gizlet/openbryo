@@ -939,6 +939,23 @@ impl PackedDataset {
         Ok(Some(self.load_scene_entry_filtered(entry, is_enabled)?))
     }
 
+    /// Decode directly to a streamable chunk. Collision indexing and draw
+    /// statistics belong to the assembled window, not its individual pieces.
+    pub fn load_exterior_chunk_filtered(
+        &self,
+        world_edid: &str,
+        gx: i32,
+        gy: i32,
+        is_enabled: impl Fn(u32) -> bool,
+    ) -> Result<Option<CellChunk>> {
+        let Some(entry) = self.find_exterior_tile(world_edid, gx, gy) else {
+            return Ok(None);
+        };
+        let path = self.resolve_pack_file(&format!("cells/{}.obcell", entry.key));
+        let bytes = fs::read(path)?;
+        crate::obcell::decode_chunk(&bytes, self.statics.as_ref(), &is_enabled, (gx, gy)).map(Some)
+    }
+
     /// Open the requested exterior window, decoding the largest packed cells
     /// first. Only the independent CPU tile reads can run concurrently. Keep the
     /// non-Unix fallback serial because cloned static archive handles share a cursor.
@@ -961,9 +978,7 @@ impl PackedDataset {
             std::cmp::Reverse(self.find_exterior_tile(world_edid, x, y).map(|e| e.byte_len))
         });
         let mut tiles = decode_window(&grids, workers, |(x, y)| {
-            Ok(self
-                .load_exterior_tile_filtered(world_edid, x, y, &is_enabled)?
-                .map(|scene| CellChunk::from_tile_scene((x, y), scene)))
+            self.load_exterior_chunk_filtered(world_edid, x, y, &is_enabled)
         })?;
         WorldStreamer::open_with_tile_loader(
             esm,
@@ -1244,6 +1259,85 @@ mod tests {
     use crate::manifest::PackManifest;
     use crate::obidx::write_esm_index_file;
     use crate::{PACK_DIR_NAME, PACK_SCHEMA_VERSION};
+
+    #[test]
+    #[ignore = "requires full standalone OPENBRYO_DATA"]
+    fn streaming_chunks_match_complete_tiles_in_the_supplied_world() {
+        use openbryo_world::rpg::RpgState;
+        let ds = PackedDataset::try_open(std::env::var_os("OPENBRYO_DATA").unwrap())
+            .unwrap()
+            .unwrap();
+        let esm = ds.load_esm_index().unwrap();
+        let state = RpgState::new_game(&esm);
+        let enabled = |id| state.is_ref_enabled(&esm, id);
+        let world = "WastelandNV";
+        for center in [(-18, 0), (18, 14), (16, 16)] {
+            let mut cache = NifCache::new();
+            let (_, expected) = WorldStreamer::open_with_tile_loader(
+                &esm,
+                world,
+                center.0,
+                center.1,
+                1,
+                &mut cache,
+                0,
+                |x, y| {
+                    Ok(ds
+                        .load_exterior_tile_filtered(world, x, y, enabled)?
+                        .map(|scene| CellChunk::from_tile_scene((x, y), scene)))
+                },
+            )
+            .unwrap();
+            let (_, actual) = ds
+                .open_exterior_window_filtered(&esm, world, center, 1, &mut cache, enabled)
+                .unwrap();
+            assert_eq!(
+                actual.collider.terrain().cells(),
+                expected.collider.terrain().cells()
+            );
+            assert_eq!(actual.collider.raw_grid(), expected.collider.raw_grid());
+            assert_eq!(
+                actual.collider.large_triangle_count(),
+                expected.collider.large_triangle_count()
+            );
+            assert_eq!(actual.collider.min_z(), expected.collider.min_z());
+            assert_eq!(
+                actual.collider.triangle_count(),
+                expected.collider.triangle_count()
+            );
+            for (a, b) in actual
+                .collider
+                .raw_triangles()
+                .iter()
+                .zip(expected.collider.raw_triangles())
+            {
+                assert_eq!(
+                    (a.v0, a.v1, a.v2, a.havok_material, a.refr_form_id),
+                    (b.v0, b.v1, b.v2, b.havok_material, b.refr_form_id)
+                );
+            }
+            assert_eq!(actual.stats.total_vertices, expected.stats.total_vertices);
+            assert_eq!(actual.stats.draw_calls, expected.stats.draw_calls);
+            assert_eq!(actual.stats.total_triangles, expected.stats.total_triangles);
+            assert!(actual
+                .actors
+                .iter()
+                .map(|a| a.form_id)
+                .eq(expected.actors.iter().map(|a| a.form_id)));
+            assert!(actual
+                .activators
+                .iter()
+                .map(|a| a.form_id)
+                .eq(expected.activators.iter().map(|a| a.form_id)));
+            println!(
+                "{center:?}: {} cells, {} collision triangles, {} draws, {} actors",
+                actual.stats.cells_loaded,
+                actual.collider.triangle_count(),
+                actual.stats.draw_calls,
+                actual.actors.len()
+            );
+        }
+    }
 
     #[test]
     fn parallel_windows_load_each_requested_grid_once_and_propagate_errors() {
