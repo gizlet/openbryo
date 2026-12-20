@@ -4146,14 +4146,12 @@ fn eval_condition_inner(
                 })?;
             flag(voice == cond.param1)
         }
-        CTDA_GET_IN_CELL | CTDA_GET_IN_CELL_PARAM => {
-            let who = if cond.func_id == CTDA_GET_IN_CELL_PARAM && cond.param2 != 0 {
-                cond.param2
-            } else {
-                subj_ref
-            };
-            if cond.param1 == 0 { return None; }
-            flag(location(who)?.cell? == cond.param1)
+        CTDA_GET_IN_CELL => flag(location(subj_ref)?.in_cell(esm, cond.param1)?),
+        CTDA_GET_IN_CELL_PARAM => {
+            // Original QSTA conditions can leave the reference operand null
+            // and select the player explicitly via Run On Reference instead.
+            let who = if cond.param2 != 0 { cond.param2 } else { subj_ref };
+            flag(location(who)?.in_cell_param(esm, cond.param1)?)
         }
         CTDA_IS_IN_INTERIOR => {
             if subj_is_player {
@@ -6170,6 +6168,7 @@ pub struct EsmIndex {
     pub loaded_plugins: Vec<String>,
     dial_grup: Option<ByteSpan>,
     dialogue_cache: OnceLock<DialogueDatabase>,
+    pub(crate) cell_edids: OnceLock<crate::location::CellEdids>,
 }
 
 /// Summary returned by [`EsmIndex::apply_plugin`] when overlaying a Bethesda `.esp` / `.esm` plugin.
@@ -7053,6 +7052,7 @@ impl EsmIndex {
             loaded_plugins: vec![master_name],
             dial_grup,
             dialogue_cache: OnceLock::new(),
+            cell_edids: OnceLock::new(),
         };
         index.retain_destruction_statics();
         Ok(index)
@@ -7341,6 +7341,7 @@ impl EsmIndex {
             loaded_plugins: vec![master_name],
             dial_grup,
             dialogue_cache,
+            cell_edids: OnceLock::new(),
         }
     }
 
@@ -9641,6 +9642,8 @@ impl EsmIndex {
         disk_path: Option<PathBuf>,
         bytes: &[u8],
     ) -> Result<PluginApplyReport> {
+        // A CELL or WRLD overlay can add or rename cells in a running index.
+        self.cell_edids.take();
         let plugin_slot = self.loaded_plugins.len().min(254) as u8;
         let plugin_idx = self.plugin_paths.len().min(254) as u8;
         let mut header_info = PluginHeaderInfo::default();
@@ -23751,6 +23754,30 @@ mod tests {
 
     fn condition(func_id: u16, param1: u32, comp_val: f32) -> Condition {
         Condition { operator: 0, comp_val, func_id, param1, param2: 0, run_on: 0, reference: 0 }
+    }
+
+    #[test]
+    fn cell_editor_id_cache_tracks_plugin_renames_and_new_form_ids() {
+        use crate::location::ReferenceLocation;
+        let temp = std::env::temp_dir().join(format!("cell-edids-{}.esm", std::process::id()));
+        let cell = |id, name: &[u8]| rec(b"CELL", 0, id,
+            &[sub(b"EDID", name), sub(b"DATA", &[1])].concat());
+        std::fs::write(&temp, [rec(b"TES4", 0, 0, &[]),
+            grup(b"CELL", 0, &[cell(101,b"Group\0"),cell(102,b"GroupRoom\0")].concat())].concat()).unwrap();
+        let mut esm = EsmIndex::open(&temp).unwrap();
+        std::fs::remove_file(temp).unwrap();
+        let location = |id| ReferenceLocation::at(None, Some(id), None, None);
+        assert_eq!(location(102).in_cell(Some(&esm), 101), Some(true));
+        let header = rec(b"TES4", 0, 0, &sub(b"MAST", format!("{}\0", esm.loaded_plugins[0]).as_bytes()));
+        let plugin = [header, grup(b"CELL", 0, &[
+            cell(102,b"DifferentRoom\0"), cell(0x0100_0001,b"gRoUpOther\0")
+        ].concat())].concat();
+        esm.merge_plugin_bytes("rooms.esp", &plugin).unwrap();
+        assert_eq!(location(102).in_cell(Some(&esm), 101), Some(false));
+        assert_eq!(location(0x0100_0001).in_cell(Some(&esm), 101), Some(true));
+        assert_eq!(location(102).in_cell(None, 102), Some(true));
+        assert_eq!(location(102).in_cell(None, 101), None);
+        assert_eq!(location(0).in_cell(Some(&esm), 101), None);
     }
 
     #[test]
