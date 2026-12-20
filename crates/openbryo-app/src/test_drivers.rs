@@ -488,11 +488,13 @@ pub(crate) fn run_test_rpg(
     let mut killed_hit = None;
     for _ in 0..10 {
         shots += 1;
-        if let Some(hit) = fire_hitscan_shot(
+        if let ShotOutcome::Actor(hit) = fire_hitscan_shot_with_esm(
             eye,
             aim_dir,
             weap.base_damage as f32,
             2000.0,
+            false,
+            Some(esm),
             &src_scene,
             &mut runtimes,
             &mut rpg,

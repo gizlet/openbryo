@@ -7502,12 +7502,20 @@ impl EsmIndex {
     /// links, cycles and invalid non-list INAMs cannot generate items.
     pub fn actor_death_item(&self, base: u32, level: u32, reference: u32) -> Option<u32> {
         let mut current = base;
-        for step in 0..8 {
-            let (id, flags, template) = if let Some(id) = self.resolve_leveled_npc(current, level, reference ^ step, 4) {
+        for step in 0u32..8 {
+            // NPC assembly seeds its first TPLT lookup at step zero as well.
+            let seed = reference ^ step.saturating_sub(1);
+            let (id, flags, template) = if let Some(id) = self.resolve_leveled_npc(current, level, seed, 4) {
                 let npc = self.npcs.get(&id)?;
                 (id, npc.stats.template_flags, npc.template_id)
             } else {
-                let id = self.resolve_leveled_creature_for_level(current, level, reference, 4)?;
+                // An unresolved placed LVLC uses its level. A CREA's TPLT
+                // follows the same nested list order as resolve_creature.
+                let id = if step == 0 {
+                    self.resolve_leveled_creature_for_level(current, level, reference, 4)?
+                } else {
+                    self.resolve_leveled_creature(current, 4)?
+                };
                 let creature = self.creatures.get(&id)?;
                 (id, creature.stats.template_flags, creature.template_id)
             };
@@ -23452,6 +23460,16 @@ mod tests {
             form_id: 603, edid: String::new(), entries: vec![601], entry_levels: vec![1],
         });
         assert_eq!(esm.actor_death_item(602, 1, 9), Some(702));
+        esm.leveled_npcs.insert(505, LeveledNpcRecord {
+            form_id: 505, edid: String::new(), flags: 0,
+            entries: vec![
+                LeveledNpcEntry { level: 1, npc_id: 501, count: 1 },
+                LeveledNpcEntry { level: 2, npc_id: 503, count: 1 },
+            ],
+        });
+        esm.npcs.get_mut(&502).unwrap().template_id = Some(505);
+        assert_eq!(esm.actor_death_item(502, 1, 9), Some(701));
+        assert_eq!(esm.actor_death_item(502, 2, 9), None);
 
         let remap = FormIdRemapper { master_map: vec![0], plugin_slot: 3 };
         let mut report = PluginApplyReport::default();

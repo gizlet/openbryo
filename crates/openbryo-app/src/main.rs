@@ -132,8 +132,8 @@ use openbryo_world::director::{
     ScriptDirector,
 };
 use openbryo_world::gameplay::{
-    detonate_active_explosives_for_owner, detonate_placed_explosives_for_owner, npc_offers_repair,
-    lock_label, required_lockpick_skill, step_explosives, step_placed_explosives, throw_dynamite,
+    detonate_active_explosives_for_owner_with_esm, detonate_placed_explosives_for_owner, npc_offers_repair,
+    lock_label, required_lockpick_skill, step_explosives_with_esm, step_placed_explosives, throw_dynamite,
     throw_explosive_from_esm, ActiveDynamite, BarterActionOutcome, BarterPane, BarterSession,
     CampfireCraftSession, CraftOutcome, CraftStationKind, ExplosionEffect, ExplosiveKind,
     LockpickOutcome, LockpickSession, LockpickTargetKind, NpcRepairOutcome, NpcRepairSession,
@@ -174,7 +174,7 @@ use openbryo_world::radiant::{
 use openbryo_world::rpg::{
     actor_perception, collect_hostile_compass_bearings, compute_base_skill,
     compute_dialogue_camera_target, compute_stealth_state_full, evaluate_scene_cell_respawn,
-    fire_hitscan_shot, fire_player_volley, step_actors_ai,
+    fire_hitscan_shot_with_esm, fire_player_volley, step_actors_ai,
     sync_actor_enable_states, ActorAiState,
     ActorRenderPose, ActorRuntime, DialogueSession, ItemCategory, Perk, RpgState, ShotOutcome,
     Skill, StealthMovementKind, StealthState, StimpakOutcome, Trait, UseItemOutcome,
@@ -17699,7 +17699,8 @@ fn main() {
                     openbryo_world::portal::SpawnOutcome::Actor(_) => spawned_any_actor = true,
                     openbryo_world::portal::SpawnOutcome::Explosion { expl_id, pos } => {
                         if let Some(ex) = esm.explosions.get(&expl_id) {
-                            let det = openbryo_world::gameplay::detonate_dynamite_ex(
+                            let det = openbryo_world::gameplay::detonate_dynamite_with_esm(
+                                Some(&esm),
                                 pos,
                                 ex.radius.max(1.0),
                                 ex.damage,
@@ -18021,7 +18022,8 @@ fn main() {
                     runtimes,
                     &mut rpg,
                 );
-                rem_dets.extend(detonate_active_explosives_for_owner(
+                rem_dets.extend(detonate_active_explosives_for_owner_with_esm(
+                    Some(&esm),
                     owner_ref,
                     &mut active_dynamites,
                     scene,
@@ -18515,7 +18517,8 @@ fn main() {
             }
 
             // Step flying/bouncing explosives, proximity mines & AOE fireball detonations!
-            let exp_events = step_explosives(
+            let exp_events = step_explosives_with_esm(
+                Some(&esm),
                 dt_sim,
                 &mut active_dynamites,
                 scene,
