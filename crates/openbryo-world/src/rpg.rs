@@ -2354,6 +2354,7 @@ impl RpgState {
             }
             self.equipped_weapon = Some(form_id);
             self.weapon_holstered = false;
+            self.record_item_use(crate::script::PLAYER_REF_ID, form_id, false);
             self.chamber_on_equip(esm, weap);
             self.refresh_modifiers(esm);
             return UseItemOutcome::EquippedWeapon(name);
@@ -2366,6 +2367,7 @@ impl RpgState {
                 return UseItemOutcome::UnequippedArmor(name);
             }
             self.equipped_armor = Some(form_id);
+            self.record_item_use(crate::script::PLAYER_REF_ID, form_id, false);
             let _ = self.sync_armor_disguise(esm);
             self.refresh_modifiers(esm);
             return UseItemOutcome::EquippedArmor(name);
@@ -3209,6 +3211,18 @@ impl RpgState {
         } else {
             format!("Crafted {crafted_name} at campfire")
         }
+    }
+
+    /// Publish an actual action before its scripts and effect conditions are evaluated.
+    pub(crate) fn record_item_use(&mut self, actor: u32, base: u32, activated: bool) {
+        if actor == 0 || base == 0 {
+            return;
+        }
+        let added_lists = self.dynamic_form_lists.iter()
+            .filter_map(|(&id, items)| items.contains(&base).then_some(id))
+            .collect();
+        let event = openbryo_formats::factions::ItemUse { base, activated, added_lists };
+        std::sync::Arc::make_mut(&mut self.world_snapshot).condition_frame_mut().item_uses.insert(actor, event);
     }
 
     pub fn build_condition_context(
@@ -7624,6 +7638,112 @@ mod tests {
         rpg.actor_dispositions.insert(201, 77);
         assert_eq!(query(&rpg, &esm, 76, PLAYER_REF_ID, 0, 77.0), Some(true));
         assert_eq!(query(&rpg, &esm, 76, 303, 0, 77.0), None);
+    }
+
+    #[test]
+    fn ctda_item_use_and_attack_events_are_actor_local_and_expire() {
+        use crate::director::ScriptDirector;
+        use crate::radiant::RadiantAiState;
+        use openbryo_formats::esm::{eval_condition_with_esm, BaseObject, Condition, FormListRecord};
+        let mut esm = ts::esm_with(vec![ts::npc(201, &[], 0, false, None)]);
+        esm.base_objects.insert(301, BaseObject {
+            form_id: 301, sig: *b"TACT", edid: String::new(), full_name: String::new(),
+            desc: String::new(), model: None, alt_textures: Vec::new(), open_sound_id: None,
+            close_sound_id: None, script_id: None, furn_marker_flags: 0,
+        });
+        esm.form_lists.insert(401, FormListRecord { form_id: 401, edid: String::new(), entries: vec![301] });
+        let scene = combat_scene(vec![ts::actor(201, Vec3::ZERO, None)]);
+        let mut rpg = RpgState::default();
+        rpg.dynamic_form_lists.insert(402, vec![301]);
+        let mut radiant = RadiantAiState::new(&scene, &esm);
+        let mut actors = ActorRuntime::from_scene_actors(&scene.actors, &rpg);
+        let mut dir = ScriptDirector::new();
+        let query = |rpg: &RpgState, func_id, param1, run_on, comp_val| {
+            let ctx = rpg.build_condition_context(201, None, false, None);
+            let c = Condition { operator: 0, func_id, param1, param2: 0, comp_val, run_on, reference: 0 };
+            eval_condition_with_esm(&c, &ctx, &esm)
+        };
+        dir.refresh_world_snapshot(&scene, &esm, &mut rpg, &radiant, &actors, Vec3::ZERO, false);
+        assert_eq!(query(&rpg, 433, 0x2a, 0, 1.0), Some(true));
+        assert_eq!(query(&rpg, 81, 0, 0, 0.0), None);
+        assert_eq!(query(&rpg, 81, 0, 1, 0.0), Some(true));
+        dir.on_activate(302, 301, PLAYER_REF_ID, &scene, &esm, &mut rpg, &mut radiant, &mut actors, Vec3::ZERO, 0.0);
+        for id in [301, 401, 402] {
+            assert_eq!(query(&rpg, 246, id, 1, 1.0), Some(true));
+            assert_eq!(query(&rpg, 246, id, 0, 0.0), None);
+        }
+        assert_eq!(query(&rpg, 246, 999, 1, 0.0), None);
+        assert_eq!(query(&rpg, 247, 0x16, 1, 1.0), Some(true));
+        assert_eq!(query(&rpg, 247, 0x15, 1, 0.0), Some(true));
+        assert_eq!(query(&rpg, 247, 0xff, 1, 0.0), None);
+        assert_eq!(query(&rpg, 259, 0, 1, 1.0), Some(true));
+        dir.on_item_equip(ts::WEAP_PISTOL, 201, &scene, &esm, &mut rpg, &mut radiant, &mut actors, Vec3::ZERO, 0.0);
+        assert_eq!(query(&rpg, 247, 0x28, 0, 1.0), Some(true));
+        assert_eq!(query(&rpg, 259, 0, 0, 0.0), Some(true));
+        dir.on_hit(201, 201, PLAYER_REF_ID, None, &scene, &esm, &mut rpg, &mut radiant, &mut actors, Vec3::ZERO, 0.0);
+        assert_eq!(query(&rpg, 63, 0, 0, 1.0), Some(true));
+        assert_eq!(query(&rpg, 63, 0, 1, 0.0), None);
+        dir.refresh_world_snapshot(&scene, &esm, &mut rpg, &radiant, &actors, Vec3::ZERO, false);
+        for (id, arg, run_on) in [(63, 0, 0), (246, 301, 1), (247, 0x28, 0), (259, 0, 1)] {
+            assert_eq!(query(&rpg, id, arg, run_on, 0.0), None);
+        }
+    }
+
+    #[test]
+    fn ctda_motion_and_weather_require_live_observations() {
+        use crate::actors::ActorAnimKind;
+        use crate::director::ScriptDirector;
+        use crate::physics::PlayerController;
+        use crate::radiant::RadiantAiState;
+        use openbryo_formats::esm::{eval_condition, Condition};
+        let esm = ts::esm_with(Vec::new());
+        let mut scene = combat_scene(vec![ts::actor(201, Vec3::ZERO, None)]);
+        let rpg = RpgState::default();
+        let radiant = RadiantAiState::new(&scene, &esm);
+        let mut actors = ActorRuntime::from_scene_actors(&scene.actors, &rpg);
+        let mut dir = ScriptDirector::new();
+        let mut player = PlayerController::spawn_grounded(Vec3::ZERO, 0.0, 0.0, true, true, &scene.collider);
+        let sample = |dir: &ScriptDirector, scene: &Scene, actors: &[ActorRuntime], pos| {
+            let mut state = RpgState::default();
+            dir.refresh_world_snapshot(scene, &esm, &mut state, &radiant, actors, pos, false);
+            state.build_condition_context(201, None, false, None)
+        };
+        let query = |ctx: &ConditionContext, func_id, run_on| {
+            eval_condition(&Condition {
+                operator: 0, func_id, param1: 0, param2: 0, comp_val: 1.0, run_on, reference: 0,
+            }, ctx)
+        };
+        let ctx = sample(&dir, &scene, &actors, Vec3::ZERO);
+        assert_eq!(query(&ctx, 287, 0), None);
+        assert_eq!(query(&ctx, 185, 0), Some(false));
+        for id in [62, 185, 287] {
+            assert_eq!(query(&ctx, id, 1), None);
+        }
+        player.grounded = true;
+        player.foot_pos = Vec3::new(2.5, 0.0, 0.0);
+        dir.sample_player_motion(&player, Vec3::ZERO, 0.01);
+        dir.raining = Some(false);
+        actors[0].anim.set_base_clip(ActorAnimKind::Run, "run", true, 0.0);
+        let ctx = sample(&dir, &scene, &actors, player.foot_pos);
+        assert_eq!(query(&ctx, 287, 0), Some(true));
+        assert_eq!(query(&ctx, 287, 1), Some(true));
+        assert_eq!(query(&ctx, 185, 1), Some(false));
+        assert_eq!(query(&ctx, 62, 0), Some(false));
+        scene.water = Some(crate::scene::WaterPlane {
+            min_x: -20.0, max_x: 20.0, min_y: -20.0, max_y: 20.0, height: 150.0, water_id: None,
+        });
+        dir.raining = Some(true);
+        player.is_swimming = true;
+        dir.sample_player_motion(&player, Vec3::ZERO, 0.01);
+        let ctx = sample(&dir, &scene, &actors, player.foot_pos);
+        assert_eq!(query(&ctx, 185, 0), None);
+        assert_eq!(query(&ctx, 185, 1), Some(true));
+        assert_eq!(query(&ctx, 287, 1), Some(false));
+        assert_eq!(query(&ctx, 62, 0), Some(true));
+        actors[0].anim.set_base_clip(ActorAnimKind::SwimIdle, "swim", true, 0.0);
+        let ctx = sample(&dir, &scene, &actors, player.foot_pos);
+        assert_eq!(query(&ctx, 185, 0), Some(true));
+        assert_eq!(query(&ctx, 287, 0), Some(false));
     }
 
     #[test]

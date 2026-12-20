@@ -872,6 +872,9 @@ pub struct ScriptDirector {
     pending_arrivals: bool,
     /// Actual gameplay camera, supplied by the renderer before ticking. Unset in headless runs.
     pub first_person: Option<bool>,
+    player_running: Option<bool>,
+    player_swimming: Option<bool>,
+    pub raining: Option<bool>,
     /// Latest resolved VATS shot, cleared by the caller when playback ends.
     vats: Option<VatsConditionState>,
     /// Per `TriggerVolume.form_id` -> set of actor FormIDs currently inside (`PLAYER_REF_ID` + scene actors).
@@ -1547,6 +1550,7 @@ impl ScriptDirector {
         player_pos: Vec3,
         hour: f32,
     ) -> DirectorTickOutput {
+        rpg.record_item_use(actor_ref_id, item_base_id, false);
         let mut out = self.dispatch_item_lifecycle_block(
             BLOCK_ON_EQUIP,
             item_base_id,
@@ -2047,6 +2051,9 @@ impl ScriptDirector {
         player_pos: Vec3,
         hour: f32,
     ) -> DirectorTickOutput {
+        self.player_running = None;
+        self.player_swimming = None;
+        self.raining = None;
         self.trigger_inside.clear();
         self.fired_onload.clear();
         self.in_combat_actors.clear();
@@ -2388,6 +2395,17 @@ impl ScriptDirector {
         }
     }
 
+    /// Observe displacement after collision. Input alone also moves against a wall.
+    pub fn sample_player_motion(&mut self, player: &crate::physics::PlayerController, before: Vec3, dt: f32) {
+        self.player_swimming = player.walk_mode.then_some(player.is_swimming);
+        let delta = player.foot_pos.sub(before);
+        let speed = delta.x.hypot(delta.y) / dt.clamp(0.0001, 0.05);
+        self.player_running = (player.walk_mode && dt > 0.0 && dt.is_finite() && speed.is_finite()).then_some(
+            player.grounded && !player.is_seated && !player.is_swimming && !player.crouching
+                && speed > crate::physics::PLAYER_RUN_THRESHOLD,
+        );
+    }
+
     /// Milestone M12: rebuild `rpg.world_snapshot` from the live scene (perception refreshed
     /// when `refresh_perception`).
     #[allow(clippy::too_many_arguments)]
@@ -2421,6 +2439,7 @@ impl ScriptDirector {
         let frame = snap.condition_frame_mut();
         frame.actors.reserve(runtimes.len() + 1);
         frame.first_person = self.first_person;
+        frame.raining = self.raining;
         frame.vats = self.vats;
         self.sample_trespass(scene, esm, rpg, frame);
         frame
@@ -2472,6 +2491,8 @@ impl ScriptDirector {
                     id,
                     ActorActivity {
                         moving: old_pos.map(|old| old != position),
+                        running: (id == PLAYER_REF_ID).then_some(self.player_running).flatten(),
+                        swimming: (id == PLAYER_REF_ID).then_some(self.player_swimming).flatten(),
                         fleeing,
                         finished_package: prior.and_then(|a| a.finished_package),
                         furniture_ref: furniture,
@@ -2500,6 +2521,20 @@ impl ScriptDirector {
                 let (fx, fy) = crate::radiant::actor_forward_xy(rt.yaw_rad, actor.is_creature);
                 if crate::combat::is_player_side(rpg, actor.form_id) {
                     frame.player_allies.insert(actor.form_id);
+                }
+                // Only an actual swim clip establishes swimming in a water volume.
+                // Actors do not share the player's water-depth state machine.
+                if rt.is_alive_active() && rt.pos.to_array().into_iter().all(f32::is_finite) {
+                    use crate::actors::ActorAnimKind;
+                    let clip = (!rt.anim.base_clip_key.is_empty()).then_some(rt.anim.base_kind);
+                    a.running = clip.map(|kind| kind == ActorAnimKind::Run);
+                    a.swimming = match scene.water_at(rt.pos.x, rt.pos.y) {
+                        None => Some(false),
+                        Some(water) if water.height <= rt.pos.z => Some(false),
+                        Some(water) if water.height.is_finite()
+                            && matches!(clip, Some(ActorAnimKind::SwimIdle | ActorAnimKind::SwimForward)) => Some(true),
+                        _ => None,
+                    };
                 }
                 a.forward_xy = Some([fx, fy]);
                 a.scale = Some(actor.transform.scale * rt.scale_override.clamp(0.1, 10.0));
@@ -2537,6 +2572,7 @@ impl ScriptDirector {
         player_pos: Vec3,
         hour: f32,
     ) -> DirectorTickOutput {
+        rpg.record_item_use(activator_id, base_id, true);
         let mut out = DirectorTickOutput::default();
         let Some(sid) = esm.resolve_object_script(base_id) else {
             return out;
@@ -2730,7 +2766,9 @@ impl ScriptDirector {
                 .and_then(|l| crate::layer3::bptd_part_entry(esm, victim_base_id, false, l))
                 .map(|p| i32::from(p.part_type));
             let frame = std::sync::Arc::make_mut(&mut rpg.world_snapshot).condition_frame_mut();
-            frame.actors.entry(PLAYER_REF_ID).or_default().hit_location = location;
+            let activity = frame.actors.entry(PLAYER_REF_ID).or_default();
+            activity.hit_location = location;
+            activity.attacker = (attacker_id != 0).then_some(attacker_id);
         } else if let Some(rt) = runtimes.iter().find(|rt| rt.form_id == victim_ref_id) {
             use openbryo_formats::factions::{REACTION_ALLY, REACTION_FRIEND};
             let before = rpg.world_snapshot.actors.get(&victim_ref_id);
@@ -2771,6 +2809,7 @@ impl ScriptDirector {
             }
             let activity = world.condition_frame_mut().actors.entry(victim_ref_id).or_default();
             activity.hit_location = part;
+            activity.attacker = (attacker_id != 0).then_some(attacker_id);
             activity.friend_hits = if friendly { activity.friend_hits.saturating_add(1) } else { 0 };
         }
         let mut out = DirectorTickOutput::default();
