@@ -40,7 +40,7 @@ use openbryo_formats::lod::{load_lod_tile_from_vfs, WorldLodCatalog};
 use openbryo_formats::math::Vec3;
 use openbryo_pack::packer::{enumerate_multi_world_plan, PackPlanOptions, PackPreset};
 use openbryo_pack::runtime::PackedDataset;
-use openbryo_world::actors::ActorInstance;
+use openbryo_world::companion::RecruitOutcome;
 use openbryo_world::director::ScriptDirector;
 use openbryo_world::layer3::WeatherEngine;
 use openbryo_world::lod::WorldLodManager;
@@ -398,56 +398,22 @@ pub fn run_test_engine_b2(
     )
     .map_err(|e| format!("initial WastelandNV (-18,0) load failed: {e}"))?;
 
-    // Recruit a synthetic active follower/companion to verify cross-world transfer + SaveData roundtrip
-    let dummy_comp_id = 0x7E00_0042u32;
-    prev_scene.actors.push(ActorInstance {
-        form_id: dummy_comp_id,
-        base_id: 0x0010_4E85,
-        race_id: None,
-        name: "TestFollower".into(),
-        edid: "TestFollower".into(),
-        is_creature: false,
-        is_female: false,
-        services: 0,
-        max_hp: 150.0,
-        attack_damage: 10.0,
-        dt: 0.0,
-        has_ranged_weapon: true, equipped_weapon_id: None, initially_dead: false,
-        loot_items: Vec::new(),
-        transform: openbryo_formats::math::Transform {
-            translation: Vec3::new(-70_850.0, 2_500.0, 8_400.0),
-            rotation: openbryo_formats::math::Mat3::IDENTITY,
-            scale: 1.0,
-        },
-        local_aabb: openbryo_formats::math::Aabb {
-            min: Vec3::new(-16.0, -16.0, 0.0),
-            max: Vec3::new(16.0, 16.0, 128.0),
-        },
-        aabb: openbryo_formats::math::Aabb {
-            min: Vec3::new(-70_866.0, 2_484.0, 8_400.0),
-            max: Vec3::new(-70_834.0, 2_516.0, 8_528.0),
-        },
-        batches: Vec::new(),
-        skin_rig: None,
-        local_height: 128.0,
-        triangle_count: 0,
-        phase: 0.0,
-    });
-    templates.absorb_scene(&prev_scene);
-    let _ = rpg.companions.recruit(
-        esm,
-        dummy_comp_id,
-        0x0010_4E85,
-        false,
-        "TestFollower",
-        "TestFollower",
-        0,
-        "",
-        "WastelandNV",
-        [-70_850.0, 2_500.0, 8_400.0],
-        150.0,
-    );
-    rpg.player_teammates.insert(dummy_comp_id);
+    // A destination can evict every departure template. Recruit a real, enabled
+    // placement that can be rebuilt from the mounted data after such a miss.
+    let companion = prev_scene.actors.iter().filter(|actor| {
+        !actor.initially_dead && actor.triangle_count > 0 && !is_legacy_synthetic_fid(actor.form_id)
+            && rpg.is_ref_enabled(esm, actor.form_id)
+            && esm.persistent_actors.get(&actor.form_id).is_some_and(|meta| {
+                meta.base_id == actor.base_id && meta.is_creature == actor.is_creature
+            })
+    }).min_by_key(|actor| (actor.is_creature, actor.form_id))
+        .ok_or("no enabled persistent actor in the starting scene for cross-world travel")?;
+    let companion_id = companion.form_id;
+    let companion_base = companion.base_id;
+    if rpg.companions.recruit_from_esm_ref(esm, companion_id) != RecruitOutcome::Recruited {
+        return Err(format!("could not recruit starting actor {companion_id:08X}"));
+    }
+    rpg.player_teammates.insert(companion_id);
     let mut prev_runtimes = ActorRuntime::from_scene_actors(&prev_scene.actors, &rpg);
     let mut prev_radiant = RadiantAiState::new_with_portal_graph(&prev_scene, Some(graph.clone()));
 
@@ -621,12 +587,12 @@ pub fn run_test_engine_b2(
             &mut rpg,
             &mut templates,
         );
-        if !transferred.contains(&dummy_comp_id) {
+        if !transferred.contains(&companion_id) {
             return Err(format!("companion failed to transfer into {w_edid}"));
         }
         let pl = rpg
             .world_actors
-            .get(dummy_comp_id)
+            .get(companion_id)
             .ok_or_else(|| format!("companion placement missing after transfer into {w_edid}"))?;
         if !pl.world_edid.eq_ignore_ascii_case(w_edid) {
             return Err(format!(
@@ -634,9 +600,23 @@ pub fn run_test_engine_b2(
                 pl.world_edid
             ));
         }
-        let _ = reconcile_scene_actors(&mut next_scene, esm, &rpg, &mut templates, None, |_, _| None);
-        if !next_scene.actors.iter().any(|a| a.form_id == dummy_comp_id) {
-            return Err(format!("companion not reconciled into {w_edid} scene"));
+        // Exercise a cold arrival once, including on smaller packs that never
+        // naturally fill the template cache. Use the same sources as door travel.
+        if visited_worlds.is_empty() {
+            templates = ActorTemplateCache::new();
+        }
+        let _ = reconcile_scene_actors(
+            &mut next_scene,
+            esm,
+            &rpg,
+            &mut templates,
+            packed.is_none().then_some(vfs),
+            |id, base| packed.and_then(|ds| ds.find_actor_instance_in_packed_cells(esm, id, base)),
+        );
+        if !next_scene.actors.iter().any(|a| {
+            a.form_id == companion_id && a.base_id == companion_base && a.triangle_count > 0
+        }) {
+            return Err(format!("companion {companion_id:08X} not reconciled into {w_edid} scene"));
         }
 
         // SaveData JSON roundtrip check inside child worldspace
@@ -663,7 +643,7 @@ pub fn run_test_engine_b2(
             let rt_rpg = parsed.into_rpg_state(esm);
             let rt_pl = rt_rpg
                 .world_actors
-                .get(dummy_comp_id)
+                .get(companion_id)
                 .ok_or_else(|| format!("SaveData roundtrip lost companion in {w_edid}"))?;
             if !rt_pl.world_edid.eq_ignore_ascii_case(w_edid) {
                 return Err(format!(
