@@ -3,6 +3,7 @@
 use super::{active, dist, target, travel, Goal, Vec3, View};
 use openbryo_formats::esm::{QuestObjective, QuestRecord};
 
+pub(super) mod grant;
 pub(super) mod omertas;
 mod visits;
 pub(super) use omertas::{counteroffer, offer};
@@ -95,21 +96,15 @@ const WEST_ROAD: &[(u32, f32, f32)] = &[
 ];
 
 pub(super) fn on_road(q: &QuestRecord, id: u32) -> bool {
-    (q.edid == "VMQYesMan02" && WEST_ROAD.iter().any(|&(marker, _, _)| marker == id))
-        || q.edid == "VMQ05"
-            && matches!(
-                id,
-                CITY | DELTA
-                    | DAM
-                    | CAMP
-                    | HQ
-                    | GAS
-                    | CHANCE
-                    | RANCH
-                    | CANYON
-                    | GOODSPRINGS
-                    | MEMORIAL
-            )
+    match q.edid.as_str() {
+        "VMQ05" => matches!(
+            id,
+            CITY | DELTA | DAM | CAMP | HQ | GAS | CHANCE | RANCH | CANYON | GOODSPRINGS | MEMORIAL
+        ),
+        "VMQYesMan02" => WEST_ROAD.iter().any(|&(marker, _, _)| marker == id),
+        "VMQHouse6" | "VMQYesMan03" => matches!(id, CITY | DELTA | DAM),
+        _ => false,
+    }
 }
 
 fn landmark(esm: &crate::EsmIndex, id: u32) -> Result<Vec3, String> {
@@ -119,6 +114,32 @@ fn landmark(esm: &crate::EsmIndex, id: u32) -> Result<Vec3, String> {
         .ok_or_else(|| format!("Missing dam road landmark {id:08X}"))
 }
 
+fn road_bend(
+    esm: &crate::EsmIndex,
+    foot: Vec3,
+    route: &[(u32, f32, f32)],
+    state: &mut Option<usize>,
+    label: &str,
+) -> Result<Option<(u32, Goal)>, String> {
+    if state.is_none() && dist(foot, landmark(esm, route[0].0)?) > 2200. {
+        return Ok(None);
+    }
+    let leg = state.get_or_insert(0);
+    while let Some(&(id, dx, dy)) = route.get(*leg) {
+        let anchor = landmark(esm, id)?;
+        let next = Vec3::new(anchor.x + dx, anchor.y + dy, foot.z);
+        if dist(foot, next) > 30. {
+            return Ok(Some((id, Goal::Reach(next))));
+        }
+        println!(
+            "[route] {label} approach leg={} marker={id:08X} foot={foot:?}",
+            *leg
+        );
+        *leg += 1;
+    }
+    Ok(None)
+}
+
 #[derive(Default)]
 pub(super) struct Road {
     dam: Option<usize>,
@@ -126,6 +147,7 @@ pub(super) struct Road {
     assignment: Option<i32>,
     discussion: Option<Discussion>,
     investigation: Option<omertas::Investigation>,
+    protection: Option<grant::Checkpoint>,
     visits: visits::Visits,
     room: Option<(u32, bool)>,
     dose: Option<u32>,
@@ -166,6 +188,14 @@ impl Discussion {
 }
 
 impl super::Pilot {
+    pub(in super::super) fn observe_protection(
+        &mut self,
+        v: &View<'_>,
+        frame: u64,
+    ) -> Result<(), String> {
+        grant::observe(v, frame, &mut self.republic.protection)
+    }
+
     pub(in super::super) fn observe_khans(
         &mut self,
         v: &View<'_>,
@@ -219,6 +249,24 @@ impl Road {
         q: &QuestRecord,
         objective: Option<&QuestObjective>,
     ) -> Result<Option<(u32, Goal)>, String> {
+        // House and Independent couriers are sent from the Strip. Their
+        // objective names Grant directly, before the visitor center is loaded.
+        if grant::outbound(v, q) {
+            if let Some(w) = v
+                .world
+                .filter(|w| !w.scene.is_interior && w.world_edid == "WastelandNV")
+            {
+                if let Some(bend) =
+                    road_bend(v.esm, w.player.foot_pos, DAM_ROAD, &mut self.dam, "dam")?
+                {
+                    return Ok(Some(bend));
+                }
+                return Ok(target(v, DECK, false, false).map(|(g, _)| (DECK, g)));
+            }
+        }
+        if let Some(goal) = grant::goal(v, q)? {
+            return Ok(Some(goal));
+        }
         let (Some(w), Some(o)) = (v.world, objective) else {
             return Ok(None);
         };
@@ -286,31 +334,20 @@ impl Road {
         if w.scene.is_interior || w.world_edid != "WastelandNV" {
             return if khans { self.persuasion(v) } else { Ok(None) };
         }
-        let (route, state, start, label) = if khans || contact {
-            (WEST_ROAD, &mut self.west, CAMP, "Red Rock")
+        let (route, state, label) = if khans || contact {
+            (WEST_ROAD, &mut self.west, "Red Rock")
         } else if eastbound && eligible.contains(&DECK) {
-            (DAM_ROAD, &mut self.dam, CITY, "dam")
+            (DAM_ROAD, &mut self.dam, "dam")
         } else {
             return Ok(None);
         };
         let foot = w.player.foot_pos;
-        if state.is_none() && dist(foot, landmark(v.esm, start)?) > 2200. {
-            return Ok(if khans { approach(PAPA) } else { None });
+        if let Some(bend) = road_bend(v.esm, foot, route, state, label)? {
+            return Ok(Some(bend));
         }
-        let leg = state.get_or_insert(0);
-        while let Some(&(id, dx, dy)) = route.get(*leg) {
-            let anchor = landmark(v.esm, id)?;
-            let target = Vec3::new(anchor.x + dx, anchor.y + dy, foot.z);
-            if dist(foot, target) > 30. {
-                return Ok(Some((id, Goal::Reach(target))));
-            }
-            println!(
-                "[route] {label} approach leg={} marker={id:08X} foot={foot:?}",
-                *leg
-            );
-            *leg += 1;
-        }
-        if khans {
+        if khans && state.is_none() {
+            Ok(approach(PAPA))
+        } else if khans {
             self.persuasion(v)
         } else {
             Ok(None)
@@ -458,6 +495,7 @@ pub(super) fn priority(topic: &str) -> u8 {
 
 #[cfg(test)]
 pub(super) fn check(esm: &crate::EsmIndex) {
+    grant::check(esm);
     omertas::check(esm);
     for id in [GOODSPRINGS, MEMORIAL, super::debrief::STRIP_GATE] {
         landmark(esm, id).unwrap();

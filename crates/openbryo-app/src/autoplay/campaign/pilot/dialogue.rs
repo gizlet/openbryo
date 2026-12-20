@@ -484,6 +484,12 @@ pub(super) fn conversation(
             {
                 rank = rank.max(15);
             }
+            rank = rank.max(super::republic::grant::offer(
+                view,
+                &view.esm.quests[&id],
+                s.speaker_ref_id,
+                info.form_id,
+            ));
             if view.esm.quests[&id].edid == "VMS29" {
                 rank = rank.max(super::kings::priority(edid));
             }

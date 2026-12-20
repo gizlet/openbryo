@@ -178,6 +178,31 @@ pub(in super::super) fn observe(
     Ok(())
 }
 
+// On the walk from Sal, the nearest lower-floor door alternates between
+// the north stairs and the far lift. The lobby lift also offers Brimstone.
+// Keep the normal route to Troike on the first trip and once on his floor.
+fn contract_route(step: i32, next: (u32, Goal), lobby: Option<usize>) -> (u32, Goal) {
+    match (step, next, lobby) {
+        (55, (contract::TROIKE, Goal::Door(_)), Some(i)) => (ELEVATOR, Goal::Door(i)),
+        _ => next,
+    }
+}
+
+#[test]
+fn only_the_return_from_sal_uses_the_lobby_lift() {
+    let lift = (ELEVATOR, Goal::Door(3));
+    for i in [2, 5] {
+        let next = (contract::TROIKE, Goal::Door(i));
+        assert_eq!(contract_route(55, next, Some(3)), lift);
+        assert_eq!(contract_route(32, next, Some(3)), next);
+        assert_eq!(contract_route(55, next, None), next);
+    }
+    let local = (contract::TROIKE, Goal::Actor(8));
+    assert_eq!(contract_route(55, local, Some(3)), local);
+    let sal = (contract::SAL, Goal::Door(1));
+    assert_eq!(contract_route(51, sal, Some(3)), sal);
+}
+
 pub(in super::super) fn goal(v: &View<'_>) -> Result<Option<(u32, Goal)>, String> {
     let Some(w) = v.world else { return Ok(None) };
     let q = v
@@ -252,7 +277,16 @@ pub(in super::super) fn goal(v: &View<'_>) -> Result<Option<(u32, Goal)>, String
         if index == 66 {
             return contract::meeting(v);
         }
-        return Ok(approach(who));
+        return Ok(approach(who).map(|next| {
+            let lobby = w.scene.doors.iter().position(|d| {
+                d.form_id == ELEVATOR
+                    && v.rpg.is_ref_enabled(v.esm, ELEVATOR)
+                    && v.rpg
+                        .effective_lock(ELEVATOR, d.lock)
+                        .is_none_or(|l| l.key_form_id.is_some_and(|key| v.rpg.item_count(key) > 0))
+            });
+            contract_route(index, next, lobby)
+        }));
     }
     Ok(None)
 }
