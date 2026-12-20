@@ -91,6 +91,14 @@ OPENBRYO_SOURCE_DATA="$DATA" OPENBRYO_DATA="$RUNS/packed" \
   -- --ignored --nocapture --test-threads=1
 ```
 
+To check `GetInCell` against the original Hoover Dam timer, set `TRANSLATED_MASTER` to the translated `FalloutNV.esm`. The component runs Moore’s and Grant’s dialogue results and the original quest scripts, then checks the visitor center, the exterior door landing and a departure to the embassy. It also checks the Fort and ordinary overlapping cell names. Optionally supply `OPENBRYO_POWER_PLANT_SAVE` for an offices save with its power plant `.bak` and `OPENBRYO_EMBASSY_SAVE` for the embassy. The test reads these saves without modifying them.
+
+```sh
+OPENBRYO_SOURCE_DATA="$DATA" OPENBRYO_DATA="$RUNS/packed" OPENBRYO_LOCALIZED_ESM="$TRANSLATED_MASTER" \
+  cargo test --locked --release -p openbryo-app --test cell_membership \
+  -- --ignored --nocapture --test-threads=1
+```
+
 The patrol check compares source and installed actions, linked references and repeat flags, then waits through four stops and nine recorded lines in each format. The breathing check exercises the reward, equipment changes, two 75-second dives and removal of the effect. The streaming check compares triangle placement, collision buckets, terrain, actor references and geometry with full per-tile decoding.
 
 ## Controller runs
