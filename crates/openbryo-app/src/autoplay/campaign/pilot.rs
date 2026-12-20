@@ -1009,7 +1009,7 @@ impl Pilot {
                 self.vats_wait = 3.0;
                 return Ok(Some(InputFrame::press(CONTROLLER_BUTTON_RIGHTSHOULDER)));
             }
-            pad = self.combat.engage(v, pad, dt)?;
+            pad = self.combat.engage(v, pad, dt, threat.map(|(id, _)| id))?;
         }
         if (travelling || evacuating || approach_security)
             && pad.ly < -0.65
