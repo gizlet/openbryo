@@ -2849,6 +2849,7 @@ pub const CTDA_GET_IS_CREATURE_TYPE: u16 = 438;
 pub const CTDA_GET_FACTION_RELATION: u16 = 450;
 pub const CTDA_GET_SCALE: u16 = 24;
 pub const CTDA_GET_DISPOSITION: u16 = 76;
+pub const CTDA_GET_IS_ALIGNMENT: u16 = 474;
 pub const CTDA_GET_TRESPASS_WARNING_LEVEL: u16 = 144;
 pub const CTDA_IS_TRESPASSING: u16 = 145;
 pub const CTDA_GET_HEADING_ANGLE: u16 = 99;
@@ -3379,6 +3380,27 @@ fn eval_condition_inner(
             // SetOwnership without an argument stores PlayerRef, XOWN uses the base.
             let owner_base = |id| if id == PLAYER_REF { PLAYER_BASE } else { id };
             flag(owner.is_some_and(|id| owner_base(id) == owner_base(cond.param1)))
+        }
+        CTDA_GET_IS_ALIGNMENT => {
+            // The parameter is the FNV alignment enum. The two extreme bands
+            // follow good/neutral/evil in record order, not in karma order.
+            let karma = if subj_is_player {
+                *ctx.actor_values.get(&23)?
+            } else if let Some(&value) = ctx.script_locals.get(&(subj_ref, 0x8000 | 23)) {
+                value
+            } else {
+                let stats = subj_profile()?.stats;
+                if !stats.parsed {
+                    return None;
+                }
+                stats.karma
+            };
+            if !karma.is_finite() || cond.param1 > 4 {
+                return None;
+            }
+            let band = if karma >= 750.0 { 3 } else if karma >= 250.0 { 0 }
+                else if karma <= -750.0 { 4 } else if karma <= -250.0 { 2 } else { 1 };
+            flag(cond.param1 == band)
         }
         CTDA_GET_TRESPASS_WARNING_LEVEL => *frame?.trespass_warnings.get(&subj_ref)? as f32,
         CTDA_IS_TRESPASSING if subj_is_player => flag(frame?.player_trespassing?),
@@ -23266,6 +23288,28 @@ mod tests {
 
     fn condition(func_id: u16, param1: u32, comp_val: f32) -> Condition {
         Condition { operator: 0, comp_val, func_id, param1, param2: 0, run_on: 0, reference: 0 }
+    }
+
+    #[test]
+    fn ctda_alignment_uses_karma_of_the_selected_actor() {
+        let mut ctx = ConditionContext { speaker_ref_id: 91, speaker_base_id: 191, ..Default::default() };
+        let target = |kind| Condition { run_on: 1, ..condition(CTDA_GET_IS_ALIGNMENT, kind, 1.0) };
+        assert_eq!(eval_condition(&target(1), &ctx), None);
+        for (karma, band) in [(-750.0, 4), (-749.0, 2), (-250.0, 2), (-249.0, 1), (0.0, 1),
+            (249.0, 1), (250.0, 0), (749.0, 0), (750.0, 3)] {
+            ctx.actor_values.insert(23, karma);
+            for selector in 0..=4 {
+                assert_eq!(eval_condition(&target(selector), &ctx), Some(selector == band));
+            }
+        }
+        assert_eq!(eval_condition(&target(5), &ctx), None);
+        let subject = condition(CTDA_GET_IS_ALIGNMENT, 4, 1.0);
+        assert_eq!(eval_condition(&subject, &ctx), None);
+        ctx.script_locals.insert((91, 0x8000 | 23), -950.0);
+        assert_eq!(eval_condition(&subject, &ctx), Some(true));
+        assert_eq!(eval_condition(&target(4), &ctx), Some(false));
+        ctx.actor_values.insert(23, f32::NAN);
+        assert_eq!(eval_condition(&target(1), &ctx), None);
     }
 
     #[test]
