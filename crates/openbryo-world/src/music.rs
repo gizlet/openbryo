@@ -18,8 +18,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use openbryo_formats::esm::{
-    eval_conditions_with_esm, strip_dialogue_stage_tags, EsmIndex, MsetRecord, QuestRecord,
-    RadioTransmitter, CTDA_GET_IS_ID,
+    strip_dialogue_stage_tags, EsmIndex, MsetRecord, QuestRecord, RadioTransmitter, CTDA_GET_IS_ID,
 };
 
 use crate::rpg::RpgState;
@@ -1606,12 +1605,7 @@ impl RadioManager {
             let has_quest_cond = info.conditions.iter().any(|c| {
                 matches!(c.func_id, 56 | 58 | 59 | 60 | 74 | 84 | 312 | 313 | 474 | 540)
             });
-            let ok = if info.conditions.is_empty() {
-                true
-            } else {
-                eval_conditions_with_esm(&info.conditions, &ctx, esm)
-            };
-            if !ok {
+            if !info.conditions_pass(&ctx, esm) {
                 continue;
             }
             let rnum = info
