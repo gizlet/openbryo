@@ -31,8 +31,14 @@ pub(super) struct Pilot {
     vats_wait: f32,
     level_menu_attempts: u8,
     bought_supplies: bool,
+    heal_item: Option<u32>,
+    last_meal: f32,
     primm_leg: usize,
+    highway_leg: usize,
+    novac_leg: usize,
     first_exit: Option<Vec3>,
+    rescue_cell: Option<u32>,
+    rescue_walk: Vec<Vec3>,
     returning_to_town: bool,
     left_exit: bool,
     primm_approach: Option<Vec<(u32, Vec3)>>,
@@ -304,6 +310,11 @@ fn conversation(
             }
             if c.skill_check.is_some() && rank >= 8 {
                 rank += 1;
+            } else if !plan.route.local()
+                && c.skill_check.is_some_and(|k| k.passed)
+                && !info.follow_up_infos.is_empty()
+            {
+                rank = rank.max(5);
             }
             Some((i, rank))
         })
@@ -612,7 +623,7 @@ impl Pilot {
             AppOverlay::Dialogue(s)
                 if !self.bought_supplies
                     && v.esm.quests[&id].edid == "VMQ01"
-                    && active(v, id, 34)
+                    && (active(v, id, 34) || active(v, id, 30))
                     && !s.has_more_pages() =>
             {
                 if let Some(i) = s.choices.iter().position(|c| {
@@ -634,11 +645,23 @@ impl Pilot {
             }
             AppOverlay::Barter { session, .. } => {
                 let stock = session.merchant_stock(v.rpg);
-                if let Some(i) = stock.iter().position(|item| {
-                    openbryo_world::rpg::is_engine_stimpak(v.esm, item.form_id)
-                        && item.count > 0
-                        && session.buy_price(v.esm, v.rpg, item.form_id) <= v.rpg.caps
-                }) {
+                let best = stock
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, item)| {
+                        let food = v.esm.alchs.get(&item.form_id)?;
+                        let price = session.buy_price(v.esm, v.rpg, item.form_id);
+                        (food.heal_hp > 0. && item.count > 0 && price <= v.rpg.caps)
+                            .then_some((i, food.heal_hp / price.max(1) as f32))
+                    })
+                    .max_by(|a, b| a.1.total_cmp(&b.1));
+                if let Some((i, _)) = best {
+                    if session.merchant_selected == i {
+                        println!(
+                            "[route] buy aid {:08X} caps={}",
+                            stock[i].form_id, v.rpg.caps
+                        );
+                    }
                     return Ok(Some(row(session.merchant_selected, i, CONTROLLER_BUTTON_A)));
                 }
                 self.bought_supplies = true;
@@ -655,6 +678,21 @@ impl Pilot {
                 return Ok(Some(InputFrame::press(CONTROLLER_BUTTON_B)));
             }
             AppOverlay::Dialogue(s) => return conversation(v, plan, id, s).map(Some),
+            AppOverlay::PipBoy(pb) if self.heal_item.is_some() => {
+                if pb.tab != crate::PipBoyTab::Items {
+                    return Ok(Some(InputFrame::press(CONTROLLER_BUTTON_RIGHTSHOULDER)));
+                }
+                let items = crate::filtered_inventory_ids(v.esm, v.rpg, pb.item_cat_idx);
+                let index = items
+                    .iter()
+                    .position(|id| Some(*id) == self.heal_item)
+                    .ok_or("Healing item disappeared from the Pip-Boy")?;
+                if pb.item_selected == index {
+                    self.heal_item = None;
+                    self.last_meal = 8.0;
+                }
+                return Ok(Some(row(pb.item_selected, index, CONTROLLER_BUTTON_A)));
+            }
             AppOverlay::PipBoy(pb) if !plan.route.local() && v.rpg.has_pending_level_up() => {
                 let button = if pb.tab == crate::PipBoyTab::Stats {
                     CONTROLLER_BUTTON_A
@@ -662,6 +700,21 @@ impl Pilot {
                     CONTROLLER_BUTTON_LEFTSHOULDER
                 };
                 return Ok(Some(InputFrame::press(button)));
+            }
+            AppOverlay::LevelUp(lu)
+                if !plan.route.local() && lu.step == 0 && lu.points_remaining > 0 =>
+            {
+                // The captive witness has an authored Speech 40 option.
+                // Use earned points, then leave the rest to the ordinary build.
+                let i = Skill::Speech.index();
+                if lu.base_skills[i].saturating_add(lu.added_skills[i]) < 40 {
+                    return Ok(Some(row(
+                        lu.skill_selected,
+                        i,
+                        CONTROLLER_BUTTON_DPAD_RIGHT,
+                    )));
+                }
+                return Ok(None);
             }
             AppOverlay::LevelUp(lu) if !plan.route.local() && lu.step == 1 => {
                 // Prefer a defensive perk if one of the eligible rows offers it.
@@ -815,6 +868,30 @@ impl Pilot {
                 .raycast_distance(eye, direction, reach)
                 .is_none()
         };
+        // Record the actual inbound walk so the return route doesn't assume
+        // that a parallel maintenance door is unlocked.
+        if q.edid == "VMQ01" && active(v, id, 34) && w.scene.is_interior {
+            if self.rescue_cell != w.scene.cell_form_id {
+                self.rescue_cell = w.scene.cell_form_id;
+                self.rescue_walk.clear();
+            }
+            let foot = w.player.foot_pos;
+            if self.rescue_walk.last().is_none_or(|&p| dist(foot, p) > 24.) {
+                if let Some(i) = self
+                    .rescue_walk
+                    .iter()
+                    .rposition(|&p| dist(foot, p) < 22. && (p.z - foot.z).abs() < 32.)
+                {
+                    self.rescue_walk.truncate(i + 1);
+                } else {
+                    self.rescue_walk.push(foot);
+                }
+            }
+        }
+        let return_walk = q.edid == "VMQ01"
+            && active(v, id, 40)
+            && w.scene.is_interior
+            && self.rescue_cell == w.scene.cell_form_id;
         let sneak = q.edid == "VMQ01"
             && active(v, id, 34)
             && w.scene.is_interior
@@ -836,14 +913,37 @@ impl Pilot {
         }
         self.vats_wait -= dt;
         let obj = objective(v, q);
+        let travelling =
+            q.edid == "VMQ01" && !w.scene.is_interior && obj.is_some_and(|o| o.index == 40);
+        self.last_meal -= dt;
+        if travelling
+            && v.rpg.hp < v.rpg.max_hp * 0.75
+            && self.last_meal <= 0.
+            && !w.director.player_controls.pipboy_disabled
+        {
+            if let Some(item) = v
+                .rpg
+                .inventory
+                .iter()
+                .find(|i| v.esm.alchs.get(&i.form_id).is_some_and(|a| a.heal_hp > 0.0))
+            {
+                self.heal_item = Some(item.form_id);
+                println!("[route] use aid {:08X} hp={}", item.form_id, v.rpg.hp);
+                return Ok(Some(InputFrame::press(CONTROLLER_BUTTON_B)));
+            }
+        }
         let threat = w
             .runtimes
             .iter()
             .filter(|a| {
                 a.hostile
                     && a.is_alive_active()
+                    && (!travelling
+                        || (self.highway_leg >= 3
+                            && visible(a)
+                            && dist(a.pos, w.player.foot_pos) < 850.0))
                     && dist(a.pos, w.player.foot_pos) < if sneak { 1500. } else { 1000. }
-                    && (!sneak || visible(a))
+                    && (!(sneak || return_walk) || visible(a))
             })
             .min_by(|a, b| {
                 dist(a.pos, w.player.foot_pos).total_cmp(&dist(b.pos, w.player.foot_pos))
@@ -917,6 +1017,72 @@ impl Pilot {
                 }
             }
         }
+        // Follow the patrol station and highway rest stop before turning
+        // east. The landmarks lack EDIDs. Use the authored XMRK refs so the
+        // same walk works with localized marker names and map text.
+        let highway =
+            if q.edid == "VMQ01" && !w.scene.is_interior && obj.is_some_and(|o| o.index == 40) {
+                const STOPS: [u32; 3] = [0x0015_3403, 0x0015_1fed, 0x0015_3942];
+                let mut next = None;
+                while let Some(&reference) = STOPS.get(self.highway_leg) {
+                    let marker = v
+                        .esm
+                        .find_map_marker_by_id(reference)
+                        .ok_or_else(|| format!("Missing highway map marker {reference:08X}"))?;
+                    // Stay between the patrol station and the dry lake,
+                    // then follow the road past the rest stop from the east.
+                    let mut position = Vec3::from_array(marker.pos);
+                    let west = v
+                        .esm
+                        .find_map_marker_by_id(STOPS[0])
+                        .ok_or("Missing highway origin")?;
+                    let east = v
+                        .esm
+                        .find_map_marker_by_id(0x0014_5d50)
+                        .ok_or("Missing dry lake")?;
+                    if self.highway_leg < 2 {
+                        position.x = west.pos[0] + 0.29 * (east.pos[0] - west.pos[0]);
+                    }
+                    if dist(w.player.foot_pos, position) < 1200.0 {
+                        self.highway_leg += 1;
+                    } else {
+                        next = Some((reference, Goal::Reach(position)));
+                        break;
+                    }
+                }
+                next
+            } else {
+                None
+            };
+        // Once the scripted Nipton exit trigger switches the active waypoint
+        // to Novac, head east toward Wolfhorn Ranch and around the mountains.
+        let east = if travelling
+            && self.highway_leg >= 3
+            && v.rpg.discovered_map_markers.contains(&0x000c_df13)
+            && !v.rpg.is_ref_enabled(v.esm, 0x0017_7d36)
+        {
+            let mut next = None;
+            for &rid in [0x0010_c6c8, 0x0010_c6c9, 0x0015_492c]
+                .iter()
+                .skip(self.novac_leg)
+            {
+                let point = Vec3::from_array(
+                    v.esm
+                        .find_map_marker_by_id(rid)
+                        .ok_or("Missing marker on route to Novac")?
+                        .pos,
+                );
+                if dist(w.player.foot_pos, point) < 1450. {
+                    self.novac_leg += 1;
+                } else {
+                    next = Some((rid, Goal::Reach(point)));
+                    break;
+                }
+            }
+            next
+        } else {
+            None
+        };
         let town_road = if self.returning_to_town {
             v.esm
                 .find_quest_by_edid("VCG02")
@@ -926,39 +1092,44 @@ impl Pilot {
         } else {
             None
         };
-        let candidate = threat.or(town_road).or(road).or_else(|| {
-            let o = obj?;
-            let attack = matches!(
-                (q.edid.as_str(), o.index),
-                ("VMS16b", 10 | 70) | ("VMS16", 70)
-            );
-            let ctx = o
-                .target_conditions
-                .iter()
-                .any(|(_, c)| !c.is_empty())
-                .then(|| {
-                    v.rpg
-                        .build_condition_context(0, None, false, w.scene.cell_form_id)
-                });
-            o.target_refs
-                .iter()
-                .filter_map(|&rid| {
-                    if let Some(ctx) = &ctx {
-                        if !o.target_conditions.iter().any(|(target, conditions)| {
-                            *target == rid && eval_conditions_with_esm(conditions, ctx, v.esm)
-                        }) {
-                            return None;
+        let candidate = threat
+            .or(town_road)
+            .or(road)
+            .or(highway)
+            .or(east)
+            .or_else(|| {
+                let o = obj?;
+                let attack = matches!(
+                    (q.edid.as_str(), o.index),
+                    ("VMS16b", 10 | 70) | ("VMS16", 70)
+                );
+                let ctx = o
+                    .target_conditions
+                    .iter()
+                    .any(|(_, c)| !c.is_empty())
+                    .then(|| {
+                        v.rpg
+                            .build_condition_context(0, None, false, w.scene.cell_form_id)
+                    });
+                o.target_refs
+                    .iter()
+                    .filter_map(|&rid| {
+                        if let Some(ctx) = &ctx {
+                            if !o.target_conditions.iter().any(|(target, conditions)| {
+                                *target == rid && eval_conditions_with_esm(conditions, ctx, v.esm)
+                            }) {
+                                return None;
+                            }
                         }
-                    }
-                    let loot = matches!(
-                        (q.edid.as_str(), o.index),
-                        ("VMQ01", 36 | 46) | ("VMQTops", 43) | ("VMQYesMan01", 10 | 15)
-                    );
-                    target(v, rid, attack, loot).map(|(g, d)| (rid, g, d))
-                })
-                .min_by(|a, b| a.2.total_cmp(&b.2))
-                .map(|(rid, g, _)| (rid, g))
-        });
+                        let loot = matches!(
+                            (q.edid.as_str(), o.index),
+                            ("VMQ01", 36 | 46) | ("VMQTops", 43) | ("VMQYesMan01", 10 | 15)
+                        );
+                        target(v, rid, attack, loot).map(|(g, d)| (rid, g, d))
+                    })
+                    .min_by(|a, b| a.2.total_cmp(&b.2))
+                    .map(|(rid, g, _)| (rid, g))
+            });
         let Some((rid, goal)) = candidate else {
             self.waiting += dt;
             if self.waiting > 30.0 {
@@ -989,6 +1160,13 @@ impl Pilot {
             self.attempts = 0;
         }
         self.nav.enable_detours();
+        if return_walk && matches!(goal, Goal::Door(_)) && !self.rescue_walk.is_empty() {
+            println!(
+                "[route] retrace {} observed points to exit",
+                self.rescue_walk.len()
+            );
+            self.nav.retrace(std::mem::take(&mut self.rescue_walk));
+        }
         let mut pad = self.nav.approach(v, goal, dt)?;
         if matches!(goal, Goal::Shoot(_)) {
             if q.edid == "VMQ01"
@@ -1008,6 +1186,16 @@ impl Pilot {
                 return Ok(Some(InputFrame::press(CONTROLLER_BUTTON_RIGHTSHOULDER)));
             }
             pad = self.combat.engage(v, pad, dt)?;
+        }
+        if travelling
+            && pad.ly < -0.65
+            && w.player.grounded
+            && pad.buttons == 0
+            && w.runtimes
+                .iter()
+                .any(|a| a.hostile && a.is_alive_active() && dist(a.pos, w.player.foot_pos) < 1550.)
+        {
+            pad.buttons |= 1 << CONTROLLER_BUTTON_LEFTSHOULDER;
         }
         if pad.held(CONTROLLER_BUTTON_A) {
             self.delay = 0.65;

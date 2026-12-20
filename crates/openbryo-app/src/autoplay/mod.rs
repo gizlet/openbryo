@@ -286,7 +286,9 @@ impl Driver {
             self.tape.take(self.frame + 1)
         } else {
             if let Some(name) = config.campaign.as_deref() {
-                if self.previous.buttons != 0 {
+                // Sprint is held continuously while walking. Release every
+                // edge-triggered button before generating another action.
+                if self.previous.buttons & !(1 << crate::CONTROLLER_BUTTON_LEFTSHOULDER) != 0 {
                     InputFrame::default()
                 } else if let Some(pad) = self.campaign.decide(name, &view, dt as f32)? {
                     pad

@@ -26,6 +26,12 @@ impl Timer {
     }
 }
 
+// A jump must leave the floor. A ground snap that retains upward velocity
+// can otherwise float over the entire map without starting the airborne timer.
+fn rising_on_ground(walking: bool, grounded: bool, seated: bool, swimming: bool, vz: f32) -> bool {
+    walking && grounded && !seated && !swimming && vz > 0.01
+}
+
 #[derive(Default)]
 pub(super) struct Watch {
     opaque: Timer,
@@ -62,17 +68,30 @@ impl Watch {
         }
         let p = &w.player;
         let f = p.foot_pos;
-        if ![f.x, f.y, f.z, p.yaw_deg, p.pitch_deg]
+        if ![f.x, f.y, f.z, p.vel.z, p.yaw_deg, p.pitch_deg]
             .iter()
             .all(|n| n.is_finite())
         {
-            return Err("Non-finite player position or view".into());
+            return Err("Non-finite player motion or view".into());
         }
         self.void_recoveries = self.void_recoveries.max(p.void_recoveries);
         if p.void_recoveries != 0 {
             return Err("Interior void recovery".into());
         }
         let col = &w.scene.collider;
+        if rising_on_ground(p.walk_mode, p.grounded, p.is_seated, p.is_swimming, p.vel.z) {
+            return Err(format!(
+                "Grounded ascent in {} at {f:?} vz={} terrain={:?} normal={:?} water={:?} depth={}",
+                w.current_cell,
+                p.vel.z,
+                col.terrain().sample(f.x, f.y),
+                col.terrain().sample_normal(f.x, f.y),
+                w.scene
+                    .water_at(f.x, f.y)
+                    .map(|water| (water.height, water.water_id)),
+                p.submerged_depth
+            ));
+        }
         if w.scene.is_interior && col.min_z().is_some_and(|z| f.z < z - 64.0) {
             return Err("Below interior floor".into());
         }
@@ -209,6 +228,15 @@ impl Watch {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn watch_rejects_residual_grounded_jump_velocity() {
+        assert!(rising_on_ground(true, true, false, false, 9.999998));
+        assert!(!rising_on_ground(true, true, false, false, 0.0));
+        assert!(!rising_on_ground(true, false, false, false, 310.0));
+        assert!(!rising_on_ground(false, true, false, false, 10.0));
+        assert!(!rising_on_ground(true, true, true, false, 10.0));
+        assert!(!rising_on_ground(true, true, false, true, 10.0));
+    }
     #[test]
     fn watchdog_counts_contiguous_ticks_and_retains_peak() {
         let mut t = Timer::default();
