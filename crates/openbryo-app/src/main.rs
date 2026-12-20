@@ -18259,54 +18259,22 @@ fn main() {
                             ));
                         }
                     }
-                } else if let Some(fg_ref) = director.pop_force_greet() {
-                    if let Some((aidx, actor)) = scene
-                        .actors
-                        .iter()
-                        .enumerate()
-                        .find(|(i, a)| {
-                            a.form_id == fg_ref
-                                && runtimes[*i].is_alive_active()
-                                && !runtimes[*i].hostile
-                        })
-                    {
-                        println!("[FG] open ref=0x{fg_ref:08x} ({})", actor.edid);
-                        let (sess, greet_rep) = DialogueSession::start_interactive(
-                            &esm,
-                            &mut rpg,
-                            actor.form_id,
-                            actor.base_id,
-                            &actor.name,
-                            actor.race_id,
-                            actor.is_creature,
-                            scene.cell_form_id,
-                            hour,
-                        );
-                        let _ = director.ingest_external_report(
-                            greet_rep,
-                            scene,
-                            &esm,
-                            &mut rpg,
-                            radiant,
-                            runtimes,
-                            player.foot_pos,
-                            hour,
-                        );
-                        play_dialogue_voice_line(&sess, &esm, packed.as_ref(), &vfs, &mut audio);
-                        dialogue_cam = Some(DialogueCamState {
-                            saved_yaw: player.yaw_deg,
-                            saved_pitch: player.pitch_deg,
-                            saved_fov: aim_fov,
-                            actor_idx: aidx,
-                            restoring: false,
-                        });
-                        saved_capture_before_modal = mouse_captured;
-                        mouse_captured = false;
-                        window.set_relative_mouse(false);
-                        overlay = AppOverlay::Dialogue(sess);
-                    } else {
-                        println!("[FG] skipped ref=0x{fg_ref:08x} (missing/inactive/hostile)");
-                    }
+                } else if let Some((aidx, sess, _)) = director.take_force_greet_dialogue(
+                    scene, &esm, &mut rpg, radiant, runtimes, player.foot_pos, hour,
+                ) {
+                    println!("[FG] open ref=0x{:08x} ({})", sess.speaker_ref_id, scene.actors[aidx].edid);
+                    play_dialogue_voice_line(&sess, &esm, packed.as_ref(), &vfs, &mut audio);
+                    dialogue_cam = Some(DialogueCamState {
+                        saved_yaw: player.yaw_deg,
+                        saved_pitch: player.pitch_deg,
+                        saved_fov: aim_fov,
+                        actor_idx: aidx,
+                        restoring: false,
+                    });
+                    saved_capture_before_modal = mouse_captured;
+                    mouse_captured = false;
+                    window.set_relative_mouse(false);
+                    overlay = AppOverlay::Dialogue(sess);
                 }
                 }
             }

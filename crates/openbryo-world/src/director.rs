@@ -932,6 +932,8 @@ pub struct ScriptDirector {
     pub pending_recipe_menus: VecDeque<u32>,
     /// Queued ForceGreet actor FormIDs (`StartConversation Player` / `PACK_TYPE_DIALOGUE`).
     pub pending_force_greets: VecDeque<u32>,
+    /// Only explicit PKDD player conversations carry a package identity.
+    greet_packages: HashMap<u32, u32>,
     /// Button index clicked on the most recent `MESG` modal (consumed by `GetButtonPressed`).
     pub last_button_pressed: Option<i32>,
     /// Generic `IMAD` ImageSpace Modifier state (zero FBO cost on Mali-G31).
@@ -1128,7 +1130,48 @@ impl ScriptDirector {
 
     /// Pop the next ForceGreet actor FormID emitted by `StartConversation Player` or `PACK_TYPE_DIALOGUE`.
     pub fn pop_force_greet(&mut self) -> Option<u32> {
-        self.pending_force_greets.pop_front()
+        let id = self.pending_force_greets.pop_front()?;
+        self.greet_packages.remove(&id);
+        Some(id)
+    }
+
+    /// Resolve a queued package only when its menu can open. Schedule, range
+    /// and INFO conditions can all change while another prompt is on screen.
+    #[allow(clippy::too_many_arguments)]
+    pub fn take_force_greet_dialogue(
+        &mut self, scene: &Scene, esm: &EsmIndex, rpg: &mut RpgState,
+        radiant: &mut RadiantAiState, runtimes: &mut [ActorRuntime], player_pos: Vec3, hour: f32,
+    ) -> Option<(usize, DialogueSession, DirectorTickOutput)> {
+        let id = *self.pending_force_greets.front()?;
+        let requested = self.greet_packages.get(&id).copied();
+        self.pop_force_greet();
+        let idx = scene.actors.iter().position(|a| a.form_id == id)?;
+        let actor = &scene.actors[idx];
+        let rt = runtimes.get(idx)?;
+        if rt.form_id != id || !rt.is_alive_active() || rt.hostile || !rpg.is_ref_enabled(esm, id) { return None; }
+        let (session, rep) = if let Some(pack_id) = requested {
+            let pack = radiant.select_active_package(idx, hour, actor, scene, esm, rpg)?;
+            if pack.form_id != pack_id || rt.unconscious_timer > 0.0
+                || !radiant.at_dialogue_location(pack, rt.pos, scene, esm, rpg, runtimes) { return None; }
+            let target = pack.target.filter(|t| t.target_type == 0 && t.target_id == PLAYER_REF_ID)?;
+            let distance = player_pos.sub(rt.pos).length();
+            if !distance.is_finite() || distance > crate::radiant::dialogue_range(target.count_or_dist) {
+                return None;
+            }
+            let data = esm.package_dialogues.get(&pack_id)?;
+            let session = DialogueSession::package_topic(esm, rpg, actor, scene.cell_form_id, data.topic?)?;
+            if !radiant.accept_package_dialogue(idx, pack_id) { return None; }
+            session.begin_greeting(esm, rpg, hour)
+        } else {
+            DialogueSession::start_interactive(esm, rpg, id, actor.base_id, &actor.name, actor.race_id,
+                actor.is_creature, scene.cell_form_id, hour)
+        };
+        let mut out = self.ingest_external_report(rep, scene, esm, rpg, radiant, runtimes, player_pos, hour);
+        if let Some(pack_id) = requested {
+            out.merge(self.on_package_lifecycle(id, actor.base_id, pack_id, PackageLifecycleKind::Done,
+                scene, esm, rpg, radiant, runtimes, player_pos, hour));
+        }
+        Some((idx, session, out))
     }
 
     /// True if any modal script prompt (message box `DNAM & 0x01` or CharGen hook) is queued.
@@ -1546,6 +1589,43 @@ impl ScriptDirector {
                 }
             }
             out.portal_transitions.push(tr.clone());
+        }
+        // A concrete Conversation to Player opens its DIAL as an interactive
+        // menu. NPC conversations and Say To use the existing scene player.
+        for event in &events.dialogue_packages {
+            let id = event.actor_form_id;
+            let i = event.actor_idx;
+            let Some(actor) = scene.actors.get(i).filter(|a| a.form_id == id) else { continue };
+            let Some(rt) = runtimes.get(i).filter(|rt| rt.form_id == id && rt.is_alive_active() && !rt.hostile)
+                else { continue };
+            let Some(pack) = radiant.select_active_package(i, hour, actor, scene, esm, rpg)
+                .filter(|p| p.form_id == event.pack_id) else { continue };
+            if !rpg.is_ref_enabled(esm, id) || !radiant.at_dialogue_location(pack, rt.pos, scene, esm, rpg, runtimes) {
+                continue;
+            }
+            let Some(data) = esm.package_dialogues.get(&event.pack_id) else { continue };
+            let Some(topic) = data.topic else { continue };
+            let Some(target) = pack.target.filter(|t| t.target_type == 0) else { continue };
+            if target.target_id == PLAYER_REF_ID && !data.say_to {
+                if !self.pending_force_greets.contains(&id)
+                    && DialogueSession::package_topic(esm, rpg, actor, scene.cell_form_id, topic).is_some() {
+                    self.pending_force_greets.push_back(id);
+                    self.greet_packages.insert(id, pack.form_id);
+                    out.force_greet_refs.push(id);
+                }
+                continue;
+            }
+            let request = SayRequest {
+                kind: if data.say_to { SayKind::SayTo } else { SayKind::StartConversation },
+                speaker_ref_id: id, target_ref_id: Some(target.target_id), topic_id: topic,
+            };
+            if let Some(line) = resolve_scene_line(&request, scene, esm, rpg) {
+                if radiant.accept_package_dialogue(i, pack.form_id) {
+                    self.scene_queue.push_back(line);
+                    out.merge(self.on_package_lifecycle(id, actor.base_id, pack.form_id, PackageLifecycleKind::Done,
+                        scene, esm, rpg, radiant, runtimes, player_pos, hour));
+                }
+            }
         }
         for fg in &events.force_greets {
             if !self.pending_force_greets.contains(&fg.actor_form_id) {
@@ -2203,6 +2283,8 @@ impl ScriptDirector {
         self.player_anim_action = None;
         self.raining = None;
         self.planted_on = None;
+        self.pending_force_greets.retain(|id| !self.greet_packages.contains_key(id));
+        self.greet_packages.clear();
         self.trigger_inside.clear();
         self.fired_onload.clear();
         self.pending_talking_activator = None;
@@ -6246,6 +6328,105 @@ mod tests {
         let mut payload = vec![kind, slot, 0, expression.len() as u8, 0];
         payload.extend(expression);
         statement(0x15, &payload)
+    }
+
+    #[test]
+    fn dialogue_package_revalidates_actor_topic_and_range_before_running_any_info_script() {
+        use crate::script::{FN_SET_RESTRAINED, RESTRAINED_SLOT};
+        use openbryo_formats::esm::{Condition, PackageDialogue, PackageLocation, PackageRecord,
+            PackageTarget, CTDA_GET_OBJECTIVE_DISPLAYED, INFO_FLAG_SAY_ONCE, PACK_TYPE_DIALOGUE};
+        let (_, mut scene) = empty_test_world();
+        scene.actors.push(make_actor(101, 201, "Speaker", Vec3::ZERO));
+        scene.actors.push(make_actor(102, 202, "Listener", Vec3::X.scale(100.0)));
+        scene.markers.push(crate::scene::SceneMarker {
+            form_id: 401, edid: String::new(), pos: Vec3::ZERO, rot_z: 0.0, is_furniture: false,
+            furniture_kind: openbryo_formats::esm::FurnitureKind::Other, linked_ref_id: None,
+            patrol_idle_secs: None, is_patrol_point: false,
+        });
+        let mut db = DialogueDatabase::default();
+        for (id, name) in [(500, "GREETING"), (501, "Offer")] {
+            db.topics.insert(id, DialogueTopic { form_id: id, edid: name.into(), full_name: name.into(),
+                dialogue_type: 0, flags: 0 });
+            db.topic_infos.insert(id, vec![db.infos.len()]);
+            db.infos.push(DialogueInfo {
+                form_id: id + 100, dial_id: id, quest_id: 0, flags: INFO_FLAG_SAY_ONCE, prev_info_id: None,
+                prompt_override: None, responses: vec![name.into()], response_numbers: vec![3],
+                response_sound_id: None, conditions: if id == 500 { vec![] } else { vec![Condition {
+                    operator: 0, comp_val: 1.0, func_id: CTDA_GET_OBJECTIVE_DISPLAYED,
+                    param1: 700, param2: 2, run_on: 0, reference: 0,
+                }] }, linked_topics: vec![], follow_up_infos: vec![], add_topics: vec![], speaker_id: Some(201),
+                result_scripts: vec![CompiledScript {
+                    bytecode: statement(FN_SET_RESTRAINED, &[1, 0, b'n', 1, 0, 0, 0]), refs: vec![],
+                }], end_scripts: vec![],
+            });
+        }
+        db.speaker_infos.insert(201, vec![0, 1]);
+        let mut esm = crate::rpg::test_dialogue_esm(db);
+        let mut rpg = RpgState::default();
+        let mut live = ActorRuntime::from_scene_actors(&scene.actors, &rpg);
+        let mut ai = RadiantAiState::new(&scene, &esm);
+        let mut dir = ScriptDirector::new();
+        for (id, say_to, target) in [(301, false, PLAYER_REF_ID), (302, true, 102), (303, false, 102),
+            (304, true, PLAYER_REF_ID), (305, false, 999), (306, false, PLAYER_REF_ID)] {
+            esm.packages.insert(id, PackageRecord {
+                form_id: id, edid: String::new(), package_type: PACK_TYPE_DIALOGUE, flags: 0,
+                schedule: Default::default(), location: Some(PackageLocation { loc_type: 0, loc_id: 401, radius: 0 }),
+                target: Some(PackageTarget { target_type: 0, target_id: target, count_or_dist: 750 }),
+                conditions: vec![], on_begin_script: None, on_end_script: None, on_change_script: None,
+            });
+            esm.package_dialogues.insert(id, PackageDialogue {
+                fov: 0.0, topic: Some(if id == 306 { 999 } else { 501 }), flags: 0, say_to,
+            });
+        }
+        let near = Vec3::X.scale(600.0);
+        let far = Vec3::X.scale(751.0);
+        let tick = |ai: &mut RadiantAiState, dir: &mut ScriptDirector, rpg: &mut RpgState, live: &mut [ActorRuntime], pos| {
+            let events = ai.step(0.05, 12.0, pos, true, None, &scene, &esm, rpg, live);
+            dir.apply_radiant_events(&events, &scene, &esm, rpg, ai, live, pos, 12.0);
+        };
+        ai.set_override_package(0, Some(301));
+        tick(&mut ai, &mut dir, &mut rpg, &mut live, near);
+        assert!(dir.pending_force_greets.is_empty(), "ineligible topic must not fall back to GREETING");
+        rpg.displayed_objectives.insert((700, 2));
+        tick(&mut ai, &mut dir, &mut rpg, &mut live, far);
+        assert!(dir.pending_force_greets.is_empty());
+        for _ in 0..3 { tick(&mut ai, &mut dir, &mut rpg, &mut live, near); }
+        assert_eq!(dir.pending_force_greets.len(), 1);
+        rpg.displayed_objectives.clear(); // Eligibility lost while another prompt owned the menu.
+        assert!(dir.take_force_greet_dialogue(&scene, &esm, &mut rpg, &mut ai, &mut live, near, 12.0).is_none());
+        rpg.displayed_objectives.insert((700, 2));
+        tick(&mut ai, &mut dir, &mut rpg, &mut live, near);
+        assert!(dir.take_force_greet_dialogue(&scene, &esm, &mut rpg, &mut ai, &mut live, far, 12.0).is_none());
+        for disabled in [101, 401] {
+            tick(&mut ai, &mut dir, &mut rpg, &mut live, near);
+            assert_eq!(dir.pending_force_greets.len(), 1);
+            rpg.disabled_refs.insert(disabled);
+            assert!(dir.take_force_greet_dialogue(&scene, &esm, &mut rpg, &mut ai, &mut live, near, 12.0).is_none());
+            rpg.disabled_refs.remove(&disabled);
+        }
+        for pack in [305, 306] {
+            ai.set_override_package(0, Some(pack));
+            tick(&mut ai, &mut dir, &mut rpg, &mut live, near);
+            assert!(dir.pending_force_greets.is_empty() && dir.scene_queue.is_empty());
+        }
+        assert!(rpg.said_infos.is_empty() && !rpg.script_locals.contains_key(&(101, RESTRAINED_SLOT)));
+        ai.set_override_package(0, Some(301));
+        tick(&mut ai, &mut dir, &mut rpg, &mut live, near);
+        let (_, session, _) = dir.take_force_greet_dialogue(&scene, &esm, &mut rpg, &mut ai, &mut live, near, 12.0).unwrap();
+        assert_eq!(session.current_voice_line(), Some((0, 501, 601, 3)));
+        assert_eq!(rpg.script_locals[&(101, RESTRAINED_SLOT)], 1.0);
+        assert!(rpg.said_infos.contains(&601) && !rpg.said_infos.contains(&600));
+        assert!(DialogueSession::package_topic(&esm, &rpg, &scene.actors[0], None, 501).is_none());
+        rpg.said_infos.clear();
+        assert!(DialogueSession::package_topic(&esm, &rpg, &scene.actors[1], None, 501).is_none());
+        for (package, kind, id) in [(302, SayKind::SayTo, 102), (303, SayKind::StartConversation, 102),
+            (304, SayKind::SayTo, PLAYER_REF_ID)] {
+            ai.set_override_package(0, Some(package));
+            for _ in 0..2 { tick(&mut ai, &mut dir, &mut rpg, &mut live, near); }
+            let line = dir.scene_queue.pop_front().unwrap();
+            assert_eq!((line.kind, line.speaker_ref_id, line.target_ref_id), (kind, 101, Some(id)));
+            assert!(dir.scene_queue.is_empty() && dir.pending_force_greets.is_empty());
+        }
     }
 
     #[test]
