@@ -966,6 +966,17 @@ impl PackedDataset {
         Ok(Some(self.load_scene_entry(entry)?))
     }
 
+    fn actors_for_lookup(&self, idx: usize) -> Result<Vec<openbryo_world::actors::ActorInstance>> {
+        let entry = &self.manifest.cells[idx];
+        let path = self.resolve_pack_file(&format!("cells/{}.obcell", entry.key));
+        crate::obcell::decode_scene_actors(&fs::read(path)?)
+    }
+
+    /// Return the exact indexed cell, without decoding the actor or falling back to a template.
+    pub fn indexed_actor_cell(&self, id: u32) -> Option<&PackedCellEntry> {
+        self.actor_ref_to_cell.get(&id).and_then(|&i| self.manifest.cells.get(i))
+    }
+
     /// Find and extract a pre-baked `ActorInstance` by `actor_ref_id` (or `base_id` fallback)
     /// using the O(1) `actor_cells.bin` index (never scanning all manifest cells on full-map packs).
     /// On legacy packs lacking `actor_cells.bin`, checks `home_owner` plus at most 16 nearest cells.
@@ -1019,10 +1030,10 @@ impl PackedDataset {
             if !checked_ref.insert(idx) {
                 continue;
             }
-            if let Ok(sc) = self.load_scene_entry(&self.manifest.cells[idx]) {
-                if let Some(a) = sc.actors.into_iter().find(|a| a.form_id == actor_ref_id) {
-                    return Some(a);
-                }
+            let cell = &self.manifest.cells[idx];
+            let path = self.resolve_pack_file(&format!("cells/{}.obcell", cell.key));
+            if let Ok(Some(actor)) = crate::obcell::read_cell_actor(&path, actor_ref_id, false) {
+                return Some(actor);
             }
         }
 
@@ -1030,12 +1041,11 @@ impl PackedDataset {
             if base_id != 0 {
                 if let Some(cells) = self.actor_base_to_cells.get(&base_id) {
                     for &idx in cells.iter().take(4) {
-                        if let Ok(sc) = self.load_scene_entry(&self.manifest.cells[idx]) {
-                            if let Some(mut a) = sc.actors.into_iter().find(|a| a.base_id == base_id)
-                            {
-                                a.form_id = actor_ref_id;
-                                return Some(a);
-                            }
+                        let cell = &self.manifest.cells[idx];
+                        let path = self.resolve_pack_file(&format!("cells/{}.obcell", cell.key));
+                        if let Ok(Some(mut actor)) = crate::obcell::read_cell_actor(&path, base_id, true) {
+                            actor.form_id = actor_ref_id;
+                            return Some(actor);
                         }
                     }
                 }
@@ -1069,8 +1079,8 @@ impl PackedDataset {
                             }
                         }
                         for idx in skel_cells {
-                            if let Ok(sc) = self.load_scene_entry(&self.manifest.cells[idx]) {
-                                if let Some(mut a) = sc.actors.into_iter().find(|a| {
+                            if let Ok(actors) = self.actors_for_lookup(idx) {
+                                if let Some(mut a) = actors.into_iter().find(|a| {
                                     a.is_creature
                                         && a.skin_rig
                                             .as_ref()
@@ -1087,8 +1097,8 @@ impl PackedDataset {
                                         a.name = crea.full_name.clone();
                                     }
                                     a.edid = crea.edid.clone();
-                                    a.max_hp = (crea.health as f32).max(80.0);
-                                    a.attack_damage = (crea.attack_damage as f32).max(12.0);
+                                    a.max_hp = crea.health.max(1) as f32;
+                                    a.attack_damage = crea.attack_damage.max(0) as f32;
                                     return Some(a);
                                 }
                             }
@@ -1135,8 +1145,8 @@ impl PackedDataset {
         };
         let mut skel_match: Option<openbryo_world::actors::ActorInstance> = None;
         for idx in scan_indices {
-            if let Ok(sc) = self.load_scene_entry(&self.manifest.cells[idx]) {
-                for a in sc.actors {
+            if let Ok(actors) = self.actors_for_lookup(idx) {
+                for a in actors {
                     if a.form_id == actor_ref_id {
                         return Some(a);
                     }
@@ -1161,8 +1171,8 @@ impl PackedDataset {
                                     m.name = crea.full_name.clone();
                                 }
                                 m.edid = crea.edid.clone();
-                                m.max_hp = (crea.health as f32).max(80.0);
-                                m.attack_damage = (crea.attack_damage as f32).max(12.0);
+                                m.max_hp = crea.health.max(1) as f32;
+                                m.attack_damage = crea.attack_damage.max(0) as f32;
                             }
                             skel_match = Some(m);
                         }
