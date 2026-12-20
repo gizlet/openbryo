@@ -7432,7 +7432,7 @@ fn draw_terminal_overlay(
         cv.panel(inner_x, y, inner_w, box_h, 1.0 * s, COL_TERM_PANEL, COL_TERM_DIM);
         let mut ly = y + 7.0 * s;
         let access_hdr = if term.safe_unlocked {
-            lang.pick("ACCESS GRANTED  [LINKED SAFE UNLOCKED]", "权限已获取  [关联保险箱已解锁]")
+            lang.pick("ACCESS GRANTED  [LINKED LOCK RELEASED]", "权限已获取  [关联锁已解除]")
         } else {
             lang.pick("ACCESS GRANTED — ROBCO TERMINAL READY", "权限已获取 — 罗科终端已就绪")
         };

@@ -704,6 +704,10 @@ pub fn build_world_snapshot(
     for c in &scene.containers {
         locks.insert(c.form_id, rpg.lock_state(c.form_id, c.lock));
     }
+    for t in &scene.terminals {
+        let level = crate::gameplay::required_science_skill(t.difficulty);
+        locks.insert(t.form_id, (level, !crate::gameplay::TerminalHackSession::is_unlocked(t, rpg)));
+    }
     let mut open_states = HashMap::new();
     for d in &scene.swing_doors {
         let st = if d.is_open {

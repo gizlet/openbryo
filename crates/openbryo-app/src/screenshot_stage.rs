@@ -1616,8 +1616,7 @@ pub(crate) fn run_scene_screenshot<F>(
                     camera.yaw_deg = dir.x.atan2(dir.y).to_degrees();
                     camera.pitch_deg = dir.z.clamp(-0.85, 0.85).asin().to_degrees();
                 }
-                let term_rec = esm.terminals.get(&term.base_id);
-                let mut sess = TerminalHackSession::open(term, term_rec, &rpg);
+                let mut sess = TerminalHackSession::open(term, &esm, &rpg, scene.cell_form_id);
                 // Make 1 realistic wrong guess so Likeness=N/M & 3 attempts blocks display live!
                 if !sess.unlocked && sess.words.len() >= 2 {
                     let wrong_idx = (0..sess.words.len())
@@ -2638,7 +2637,7 @@ pub(crate) fn run_scene_screenshot<F>(
                 })
                 .unwrap_or(0x0011_E661);
             shot_hide_telemetry = true;
-            let mb = build_mesg_from_esm(&esm, mesg_id, lang);
+            let mb = build_mesg_from_esm(&esm, mesg_id, lang, &rpg, scene.cell_form_id);
             AppOverlay::MessageBox(mb)
         }
         Some("bed-wakeup") => {
@@ -3658,12 +3657,11 @@ pub(crate) fn run_scene_screenshot<F>(
         Some("terminal-unlocked") => {
             shot_hide_telemetry = true;
             let mut sess = if let Some(term) = scene.terminals.first() {
-                TerminalHackSession::open(term, esm.terminals.get(&term.base_id), &rpg)
+                TerminalHackSession::open(term, &esm, &rpg, scene.cell_form_id)
             } else {
                 TerminalHackSession {
                     terminal_ref_id: 0x1,
                     terminal_base_id: 0x1,
-                    terminal_edid: "MockTerm".into(),
                     terminal_name: lang.pick("RobCo Terminal", "罗科终端").into(),
                     difficulty: 1,
                     required_science: 25,
@@ -3683,7 +3681,9 @@ pub(crate) fn run_scene_screenshot<F>(
                         (lang.pick("Security Log 01", "安全日志 01").into(), lang.pick("Line 1: Vault perimeter nominal.\nLine 2: Power relay calibrated.\nLine 3: Supply crate sealed in sector B.\nLine 4: Authorized technicians only.\nLine 5: Shift report filed at 22:00.\nLine 6: Backup battery at 94%.", "第1行：外围巡检正常，无异常信号。\n第2行：主电源继电器已完成校准。\n第3行：补给箱已封存于 B 区储藏室。\n第4行：仅限授权维修技师访问。\n第5行：夜班值守报告已于 22:00 归档。\n第6行：备用电池电量剩余 94%，可随时启用。\n第7行：请定期检查通风滤网与保险丝。\n第8行：记录完毕。").into()),
                         (lang.pick("Unlock Safe", "解锁保险箱").into(), lang.pick("Remote bolt disengaged.", "远程锁栓已解除。").into()),
                     ],
-                    entry_meta: Vec::new(),
+                    menu_id: 0x1,
+                    menu_stack: Vec::new(),
+                    entry_indices: Vec::new(),
                     selected_entry: 0,
                     active_entry_body: None,
                     body_scroll: 0,
@@ -3723,6 +3723,7 @@ pub(crate) fn run_scene_screenshot<F>(
         Some("mesg-multi") => {
             shot_hide_telemetry = true;
             AppOverlay::MessageBox(MessageBoxState {
+                button_indices: Vec::new(),
                 title: lang.pick("Lucky 38 Elevator", "幸运 38 号电梯").into(),
                 body: lang.pick("Select your destination floor.", "请选择要前往的楼层。").into(),
                 buttons: if lang.is_zh() {
@@ -3995,6 +3996,7 @@ pub(crate) fn build_pipboy_grant_messagebox(esm: &EsmIndex, lang: UiLang) -> Mes
                 })
                 .unwrap_or_default();
             MessageBoxState {
+                button_indices: Vec::new(),
                 title: format!("获得随身装备 · 哔哔小子 3000{esm_hint}"),
                 body: "米切尔医生将你的随身物品交还给了你：\n\
                     · 哔哔小子 3000 (Pip-Boy 3000) 已佩戴\n\
@@ -4023,6 +4025,7 @@ pub(crate) fn build_pipboy_grant_messagebox(esm: &EsmIndex, lang: UiLang) -> Mes
                 .filter(|b| !b.is_empty())
                 .unwrap_or_else(|| vec!["OK".to_string()]);
             MessageBoxState {
+                button_indices: Vec::new(),
                 title,
                 body: format!(
                     "{esm_line}\n\n\

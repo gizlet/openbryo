@@ -1971,6 +1971,7 @@ pub(crate) struct MessageBoxState {
     pub title: String,
     pub body: String,
     pub buttons: Vec<String>,
+    pub button_indices: Vec<i32>,
     pub selected: usize,
     pub icon_path: Option<String>,
 }
@@ -2148,7 +2149,9 @@ impl AppOverlay {
 
 /// Build a `MessageBoxState` directly from a real `FalloutNV.esm` `MESG` FormID triggered by
 /// an `SCDA` `ShowMessage` opcode (with localized fallback title/buttons).
-pub(crate) fn build_mesg_from_esm(esm: &EsmIndex, mesg_id: u32, lang: UiLang) -> MessageBoxState {
+pub(crate) fn build_mesg_from_esm(
+    esm: &EsmIndex, mesg_id: u32, lang: UiLang, rpg: &RpgState, cell_id: Option<u32>,
+) -> MessageBoxState {
     if let Some(m) = esm.messages.get(&mesg_id) {
         let title = if !m.title.trim().is_empty() {
             m.title.trim().to_string()
@@ -2161,16 +2164,22 @@ pub(crate) fn build_mesg_from_esm(esm: &EsmIndex, mesg_id: u32, lang: UiLang) ->
         } else {
             m.edid.clone()
         };
-        let buttons = if !m.buttons.is_empty() {
-            m.buttons.clone()
-        } else {
-            vec![lang.pick("OK", "确定").to_string()]
-        };
+        // MESG evaluates its buttons against the player, including item-count gates.
+        let ctx = rpg.build_condition_context(openbryo_world::polish::PLAYER_BASE_ID, None, false, cell_id);
+        let visible = m.visible_button_indices(esm, &ctx);
+        let mut buttons: Vec<_> = visible.iter().map(|&i| m.buttons[i].clone()).collect();
+        let mut button_indices: Vec<_> = visible.iter().map(|&i| i as i32).collect();
+        if buttons.is_empty() {
+            buttons.push(lang.pick("OK", "确定").to_string());
+            // Never dispatch a hidden command through the synthetic dismiss button.
+            button_indices.push(if m.buttons.is_empty() { 0 } else { -1 });
+        }
         let icon_path = esm.resolve_message_icon(m).map(str::to_string);
         MessageBoxState {
             title,
             body,
             buttons,
+            button_indices,
             selected: 0,
             icon_path,
         }
@@ -2179,6 +2188,7 @@ pub(crate) fn build_mesg_from_esm(esm: &EsmIndex, mesg_id: u32, lang: UiLang) ->
             title: lang.pick("Mojave Notice", "莫哈韦提示").to_string(),
             body: format!("Message 0x{mesg_id:08x}"),
             buttons: vec![lang.pick("OK", "确定").to_string()],
+            button_indices: vec![0],
             selected: 0,
             icon_path: None,
         }
@@ -2566,7 +2576,7 @@ fn build_terminal_ui(term: &TerminalHackSession, lang: UiLang) -> TerminalUiStat
             term.status_line.clone()
         } else if term.unlocked {
             if term.safe_unlocked {
-                "权限已验证 — 关联保险箱已解锁！".to_string()
+                "权限已验证 — 关联锁已解除！".to_string()
             } else {
                 "权限已验证 — 请选择终端指令。".to_string()
             }
@@ -5268,7 +5278,7 @@ fn build_hud_state(
         }
         LookHit::Terminal(i) => {
             let term = &scene.terminals[i];
-            let already = term.unlocked_by_default || rpg.hacked_terminals.contains(&term.form_id);
+            let already = TerminalHackSession::is_unlocked(term, rpg);
             let label = if already {
                 format!(
                     "[A/E] {} {}",
@@ -6675,7 +6685,7 @@ fn fast_forward_static_blackout(
             .director
             .pending_mesg_queue
             .iter()
-            .map(|id| {
+            .map(|(id, _)| {
                 let edid = esm
                     .messages
                     .get(id)
@@ -8493,6 +8503,7 @@ fn main() {
     let mut facegen_tris = FaceGenTriLibrary::new();
     let mut decal_seed: u32 = 0x10B5_A319;
     let mut gib_rng: u32 = 0xD15B_CAFE;
+    let mut terminal_effects = None;
 
     while running {
         let now = window.now_seconds();
@@ -10012,7 +10023,8 @@ fn main() {
                     if let Some(sfx) = ui_ok_wav.as_deref() {
                         audio.play_vfs_wav(&vfs, sfx, 0.68);
                     }
-                    director.notify_mesg_button(mb.selected as i32);
+                    let button = mb.button_indices.get(mb.selected).copied().unwrap_or(mb.selected as i32);
+                    director.notify_mesg_button(button);
                     close_overlay = true;
                 }
             }
@@ -12785,7 +12797,7 @@ fn main() {
             }
             AppOverlay::Terminal(term) => {
                 if nav_back {
-                    close_overlay = true;
+                    close_overlay = !term.back(&esm, &rpg, scene.cell_form_id);
                 } else {
                     if nav_up {
                         term.move_selection(-1);
@@ -12809,11 +12821,26 @@ fn main() {
                     }
                     if nav_accept {
                         if term.unlocked {
-                            if let Some(msg) = term.activate_entry_localized(&mut rpg, lang.is_zh()) {
+                            if let Some(out) = director.activate_terminal_entry(
+                                term, scene, &esm, &mut rpg, radiant, runtimes, player.foot_pos, hour,
+                            ) {
                                 if let Some(sfx) = term_pass_wav.as_deref() {
                                     audio.play_vfs_wav(&vfs, sfx, 0.72);
                                 }
-                                toast_msg = Some((msg, now + 2.6));
+                                close_overlay = director.has_blocking_modal_prompt(&esm)
+                                    || director.pending_terminal.is_some()
+                                    || !rpg.is_ref_enabled(&esm, term.terminal_ref_id)
+                                    || rpg.destroyed_refs.contains(&term.terminal_ref_id)
+                                    || out.player_teleport.is_some()
+                                    || !out.spawn_requests.is_empty()
+                                    || !out.weapon_fires.is_empty()
+                                    || !out.detonate_explosives.is_empty();
+                                if close_overlay {
+                                    // Hand world-only effects to the normal tick on resume.
+                                    terminal_effects = Some(out);
+                                } else {
+                                    deferred_dir_out.merge(out);
+                                }
                                 trigger_autosave = true;
                             }
                         } else if term.locked_out {
@@ -12821,10 +12848,8 @@ fn main() {
                         } else {
                             let prev_lvl = rpg.level;
                             match term.submit_guess(&mut rpg) {
-                                TerminalGuessOutcome::Unlocked {
-                                    xp_awarded,
-                                    linked_safe_unlocked,
-                                } => {
+                                TerminalGuessOutcome::Unlocked { xp_awarded } => {
+                                    term.refresh_menu(&esm, &rpg, scene.cell_form_id);
                                     if let Some(sfx) = term_pass_wav.as_deref() {
                                         audio.play_vfs_wav(&vfs, sfx, 0.85);
                                     }
@@ -12833,13 +12858,7 @@ fn main() {
                                             audio.play_vfs_wav(&vfs, sfx, 0.85);
                                         }
                                     }
-                                    let msg = if linked_safe_unlocked {
-                                        if lang.is_zh() {
-                                            format!("终端破解成功 (+{xp_awarded} XP) — 联动保险箱已解锁！")
-                                        } else {
-                                            format!("Terminal Hacked (+{xp_awarded} XP) — Safe Unlocked!")
-                                        }
-                                    } else if lang.is_zh() {
+                                    let msg = if lang.is_zh() {
                                         format!("终端破解成功 (+{xp_awarded} XP)")
                                     } else {
                                         format!("Terminal Hacked (+{xp_awarded} XP)")
@@ -14128,7 +14147,21 @@ fn main() {
             deferred_dir_out.merge(mm_out);
         }
 
-        // Apply any side effects emitted by dialogue/chargen scripts (`deferred_dir_out`).
+        // Both a result script and MenuMode can force multiple back steps in one frame.
+        if let AppOverlay::Terminal(term) = &mut overlay {
+            for _ in 0..deferred_dir_out.terminal_back_steps {
+                if !term.back(&esm, &rpg, scene.cell_form_id) {
+                    close_overlay = true;
+                    break;
+                }
+            }
+        }
+        // Apply side effects emitted by dialogue, terminal and character creation scripts.
+        for &(door_ref, open) in &deferred_dir_out.open_state_changes {
+            if let Some(door) = scene.swing_doors.iter_mut().find(|d| d.refr_form_id == door_ref) {
+                door.is_open = open;
+            }
+        }
         for sp in deferred_dir_out.speech_starts {
             dispatch_scene_speech(
                 sp,
@@ -16842,33 +16875,9 @@ fn main() {
                         }
                     }
                     LookHit::Terminal(idx) => {
-                        let term = &scene.terminals[idx];
-                        let req = openbryo_world::gameplay::required_science_skill(term.difficulty);
-                        let already = term.unlocked_by_default
-                            || rpg.hacked_terminals.contains(&term.form_id);
-                        if !already && rpg.skill(Skill::Science) < req {
-                            let cur = rpg.skill(Skill::Science);
-                            toast_msg = Some((
-                                if lang.is_zh() {
-                                    format!("需要 科学 {req}（当前：{cur}）")
-                                } else {
-                                    format!("Requires Science {req} (current: {cur})")
-                                },
-                                now + 2.6,
-                            ));
-                        } else {
-                            if let Some(sfx) = term_open_wav.as_deref().or(ui_ok_wav.as_deref()) {
-                                audio.play_vfs_wav(&vfs, sfx, 0.72);
-                            }
-                            saved_capture_before_modal = mouse_captured;
-                            mouse_captured = false;
-                            window.set_relative_mouse(false);
-                            hint_dismissed_by_action = true;
-                            let term_rec = esm.terminals.get(&term.base_id);
-                            overlay = AppOverlay::Terminal(TerminalHackSession::open(
-                                term, term_rec, &rpg,
-                            ));
-                        }
+                        // OnActivate already ran. Native access and delayed Activate requests
+                        // share the same skill check and menu initialization below.
+                        director.pending_terminal = Some(scene.terminals[idx].form_id);
                     }
                     LookHit::Furniture(idx) => {
                         let furn = &scene.furniture[idx];
@@ -17749,6 +17758,9 @@ fn main() {
             );
             dir_out.merge(rad_dir_out);
             dir_out.merge(interaction_events);
+            if let Some(out) = terminal_effects.take() {
+                dir_out.merge(out);
+            }
             // Milestone M12: `SetOpenState` drives the real in-cell swing doors.
             for &(door_ref, open) in &dir_out.open_state_changes {
                 if let Some(sd) = scene.swing_doors.iter_mut().find(|d| d.refr_form_id == door_ref) {
@@ -18309,7 +18321,7 @@ fn main() {
                 let next_mesg_is_modal = director
                     .pending_mesg_queue
                     .front()
-                    .and_then(|mid| esm.messages.get(mid).map(|m| m.is_message_box()))
+                    .and_then(|(mid, _)| esm.messages.get(mid).map(|m| m.is_message_box()))
                     .unwrap_or(true);
                 if let Some(hook) = director.pop_chargen_hook() {
                     if matches!(hook, CharGenHookRequest::Race) {
@@ -18353,7 +18365,7 @@ fn main() {
                         saved_capture_before_modal = mouse_captured;
                         mouse_captured = false;
                         window.set_relative_mouse(false);
-                        overlay = AppOverlay::MessageBox(build_mesg_from_esm(&esm, mesg_id, lang));
+                        overlay = AppOverlay::MessageBox(build_mesg_from_esm(&esm, mesg_id, lang, &rpg, scene.cell_form_id));
                     } else if let Some(m) = esm.messages.get(&mesg_id) {
                         let text = m.cleaned_desc();
                         let note = if !text.trim().is_empty() {
@@ -18364,6 +18376,32 @@ fn main() {
                         if !note.is_empty() {
                             let dur = (m.display_time as f64).clamp(2.5, 8.0);
                             corner_notifs.push((note, now + dur));
+                        }
+                    }
+                } else if let Some(id) = director.pending_terminal.take() {
+                    if let Some(term) = scene.terminals.iter().find(|t| t.form_id == id
+                        && rpg.is_ref_enabled(&esm, id) && !rpg.destroyed_refs.contains(&id))
+                    {
+                        let req = openbryo_world::gameplay::required_science_skill(term.difficulty);
+                        let cur = rpg.skill(Skill::Science);
+                        if !TerminalHackSession::is_unlocked(term, &rpg) && cur < req {
+                            let message = if lang.is_zh() {
+                                format!("需要 科学 {req}（当前：{cur}）")
+                            } else {
+                                format!("Requires Science {req} (current: {cur})")
+                            };
+                            toast_msg = Some((message, now + 2.6));
+                        } else {
+                            if let Some(sfx) = term_open_wav.as_deref().or(ui_ok_wav.as_deref()) {
+                                audio.play_vfs_wav(&vfs, sfx, 0.72);
+                            }
+                            saved_capture_before_modal = mouse_captured;
+                            mouse_captured = false;
+                            window.set_relative_mouse(false);
+                            hint_dismissed_by_action = true;
+                            overlay = AppOverlay::Terminal(TerminalHackSession::open(
+                                term, &esm, &rpg, scene.cell_form_id,
+                            ));
                         }
                     }
                 } else if let Some(fg_ref) = director.pop_force_greet() {

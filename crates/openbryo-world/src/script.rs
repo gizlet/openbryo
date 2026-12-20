@@ -247,6 +247,7 @@ pub const FN_SET_TAG_SKILLS: u16 = 0x121A;
 pub const FN_ADD_TAG_SKILLS: u16 = 0x121B;
 pub const FN_ABS: u16 = 0x1221;
 pub const FN_GET_QUEST_COMPLETED: u16 = 0x1222;
+pub const FN_FORCE_TERMINAL_BACK: u16 = 0x1223;
 pub const FN_PIPBOY_RADIO_OFF: u16 = 0x1224;
 pub const FN_AUTO_DISPLAY_OBJECTIVES: u16 = 0x1225;
 pub const FN_IS_IMAGESPACE_ACTIVE: u16 = 0x1232;
@@ -880,7 +881,10 @@ pub struct ScriptExecReport {
     pub music_requests: Vec<(u32, String)>,
     pub messages: Vec<String>,
     pub warning_messages: Vec<String>,
-    pub queued_messages: Vec<u32>,
+    /// Message and calling reference. The director routes terminal replies to the same placement.
+    pub queued_messages: Vec<(u32, u32)>,
+    /// Every ForceTerminalBack leaves one page. Calls can be repeated in one script.
+    pub terminal_back_steps: usize,
     pub consumed_button_press: bool,
     pub sounds: Vec<SoundPlayRequest>,
     pub unlocked_refs: Vec<u32>,
@@ -916,7 +920,8 @@ pub struct ScriptExecReport {
     pub play_idles: Vec<(u32, String)>,
     pub say_requests: Vec<SayRequest>,
     pub force_greet_refs: Vec<u32>,
-    pub activate_requests: Vec<(u32, u32)>,
+    /// Target, activator, and the optional Activate run-on-activate flag.
+    pub activate_requests: Vec<(u32, u32, bool)>,
     pub enter_triggers: Vec<(u32, u32)>,
     pub swap_textures: Vec<SwapTextureEvent>,
     pub splatter_events: Vec<ScreenSplatterEvent>,
@@ -999,6 +1004,7 @@ impl ScriptExecReport {
         self.messages.extend(other.messages);
         self.warning_messages.extend(other.warning_messages);
         self.queued_messages.extend(other.queued_messages);
+        self.terminal_back_steps += other.terminal_back_steps;
         self.consumed_button_press |= other.consumed_button_press;
         self.sounds.extend(other.sounds);
         self.unlocked_refs.extend(other.unlocked_refs);
@@ -2507,10 +2513,14 @@ fn exec_builtin_call(
                 -1.0
             }
         }
+        FN_FORCE_TERMINAL_BACK => {
+            report.terminal_back_steps += 1;
+            0.0
+        }
         FN_SHOW_MESSAGE => {
             if let Some(mid) = args.first().map(|a| a.as_u32()) {
                 if mid != 0 {
-                    report.queued_messages.push(mid);
+                    report.queued_messages.push((mid, ctx.self_ref_id));
                 }
                 let label = esm
                     .messages
@@ -2718,7 +2728,7 @@ fn exec_builtin_call(
         FN_SHOW_TUTORIAL_MENU => {
             if let Some(mid) = args.first().map(|a| a.as_u32()) {
                 if mid != 0 {
-                    report.queued_messages.push(mid);
+                    report.queued_messages.push((mid, ctx.self_ref_id));
                 }
             }
             0.0
@@ -2806,13 +2816,10 @@ fn exec_builtin_call(
             0.0
         }
         FN_ACTIVATE => {
-            let activator = args
-                .first()
-                .map(|a| a.as_u32())
-                .filter(|&id| id != 0)
-                .unwrap_or(PLAYER_REF_ID);
-            if effective_target != 0 && effective_target != PLAYER_REF_ID {
-                report.activate_requests.push((effective_target, activator));
+            let activator = args.first().map(|a| a.as_u32()).unwrap_or(ctx.action_ref_id);
+            let scripted = args.get(1).is_some_and(|arg| arg.as_i32() != 0);
+            if effective_target != 0 && effective_target != PLAYER_REF_ID && activator != 0 {
+                report.activate_requests.push((effective_target, activator, scripted));
             }
             0.0
         }
@@ -5933,6 +5940,7 @@ pub fn is_opcode_implemented(op: u16) -> bool {
             | FN_SQRT
             | FN_ABS
             | FN_GET_QUEST_COMPLETED
+            | FN_FORCE_TERMINAL_BACK
             | FN_PIPBOY_RADIO_OFF
             | FN_AUTO_DISPLAY_OBJECTIVES
             | FN_IS_GORE_DISABLED
@@ -6090,7 +6098,7 @@ fn scan_scda_blob_for_audit(
 }
 
 /// Scan ALL compiled `SCDA` blobs across `SCPT`, `QUST` stage result scripts, `INFO` Begin/End
-/// result scripts, and `PACK` `POBA`/`POEA`/`POCA` scripts in `esm`, returning exact dynamic
+/// result scripts, `TERM` menu entries, and `PACK` `POBA`/`POEA`/`POCA` scripts, returning
 /// call coverage & distinct opcode statistics!
 pub fn audit_esm_scda_coverage(esm: &EsmIndex) -> ScdaCoverageAudit {
     let mut total_blobs = 0usize;
@@ -6119,6 +6127,12 @@ pub fn audit_esm_scda_coverage(esm: &EsmIndex) -> ScdaCoverageAudit {
                 total_blobs += 1;
                 scan_scda_blob_for_audit(&rs.bytecode, &mut stmt_counts, &mut expr_counts);
             }
+        }
+    }
+    for item in esm.terminals.values().flat_map(|term| &term.items) {
+        if !item.result_script.is_empty() {
+            total_blobs += 1;
+            scan_scda_blob_for_audit(&item.result_script, &mut stmt_counts, &mut expr_counts);
         }
     }
     for pk in esm.packages.values() {
@@ -6777,7 +6791,7 @@ mod tests {
             &ctx,
         );
 
-        assert_eq!(rep.queued_messages, vec![0x0009_871A]);
+        assert_eq!(rep.queued_messages, vec![(0x0009_871A, ctx.self_ref_id)]);
         assert!(rep.consumed_button_press);
         assert_eq!(rpg.script_locals.get(&(0x9999, 1)), Some(&2.0));
         assert_eq!(rep.reputation_changes.len(), 1);

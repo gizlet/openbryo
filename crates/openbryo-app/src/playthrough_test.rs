@@ -333,8 +333,8 @@ fn check_real_esm_semantics(esm: &EsmIndex, packed: Option<&PackedDataset>) -> R
 
     // Verify GetButtonPressed back-to-back modal guard & ScriptDirector reset
     let mut dir = ScriptDirector::new();
-    dir.pending_mesg_queue.push_back(0x1111);
-    dir.pending_mesg_queue.push_back(0x2222);
+    dir.pending_mesg_queue.push_back((0x1111, None));
+    dir.pending_mesg_queue.push_back((0x2222, None));
     let mut inv = InvariantTracker::default();
     let first = inv.pump_one_mesg(&mut dir, esm);
     if first != Some((0x1111, true)) || !dir.has_unconsumed_button_press() {

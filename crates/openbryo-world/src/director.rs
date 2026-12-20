@@ -7,6 +7,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use openbryo_formats::esm::{eval_conditions_with_esm, CompiledScript, EsmIndex, ImadSample};
 use openbryo_formats::math::Vec3;
 
+use crate::gameplay::TerminalHackSession;
 use crate::portal::{describe_cell_id, describe_owner_at_pos, ActorWorldPlacement, PortalNode};
 use crate::radiant::{
     apply_actor_gaze_toward, PackageLifecycleKind, PortalTransitionEvent, RadiantAiState,
@@ -714,6 +715,7 @@ pub struct DirectorTickOutput {
     pub speech_starts: Vec<SceneSpeechStartEvent>,
     pub reputation_banners: Vec<ReputationBannerEvent>,
     pub queued_messages: Vec<u32>,
+    pub terminal_back_steps: usize,
     pub chargen_hooks: Vec<CharGenHookRequest>,
     pub play_binks: Vec<PlayBinkRequest>,
     pub music_changes: Vec<String>,
@@ -759,6 +761,7 @@ impl DirectorTickOutput {
         self.speech_starts.extend(other.speech_starts);
         self.reputation_banners.extend(other.reputation_banners);
         self.queued_messages.extend(other.queued_messages);
+        self.terminal_back_steps += other.terminal_back_steps;
         self.chargen_hooks.extend(other.chargen_hooks);
         self.play_binks.extend(other.play_binks);
         self.music_changes.extend(other.music_changes);
@@ -847,7 +850,11 @@ pub struct ScriptDirector {
     /// Queued follow-up `Say`/`SayTo` scene lines.
     pub scene_queue: VecDeque<ActiveSceneLine>,
     /// Queued `ShowMessage` `MESG` FormIDs waiting for UI modal/toast presentation.
-    pub pending_mesg_queue: VecDeque<u32>,
+    pub pending_mesg_queue: VecDeque<(u32, Option<u32>)>,
+    /// Placed TERM that issued the active MESG. Other placements may share the same script.
+    message_terminal: Option<u32>,
+    /// A delayed script Activate can request a terminal after a modal closes.
+    pub pending_terminal: Option<u32>,
     /// Queued character creation hooks (`GetPlayerName`, `ShowRaceMenu`, `ShowLoveTesterMenuParams`, `SetTagSkills`, `ShowTraitMenu`).
     pub pending_chargen_hooks: VecDeque<CharGenHookRequest>,
     /// Queued `PlayBink` video requests.
@@ -946,7 +953,9 @@ impl ScriptDirector {
 
     /// Pop the next `ShowMessage` `MESG` FormID queued by an `SCDA` script.
     pub fn pop_pending_mesg(&mut self) -> Option<u32> {
-        self.pending_mesg_queue.pop_front()
+        let (message, terminal) = self.pending_mesg_queue.pop_front()?;
+        self.message_terminal = terminal;
+        Some(message)
     }
 
     /// Pop the next character creation script hook (`GetPlayerName`, `ShowRaceMenu`, `ShowLoveTesterMenuParams`, `SetTagSkills`, `ShowTraitMenu`).
@@ -977,7 +986,7 @@ impl ScriptDirector {
     /// True if a blocking `MESG` (`DNAM & 0x01`) or CharGen hook is queued (excludes corner toasts).
     pub fn has_blocking_modal_prompt(&self, esm: &EsmIndex) -> bool {
         !self.pending_chargen_hooks.is_empty()
-            || self.pending_mesg_queue.iter().any(|mid| {
+            || self.pending_mesg_queue.iter().any(|(mid, _)| {
                 esm.messages
                     .get(mid)
                     .map(|m| m.is_message_box())
@@ -1948,6 +1957,13 @@ impl ScriptDirector {
                 onload_targets.push((act.form_id, act.base_id, sid, act.pos.to_array()));
             }
         }
+        for term in &scene.terminals {
+            if rpg.is_ref_enabled(esm, term.form_id) {
+                if let Some(sid) = esm.resolve_object_script(term.base_id) {
+                    onload_targets.push((term.form_id, term.base_id, sid, term.pos.to_array()));
+                }
+            }
+        }
         for (ref_id, base_id, script_id, pos) in onload_targets {
             if !self.fired_onload.insert(ref_id) {
                 continue;
@@ -2092,6 +2108,13 @@ impl ScriptDirector {
                 if rpg.is_ref_enabled(esm, act.form_id) {
                     if let Some(sid) = esm.resolve_object_script(act.base_id) {
                         ref_scripts.push((act.form_id, act.base_id, sid, act.pos.to_array()));
+                    }
+                }
+            }
+            for term in &scene.terminals {
+                if rpg.is_ref_enabled(esm, term.form_id) {
+                    if let Some(sid) = esm.resolve_object_script(term.base_id) {
+                        ref_scripts.push((term.form_id, term.base_id, sid, term.pos.to_array()));
                     }
                 }
             }
@@ -2261,7 +2284,12 @@ impl ScriptDirector {
             0.0,
             Some(BLOCK_ON_ACTIVATE),
             Some(activator_id),
-            None,
+            if activator_id == PLAYER_REF_ID {
+                Some(crate::polish::PLAYER_BASE_ID)
+            } else {
+                scene.actors.iter().find(|a| a.form_id == activator_id).map(|a| a.base_id)
+                    .or_else(|| esm.persistent_actors.get(&activator_id).map(|a| a.base_id))
+            },
             activator_id,
             None,
         );
@@ -2269,13 +2297,61 @@ impl ScriptDirector {
         // Activate on the current object requests its default behavior. Re-entering
         // the same block here would duplicate quest effects and recurse.
         let mut run_default = rep.blocks_entered == 0;
-        rep.activate_requests.retain(|&(target, _)| {
-            run_default |= target == ref_id;
+        rep.activate_requests.retain(|&(target, actor, _)| {
+            run_default |= target == ref_id && actor == activator_id;
             target != ref_id
         });
         out.activation_consumed = !run_default;
         self.apply_report(rep, scene, esm, rpg, radiant, runtimes, player_pos, hour, &mut out);
         out
+    }
+
+    /// Result scripts are top-level bytecode with their own SCRO/SCRV table, even on
+    /// submenus. The calling reference and its XLKR always belong to the placed TERM.
+    #[allow(clippy::too_many_arguments)]
+    pub fn activate_terminal_entry(
+        &mut self,
+        session: &mut TerminalHackSession,
+        scene: &Scene,
+        esm: &EsmIndex,
+        rpg: &mut RpgState,
+        radiant: &mut RadiantAiState,
+        runtimes: &mut [ActorRuntime],
+        player_pos: Vec3,
+        hour: f32,
+    ) -> Option<DirectorTickOutput> {
+        let term = scene.terminals.iter().find(|t| t.form_id == session.terminal_ref_id
+            && t.base_id == session.terminal_base_id)?;
+        if !rpg.is_ref_enabled(esm, term.form_id) || rpg.destroyed_refs.contains(&term.form_id) {
+            return None;
+        }
+        let item = session.selected_item(esm, rpg, scene.cell_form_id)?;
+        let mut out = DirectorTickOutput::default();
+        if !item.result_script.is_empty() {
+            let ctx = self.build_context(
+                term.form_id, term.form_id, term.base_id, term.pos.to_array(), player_pos,
+                scene, runtimes, hour, 0.0, None, None, None, PLAYER_REF_ID, Some(1057),
+            );
+            // An entry's local ref (commonly slot 1 for GetLinkedRef) may shadow a
+            // persistent short or ref with the same number in the object's SCRI.
+            let mut shadowed = Vec::new();
+            for &raw in &item.result_refs {
+                if raw & 0xffff_0000 == openbryo_formats::esm::SCRV_REF_TAG {
+                    let key = (term.form_id, raw as u16);
+                    shadowed.push((key, rpg.script_locals.remove(&key), rpg.script_ref_locals.remove(&key)));
+                }
+            }
+            let rep = ScriptVm::execute(&item.result_script, &item.result_refs, esm, rpg, &ctx);
+            for (key, number, reference) in shadowed.into_iter().rev() {
+                rpg.script_locals.remove(&key);
+                rpg.script_ref_locals.remove(&key);
+                if let Some(value) = number { rpg.script_locals.insert(key, value); }
+                if let Some(id) = reference { rpg.script_ref_locals.insert(key, id); }
+            }
+            self.apply_report(rep, scene, esm, rpg, radiant, runtimes, player_pos, hour, &mut out);
+        }
+        session.show_result(item, esm, rpg, scene.cell_form_id);
+        Some(out)
     }
 
     /// Dispatch `Begin OnDeath` when an actor (e.g. Ringo, Joe Cobb, Trudy, Sunny, Geckos) dies!
@@ -3006,6 +3082,9 @@ impl ScriptDirector {
         if let Some(a) = scene.activators.iter().find(|a| a.form_id == ref_id) {
             return Some(a.pos);
         }
+        if let Some(term) = scene.terminals.iter().find(|t| t.form_id == ref_id) {
+            return Some(term.pos);
+        }
         if let Some(f) = scene.furniture.iter().find(|f| f.form_id == ref_id) {
             return Some(f.pos);
         }
@@ -3072,6 +3151,7 @@ impl ScriptDirector {
             }
         }
         let active_imods = self.imad_state.active_ids();
+        let terminal = scene.terminals.iter().find(|t| t.form_id == self_ref_id);
         ScriptContext {
             owner_id,
             self_ref_id,
@@ -3088,15 +3168,15 @@ impl ScriptDirector {
             event_param_base_id,
             action_ref_id,
             container_ref_id: None,
-            linked_ref_id: scene
-                .markers
-                .iter()
-                .find(|m| m.form_id == self_ref_id)
-                .and_then(|m| m.linked_ref_id),
+            linked_ref_id: terminal.and_then(|t| t.linked_ref_id).or_else(|| {
+                scene.markers.iter().find(|m| m.form_id == self_ref_id).and_then(|m| m.linked_ref_id)
+            }),
             parent_ref_id: None,
             last_hit_location: -1,
             seconds_passed,
-            last_button_pressed: self.last_button_pressed,
+            last_button_pressed: self.last_button_pressed.filter(|_| {
+                self.message_terminal == terminal.map(|t| t.form_id)
+            }),
             self_pos,
             player_pos: player_pos.to_array(),
             actor_positions,
@@ -3139,6 +3219,7 @@ impl ScriptDirector {
             self.unknown_opcode_count += rep.unknown_opcodes.len() as u64;
             out.unknown_opcodes.extend(rep.unknown_opcodes);
         }
+        out.terminal_back_steps += rep.terminal_back_steps;
         if rep.consumed_button_press {
             self.last_button_pressed = None;
         }
@@ -3178,8 +3259,9 @@ impl ScriptDirector {
         if rep.set_vats_target.is_some() {
             out.set_vats_target = rep.set_vats_target;
         }
-        for mid in rep.queued_messages {
-            self.pending_mesg_queue.push_back(mid);
+        for (mid, source) in rep.queued_messages {
+            let terminal = scene.terminals.iter().find(|t| t.form_id == source).map(|t| t.form_id);
+            self.pending_mesg_queue.push_back((mid, terminal));
             out.queued_messages.push(mid);
         }
         for hook in rep.chargen_hooks {
@@ -3625,7 +3707,24 @@ impl ScriptDirector {
         // `OnUnequip`/`OnDrop`), and `OnDestructionStageChange` calls with bounded recursion!
         if self.activate_recursion_depth < 3 {
             self.activate_recursion_depth += 1;
-            for (target_ref, activator_ref) in rep.activate_requests {
+            for (target_ref, activator_ref, scripted) in rep.activate_requests {
+                let terminal = scene.terminals.iter().find(|t| t.form_id == target_ref);
+                if let Some(term) = terminal {
+                    if !rpg.is_ref_enabled(esm, target_ref) || rpg.destroyed_refs.contains(&target_ref) {
+                        continue;
+                    }
+                    let mut consumed = false;
+                    if scripted {
+                        let sub = self.on_activate(target_ref, term.base_id, activator_ref, scene, esm,
+                            rpg, radiant, runtimes, player_pos, hour);
+                        consumed = sub.activation_consumed;
+                        out.merge(sub);
+                    }
+                    if !consumed && activator_ref == PLAYER_REF_ID {
+                        self.pending_terminal = Some(target_ref);
+                    }
+                    continue;
+                }
                 let base_id = scene
                     .activators
                     .iter()
@@ -5114,8 +5213,7 @@ mod tests {
         assert!(!st.has_static_opaque_imad(&esm));
     }
 
-    #[test]
-    fn unread_mesg_button_clears_after_one_gamemode_tick_and_speech_extends() {
+    fn empty_test_world() -> (EsmIndex, Scene) {
         let esm = EsmIndex::from_parts(
             PathBuf::new(),
             HashMap::new(),
@@ -5147,7 +5245,6 @@ mod tests {
             None,
             None,
         );
-        let mut rpg = RpgState::default();
         let scene = Scene {
             name: "Test".into(),
             display_name: "Test".into(),
@@ -5192,6 +5289,186 @@ mod tests {
             },
             stats: SceneStats::default(),
         };
+        (esm, scene)
+    }
+
+    fn test_terminal(id: u32) -> crate::scene::TerminalInstance {
+        crate::scene::TerminalInstance {
+            form_id: id, base_id: 0x2201, name: "Console".into(), edid: String::new(),
+            pos: Vec3::new(7.0, 1.0, 3.0), aabb: Aabb::EMPTY, difficulty: 0,
+            unlocked_by_default: true, linked_ref_id: Some(0x3201),
+        }
+    }
+
+    fn statement(op: u16, payload: &[u8]) -> Vec<u8> {
+        let mut bytes = op.to_le_bytes().to_vec();
+        bytes.extend_from_slice(&(payload.len() as u16).to_le_bytes());
+        bytes.extend_from_slice(payload);
+        bytes
+    }
+
+    fn event_block(event: u16, filter: &[u8], body: &[u8]) -> Vec<u8> {
+        let mut header = event.to_le_bytes().to_vec();
+        header.extend_from_slice(&((body.len() + 4) as u32).to_le_bytes());
+        header.extend_from_slice(filter);
+        [statement(0x10, &header), body.to_vec(), statement(0x11, &[])].concat()
+    }
+
+    fn assign_call(kind: u8, slot: u8, op: u16, args: &[u8]) -> Vec<u8> {
+        let mut expression = vec![b' ', b'X'];
+        expression.extend(statement(op, args));
+        let mut payload = vec![kind, slot, 0, expression.len() as u8, 0];
+        payload.extend(expression);
+        statement(0x15, &payload)
+    }
+
+    #[test]
+    fn terminal_activation_uses_actor_and_routes_button_to_one_placement() {
+        use crate::script::{FN_ACTIVATE, FN_GET_BUTTON_PRESSED, FN_IS_ACTION_REF, FN_SHOW_MESSAGE};
+        use openbryo_formats::esm::BaseObject;
+        let (mut esm, mut scene) = empty_test_world();
+        let term = test_terminal(0x3102);
+        scene.terminals.extend([test_terminal(0x3101), term.clone(), test_terminal(0x3103)]);
+        esm.base_objects.insert(term.base_id, BaseObject {
+            form_id: term.base_id, sig: *b"TERM", edid: String::new(), full_name: String::new(),
+            desc: String::new(), model: None, alt_textures: vec![], open_sound_id: None,
+            close_sound_id: None, script_id: Some(0x3301), furn_marker_flags: 0,
+        });
+        let player = [1, 0, b'r', 1, 0];
+        let activate = [
+            assign_call(b's', 1, FN_IS_ACTION_REF, &player),
+            statement(FN_SHOW_MESSAGE, &[1, 0, b'r', 2, 0]),
+        ].concat();
+        let game = assign_call(b's', 2, FN_GET_BUTTON_PRESSED, &[]);
+        let bytecode = [
+            event_block(BLOCK_ON_ACTIVATE, &player, &activate),
+            event_block(BLOCK_GAME_MODE, &[], &game),
+        ].concat();
+        esm.scripts.insert(0x3301, ScriptRecord {
+            form_id: 0x3301, edid: String::new(), script_type: 0, ref_count: 2,
+            compiled_size: bytecode.len() as u32, var_count: 2, bytecode,
+            vars: vec![], refs: vec![PLAYER_REF_ID, 0x4401],
+        });
+        let mut rpg = RpgState::default();
+        rpg.disabled_refs.insert(0x3103);
+        let mut ai = RadiantAiState::default();
+        let mut dir = ScriptDirector::new();
+        let other = dir.on_activate(term.form_id, term.base_id, 0x1234, &scene, &esm,
+            &mut rpg, &mut ai, &mut [], Vec3::ZERO, 12.0);
+        assert!(!other.activation_consumed && other.queued_messages.is_empty());
+        let player = dir.on_activate(term.form_id, term.base_id, PLAYER_REF_ID, &scene, &esm,
+            &mut rpg, &mut ai, &mut [], Vec3::ZERO, 12.0);
+        assert!(player.activation_consumed);
+        assert_eq!(rpg.script_locals[&(term.form_id, 1)], 1.0);
+        assert_eq!(dir.pop_pending_mesg(), Some(0x4401));
+        dir.notify_mesg_button(3);
+        dir.step(0.01, 12.0, Vec3::ZERO, &scene, &esm, &mut rpg, &mut ai, &mut []);
+        assert_eq!(rpg.script_locals[&(0x3101, 2)], -1.0);
+        assert_eq!(rpg.script_locals[&(term.form_id, 2)], 3.0);
+        assert!(!rpg.script_locals.contains_key(&(0x3103, 2)));
+        assert!(!dir.has_unconsumed_button_press());
+        let call = statement(FN_ACTIVATE, &[]);
+        esm.scripts.get_mut(&0x3301).unwrap().bytecode = event_block(BLOCK_ON_ACTIVATE, &[], &call);
+        let pass = dir.on_activate(term.form_id, term.base_id, PLAYER_REF_ID, &scene, &esm,
+            &mut rpg, &mut ai, &mut [], Vec3::ZERO, 12.0);
+        assert!(!pass.activation_consumed);
+        assert_eq!(pass.blocks_executed, 1);
+        assert!(dir.pending_terminal.is_none());
+        esm.scripts.get_mut(&0x3301).unwrap().bytecode = event_block(BLOCK_GAME_MODE, &[], &call);
+        dir.step(0.25, 12.0, Vec3::ZERO, &scene, &esm, &mut rpg, &mut ai, &mut []);
+        assert_eq!(dir.pending_terminal, Some(term.form_id));
+    }
+
+    #[test]
+    fn terminal_submenu_keeps_root_link_and_executes_only_visible_commands() {
+        use crate::script::{FN_FORCE_TERMINAL_BACK, FN_GET_LINKED_REF, FN_SHOW_MESSAGE, FN_UNLOCK};
+        use openbryo_formats::esm::{
+            Condition, NoteRecord, TerminalMenuItem, TerminalRecord, CTDA_GET_ACTOR_VALUE,
+            CTDA_GET_LOCKED, SCRV_REF_TAG,
+        };
+        let (mut esm, mut scene) = empty_test_world();
+        scene.terminals.push(test_terminal(0x3101));
+        let term = &scene.terminals[0];
+        let linked = term.linked_ref_id.unwrap();
+        let cond = |value: f32| Condition {
+            operator: 0, comp_val: value, func_id: CTDA_GET_LOCKED,
+            param1: 0, param2: 0, run_on: 4, reference: 0,
+        };
+        let skill = crate::rpg::Skill::Science;
+        let science = Condition {
+            operator: 0x60, comp_val: 80.0, func_id: CTDA_GET_ACTOR_VALUE,
+            param1: skill.av_index(), param2: 0, run_on: 0, reference: 0,
+        };
+        let page = |form_id, items| TerminalRecord {
+            form_id, edid: String::new(), full_name: String::new(), desc: format!("page {form_id}"),
+            flags: 2, difficulty: 0, items,
+        };
+        esm.terminals.insert(term.base_id, page(term.base_id, vec![TerminalMenuItem {
+            label: "Controls".into(), sub_menu_id: Some(0x2202), ..Default::default()
+        }]));
+        let bytecode = [
+            assign_call(b'f', 1, FN_GET_LINKED_REF, &[]),
+            vec![0x1c, 0, 1, 0], // OP_REF SCRV #1
+            statement(FN_UNLOCK, &[0, 0]),
+            statement(FN_SHOW_MESSAGE, &[1, 0, b'r', 2, 0]),
+        ].concat();
+        esm.terminals.insert(0x2202, page(0x2202, vec![
+            TerminalMenuItem {
+                label: "Exit".into(), conditions: vec![cond(0.0)],
+                result_script: statement(FN_FORCE_TERMINAL_BACK, &[]).repeat(2), ..Default::default()
+            },
+            TerminalMenuItem {
+                label: "A".into(), item_id: Some(0x5101), flags: 3,
+                result_script: bytecode, result_refs: vec![SCRV_REF_TAG | 1, 0x4401],
+                conditions: vec![cond(1.0), science], ..Default::default()
+            },
+        ]));
+        esm.notes.insert(0x5101, NoteRecord {
+            form_id: 0x5101, text: "Test note".into(), ..Default::default()
+        });
+        let mut rpg = RpgState::default();
+        rpg.script_locals.insert((term.form_id, 1), 42.0);
+        rpg.script_locals.insert((linked, 0xff04), 1.0);
+        let mut ai = RadiantAiState::default();
+        let mut dir = ScriptDirector::new();
+        let mut session = TerminalHackSession::open(term, &esm, &rpg, scene.cell_form_id);
+        let mut select = |session: &mut TerminalHackSession, rpg: &mut RpgState| {
+            dir.activate_terminal_entry(session, &scene, &esm, rpg, &mut ai, &mut [], Vec3::ZERO, 12.0)
+        };
+        select(&mut session, &mut rpg).unwrap();
+        assert_eq!(session.menu_id, 0x2202);
+        assert!(session.entries.is_empty());
+        rpg.skill_points_spent[skill.index()] = 100;
+        session.refresh_menu(&esm, &rpg, scene.cell_form_id);
+        assert_eq!(session.entry_indices, [1]);
+        assert!(rpg.unlocked_refs.is_empty());
+        let out = select(&mut session, &mut rpg).unwrap();
+        assert_eq!(out.queued_messages, [0x4401]);
+        assert!(rpg.unlocked_refs.contains(&linked));
+        assert!(!rpg.unlocked_refs.contains(&term.form_id));
+        assert_eq!(session.active_entry_body.as_deref(), Some("Test note"));
+        assert!(rpg.notes.contains(&0x5101));
+        assert_eq!(rpg.script_locals[&(term.form_id, 1)], 42.0);
+        assert!(!rpg.script_ref_locals.contains_key(&(term.form_id, 1)));
+        assert_eq!(session.entry_indices, [0]);
+        let exit = select(&mut session, &mut rpg).unwrap();
+        assert_eq!(exit.terminal_back_steps, 2);
+        assert!(exit.unknown_opcodes.is_empty());
+        // If the displayed row disappeared between drawing and confirmation, cancel this input.
+        rpg.unlocked_refs.remove(&linked);
+        rpg.script_locals.insert((linked, 0xff04), 1.0);
+        assert!(select(&mut session, &mut rpg).is_none());
+        assert_eq!(session.entry_indices, [1]);
+        assert!(!rpg.unlocked_refs.contains(&linked));
+        assert!(session.back(&esm, &rpg, scene.cell_form_id));
+        assert_eq!(session.menu_id, term.base_id);
+        assert!(!session.back(&esm, &rpg, scene.cell_form_id));
+    }
+
+    #[test]
+    fn unread_mesg_button_clears_after_one_gamemode_tick_and_speech_extends() {
+        let (esm, scene) = empty_test_world();
+        let mut rpg = RpgState::default();
         let mut radiant = RadiantAiState::new(&scene, &esm);
         let mut runtimes = Vec::new();
         let mut dir = ScriptDirector::new();

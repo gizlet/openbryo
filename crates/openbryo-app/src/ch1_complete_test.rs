@@ -473,25 +473,33 @@ pub fn run_test_ch1_complete(
         rpg.skill_points_spent[Skill::Science.index()] =
             rpg.skill_points_spent[Skill::Science.index()].saturating_add(25 - cur_sci);
     }
-    let term_rec = esm.terminals.get(&term.base_id);
-    let mut hack = TerminalHackSession::open(term, term_rec, &rpg);
+    let mut hack = TerminalHackSession::open(term, esm, &rpg, school_scene.cell_form_id);
     hack.selected = hack.password_idx;
     match hack.submit_guess(&mut rpg) {
         TerminalGuessOutcome::Unlocked { .. } => {}
         other => return Err(format!("Schoolhouse ROBCO terminal failed to unlock: {other:?}")),
     }
+    if term.linked_ref_id.is_some_and(|id| rpg.unlocked_refs.contains(&id)) {
+        return Err("Hacking alone incorrectly affected the linked object".into());
+    }
+    let mut school_runtimes = ActorRuntime::from_scene_actors(&school_scene.actors, &rpg);
+    openbryo_world::director::ScriptDirector::new().activate_terminal_entry(
+        &mut hack, &school_scene, esm, &mut rpg,
+        &mut openbryo_world::radiant::RadiantAiState::new(&school_scene, esm),
+        &mut school_runtimes, term.pos, 12.0,
+    ).ok_or("No terminal command available after hacking")?;
     if !rpg.hacked_terminals.contains(&term.form_id) {
         return Err("Hacked terminal FormID not persisted in rpg.hacked_terminals".into());
     }
     if let Some(linked_safe) = term.linked_ref_id {
         if !rpg.unlocked_refs.contains(&linked_safe) {
             return Err(format!(
-                "Hacking terminal did not unlock linked safe 0x{linked_safe:08x}"
+                "Executing terminal command did not unlock linked safe 0x{linked_safe:08x}"
             ));
         }
     }
     println!(
-        "[PASS 5/7] GSSchoolHouse ROBCO Terminal '{}' hacked -> linked safe unlocked!",
+        "[PASS 5/7] GSSchoolHouse ROBCO Terminal '{}' hacked -> command unlocked linked safe!",
         term.name
     );
 

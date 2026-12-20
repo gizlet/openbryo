@@ -2654,6 +2654,7 @@ pub const CTDA_GET_LOCKED: u16 = 5;
 pub const CTDA_GET_ACTOR_VALUE: u16 = 14;
 pub const CTDA_GET_FACTION_REACTION: u16 = 15;
 pub const CTDA_GET_CURRENT_TIME: u16 = 18;
+pub const CTDA_GET_DAY_OF_WEEK: u16 = 170;
 pub const CTDA_GET_DISABLED: u16 = 35;
 pub const CTDA_GET_DEAD: u16 = 46;
 pub const CTDA_GET_ITEM_COUNT: u16 = 47;
@@ -3171,6 +3172,11 @@ fn eval_condition_inner(
                 .map(|s| s.creature_type as u32)
                 .or_else(|| subj_profile().filter(|p| p.is_creature).map(|p| p.stats.creature_type as u32));
             if ct == Some(cond.param1) { 1.0 } else { 0.0 }
+        }
+        CTDA_GET_DAY_OF_WEEK => {
+            // Match the script VM's GetDayOfWeek for day-specific terminal commands.
+            let days = esm?.find_global_by_edid("GameDaysPassed").map(|g| resolve_global(g.form_id))?;
+            (days.max(0.0) as u32 % 7) as f32
         }
         CTDA_GET_CURRENT_TIME => match ctx.current_hour {
             Some(h) => h.rem_euclid(24.0),
