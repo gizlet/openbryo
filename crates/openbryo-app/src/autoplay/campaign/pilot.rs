@@ -445,20 +445,30 @@ impl Pilot {
             && active(v, id, 40)
             && w.scene.is_interior
             && self.rescue_cell == w.scene.cell_form_id;
-        let sneak = q.edid == "VMQ01"
-            && active(v, id, 34)
-            && w.scene.is_interior
-            && w.runtimes.iter().any(|a| {
-                a.hostile
+        // The hole in the suite wall is crossed by a low pipe. Approach
+        // and leave the robot crouched, then stand up when clear of the pipe.
+        let crawl = w.scene.is_interior
+            && w.runtimes.iter().zip(&w.scene.actors).any(|(a, actor)| {
+                actor.is_creature
+                    && a.form_id == 0x0011_64fa
                     && a.is_alive_active()
-                    && dist(a.pos, w.player.foot_pos) < 1500.0
-                    && (visible(a)
-                        || !w.runtimes.iter().any(|rt| {
-                            rt.is_alive_active()
-                                && !rt.hostile
-                                && dist(rt.pos, w.player.foot_pos) < crate::ACTOR_INTERACT_REACH
-                        }))
+                    && dist(a.pos, w.player.foot_pos) < 430.
             });
+        let sneak = crawl
+            || (q.edid == "VMQ01"
+                && active(v, id, 34)
+                && w.scene.is_interior
+                && w.runtimes.iter().any(|a| {
+                    a.hostile
+                        && a.is_alive_active()
+                        && dist(a.pos, w.player.foot_pos) < 1500.0
+                        && (visible(a)
+                            || !w.runtimes.iter().any(|rt| {
+                                rt.is_alive_active()
+                                    && !rt.hostile
+                                    && dist(rt.pos, w.player.foot_pos) < crate::ACTOR_INTERACT_REACH
+                            }))
+                }));
         // A crouched interaction with a friendly NPC opens their pockets.
         // Leave the tutorial's sneak stance before approaching townspeople.
         if w.player.crouching != sneak && !w.director.player_controls.sneaking_disabled {
