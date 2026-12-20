@@ -20,7 +20,7 @@ import sys
 import time
 import zlib
 
-from verify_cells import inspect as inspect_cells
+from verify_cells import campaign_tables, inspect as inspect_cells
 
 
 COMPONENTS = {
@@ -94,6 +94,14 @@ NARRATION = {
     'legion': ((62,), ('VEndingCLCaesarAlive', 'VEndingCLCaesarDead')),
     'house': ((63,), ('VEndingMrHouse',)), 'yesman': ((64, 65), ('VEndingIndependent',)),
 }
+
+
+def faction_data(root: Path, version: int) -> dict:
+    require(version >= 35, 'faction acceptance requires separate quest entries')
+    tables = campaign_tables(root)
+    missing = [name for name, count in tables.items() if not count]
+    require(not missing, 'missing or empty faction data ' + ', '.join(missing))
+    return {name: {'count': count, 'sha256': fingerprint(root / name)} for name, count in tables.items()}
 
 
 def validate_campaign(doc: dict, route: str, chapter: int) -> None:
@@ -396,9 +404,12 @@ def main() -> int:
     if args.group in ('routes', 'all'):
         for route in dict.fromkeys(args.route or ROUTES):
             if manifest.is_file() and route in NARRATION:
-                if fields['version'] < 35 or not (manifest.parent / 'door_bases.bin').is_file() \
-                        or not (manifest.parent / 'patrol.bin').is_file():
-                    reason = 'faction acceptance needs separate quest entries, exact placed doors and patrol records'
+                try:
+                    tables = faction_data(manifest.parent, fields['version'])
+                    require(report['pack'].setdefault('campaign_tables', tables) == tables,
+                            'campaign data changed during acceptance')
+                except (OSError, ValueError, struct.error) as exc:
+                    reason = str(exc)
                     report['checks'][route + '-data'] = {'pass': False, 'reason': reason}
                     print(route, 'FAIL', reason, flush=True)
                     continue

@@ -1042,6 +1042,14 @@ pub fn run_test_engine_b3(
         if split_esm.patrol != esm.patrol {
             return Err("split-mount patrol actions or actor links differ from input".into());
         }
+        if split_esm.package_dialogues != esm.package_dialogues {
+            return Err("split-mount dialogue packages differ from input".into());
+        }
+        if split_esm.dialogue().shared_infos() != esm.dialogue().shared_infos()
+            || split_esm.dialogue().topic_infos != esm.dialogue().topic_infos
+        {
+            return Err("split-mount dialogue membership or order differs from input".into());
+        }
         let mut split_vfs = Vfs::open_with_extra_roots(&split_data, split_ds.extra_data_dirs())
             .map_err(|e| e.to_string())?;
         split_ds.attach_to_vfs(&mut split_vfs);

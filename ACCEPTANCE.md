@@ -21,11 +21,11 @@ python3 -B scripts/verify_cells.py "$RUNS/packed"
 
 For a translated master, supply `--esm` with its path at pack time. Use `--lang zh` or `--lang en` on the acceptance runner to choose the interface language independently of the master. A zero voice budget selects all matched voices up to the writer's 1.5 GiB limit. Record the actual written counts, missing and undecodable assets and any truncated archives. A larger texture limit cannot restore detail absent from the input. Verify movies and DLC separately with the relevant source files.
 
-Use raw data or a fresh v35 bake for campaign acceptance. Verify `door_bases.bin` and `patrol.bin` in the core directory. The patrol file preserves marker result scripts, actor links and repeat flags. The door file maps each placed door to its exact script-bearing base, including doors with identical localized names. The runtime validates these rows against the destinations in the index. v35 stores the conditions, completion flags, journal text and scripts of each quest stage entry independently. Each objective target can have its own alternatives, and quest-wide speaker conditions apply in addition to the reply's conditions. Earlier indexes flatten mutually exclusive outcomes and can grant conflicting rewards. The script director component checks the actual branches and skips that check on legacy data. `OPENBRYO_ESM=/path/to/FalloutNV.esm cargo test -p openbryo-app --bin openbryo master_and_encoded_index_agree_on_every_quest_entry -- --ignored --nocapture` compares every source quest stage to its decoded index and exercises both copies in isolation.
+Use raw data or a fresh v35 bake for campaign acceptance. Verify `door_bases.bin`, `patrol.bin`, `package_dialogue.bin` and `shared_infos.bin` in the core directory. The last two store dialogue package targets and ordered memberships for responses shared by several topics. A response keeps one voice and one SayOnce identity across its memberships. The faction runner requires all four nonempty tables and records their digests. The runtime verifies their checksums against the installed index. The patrol file preserves marker result scripts, actor links and repeat flags. The door file maps each placed door to its exact script-bearing base, including doors with identical localized names. The runtime validates these rows against the destinations in the index. v35 stores the conditions, completion flags, journal text and scripts of each quest stage entry independently. Each objective target can have its own alternatives, and quest-wide speaker conditions apply in addition to the reply's conditions. Earlier indexes flatten mutually exclusive outcomes and can grant conflicting rewards. The script director component checks the actual branches and skips that check on legacy data. `OPENBRYO_ESM=/path/to/FalloutNV.esm cargo test -p openbryo-app --bin openbryo master_and_encoded_index_agree_on_every_quest_entry -- --ignored --nocapture` compares every source quest stage to its decoded index and exercises both copies in isolation.
 
 Install a v35-capable runtime before switching data. Keep the previous pack and saves for rollback. The runtime reads v13–34 but cannot recover fields absent from an older bake. v34 introduced NPC and creature death-item lists (`INAM`) and placed talking activators in baked scenes. For example, v33 introduced terminal result operands, menu and message conditions, race flags and actor seek directories. Some v33 indexes have an optional `OBEMO01` response table. Without it, the corresponding emotion queries remain unavailable. Rebuild from the original assets to exercise the complete data path.
 
-## Isolated device checks
+## Isolated world and dialogue checks
 
 Use raw input and repeat with a fresh standalone bake. Packs created before scripted placements were retained can have the same v35 number but lack both linked objects.
 
@@ -36,7 +36,7 @@ OPENBRYO_DATA="$RUNS/packed" OPENBRYO_BALLAST_SAVE="$BEFORE_DEPLOYMENT" \
   cargo test --locked --release -p openbryo-app --test linked_devices -- --ignored --nocapture
 ```
 
-For the second run, set `BEFORE_DEPLOYMENT` to an unmodified save with objective 40 of VMS15 active, both ballasts and the detonator. The test reads the save and uses its inventory. Without a save, it constructs a test inventory after checking that an empty one cannot activate the devices. Both runs load two tiles directly, decline the first prompt, confirm both placements, round-trip the state through save serialization and test the firing trigger on both sides of its boundary. They verify the scripts and placement geometry. Dive controls, the visible animation and campaign progression require separate controller runs.
+For the second run, set `BEFORE_DEPLOYMENT` to an unmodified save with objective 40 of VMS15 active, both ballasts and the detonator. The test reads the save and uses its inventory. Without a save, it constructs a test inventory after checking that an empty one cannot activate the devices. Both runs load two tiles directly, decline the first prompt, confirm both placements, round-trip the state through save serialization and test the firing trigger on both sides of its boundary. They also check the moving model's sampled transforms after the firing event and one positioned sound request. Use a current bake with embedded controller tracks. Dive controls, rendered motion, audible playback and campaign progression require separate controller runs.
 
 The following opt-in checks exercise the installed tables, three streamed neighborhoods, the museum patrol and water breathing. Set `MUSEUM_ARRIVAL` to a save taken inside the museum before the tour. Reuse the pre-deployment save with its original outfit for the breath check. Keep those files read-only.
 
@@ -52,6 +52,14 @@ OPENBRYO_SOURCE_DATA="$DATA" OPENBRYO_DATA="$RUNS/packed" \
 ```
 
 To check the crossing separately, set `OPENBRYO_FERRY_SAVE` to a save made after the invitation while VMQ02 objective 1 is still active. Run `cargo test --locked --release -p openbryo-app --test river_crossing -- --ignored --nocapture` with that variable and `OPENBRYO_DATA` set. The check loads the departure area directly, selects the boatman's offered reply, follows the destination requested by his quest and checks that entering the trigger advances the objective once. It does not cover the walk to the dock.
+
+To include the NCR dialogue from the school and check the shared House offers, set `SCHOOL_ARRIVAL` to an earned VMS29 objective 10 save before the first conversation. Omit `OPENBRYO_KING_SAVE` for the constructed stage fixture only. `OPENBRYO_LOCALIZED_ESM` adds an independent check of the translated master when available.
+
+```sh
+OPENBRYO_SOURCE_DATA="$DATA" OPENBRYO_DATA="$RUNS/packed" OPENBRYO_KING_SAVE="$SCHOOL_ARRIVAL" \
+  cargo test --locked --release -p openbryo-app --test dialogue_package --test shared_infos \
+  -- --ignored --nocapture --test-threads=1
+```
 
 The patrol check compares source and installed actions, linked references and repeat flags, then waits through four stops and nine recorded lines in each format. The breathing check exercises the reward, equipment changes, two 75-second dives and removal of the effect. The streaming check compares triangle placement, collision buckets, terrain, actor references and geometry with full per-tile decoding.
 
