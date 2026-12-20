@@ -15,6 +15,7 @@ const RANCH: u32 = 0x000c_df54;
 const CANYON: u32 = 0x000c_df53;
 const KHANS: u32 = 0x0013_d90d;
 const REGIS: u32 = 0x0014_0e73;
+const PAPA: u32 = 0x0014_0e54;
 const MOORE: u32 = 0x0012_06fe;
 const CABIN_EXIT: u32 = 0x0013_e603;
 const ELEVATOR: u32 = 0x0013_151c;
@@ -168,6 +169,24 @@ impl Road {
                 v.rpg.equipped_weapon_ammo_status(v.esm)
             );
         }
+        let side_target = || {
+            let id = if assignment == 70 { PAPA } else { REGIS };
+            target(v, id, assignment == 70, false).map(|(g, _)| (id, g))
+        };
+        if assignment == 70 {
+            let task = v
+                .esm
+                .find_quest_by_edid("VMS45")
+                .and_then(|s| s.objectives.iter().find(|o| o.index == 70))
+                .ok_or("Missing Red Rock target")?;
+            if !v
+                .rpg
+                .eligible_quest_targets(v.esm, task, w.scene.cell_form_id)
+                .contains(&PAPA)
+            {
+                return Err("No eligible Red Rock objective 70 target".into());
+            }
+        }
         let westbound = khans && assignment != 80;
         let eastbound = assignment == 80
             || matches!(
@@ -191,14 +210,22 @@ impl Road {
         }
         if w.scene.is_interior || w.world_edid != "WastelandNV" {
             return Ok(if westbound {
-                approach(REGIS)
+                side_target()
             } else if assignment == 80 {
                 approach(MOORE)
             } else {
                 None
             });
         }
-        let (route, state, start, label) = if westbound {
+        let (route, state, start, label) = if assignment == 70 {
+            // Red Rock was discovered on the first visit. Rejoin the same
+            // walking path above the tents after using the Data menu.
+            let ascent = WEST_ROAD
+                .iter()
+                .position(|&(id, dx, _)| id == CANYON && dx < 2000.)
+                .ok_or("Missing Red Rock ascent")?;
+            (&WEST_ROAD[ascent..], &mut self.west, CANYON, "canyon")
+        } else if westbound {
             (WEST_ROAD, &mut self.west, CAMP, "Red Rock")
         } else if eastbound && (eligible.contains(&DECK) || assignment == 80) {
             (DAM_ROAD, &mut self.dam, CITY, "dam")
@@ -208,7 +235,7 @@ impl Road {
         let foot = w.player.foot_pos;
         let next = || {
             if westbound {
-                approach(REGIS)
+                side_target()
             } else if assignment == 80 {
                 approach(DECK)
             } else {
@@ -235,6 +262,20 @@ impl Road {
     }
 }
 
+pub(super) fn stealth_assignment(v: &View<'_>, q: &QuestRecord) -> bool {
+    if q.edid != "VMQ05" || !active(v, q.form_id, 20) {
+        return false;
+    }
+    let Some(w) = v.world else { return false };
+    w.scene.doors.iter().any(|d| d.form_id == CABIN_EXIT)
+        && v.esm
+            .find_quest_by_edid("VMS45")
+            .is_some_and(|s| active(v, s.form_id, 70))
+        && w.runtimes
+            .iter()
+            .any(|rt| rt.form_id == PAPA && rt.is_alive_active())
+}
+
 pub(super) fn return_marker(v: &View<'_>, id: u32, goal: Goal) -> Option<u32> {
     let w = v.world?;
     if w.scene.is_interior || w.world_edid != "WastelandNV" {
@@ -242,6 +283,7 @@ pub(super) fn return_marker(v: &View<'_>, id: u32, goal: Goal) -> Option<u32> {
     }
     match (id, goal) {
         (DECK, Goal::Reach(pos)) if dist(w.player.foot_pos, pos) > 22000. => Some(CITY),
+        (PAPA, Goal::Reach(_)) if w.player.foot_pos.x > 0. => Some(CANYON),
         (REGIS, Goal::Reach(_)) if w.player.foot_pos.x > 0. => Some(CAMP),
         _ => None,
     }
@@ -283,4 +325,11 @@ pub(super) fn check(esm: &crate::EsmIndex) {
         assert!(priority(&topic.edid) > 0, "Missing topic {}", topic.edid);
     }
     assert!(esm.persistent_actors.contains_key(&REGIS));
+    let side = esm.find_quest_by_edid("VMS45").unwrap();
+    for (step, id) in [(80, MOORE), (70, PAPA), (90, REGIS)] {
+        assert!(side
+            .objectives
+            .iter()
+            .any(|o| o.index == step && o.target_refs.contains(&id)));
+    }
 }
