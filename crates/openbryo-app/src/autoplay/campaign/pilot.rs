@@ -423,19 +423,19 @@ impl Pilot {
                         (id, v.rpg.container_contents.get(&id))
                     }
                 };
-                if rid == republic::LOCKER && v.esm.quests[&id].edid == "VMQ05" {
+                if let Some(item) =
+                    republic::journal(rid).filter(|_| v.esm.quests[&id].edid == "VMQ05")
+                {
                     if !self.goal.is_some_and(|(_, _, target)| target == rid)
                         || loot.active_pane != 0
-                        || v.rpg.item_count(republic::JOURNAL) != 0
+                        || v.rpg.item_count(item) != 0
+                        || v.rpg.notes.contains(&item)
                     {
                         return Ok(Some(InputFrame::press(CONTROLLER_BUTTON_B)));
                     }
                     let journal = items
-                        .and_then(|list| {
-                            list.iter()
-                                .position(|i| i.form_id == republic::JOURNAL && i.count > 0)
-                        })
-                        .ok_or("Karl's journal is missing from the footlocker")?;
+                        .and_then(|list| list.iter().position(|i| i.form_id == item && i.count > 0))
+                        .ok_or_else(|| format!("Missing journal {item:08X} in {rid:08X}"))?;
                     if loot.selected == journal {
                         println!("[route] take journal from {rid:08X} row={journal}");
                     }
@@ -685,11 +685,16 @@ impl Pilot {
         // Once the reactor alarm sounds, head straight for the stairs.
         // Chasing the alarm reinforcements leaves the player exposed in the hall.
         let evacuating = regulators::evacuating(v, q);
+        let crossfire = kings::crossfire(v, q);
+        if crossfire && active(v, id, 75) {
+            return Ok(Some(InputFrame::default()));
+        }
         let threat = w
             .runtimes
             .iter()
             .filter(|a| {
                 !evacuating
+                    && !crossfire
                     && a.hostile
                     && a.is_alive_active()
                     && (!travelling

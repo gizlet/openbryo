@@ -4476,13 +4476,11 @@ fn eval_condition_inner(
             flag(idx.talking_activators.contains_key(&subj_base) || proxy
                 || ctx.talking_refs.proxy_speech.is_some_and(|(_, actor)| actor == subj_ref))
         }
-        CTDA_GET_HAS_NOTE => {
-            if ctx.player_notes.contains(&cond.param1) {
-                1.0
-            } else {
-                0.0
-            }
-        }
+        // GetHasNote always asks about the player, including a dialogue
+        // condition whose subject is the speaker. Inventory ownership is live.
+        CTDA_GET_HAS_NOTE => flag(cond.param1 != 0 && (ctx.player_notes.contains(&cond.param1)
+            || (esm.is_some_and(|index| index.is_note(cond.param1))
+                && ctx.item_counts.get(&cond.param1).is_some_and(|&count| count > 0)))),
         CTDA_HAS_PERK => {
             if subj_is_player {
                 if ctx.player_perks.contains(&cond.param1) {
@@ -8406,6 +8404,12 @@ impl EsmIndex {
             .map(|(&fid, _)| fid)
     }
 
+    /// A NOTE form may be directly carried, even if it has no world model or SCRI.
+    pub fn is_note(&self, id: u32) -> bool {
+        id != 0 && (self.notes.contains_key(&id)
+            || self.base_objects.get(&id).is_some_and(|base| &base.sig == b"NOTE"))
+    }
+
     /// Resolve a possibly leveled item (`LVLI`) FormID to a concrete inventory item FormID.
     pub fn resolve_leveled_item(&self, item_id: u32, depth: u8) -> Option<u32> {
         if self.weapons.contains_key(&item_id)
@@ -8414,6 +8418,7 @@ impl EsmIndex {
             || self.ammos.contains_key(&item_id)
             || self.miscs.contains_key(&item_id)
             || self.ingredients.contains_key(&item_id)
+            || self.is_note(item_id)
         {
             return Some(item_id);
         }
@@ -8463,6 +8468,7 @@ impl EsmIndex {
             || self.ammos.contains_key(&item_id)
             || self.miscs.contains_key(&item_id)
             || self.ingredients.contains_key(&item_id)
+            || self.notes.contains_key(&item_id)
             || self.base_objects.get(&item_id).is_some_and(|b| &b.sig == b"KEYM" || &b.sig == b"NOTE" || &b.sig == b"BOOK")
         {
             if let Some(e) = out.iter_mut().find(|(id, _)| *id == item_id) {
@@ -8534,6 +8540,7 @@ impl EsmIndex {
             || self.ammos.contains_key(&item_id)
             || self.miscs.contains_key(&item_id)
             || self.ingredients.contains_key(&item_id)
+            || self.is_note(item_id)
         {
             return Some(item_id);
         }
@@ -8753,6 +8760,9 @@ impl EsmIndex {
             } else {
                 im.edid.clone()
             };
+        }
+        if let Some(note) = self.notes.get(&form_id) {
+            return if !note.full_name.is_empty() { note.full_name.clone() } else { note.edid.clone() };
         }
         if let Some(b) = self.base_objects.get(&form_id) {
             return if !b.full_name.is_empty() {

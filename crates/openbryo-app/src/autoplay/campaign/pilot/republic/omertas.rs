@@ -4,6 +4,132 @@ use super::{active, target, Goal, View};
 
 const RECEPTION: u32 = 0x0012_7954;
 const CACHINO: u32 = 0x0011_118d;
+const ROOM: u32 = 0x0010_f972;
+const KEY: u32 = 0x0011_c54a;
+const ELEVATOR: u32 = 0x0010_d6ac;
+const PRICE: u32 = 300;
+pub(super) const DESK: u32 = 0x0011_122c;
+pub(super) const LEDGER: u32 = 0x000f_a299;
+const VMS21: u32 = 0x0011_0a63;
+const VMS46: u32 = 0x0014_0c3b;
+
+fn has_ledger(v: &View<'_>) -> bool {
+    v.rpg.has_note(v.esm, LEDGER)
+}
+
+pub(super) fn at_desk(v: &View<'_>) -> bool {
+    active(v, VMS21, 20)
+        && !has_ledger(v)
+        && v.world.is_some_and(|w| {
+            w.scene
+                .swing_doors
+                .iter()
+                .any(|d| d.refr_form_id == ROOM && d.is_open)
+                && w.scene.containers.iter().any(|c| c.form_id == DESK)
+        })
+}
+
+// Jack's two separate Science lessons pay 50 caps each. Let the timed
+// lesson finish and wait for his actual fee offer after each one.
+pub(in super::super) fn offer(v: &View<'_>, speaker: u32, info: u32) -> u8 {
+    if speaker == super::JACK && active(v, 0x0014_0c3a, 30) && v.rpg.caps < PRICE {
+        let learned = active(v, VMS46, 60);
+        return match info {
+            0x146f05 if !learned => 23, // Ask for work.
+            0x146f0c if learned => 23,  // Offer to teach Jack.
+            0x146f0d | 0x146f18 if learned && !v.rpg.said_infos.contains(&info) => 23,
+            0x14ed4c if learned => 23, // Accept the offered caps.
+            _ => 0,
+        };
+    }
+    match (speaker, info) {
+        (RECEPTION, 0x154485 | 0x11c545 | 0x154483 | 0x11c542)
+            if active(v, VMS21, 20) && v.rpg.caps >= PRICE && v.rpg.item_count(KEY) == 0 =>
+        {
+            24
+        }
+        (CACHINO, 0x115e74 | 0x1164ac | 0x115e75 | 0x115e76) if has_ledger(v) => 24,
+        (CACHINO, 0x1164ad | 0x1164aa) if v.rpg.completed_objectives.contains(&(VMS21, 30)) => 18,
+        _ => 0,
+    }
+}
+
+// Cachino's second, differently worded offer is linked back onto the same
+// DIAL as his one-time question. He only gets the ledger on that reply.
+pub(in super::super) fn counteroffer(
+    v: &View<'_>,
+    speaker: u32,
+    previous: Option<u32>,
+    next: Option<u32>,
+) -> bool {
+    speaker == CACHINO
+        && previous == Some(0x115e75)
+        && next == Some(0x115e76)
+        && has_ledger(v)
+        && v.rpg.said_infos.contains(&0x115e75)
+}
+
+#[derive(PartialEq)]
+pub(super) struct Investigation {
+    lessons: u8,
+    caps: u32,
+    task: Option<i32>,
+    stage: u16,
+    key: u32,
+    open: Option<bool>,
+    ledger: u32,
+    note: bool,
+    dialogue: Option<u32>,
+}
+
+pub(super) fn observe(
+    v: &View<'_>,
+    frame: u64,
+    last: &mut Option<Investigation>,
+) -> Result<(), String> {
+    let Some(w) = v.world else { return Ok(()) };
+    let q = v
+        .esm
+        .quests
+        .get(&VMS21)
+        .ok_or("Missing How Little We Know")?;
+    let sample = Investigation {
+        lessons: openbryo_world::script::get_quest_var(v.esm, v.rpg, VMS46, "NumRecipesTaught")
+            .ok_or("Missing VMS46 lesson count")? as u8,
+        caps: v.rpg.caps,
+        task: q
+            .objectives
+            .iter()
+            .find(|o| active(v, VMS21, o.index))
+            .map(|o| o.index),
+        stage: v.rpg.quest_stage(VMS21),
+        key: v.rpg.item_count(KEY),
+        open: w
+            .scene
+            .swing_doors
+            .iter()
+            .find(|d| d.refr_form_id == ROOM)
+            .map(|d| d.is_open),
+        ledger: v.rpg.item_count(LEDGER),
+        note: has_ledger(v),
+        dialogue: match v.overlay {
+            crate::AppOverlay::Dialogue(d)
+                if matches!(
+                    d.speaker_ref_id,
+                    super::JACK | 0x117e7a | 0x127956 | RECEPTION | CACHINO | 0x11267c | 0x11267a
+                ) =>
+            {
+                d.current_info_id
+            }
+            _ => None,
+        },
+    };
+    if last.as_ref() != Some(&sample) {
+        println!("[omertas] f={frame} cell={} lessons={} caps={} stage={} task={:?} key={} open={:?} ledger={} note={} info={:X?}", w.current_cell, sample.lessons, sample.caps, sample.stage, sample.task, sample.key, sample.open, sample.ledger, sample.note, sample.dialogue);
+        *last = Some(sample);
+    }
+    Ok(())
+}
 
 pub(super) fn goal(v: &View<'_>) -> Result<Option<(u32, Goal)>, String> {
     let Some(w) = v.world else { return Ok(None) };
@@ -14,7 +140,43 @@ pub(super) fn goal(v: &View<'_>) -> Result<Option<(u32, Goal)>, String> {
     if v.rpg.failed_quests.contains(&q.form_id) {
         return Err("Gomorrah investigation failed".into());
     }
-    for (index, who) in [(10, CACHINO), (1, RECEPTION)] {
+    let approach = |rid| target(v, rid, false, false).map(|(g, _)| (rid, g));
+    if active(v, q.form_id, 20) {
+        if has_ledger(v) {
+            // The active quest and Cachino's own script both check GetHasNote.
+            return Ok(Some((LEDGER, Goal::Reach(w.player.foot_pos))));
+        }
+        if v.rpg.item_count(KEY) == 0 {
+            if v.rpg.caps < PRICE {
+                return Err(format!(
+                    "Need {PRICE} caps for Cachino's room key, have {}",
+                    v.rpg.caps
+                ));
+            }
+            return Ok(approach(RECEPTION));
+        }
+        if let Some(door) = w.scene.swing_doors.iter().find(|d| d.refr_form_id == ROOM) {
+            if !door.is_open {
+                return Ok(approach(ROOM));
+            }
+            let desk = w
+                .scene
+                .containers
+                .iter()
+                .find(|c| c.form_id == DESK)
+                .ok_or("Cachino's desk is missing")?;
+            if !desk
+                .initial_items
+                .iter()
+                .any(|&(id, count)| id == LEDGER && count != 0)
+            {
+                return Err("Cachino's desk has no journal in the loaded scene".into());
+            }
+            return Ok(approach(DESK));
+        }
+        return Ok(approach(ELEVATOR));
+    }
+    for (index, who) in [(31, CACHINO), (30, CACHINO), (10, CACHINO), (1, RECEPTION)] {
         if !active(v, q.form_id, index) {
             continue;
         }
@@ -32,7 +194,7 @@ pub(super) fn goal(v: &View<'_>) -> Result<Option<(u32, Goal)>, String> {
                 "VMS21 task {index} has no eligible marker for {who:08X}"
             ));
         }
-        return Ok(target(v, who, false, false).map(|(g, _)| (who, g)));
+        return Ok(approach(who));
     }
     Ok(None)
 }
@@ -53,11 +215,17 @@ pub(super) fn priority(topic: &str) -> u8 {
 pub(super) fn check(esm: &crate::EsmIndex) {
     let story = esm.find_quest_by_edid("VMQ05").unwrap();
     let side = esm.find_quest_by_edid("VMS21").unwrap();
+    assert_eq!(side.form_id, VMS21);
+    assert!(esm.notes.contains_key(&LEDGER));
     for (q, index, who) in [
         (story, 27, 0x117e7a),
         (story, 27, super::travel::STRIP_GATE),
         (side, 1, RECEPTION),
         (side, 10, CACHINO),
+        (side, 20, ROOM),
+        (side, 30, CACHINO),
+        (side, 31, CACHINO),
+        (&esm.quests[&VMS46], 60, super::JACK),
     ] {
         assert!(q
             .objectives
@@ -66,6 +234,11 @@ pub(super) fn check(esm: &crate::EsmIndex) {
     }
     let db = esm.dialogue();
     let info = |id| db.infos.iter().find(|i| i.form_id == id).unwrap();
+    for id in [0x146f0d, 0x146f18, 0x115e75] {
+        assert!(info(id).is_say_once());
+    }
+    assert_eq!(info(0x115e75).dial_id, info(0x115e76).dial_id);
+    assert!(!info(0x115e76).is_say_once());
     for id in [
         0x153817, 0x12793f, 0x153814, 0x15b8ac, 0x1537ff, 0x11339b, 0x115e71,
     ] {
@@ -76,6 +249,13 @@ pub(super) fn check(esm: &crate::EsmIndex) {
         (0x153814, 0x1537ff),
         (0x15b8ac, 0x1537ff),
         (0x11339b, 0x115e71),
+        (0x146f0c, 0x146f0d),
+        (0x146f0c, 0x146f18),
+        (0x146f16, 0x14ed4c),
+        (0x154485, 0x154483),
+        (0x11c545, 0x11c542),
+        (0x115e74, 0x115e75),
+        (0x115e75, 0x115e76),
     ] {
         assert!(info(from).linked_topics.contains(&info(to).dial_id));
     }

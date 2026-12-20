@@ -773,7 +773,8 @@ pub struct RpgState {
     /// Displayed & completed quest objectives `(quest_id, obj_index)`.
     pub displayed_objectives: HashSet<(u32, i32)>,
     pub completed_objectives: HashSet<(u32, i32)>,
-    /// Collected notes (`AddNote` / `GetHasNote`).
+    /// Explicit Pip-Boy grants (`AddNote`, terminal entries). Physical NOTE
+    /// stacks remain in inventory so taking, transferring and saving stay reversible.
     pub notes: HashSet<u32>,
     /// Faction reputations `(fame, infamy)` keyed by `REPU` FormID.
     pub reputations: HashMap<u32, (f32, f32)>,
@@ -1744,6 +1745,21 @@ impl RpgState {
             list.push(it);
         }
         moved
+    }
+
+    /// GetHasNote combines explicit journal entries with positive NOTE stacks.
+    /// Never promote a physical item to a persistent grant on pickup or reload.
+    pub fn has_note(&self, esm: &EsmIndex, id: u32) -> bool {
+        id != 0 && (self.notes.contains(&id) || (esm.is_note(id) && self.item_count(id) > 0))
+    }
+
+    /// RemoveNote revokes the note itself, including a copy obtained by looting.
+    /// A distinct MISC item whose OnAdd granted this note remains untouched.
+    pub(crate) fn remove_note(&mut self, esm: &EsmIndex, id: u32) {
+        self.notes.remove(&id);
+        if esm.is_note(id) {
+            self.remove_item_up_to(id, u32::MAX);
+        }
     }
 
     pub fn item_count(&self, form_id: u32) -> u32 {
