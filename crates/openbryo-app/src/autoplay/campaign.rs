@@ -470,15 +470,26 @@ mod tests {
     fn route_metadata_resolves_in_the_user_data() {
         let path =
             std::path::PathBuf::from(std::env::var_os("OPENBRYO_DATA").expect("set OPENBRYO_DATA"));
-        let esm = EsmIndex::open(path.join("FalloutNV.esm")).unwrap();
-        pilot::check_route_metadata(&esm);
+        let plugin = path.join("FalloutNV.esm");
+        let esm = EsmIndex::open(&plugin).unwrap();
+        verify_routes(&esm);
+        // Exercise paths, INFO conditions, scripts and quest records in the
+        // packed representation too. This is a metadata check only.
+        let bytes = openbryo_pack::obidx::encode_esm_index(&esm);
+        drop(esm);
+        let decoded = openbryo_pack::obidx::decode_esm_index(&bytes, plugin).unwrap();
+        verify_routes(&decoded);
+    }
+
+    fn verify_routes(esm: &EsmIndex) {
+        pilot::check_route_metadata(esm);
         for route in ENDINGS
             .into_iter()
             .chain([Route::Goodsprings, Route::Powder])
         {
-            let plan = Plan::load(&esm, route).unwrap();
+            let plan = Plan::load(esm, route).unwrap();
             if route.local() {
-                town::Town::load(&esm, route, plan.quests[0]).unwrap();
+                town::Town::load(esm, route, plan.quests[0]).unwrap();
             }
         }
         for route in ENDINGS {
