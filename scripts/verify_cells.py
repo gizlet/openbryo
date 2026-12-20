@@ -142,11 +142,47 @@ def read_destruction_index(data):
     return len(bases)
 
 
+def read_activation_index(data):
+    # The runtime checks the CRC against the actual ACTI, WATR and IDLE
+    # records in OBIDX. Here check the complete framing and condition rows.
+    check(20 <= len(data) <= 1024 * 1024 and data[:8] == b'OBACT01\0', 'invalid activation header')
+    bases, idles = struct.unpack_from('<II', data, 8)
+    end = len(data) - 4
+    pos = 16 + bases * 8
+    check(pos + idles * 8 <= end, 'invalid activation counts')
+    previous = 0
+    for base, _ in struct.iter_unpack('<II', data[16:pos]):
+        check(base > previous, 'invalid activation base')
+        previous = base
+    previous = 0
+    for _ in range(idles):
+        check(pos + 8 <= end, 'truncated activation idle')
+        idle, count = struct.unpack_from('<II', data, pos)
+        pos += 8
+        check(idle > previous and count <= 128 and pos + count * 23 <= end, 'invalid activation idle')
+        previous = idle
+        for i in range(count):
+            op, value, func, _, _, run_on, ref = struct.unpack_from('<BfH4I', data, pos)
+            valid_value = struct.unpack_from('<I', data, pos + 1)[0] != 0 if op & 4 else math.isfinite(value)
+            check(op >> 5 <= 5 and func != 0 and valid_value and run_on <= 4
+                  and (run_on != 2 or ref != 0) and (i + 1 < count or not op & 1),
+                  'invalid activation condition')
+            pos += 23
+    check(pos == end, 'extra activation data')
+    return bases
+
+
 def campaign_tables(root):
     readers = {'door_bases.bin': read_door_index, 'patrol.bin': read_patrol_index,
                'destruction.bin': read_destruction_index,
                'package_dialogue.bin': lambda data: read_dialogue_table(data, True),
                'shared_infos.bin': lambda data: read_dialogue_table(data, False)}
+    # The companion is optional for existing v35 installations. If present,
+    # record its fingerprint alongside the other campaign inputs.
+    activation = root / 'activation.bin'
+    if activation.exists():
+        check(activation.is_file() and activation.stat().st_size <= 1024 * 1024, 'invalid activation file')
+        readers[activation.name] = read_activation_index
     return {name: reader((root / name).read_bytes()) if (root / name).is_file() else None
             for name, reader in readers.items()}
 

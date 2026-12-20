@@ -72,6 +72,18 @@ Run `OPENBRYO_DATA="$DATA" cargo test --locked --release -p openbryo-app --bin o
 
 For Hidden Valley, use two saves from before the Courier's first visit, while Still in the Dark is at stage 0. Set `OPENBRYO_BEFORE_VALLEY_SAVE` to a save with no assignment. Set `OPENBRYO_VALLEY_SAVE` to one with a displayed and unfinished assignment from House (VMQHouse5 60), Caesar (VMQ02 70), Moore (VMQ05 50) or Yes Man (VMQYesMan02 100). Run `OPENBRYO_DATA="$DATA" cargo test --locked --release -p openbryo-app --bin openbryo valley_gate_tests:: -- --ignored --nocapture --test-threads=1` on each data root. The fixture reads the original saves and loads the foyer directly. The first door should unlock on load in both cases. Only an assigned visit should relock it, call the guards and disable the intercom on entry. Run either check on its own with the filter `unassigned_first_visit_leaves` or `assigned_first_visit_calls` when only one save is available.
 
+To check the dam's activation prompts and scripted calls separately, export `OPENBRYO_DATA` and use `cargo test --locked --release -p openbryo-app --bin openbryo activation_tests:: -- --ignored --nocapture --test-threads=1`. Use source archives with an optional `OPENBRYO_ESM` translated master, or a standalone pack baked with placement-specific `REFR::XATO` actions. Unset `OPENBRYO_ESM` for standalone verification. An older pack can load while lacking the control panel's original activation text.
+
+The two placement checks need no save. Use the filters `authored_activation_prompt_survives` and `panel_load_script_blocks` individually to run them without the following dialogue test. The dialogue fixture reads three distinct saves and verifies the original bytes afterwards.
+
+| Environment variable | Required state before the final battle |
+| --- | --- |
+| `OPENBRYO_HOUSE_SAVE` | House route after the Fort upgrade, with House III in the log |
+| `OPENBRYO_INDEPENDENT_SAVE` | Independent route after the Fort upgrade |
+| `OPENBRYO_PRE_UPGRADE_SAVE` | Independent route before the upgrade, with Change in Management in the log |
+
+For each fixture, the test executes the original battle stage 10 result script in its own copy of that save and loads the control room directly. It checks the actual trigger and panel, the remote greeting, offered choices and the eastern or western switch. It also encodes the same scenes as OBCELL and repeats the checks. These are component results only. Campaign acceptance requires a separate unbroken New Game recording and independent replay.
+
 To exercise the control-room panel in isolation, pass an original save with an active request from the Independent, Legion or NCR route. Use `OPENBRYO_CONTROL_SAVE="$CASINO_ARRIVAL" OPENBRYO_DATA="$DATA" cargo test --locked --release -p openbryo-app --test control_room -- --ignored --nocapture` and repeat with the standalone pack. This loads the room directly. The actor's load script must enable the first offer. The confirmation starts the original timer, and the interface command must remain hidden until that timer opens the second menu. Verify the selected route's objective, the live actor and the source save afterwards. The elevator, security and journey still require a separate controller run.
 
 To check the crossing separately, set `OPENBRYO_FERRY_SAVE` to a save made after the invitation while VMQ02 objective 1 is still active. Run `cargo test --locked --release -p openbryo-app --test river_crossing -- --ignored --nocapture` with that variable and `OPENBRYO_DATA` set. The check loads the departure area directly, selects the boatman's offered reply, follows the destination requested by his quest and checks that entering the trigger advances the objective once. It does not cover the walk to the dock.
@@ -126,6 +138,13 @@ The control room dialogue check reads two saves earned immediately after disconn
 OPENBRYO_SOURCE_DATA="$DATA" OPENBRYO_LOCALIZED_ESM="$TRANSLATED_MASTER" OPENBRYO_DATA="$RUNS/packed" \
   OPENBRYO_LEGION_REPORT_SAVE="$LEGION_CONTROL_SAVE" OPENBRYO_YESMAN_REPORT_SAVE="$YESMAN_CONTROL_SAVE" \
   cargo test --locked --release -p openbryo-app --test control_room_reports -- --ignored --nocapture
+```
+
+For the Independent meeting check, use an earlier penthouse save with no meeting objective and the casino arrival save after Yes Man accepted the meeting. The fixture checks the elevator, two actor greetings, the player walking into the basement trigger, all 15 recorded lines and the scripted return to the penthouse. Repeat with `OPENBRYO_DATA` pointing to the translated full pack. The controls, voices and timing are exercised within the component. The journey from New Game is verified separately.
+
+```sh
+OPENBRYO_DATA="$DATA" OPENBRYO_TOWER_PREVIOUS="$EARLIER_PENTHOUSE_SAVE" OPENBRYO_TOWER_SAVE="$CASINO_MEETING_SAVE" \
+  cargo test --locked --release -p openbryo-app --test penthouse_meeting -- --ignored --nocapture
 ```
 
 ## Controller runs

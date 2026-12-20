@@ -2,14 +2,16 @@
 """The runner must never treat missing or unrelated evidence as a route pass."""
 import io
 import json
+from pathlib import Path
 import struct
+import tempfile
 import unittest
 import zlib
 from unittest.mock import Mock, patch
 
 from acceptance import autosave_state, faction_data, parse_sample, validate_replay, validate_report, validate_tape
-from verify_cells import (archive_headers, read_destruction_index, read_dialogue_table, read_door_index, read_global_index,
-                          read_patrol_index, validate_cell)
+from verify_cells import (archive_headers, campaign_tables, read_activation_index, read_destruction_index,
+                          read_dialogue_table, read_door_index, read_global_index, read_patrol_index, validate_cell)
 
 
 class AcceptanceTests(unittest.TestCase):
@@ -111,11 +113,34 @@ class AcceptanceTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 read_destruction_index(table([row]))
 
+    def test_optional_activation_table_checks_framing_and_each_idle_guard(self):
+        def table(ids=(1, 2), op=0, func=304, run_on=0, ref=0, value=1., count=1, idle=10):
+            return (struct.pack('<8sII', b'OBACT01\0', len(ids), 2)
+                    + b''.join(struct.pack('<II', base, 3) for base in ids)
+                    + struct.pack('<IIBfH4I', 9, count, op, value, func, 0, 0, run_on, ref)
+                    + struct.pack('<III', idle, 0, 0))
+
+        good = table()
+        self.assertEqual(read_activation_index(good), 2)
+        self.assertEqual(read_activation_index(table(run_on=2, ref=14)), 2)
+        for bad in (good[:12], good[:-1], good + b'x', table(ids=(1, 1)), table(ids=(0,)),
+                    table(op=1), table(op=192), table(op=4, value=0.), table(value=float('nan')),
+                    table(func=0), table(run_on=2), table(run_on=5), table(idle=9), table(count=129)):
+            with self.assertRaises(ValueError):
+                read_activation_index(bad)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.assertNotIn('activation.bin', campaign_tables(root))
+            (root / 'activation.bin').write_bytes(good)
+            self.assertEqual(campaign_tables(root)['activation.bin'], 2)
+            (root / 'activation.bin').write_bytes(good[:-1])
+            with self.assertRaises(ValueError):
+                campaign_tables(root)
+
     def test_campaign_preflight_rejects_missing_and_empty_tables(self):
         tables = dict.fromkeys(('door_bases.bin', 'patrol.bin', 'package_dialogue.bin',
                                 'shared_infos.bin', 'destruction.bin'), 5)
         with patch('acceptance.campaign_tables', return_value=tables), patch('acceptance.fingerprint', return_value='sum'):
-            from pathlib import Path
             self.assertEqual(faction_data(Path('.'), 35)['shared_infos.bin']['count'], 5)
             with self.assertRaises(ValueError):
                 faction_data(Path('.'), 34)
