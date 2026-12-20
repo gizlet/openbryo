@@ -241,6 +241,16 @@ pub(super) fn objective<'a>(v: &View<'a>, q: &'a QuestRecord) -> Option<&'a Ques
     q.objectives.iter().find(|o| o.index == index)
 }
 
+// Power-plant office doors on two floors can share exactly the same XY.
+// Prefer the nearer entrance in space while keeping outdoor road distances.
+fn door_distance(foot: Vec3, door: Vec3, indoor: bool) -> f32 {
+    if indoor {
+        door.sub(foot).length()
+    } else {
+        dist(foot, door)
+    }
+}
+
 pub(in super::super) fn target(
     v: &View<'_>,
     id: u32,
@@ -376,9 +386,18 @@ pub(in super::super) fn target(
                     .effective_lock(d.form_id, d.lock)
                     .is_none_or(|l| l.key_form_id.is_some_and(|key| v.rpg.item_count(key) > 0))
         })
-        .min_by(|(_, a), (_, b)| dist(foot, a.pos).total_cmp(&dist(foot, b.pos)))
+        .min_by(|(_, a), (_, b)| {
+            door_distance(foot, a.pos, scene.is_interior).total_cmp(&door_distance(
+                foot,
+                b.pos,
+                scene.is_interior,
+            ))
+        })
     {
-        return Some((Goal::Door(index), dist(foot, door.pos)));
+        return Some((
+            Goal::Door(index),
+            door_distance(foot, door.pos, scene.is_interior),
+        ));
     }
     if scene.doors.iter().any(|d| d.form_id == hop.door_ref_id) {
         return None;
@@ -890,6 +909,20 @@ pub(super) fn check_strip_gates(esm: &crate::EsmIndex) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parallel_office_doors_do_not_depend_on_record_order() {
+        let upper = Vec3::new(5664., 4192., 11648.);
+        let lower = Vec3::new(5664., 4192., 11264.);
+        let lobby = Vec3::new(3744., 3808., 11648.);
+        let basement = Vec3::new(lobby.x, lobby.y, lower.z);
+        assert!(door_distance(lobby, upper, true) < door_distance(lobby, lower, true));
+        assert!(door_distance(basement, lower, true) < door_distance(basement, upper, true));
+        assert_eq!(
+            door_distance(lobby, lower, false),
+            door_distance(lobby, upper, false)
+        );
+    }
 
     #[test]
     fn strip_gate_is_directional_and_stops_after_the_crossing() {
