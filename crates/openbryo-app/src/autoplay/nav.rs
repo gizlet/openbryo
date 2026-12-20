@@ -80,6 +80,7 @@ pub(super) struct Nav {
     resume: Option<Vec3>,
     approach: detour::Approach,
     progress: detour::Progress,
+    aim_wait: f32,
     pub repaths: u32,
     pub recoveries: u32,
 }
@@ -109,6 +110,9 @@ impl Nav {
         } else {
             None
         };
+        if enemy.is_none() {
+            self.aim_wait = 0.0;
+        }
         let (target, reach) = match goal {
             Goal::Door(i) => (s.doors[i].aabb.center(), crate::DOOR_INTERACT_REACH - 30.0),
             Goal::WorldItem(i) => (
@@ -197,6 +201,34 @@ impl Nav {
                         };
                         if lined_up {
                             pad.rt = 1.0;
+                            self.aim_wait = 0.0;
+                        } else if self.detours && enemy.is_some() {
+                            // At long range the minimum stick deflection can
+                            // straddle the edge of cover. Shift the firing
+                            // position instead of holding aim indefinitely.
+                            self.aim_wait += dt;
+                            if self.aim_wait > 0.65 {
+                                let side = if (self.aim_wait as i32) % 3 == 0 {
+                                    -1.0
+                                } else {
+                                    1.0
+                                };
+                                let angle = p.yaw_deg.to_radians();
+                                let step = foot.add(
+                                    Vec3::new(angle.cos(), -angle.sin(), 0.0).scale(side * 60.0),
+                                );
+                                if s.collider
+                                    .ground_height_below(step.x, step.y, foot.z + 28.0, 74.0)
+                                    .is_some()
+                                {
+                                    pad.lx = side;
+                                }
+                            }
+                            if self.aim_wait > 6.0 {
+                                return Err(format!(
+                                    "No clear firing angle on {target:?} at {foot:?}"
+                                ));
+                            }
                         }
                         if enemy.is_some() && distance < 390.0 && yaw.abs() < 60.0 {
                             // Keep melee attackers in front and avoid backing off a ledge.
@@ -305,6 +337,11 @@ impl Nav {
             } else {
                 speed * yaw.to_radians().sin()
             };
+        }
+        if self.detours && distance > 1000.0 && self.progress.cycling(foot, dt) {
+            return Err(format!(
+                "NavLoop {goal:?} within 600u for 60s at {foot:?} next={waypoint:?}"
+            ));
         }
         if self.anchor.is_none_or(|a| dist(foot, a) > 10.0) {
             self.anchor = Some(foot);

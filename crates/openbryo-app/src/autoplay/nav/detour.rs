@@ -195,8 +195,19 @@ impl Approach {
 pub(super) struct Progress {
     origin: Option<Vec3>,
     elapsed: f32,
+    region: Option<Vec3>,
+    region_age: f32,
 }
 impl Progress {
+    pub(super) fn cycling(&mut self, foot: Vec3, dt: f32) -> bool {
+        if self.region.is_none_or(|p| dist(p, foot) > 600.) {
+            self.region = Some(foot);
+            self.region_age = 0.;
+        }
+        self.region_age += dt;
+        self.region_age > 60.
+    }
+
     pub(super) fn stalled(&mut self, foot: Vec3, dt: f32) -> bool {
         if self.origin.is_none_or(|p| dist(p, foot) > 180.) {
             self.origin = Some(foot);

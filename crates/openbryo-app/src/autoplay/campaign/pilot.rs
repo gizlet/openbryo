@@ -28,7 +28,11 @@ pub(super) struct Pilot {
     delay: f32,
     waiting: f32,
     attempts: usize,
+    vats_wait: f32,
     primm_leg: usize,
+    first_exit: Option<Vec3>,
+    returning_to_town: bool,
+    left_exit: bool,
     primm_approach: Option<Vec<(u32, Vec3)>>,
     last_terminal: Option<(u32, u32, usize)>,
     pub(super) goal: Option<(u32, i32, u32)>,
@@ -90,9 +94,16 @@ fn score(info: &DialogueInfo, view: &View<'_>, plan: &Plan, current: u32) -> Opt
     let mut other_route = false;
     let mut advances = false;
     for script in info.result_scripts.iter().chain(&info.end_scripts) {
-        if [FN_SHOW_BARTER_MENU, FN_SHOW_REPAIR_MENU]
-            .iter()
-            .any(|&op| scda_calls_function(&script.bytecode, op))
+        if [
+            FN_SHOW_BARTER_MENU,
+            FN_SHOW_REPAIR_MENU,
+            openbryo_world::script::FN_SHOW_CARAVAN_MENU,
+            openbryo_world::script::FN_SHOW_BLACKJACK_MENU_PARAMS,
+            openbryo_world::script::FN_SHOW_ROULETTE_MENU_PARAMS,
+            openbryo_world::script::FN_SHOW_SLOT_MACHINE_MENU_PARAMS,
+        ]
+        .iter()
+        .any(|&op| scda_calls_function(&script.bytecode, op))
         {
             return None;
         }
@@ -255,6 +266,40 @@ fn conversation(
                     }
                 }
             }
+            // Some main-story topics are only learned in conversation
+            // (INFO::NAME), or have an intermediate linked reply. Follow
+            // these edges in the ESM, without acting on unoffered replies.
+            if !plan.route.local() && rank < 8 && !leave {
+                let mut seen = s.visited_dials.clone();
+                let mut frontier = vec![info];
+                for depth in 1..=4 {
+                    let mut next = Vec::new();
+                    for src in frontier {
+                        for &dial in src.linked_topics.iter().chain(&src.add_topics) {
+                            if !seen.insert(dial) {
+                                continue;
+                            }
+                            for &index in dialogue.topic_infos.get(&dial).into_iter().flatten() {
+                                let linked = &dialogue.infos[index];
+                                if !eligible(linked)
+                                    || (linked.is_say_once()
+                                        && view.rpg.said_infos.contains(&linked.form_id))
+                                {
+                                    continue;
+                                }
+                                if let Some(value) = score(linked, view, plan, id) {
+                                    rank = rank.max(value.saturating_sub(depth));
+                                    next.push(linked);
+                                }
+                            }
+                        }
+                    }
+                    if next.is_empty() || rank >= 8 {
+                        break;
+                    }
+                    frontier = next;
+                }
+            }
             if c.skill_check.is_some() && rank >= 8 {
                 rank += 1;
             }
@@ -273,8 +318,16 @@ fn conversation(
         })?;
     if next == s.selected {
         println!(
-            "[route] speaker={} INFO={:?} choice={next}",
-            s.speaker_edid, s.choices[next].info_form_id
+            "[route] speaker={} INFO={:?} choice={next} topics={:?}",
+            s.speaker_edid,
+            s.choices[next].info_form_id,
+            s.choices
+                .iter()
+                .map(|c| dialogue
+                    .topics
+                    .get(&c.dial_id)
+                    .map_or("exit", |t| t.edid.as_str()))
+                .collect::<Vec<_>>()
         );
     }
     Ok(row(s.selected, next, CONTROLLER_BUTTON_A))
@@ -496,6 +549,9 @@ impl Pilot {
         dt: f32,
     ) -> Result<Option<InputFrame>, String> {
         if !proof.chapter {
+            if let Some(world) = v.world.filter(|w| !w.scene.is_interior) {
+                self.first_exit.get_or_insert(world.player.foot_pos);
+            }
             // After all three wells, the authored alternative to starting the
             // campfire tutorial sends the player back to Trudy. Her greeting
             // completes the same VCG02 quest and opens the actual town scene.
@@ -552,6 +608,54 @@ impl Pilot {
         };
         match v.overlay {
             AppOverlay::Dialogue(s) => return conversation(v, plan, id, s).map(Some),
+            AppOverlay::Vats { session, .. } => {
+                if session.executing {
+                    return Ok(Some(InputFrame::default()));
+                }
+                let Some((_, _, rid)) = self.goal else {
+                    return Err("Unsolicited targeting menu".into());
+                };
+                let selected = session.targets.iter().position(|&index| {
+                    w.runtimes
+                        .get(index)
+                        .is_some_and(|rt| rt.form_id == rid && rt.hostile && rt.is_alive_active())
+                });
+                let button = if let Some(target) = selected {
+                    if target != session.selected_target {
+                        CONTROLLER_BUTTON_DPAD_RIGHT
+                    } else if !session.queued.is_empty()
+                        && (session.remaining_ap(v.rpg) < session.ap_cost_per_shot
+                            || session.queued.len() >= 3
+                            || session.projected_damage_on_target(session.current_actor_idx())
+                                >= w.runtimes[session.current_actor_idx()].hp)
+                    {
+                        CONTROLLER_BUTTON_X
+                    } else {
+                        let parts = session.part_stats_with_esm(
+                            Some(v.esm),
+                            w.player.eye_pos(),
+                            &w.scene,
+                            &w.runtimes,
+                            v.rpg,
+                        );
+                        let (part, stat) = parts
+                            .iter()
+                            .enumerate()
+                            .max_by_key(|(_, p)| (p.hit_chance as f32 * p.projected_damage) as i32)
+                            .unwrap();
+                        if stat.hit_chance == 0
+                            || session.remaining_ap(v.rpg) < session.ap_cost_per_shot
+                        {
+                            CONTROLLER_BUTTON_B
+                        } else {
+                            return Ok(Some(row(session.selected_part, part, CONTROLLER_BUTTON_A)));
+                        }
+                    }
+                } else {
+                    CONTROLLER_BUTTON_B
+                };
+                return Ok(Some(InputFrame::press(button)));
+            }
             AppOverlay::Loot(loot) => {
                 let (rid, items) = match loot.source {
                     LootSource::Actor(i) => {
@@ -630,6 +734,7 @@ impl Pilot {
         if w.player.crouching && !w.director.player_controls.sneaking_disabled {
             return Ok(Some(InputFrame::press(CONTROLLER_BUTTON_LEFTSTICK)));
         }
+        self.vats_wait -= dt;
         let obj = objective(v, q);
         let threat = w
             .runtimes
@@ -645,13 +750,15 @@ impl Pilot {
             if q.edid == "VMQ01" && obj.is_some_and(|o| o.index == 30) && !w.scene.is_interior {
                 let legs = self.primm_approach.get_or_insert_with(|| {
                     let mut legs = Vec::new();
-                    if let Some(guard) = v
-                        .esm
-                        .persistent_actors
-                        .values()
-                        .find(|a| a.edid.eq_ignore_ascii_case("PrimmNCRTrooper1REF"))
-                    {
-                        legs.push((guard.ref_id, Vec3::from_array(guard.home_pos)));
+                    for edid in ["PrimmNCRTrooper1REF", "PrimmNCRDeputyRef1"] {
+                        if let Some(guard) = v
+                            .esm
+                            .persistent_actors
+                            .values()
+                            .find(|a| a.edid.eq_ignore_ascii_case(edid))
+                        {
+                            legs.push((guard.ref_id, Vec3::from_array(guard.home_pos)));
+                        }
                     }
                     if let Some(marker) = v.esm.find_map_marker_by_edid_or_name("PrimmMapMarker") {
                         legs.push((marker.form_id, Vec3::from_array(marker.pos)));
@@ -669,7 +776,36 @@ impl Pilot {
             } else {
                 None
             };
-        let candidate = threat.or(road).or_else(|| {
+        // After a second visit to the clinic, take the same walk out to the
+        // main road that worked on leaving the clinic during the tutorial.
+        // Only steer toward that route until clear of the entrance steps.
+        if q.edid == "VMS16"
+            && active(v, id, 50)
+            && v.rpg.completed_objectives.contains(&(id, 45))
+            && !self.left_exit
+            && !w.scene.is_interior
+        {
+            if let Some(origin) = self.first_exit {
+                let d = dist(origin, w.player.foot_pos);
+                if d < 160.0 {
+                    self.returning_to_town = true;
+                }
+                if d > 650.0 && self.returning_to_town {
+                    self.returning_to_town = false;
+                    self.left_exit = true;
+                }
+            }
+        }
+        let town_road = if self.returning_to_town {
+            v.esm
+                .find_quest_by_edid("VCG02")
+                .and_then(|q| q.objectives.iter().find(|o| o.index == 70))
+                .and_then(|o| o.target_refs.first())
+                .and_then(|&rid| target(v, rid, false, false).map(|(goal, _)| (rid, goal)))
+        } else {
+            None
+        };
+        let candidate = threat.or(town_road).or(road).or_else(|| {
             let o = obj?;
             let attack = matches!(
                 (q.edid.as_str(), o.index),
@@ -734,6 +870,22 @@ impl Pilot {
         self.nav.enable_detours();
         let mut pad = self.nav.approach(v, goal, dt)?;
         if matches!(goal, Goal::Shoot(_)) {
+            if q.edid == "VMQ01"
+                && self.primm_leg > 0
+                && self.vats_wait <= 0.0
+                && v.rpg.ap >= openbryo_world::gameplay::weapon_vats_ap_cost(v.esm, v.rpg)
+                && !v.rpg.weapon_holstered
+                && pad.lt > 0.35
+                && w.runtimes.iter().zip(&w.scene.actors).any(|(a, actor)| {
+                    a.form_id == rid
+                        && !actor.is_creature
+                        && a.hostile
+                        && dist(a.pos, w.player.foot_pos) < 980.0
+                })
+            {
+                self.vats_wait = 3.0;
+                return Ok(Some(InputFrame::press(CONTROLLER_BUTTON_RIGHTSHOULDER)));
+            }
             pad = self.combat.engage(v, pad, dt)?;
         }
         if pad.held(CONTROLLER_BUTTON_A) {
