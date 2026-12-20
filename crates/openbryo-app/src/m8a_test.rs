@@ -145,6 +145,23 @@ fn check_esm_and_scene(
         return Err(format!("expected SAVE_FORMAT_VERSION >= 13, got {SAVE_FORMAT_VERSION}"));
     }
 
+    if let Some(dataset) = packed.filter(|p| p.manifest().anim_count > 0) {
+        let pack = dataset.anims().ok_or("advertised animation archive did not load")?;
+        let mut library = openbryo_world::actors::AnimLibrary::new();
+        pack.populate_library(&mut library);
+        let mut decoded = 0;
+        for (path, clip) in pack.iter() {
+            let shared = library.peek_by_key(path).ok_or_else(|| format!("missing clip {path}"))?;
+            if !std::ptr::eq(clip, shared) || !clip.duration.is_finite() || clip.duration < 0.0 {
+                return Err(format!("invalid or duplicated clip data for {path}"));
+            }
+            decoded += 1;
+        }
+        if decoded != dataset.manifest().anim_count || decoded != pack.len() {
+            return Err(format!("animation count mismatch: {decoded} decoded / {} expected", dataset.manifest().anim_count));
+        }
+        println!("[M8a] All {decoded} indexed animation clips decoded and shared");
+    }
     let raw_esm = data_dir.join("FalloutNV.esm");
     if raw_esm.is_file() && packed.is_none() {
         let (sndd, sndx, xrad) = scan_raw_esm_audio_subrecords(&raw_esm)?;

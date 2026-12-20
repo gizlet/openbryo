@@ -35,6 +35,11 @@ COMPONENTS = {
     'm11': 'M11 E2E Verification PASSED',
     'frontend': 'ALL 8 FRONT-END CHECKS PASSED',
     'phase-a': 'ALL 9 PHASE A CHECKS PASSED',
+    'm4': 'ALL M4 GAMEPLAY DEPTH CHECKS PASSED',
+    'phase-b': 'Phase B verification PASSED',
+    'ch1-complete': '7/7 Chapter 1 component checks PASSED',
+    'living-world': 'ALL 5 PR #12 LIVING WORLD CHECKS PASSED',
+    'engine-stage1': 'ALL GENERIC ENGINE STAGE 1 CHECKS PASSED',
 }
 ROUTES = ('ch1', 'goodsprings', 'powder', 'ncr', 'legion', 'house', 'yesman')
 
