@@ -1,21 +1,18 @@
 //! Lucky 38's quest markers point at the elevator doors. While Victor
 //! operates the lift, the conversation with him offers the floor selector.
-use super::{row, target, Goal, InputFrame, View};
+use super::{dist, row, target, Goal, InputFrame, Vec3, View};
 use openbryo_gfx::sdl::CONTROLLER_BUTTON_A;
 
 const CASINO: u32 = 0x0010_d512;
 const CASINO_VICTOR: u32 = 0x0015_725f;
 const PENTHOUSE_VICTOR: u32 = 0x0015_7262;
+const PENTHOUSE_LANDING: u32 = 0x0011_6a55;
 const VICTOR_MENU: u32 = 0x0015_7263;
 const CHIP: u32 = 0x0011_64fb;
 
 pub(super) fn goal(v: &View<'_>, objective: i32) -> Result<Option<(u32, Goal)>, String> {
     let Some(w) = v.world else { return Ok(None) };
-    let has_chip = v
-        .rpg
-        .inventory
-        .iter()
-        .any(|i| i.form_id == CHIP && i.count > 0);
+    let has_chip = v.rpg.item_count(CHIP) > 0;
     let actor = if w.scene.cell_form_id == Some(CASINO)
         && (objective == 5 || (matches!(objective, 10 | 20) && has_chip))
     {
@@ -29,7 +26,7 @@ pub(super) fn goal(v: &View<'_>, objective: i32) -> Result<Option<(u32, Goal)>, 
     } else {
         return Ok(None);
     };
-    let Some((goal @ Goal::Actor(_), _)) = target(v, actor, false, false) else {
+    let Some((goal @ Goal::Actor(index), _)) = target(v, actor, false, false) else {
         return Err(format!(
             "No available Lucky 38 elevator operator {actor:08X}"
         ));
@@ -45,6 +42,21 @@ pub(super) fn goal(v: &View<'_>, objective: i32) -> Result<Option<(u32, Goal)>, 
         != 0.
     {
         return Ok(Some((actor, Goal::Reach(w.player.foot_pos))));
+    }
+    if actor == PENTHOUSE_VICTOR {
+        // A diagonal approach from the stairs points the reticle at the
+        // scripted lift door. Walk across the landing to Victor's side
+        // before turning to talk, keeping the ordinary interaction ray.
+        let landing = v
+            .esm
+            .persistent_positions
+            .get(&PENTHOUSE_LANDING)
+            .ok_or("Missing penthouse landing")?;
+        let center = w.runtimes[index].world_aabb.center();
+        let approach = Vec3::new(center.x, landing[1], landing[2]);
+        if dist(w.player.foot_pos, approach) > 32. && dist(w.player.foot_pos, center) > 210. {
+            return Ok(Some((PENTHOUSE_LANDING, Goal::Reach(approach))));
+        }
     }
     Ok(Some((actor, goal)))
 }
@@ -99,6 +111,7 @@ pub(super) fn check(esm: &crate::EsmIndex) {
             .form_id,
         CASINO
     );
+    assert!(esm.persistent_positions.contains_key(&PENTHOUSE_LANDING));
     for actor in [CASINO_VICTOR, PENTHOUSE_VICTOR] {
         assert!(delay_slot(esm, actor).is_some());
     }
