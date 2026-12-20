@@ -1,9 +1,7 @@
 //! Rank only eligible, offered responses using their authored result scripts.
 use super::{active, objective, row, InputFrame, Plan, Route, View};
 use crate::DialogueSession;
-use openbryo_formats::esm::{
-    eval_conditions_with_esm, CompiledScript, DialogueInfo, QUEST_STAGE_FAIL,
-};
+use openbryo_formats::esm::{CompiledScript, DialogueInfo, QUEST_STAGE_FAIL};
 use openbryo_gfx::sdl::CONTROLLER_BUTTON_A;
 use openbryo_world::script::{
     scda_calls_function, FN_COMPLETE_QUEST, FN_FAIL_QUEST, FN_SET_OBJECTIVE_COMPLETED,
@@ -229,8 +227,7 @@ pub(super) fn conversation(
     // including any device carrying the current speaker's voice.
     let ctx = s.condition_context(view.esm, view.rpg);
     let eligible = |i: &DialogueInfo| {
-        i.speaker_id.is_none_or(|id| id == s.speaker_base_id)
-            && eval_conditions_with_esm(&i.conditions, &ctx, view.esm)
+        i.speaker_id.is_none_or(|id| id == s.speaker_base_id) && i.conditions_pass(&ctx, view.esm)
     };
     let target = objective(view, &view.esm.quests[&id]);
     // A completed objective often leaves the speaker at the top-level menu.

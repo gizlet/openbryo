@@ -3984,11 +3984,14 @@ fn eval_condition_inner(
             if enemy { 1.0 } else { 0.0 }
         }
         CTDA_GET_IS_VOICE_TYPE => {
-            if ctx.speaker_voice_type_id == Some(cond.param1) {
-                1.0
-            } else {
-                0.0
-            }
+            let voice = (eff_run_on == 0 || (ctx.speaker_ref_id != 0 && subj_ref == ctx.speaker_ref_id))
+                .then_some(ctx.speaker_voice_type_id)
+                .flatten()
+                .or_else(|| {
+                    let index = esm?;
+                    index.actor_voice_type_id(subj_base, index.creatures.contains_key(&subj_base))
+                })?;
+            flag(voice == cond.param1)
         }
         CTDA_GET_IN_CELL | CTDA_GET_IN_CELL_PARAM => {
             let who = if cond.func_id == CTDA_GET_IN_CELL_PARAM && cond.param2 != 0 {
@@ -4524,6 +4527,15 @@ pub struct DialogueInfo {
 }
 
 impl DialogueInfo {
+    /// QUST and INFO have separate AND/OR groups. A terminal OR bit on the
+    /// quest must never join the first condition of the reply.
+    pub fn conditions_pass(&self, ctx: &ConditionContext, esm: &EsmIndex) -> bool {
+        eval_conditions_with_esm(&self.conditions, ctx, esm)
+            && esm.quests.get(&self.quest_id).is_none_or(|q| {
+                eval_conditions_with_esm(&q.conditions, ctx, esm)
+            })
+    }
+
     #[inline]
     pub fn is_goodbye(&self) -> bool {
         (self.flags & INFO_FLAG_GOODBYE) != 0
@@ -8035,33 +8047,32 @@ impl EsmIndex {
         self.factions.get(&faction_id).map(String::as_str)
     }
 
-    /// Resolve the `VTYP` Voice Type EDID (e.g. `"MaleUniqueDocMitchell"`, `"RobotVictor"`)
-    /// for an `NPC_` or `CREA` base FormID, following up to 3 `TPLT` template hops.
-    pub fn resolve_actor_voice_type(&self, base_id: u32, is_creature: bool) -> Option<&str> {
+    /// Voice queries and playback must agree on the speaker, including TACTs
+    /// and the inherited voice of an actor without a local VTCK.
+    pub fn actor_voice_type_id(&self, base_id: u32, is_creature: bool) -> Option<u32> {
         if let Some(tact) = self.talking_activators.get(&base_id) {
-            return self.voice_types.get(&tact.voice_type_id?).map(String::as_str);
+            return tact.voice_type_id;
         }
         let mut cur = base_id;
         for _ in 0..4 {
-            if is_creature {
+            let (voice, template) = if is_creature {
                 let c = self.creatures.get(&cur)?;
-                if let Some(vt) = c.voice_type_id {
-                    if let Some(edid) = self.voice_types.get(&vt) {
-                        return Some(edid.as_str());
-                    }
-                }
-                cur = c.template_id?;
+                (c.voice_type_id, c.template_id)
             } else {
                 let n = self.npcs.get(&cur)?;
-                if let Some(vt) = n.voice_type_id {
-                    if let Some(edid) = self.voice_types.get(&vt) {
-                        return Some(edid.as_str());
-                    }
-                }
-                cur = n.template_id?;
+                (n.voice_type_id, n.template_id)
+            };
+            if voice.is_some() {
+                return voice;
             }
+            cur = template?;
         }
         None
+    }
+
+    pub fn resolve_actor_voice_type(&self, base_id: u32, is_creature: bool) -> Option<&str> {
+        let voice = self.actor_voice_type_id(base_id, is_creature)?;
+        self.voice_types.get(&voice).map(String::as_str)
     }
 
     /// Lazily load and cache the full `DIAL` + child `INFO` dialogue database on first access.

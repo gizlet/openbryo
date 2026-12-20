@@ -3628,16 +3628,13 @@ impl RpgState {
         );
         if speaker_is_creature {
             if let Some(c) = esm.creatures.get(&speaker_base_id) {
-                ctx.speaker_voice_type_id = c.voice_type_id;
                 ctx.speaker_factions = c.factions.iter().map(|&(fid, _)| fid).collect();
             }
         } else if let Some(n) = esm.npcs.get(&speaker_base_id) {
             ctx.speaker_is_female = n.is_female;
-            ctx.speaker_voice_type_id = n.voice_type_id;
             ctx.speaker_factions = n.factions.iter().map(|&(fid, _)| fid).collect();
-        } else if let Some(tact) = esm.talking_activators.get(&speaker_base_id) {
-            ctx.speaker_voice_type_id = tact.voice_type_id;
         }
+        ctx.speaker_voice_type_id = esm.actor_voice_type_id(speaker_base_id, speaker_is_creature);
         ctx.dead_base_counts = self.compute_dead_base_counts(esm);
         if let Some(cid) = current_cell_id {
             if let Some(w) = esm.world_for_cell_id(cid) {
@@ -3936,7 +3933,7 @@ impl DialogueSession {
             // Running quests are already sorted first. A named speaker does not
             // make an unavailable or false condition eligible for a greeting.
             let chosen = candidates.into_iter()
-                .find(|(_, _, _, info)| eval_conditions_with_esm(&info.conditions, &ctx, esm))
+                .find(|(_, _, _, info)| info.conditions_pass(&ctx, esm))
                 .map(|(_, _, _, info)| info);
 
             if let Some(info) = chosen {
@@ -4219,7 +4216,7 @@ impl DialogueSession {
             let next_info = follow_ups.iter().find_map(|&fid| {
                 let info = db.infos.iter().find(|i| i.form_id == fid)?;
                 (!(info.is_say_once() && rpg.said_infos.contains(&fid))
-                    && eval_conditions_with_esm(&info.conditions, &cond_ctx, esm)).then_some(info)
+                    && info.conditions_pass(&cond_ctx, esm)).then_some(info)
             });
 
             if let Some(info) = next_info {
@@ -4270,7 +4267,7 @@ impl DialogueSession {
                 let ctx = self.condition_context(esm, rpg);
                 if choice.info_form_id != Some(info_ref.form_id)
                     || (info_ref.is_say_once() && rpg.said_infos.contains(&info_ref.form_id))
-                    || !eval_conditions_with_esm(&info_ref.conditions, &ctx, esm)
+                    || !info_ref.conditions_pass(&ctx, esm)
                 {
                     self.rebuild_choices(esm, rpg);
                     return DialogueSelectOutcome::default();
@@ -4385,7 +4382,7 @@ impl DialogueSession {
                             continue;
                         }
                     }
-                    if !eval_conditions_with_esm(&info.conditions, &ctx, esm) {
+                    if !info.conditions_pass(&ctx, esm) {
                         continue;
                     }
                     let prompt = info
@@ -6913,6 +6910,68 @@ mod tests {
         assert!(outcome.skill_check_passed && rpg.passed_skill_checks.contains(&807));
         assert_eq!(outcome.script_report.xp_awarded, 0);
         assert_eq!(rpg.xp, before, "an unscripted reply cannot add a second XP source");
+    }
+
+    #[test]
+    fn quest_speaker_conditions_guard_greeting_menu_and_pending_reply() {
+        use openbryo_formats::esm::{Condition, DialogueDatabase, DialogueTopic, QuestRecord,
+            CTDA_GET_IS_ID, CTDA_GET_IS_VOICE_TYPE, CTDA_GET_OBJECTIVE_DISPLAYED};
+        let mut db = DialogueDatabase::default();
+        let speaker = 41;
+        let speaker_gate = Condition {
+            operator: 1, comp_val: 1.0, func_id: CTDA_GET_IS_ID, param1: speaker,
+            param2: 0, run_on: 0, reference: 0,
+        };
+        for (idx, name) in ["GREETING", "Request"].into_iter().enumerate() {
+            let id = 700 + idx as u32;
+            db.topics.insert(id, DialogueTopic {
+                form_id: id, edid: name.into(), full_name: name.into(), dialogue_type: 0, flags: 2,
+            });
+            db.infos.push(DialogueInfo {
+                form_id: id + 10, dial_id: id, quest_id: 777, flags: 0, prev_info_id: None,
+                prompt_override: None, responses: vec!["Answer".into()], response_numbers: vec![1],
+                response_sound_id: None, conditions: vec![Condition { operator: 0, ..speaker_gate }],
+                linked_topics: vec![], follow_up_infos: vec![], add_topics: vec![],
+                speaker_id: Some(speaker), result_scripts: vec![], end_scripts: vec![],
+            });
+            db.topic_infos.insert(id, vec![idx]);
+        }
+        db.speaker_infos.insert(speaker, vec![0, 1]);
+        let mut esm = test_dialogue_esm(db);
+        esm.quests.insert(777, QuestRecord {
+            form_id: 777, edid: "test".into(), full_name: String::new(), flags: 1, priority: 1,
+            script_id: None, stages: Vec::new(), objectives: Vec::new(),
+            conditions: vec![Condition {
+                func_id: CTDA_GET_OBJECTIVE_DISPLAYED, param1: 777, param2: 10, ..speaker_gate
+            }],
+        });
+        let mut rpg = RpgState::default();
+        let start = |rpg: &RpgState| DialogueSession::start(&esm, rpg, speaker, "Test", None, false, None);
+        // A trailing OR on QUST may not use a true INFO term to satisfy it.
+        let hidden = start(&rpg);
+        assert_eq!(hidden.current_info_id, None);
+        assert!(!hidden.choices.iter().any(|c| c.dial_id == 701));
+        rpg.displayed_objectives.insert((777, 10));
+        let mut dlg = start(&rpg);
+        assert_eq!(dlg.current_info_id, Some(710));
+        dlg.selected = dlg.choices.iter().position(|c| c.dial_id == 701).unwrap();
+        rpg.displayed_objectives.clear();
+        dlg.choose_selected_with_scripts(&esm, &mut rpg, 12.0);
+        assert_eq!(dlg.current_info_id, Some(710));
+        assert!(!dlg.visited_dials.contains(&701));
+        assert!(!dlg.choices.iter().any(|c| c.dial_id == 701));
+
+        // Missing voice metadata cannot pass a negative match or borrow the
+        // speaker's voice for an unrelated reference.
+        let mut ctx = dlg.condition_context(&esm, &rpg);
+        let voice = Condition { func_id: CTDA_GET_IS_VOICE_TYPE, param1: 99, comp_val: 0.0, operator: 0, ..speaker_gate };
+        esm.quests.get_mut(&777).unwrap().conditions = vec![voice];
+        let info = &esm.dialogue().infos[0];
+        assert!(!info.conditions_pass(&ctx, &esm));
+        ctx.speaker_voice_type_id = Some(98);
+        assert!(info.conditions_pass(&ctx, &esm));
+        let other = Condition { run_on: 2, reference: 200, ..voice };
+        assert_eq!(openbryo_formats::esm::eval_condition_with_esm(&other, &ctx, &esm), None);
     }
 
     #[test]

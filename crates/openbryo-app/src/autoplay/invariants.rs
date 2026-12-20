@@ -42,6 +42,22 @@ pub(super) fn check_answer(
                 c.dial_id, s.speaker_edid
             ));
         }
+        if let Some(idx) = c.info_idx {
+            let ctx = s.condition_context(view.esm, view.rpg);
+            let db = view.esm.dialogue();
+            if !db.infos.get(idx).is_some_and(|info| {
+                Some(info.form_id) == c.info_form_id
+                    && info.dial_id == c.dial_id
+                    && info.speaker_id.is_none_or(|base| base == s.speaker_base_id)
+                    && !(info.is_say_once() && view.rpg.said_infos.contains(&info.form_id))
+                    && info.conditions_pass(&ctx, view.esm)
+            }) {
+                return Err(format!(
+                    "Ineligible dialogue reply {:?} for {}",
+                    c.info_form_id, s.speaker_edid
+                ));
+            }
+        }
     }
     Ok(())
 }

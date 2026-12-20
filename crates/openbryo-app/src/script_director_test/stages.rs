@@ -19,7 +19,53 @@ fn completed(rpg: &RpgState, id: u32) -> bool {
     rpg.quests.iter().any(|q| q.quest_id == id && q.completed) && !rpg.failed_quests.contains(&id)
 }
 
+fn check_quest_speakers(esm: &EsmIndex) -> Result<(), String> {
+    let db = esm.dialogue();
+    let doctors = db
+        .infos
+        .iter()
+        .find(|i| i.form_id == 0x377fe)
+        .ok_or("missing doctor reply")?;
+    let town = db
+        .infos
+        .iter()
+        .find(|i| i.form_id == 0x15d8aa)
+        .ok_or("missing settler reply")?;
+    if !doctors.conditions.is_empty() || !town.conditions.is_empty() {
+        return Err("expected replies guarded solely by QUST".into());
+    }
+    let mut state = RpgState::default();
+    let context = |state: &RpgState, name: &str| {
+        let actor = esm
+            .find_npc_by_edid(name)
+            .ok_or_else(|| format!("missing {name}"))?;
+        Ok::<_, String>(state.build_condition_context_for_actor(
+            esm,
+            actor.form_id,
+            actor.race_id,
+            false,
+            None,
+        ))
+    };
+    let settler = context(&state, "GSSettlerAAM")?;
+    if !town.conditions_pass(&settler, esm)
+        || doctors.conditions_pass(&settler, esm)
+        || !doctors.conditions_pass(&context(&state, "2CDocSawbones")?, esm)
+        || doctors.conditions_pass(&context(&state, "DocMitchell")?, esm)
+    {
+        return Err("quest-wide faction and voice gates disagreed with the speakers".into());
+    }
+    state
+        .faction_runtime
+        .set_membership(settler.speaker_ref_id, 0x16311a, None);
+    if town.conditions_pass(&context(&state, "GSSettlerAAM")?, esm) {
+        return Err("removed dialogue faction still eligible".into());
+    }
+    Ok(())
+}
+
 pub(super) fn check(esm: &EsmIndex) -> Result<(), String> {
+    check_quest_speakers(esm)?;
     let q = quest(esm, "VMS20")?;
     let id = q.form_id;
     let rows = &stage(q, 100)?.entries;

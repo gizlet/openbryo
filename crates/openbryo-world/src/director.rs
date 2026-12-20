@@ -4,7 +4,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
-use openbryo_formats::esm::{eval_conditions_with_esm, CompiledScript, EsmIndex, ImadSample};
+use openbryo_formats::esm::{CompiledScript, EsmIndex, ImadSample};
 use openbryo_formats::factions::{ActorActivity, SpokenResponse, VatsConditionState};
 use openbryo_formats::math::Vec3;
 
@@ -4490,7 +4490,7 @@ fn resolve_scene_line(
                     return false;
                 }
             }
-            eval_conditions_with_esm(&i.conditions, &cond_ctx, esm)
+            i.conditions_pass(&cond_ctx, esm)
         })?;
 
     // Preserve record order and non-contiguous response numbers. A stage direction may

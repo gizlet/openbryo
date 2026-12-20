@@ -2001,13 +2001,14 @@ pub fn pick_ambient_hello_bark(
     seed: u64,
 ) -> Option<AmbientBarkEvent> {
     let db = esm.dialogue();
-    let cond_ctx = rpg.build_condition_context_for_actor(
+    let mut cond_ctx = rpg.build_condition_context_for_actor(
         esm,
         actor.base_id,
         actor.race_id,
         actor.is_creature,
         cell_form_id,
     );
+    cond_ctx.speaker_ref_id = actor.form_id;
     let voice_type_id = cond_ctx.speaker_voice_type_id;
     let voice_type_edid = voice_type_id
         .and_then(|vid| esm.voice_types.get(&vid))
@@ -2036,7 +2037,7 @@ pub fn pick_ambient_hello_bark(
             }
 
             // Resolve the authored AND/OR chain first, including unavailable terms.
-            if !eval_conditions_with_esm(&info.conditions, &cond_ctx, esm) {
+            if !info.conditions_pass(&cond_ctx, esm) {
                 continue;
             }
             let mut matched_id = info.speaker_id == Some(actor.base_id);
@@ -2049,7 +2050,8 @@ pub fn pick_ambient_hello_bark(
                 }
             }
 
-            for cond in &info.conditions {
+            let quest_conditions = esm.quests.get(&info.quest_id).into_iter().flat_map(|q| &q.conditions);
+            for cond in info.conditions.iter().chain(quest_conditions) {
                 if !matches!(cond.func_id, 72 | 427 | 71)
                     || openbryo_formats::esm::eval_condition_with_esm(cond, &cond_ctx, esm) != Some(true)
                 {
