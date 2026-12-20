@@ -2416,6 +2416,19 @@ impl ScriptDirector {
         frame.casino_stages.extend(esm.casinos.keys().map(|&id| (id, rpg.casino_winnings_level(esm, id))));
         frame.linked_refs.extend(scene.markers.iter().filter_map(|m| Some((m.form_id, m.linked_ref_id?))));
 
+        let owned = scene.doors.iter().map(|d| (d.form_id, d.owner_id))
+            .chain(scene.swing_doors.iter().map(|d| (d.refr_form_id, d.owner_id)))
+            .chain(scene.world_items.iter().map(|i| (i.form_id, i.owner_id)))
+            .chain(scene.containers.iter().map(|c| (c.form_id, c.owner_id)))
+            .chain(scene.furniture.iter().map(|f| (f.form_id, f.owner_id)));
+        frame.owners.extend(owned.map(|(id, owner)| {
+            (id, crate::polish::resolve_effective_owner(id, owner, scene, rpg))
+        }));
+        frame.other_refs.extend(rpg.spawned_refs.keys().copied());
+        frame.other_refs.extend(scene.markers.iter().map(|m| m.form_id));
+        frame.other_refs.extend(scene.activators.iter().map(|a| a.form_id));
+        frame.other_refs.extend(scene.triggers.iter().map(|t| t.form_id));
+
         // Keep transient animation and hit history only for references still in this scene.
         let mut sample =
             |id: u32, position: [f32; 3], furniture: Option<u32>, idle: Option<&str>, fleeing| {
@@ -2452,6 +2465,7 @@ impl ScriptDirector {
                         last_idle,
                         hit_location: prior.map_or(Some(-1), |a| a.hit_location),
                         friend_hits: prior.map_or(0, |a| a.friend_hits),
+                        ..Default::default()
                     },
                 );
             };
@@ -2464,6 +2478,13 @@ impl ScriptDirector {
                 rt.active_idle_edid.as_deref(),
                 rt.flee_timer > 0.0,
             );
+        }
+        for (actor, rt) in scene.actors.iter().zip(runtimes) {
+            if let Some(a) = frame.actors.get_mut(&actor.form_id) {
+                let (fx, fy) = crate::radiant::actor_forward_xy(rt.yaw_rad, actor.is_creature);
+                a.forward_xy = Some([fx, fy]);
+                a.scale = Some(actor.transform.scale * rt.scale_override.clamp(0.1, 10.0));
+            }
         }
         rpg.world_snapshot = std::sync::Arc::new(snap);
     }

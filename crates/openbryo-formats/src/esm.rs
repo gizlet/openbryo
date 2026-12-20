@@ -2478,6 +2478,9 @@ pub struct ConditionContext {
     pub player_is_female: bool,
     pub speaker_voice_type_id: Option<u32>,
     pub speaker_factions: Vec<u32>,
+    /// Script edits may postdate the last director snapshot.
+    pub actor_dispositions: HashMap<u32, i32>,
+    pub ref_ownership_overrides: HashMap<u32, Option<u32>>,
     /// Target (`CTDA run_on == 1`) reference FormID (`0` defaults to Player `0x0000_0014`).
     pub target_ref_id: u32,
     /// Target (`CTDA run_on == 1`) base FormID (`0` resolves the target reference).
@@ -2830,6 +2833,11 @@ pub const CTDA_GET_IS_CURRENT_PACKAGE: u16 = 161;
 pub const CTDA_IS_SNEAKING: u16 = 286;
 pub const CTDA_GET_IS_CREATURE_TYPE: u16 = 438;
 pub const CTDA_GET_FACTION_RELATION: u16 = 450;
+pub const CTDA_GET_SCALE: u16 = 24;
+pub const CTDA_GET_DISPOSITION: u16 = 76;
+pub const CTDA_GET_HEADING_ANGLE: u16 = 99;
+pub const CTDA_IS_OWNER: u16 = 278;
+pub const CTDA_EXISTS: u16 = 415;
 
 // One bit per u16 (including extender IDs) and a hard cap on actual stderr output.
 static UNIMPLEMENTED_CTDA_LOGGED: [std::sync::atomic::AtomicU64; 1024] =
@@ -3197,6 +3205,89 @@ fn eval_condition_inner(
                 90 => pos[2],
                 _ => return None,
             }
+        }
+        CTDA_EXISTS => {
+            // A missing operand uses the actual calling reference. A default context
+            // has no caller. Unloaded records cannot prove that a reference was deleted.
+            if cond.param1 == 0 && eff_run_on == 0 && ctx.speaker_ref_id == 0 {
+                return None;
+            }
+            let id = if cond.param1 == 0 { subj_ref } else { cond.param1 };
+            let known = (id == PLAYER_REF && ctx.world.loaded)
+                || ctx.world.actors.contains_key(&id)
+                || ctx.in_scene_refs.contains(&id)
+                || ctx.world.locks.contains_key(&id)
+                || frame.is_some_and(|f| f.owners.contains_key(&id) || f.other_refs.contains(&id))
+                || esm.is_some_and(|e| {
+                    e.persistent_actors.contains_key(&id)
+                        || e.door_owners.contains_key(&id)
+                        || e.persistent_positions.contains_key(&id)
+                });
+            if id == 0 || !known {
+                return None;
+            }
+            1.0
+        }
+        CTDA_IS_OWNER => {
+            if cond.param1 == 0 {
+                return None;
+            }
+            let owner = ctx.ref_ownership_overrides.get(&subj_ref)
+                .or_else(|| frame?.owners.get(&subj_ref))?;
+            // SetOwnership without an argument stores PlayerRef, XOWN uses the base.
+            let owner_base = |id| if id == PLAYER_REF { PLAYER_BASE } else { id };
+            flag(owner.is_some_and(|id| owner_base(id) == owner_base(cond.param1)))
+        }
+        CTDA_GET_DISPOSITION => {
+            // SetDisposition currently stores one value per actor, toward the player.
+            // Do not apply that override to a different pair of actors.
+            let other = if cond.param1 == 0 { target_ref } else { cond.param1 };
+            if !matches!(other, PLAYER_REF | PLAYER_BASE) || subj_is_player {
+                return None;
+            }
+            if let Some(&value) = ctx.actor_dispositions.get(&subj_ref) {
+                value.clamp(0, 100) as f32
+            } else {
+                let stats = subj_profile()?.stats;
+                if !stats.parsed {
+                    return None;
+                }
+                let player = ref_factions(PLAYER_REF);
+                let mut modifier = None;
+                for (from, _) in subj_factions() {
+                    for &(to, _) in &player {
+                        let value = ctx.faction_runtime.modifier(esm, from, to);
+                        if value != 0 {
+                            // Multiple conflicting XNAM modifiers need a stacking rule.
+                            if modifier.is_some_and(|old| old != value) {
+                                return None;
+                            }
+                            modifier = Some(value);
+                        }
+                    }
+                }
+                i32::from(stats.disposition_base).saturating_add(modifier.unwrap_or(0)).clamp(0, 100) as f32
+            }
+        }
+        CTDA_GET_SCALE => activity?.scale.filter(|s| *s > 0.0)?,
+        CTDA_GET_HEADING_ANGLE => {
+            let [fx, fy] = activity?.forward_xy?;
+            let position = |id| {
+                if id == PLAYER_REF && ctx.world.loaded {
+                    Some(ctx.world.player_pos)
+                } else {
+                    ctx.world.actors.get(&id).map(|actor| actor.pos)
+                }
+            };
+            let from = position(subj_ref)?;
+            let to = position(cond.param1)?;
+            let (dx, dy) = (to[0] - from[0], to[1] - from[1]);
+            if (dx == 0.0 && dy == 0.0) || (fx == 0.0 && fy == 0.0) {
+                return None;
+            }
+            // Clockwise from forward. Match the engine's (-180, 180] wrap.
+            let angle = (dx * fy - dy * fx).atan2(dx * fx + dy * fy).to_degrees();
+            if angle <= -180.0 { 180.0 } else { angle }
         }
         CTDA_IS_MOVING => flag(activity?.moving?),
         CTDA_IS_PC_1ST_PERSON => flag(frame?.first_person?),
@@ -9331,6 +9422,10 @@ impl FormIdRemapper {
     fn remap_condition(&self, mut c: Condition) -> Condition {
         match c.func_id {
             CTDA_GET_DISTANCE
+            | CTDA_GET_DISPOSITION
+            | CTDA_GET_HEADING_ANGLE
+            | CTDA_IS_OWNER
+            | CTDA_EXISTS
             | CTDA_GET_IN_CELL_PARAM
             | CTDA_IS_CURRENT_FURNITURE_REF
             | CTDA_IS_CURRENT_FURNITURE_OBJ
@@ -23028,7 +23123,9 @@ mod tests {
         assert!(flags[&0x0300_0801]);
         read_child_flags(&race(false), Some(&remap), &mut flags).unwrap();
         assert!(!flags[&0x0300_0801]);
-        assert_eq!(remap.remap_condition(condition(612, 0x0100_0801, 1.0)).param1, 0x0300_0801);
+        for id in [76, 99, 278, 415, 612] {
+            assert_eq!(remap.remap_condition(condition(id, 0x0100_0801, 1.0)).param1, 0x0300_0801);
+        }
         let c = Condition { param2: 0x0100_0801, ..condition(408, 0, 1.0) };
         assert_eq!(remap.remap_condition(c).param2, 0x0300_0801);
         assert_eq!(remap.remap_condition(Condition { param1: 15, ..c }).param2, c.param2);

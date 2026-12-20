@@ -64,12 +64,19 @@ pub struct ConditionFrame {
     pub destruction_stages: HashMap<u32, u8>,
     pub casino_stages: HashMap<u32, u8>,
     pub linked_refs: HashMap<u32, u32>,
+    /// An entry with no owner is distinct from an unsampled reference.
+    pub owners: HashMap<u32, Option<u32>>,
+    /// Scene and spawned references outside the actor, lock and ownership tables.
+    pub other_refs: HashSet<u32>,
     pub vats: Option<VatsConditionState>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct ActorActivity {
     pub moving: Option<bool>,
+    /// World-space facing, including the skeleton's local forward axis.
+    pub forward_xy: Option<[f32; 2]>,
+    pub scale: Option<f32>,
     pub fleeing: bool,
     pub finished_package: Option<u32>,
     pub idle_playing: bool,
