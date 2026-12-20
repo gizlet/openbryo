@@ -3,7 +3,7 @@
 //!    `GSVictorsShack` -> `GSShackVictorInt`, `Goodsprings`, `GoodspringsSource`) + Fast Travel rows.
 //! 2. Chapter 1 voices for Ringo & Joe Cobb + Phase B SFX (explosion, glass shatter, terminal hack)
 //!    load and decode real PCM samples (`> 0` samples).
-//! 3. Computer Terminal Hacking (`TERM`) in `GSSchoolHouse`: `Likeness = N/M`, unlock (`+25 XP`),
+//! 3. Computer Terminal Hacking (`TERM`) in `GSSchoolHouse`: `Likeness = N/M`, unlock (difficulty XP),
 //!    persisted in `rpg.hacked_terminals`, and unlocks linked Schoolhouse Safe (`XLKR`).
 //! 4. Direct dialogue and shots at three scripted targets with authored hit handlers.
 //! 5. Forageable Herbs (`BrocFlower` / `XanderRoot`) + Campfire Crafting (`Healing Powder` +
@@ -280,13 +280,12 @@ pub fn run_test_phase_b(
     };
     term_sess.selected = term_sess.password_idx;
     let ok_out = term_sess.submit_guess(&mut rpg);
+    let expected_xp = esm.gmst_int("iXPRewardHackComputerEasy", esm.gmst_int("iXPRewardHackComputer", 20)).max(0) as u32;
     match ok_out {
-        TerminalGuessOutcome::Unlocked {
-            xp_awarded: 25,
-        } => {}
+        TerminalGuessOutcome::Unlocked { xp_awarded } if xp_awarded == expected_xp => {}
         other => {
             return Err(format!(
-                "expected Unlocked(+25 XP), got {other:?}"
+                "expected Unlocked(+{expected_xp} XP), got {other:?}"
             ))
         }
     }
@@ -305,7 +304,7 @@ pub fn run_test_phase_b(
         return Err("terminal hack or linked safe unlock not persisted in RpgState".into());
     }
     println!(
-        "[PASS 3/9] Schoolhouse TERM '{}' hacked: wrong guess likeness={}/{} -> password '{}' unlocked (+25 XP) & linked Safe 0x{:08x} unlocked!",
+        "[PASS 3/9] Schoolhouse TERM '{}' hacked: wrong guess likeness={}/{} -> password '{}' unlocked (+{expected_xp} XP) & linked Safe 0x{:08x} unlocked!",
         term_inst.name,
         wrong_likeness,
         term_sess.password().len(),

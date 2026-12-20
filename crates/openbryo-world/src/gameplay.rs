@@ -1188,6 +1188,16 @@ pub fn required_lockpick_skill(lock_level: u8) -> u8 {
     }
 }
 
+/// Resolve the reward for one of the five authored difficulty tiers. Use the
+/// unsuffixed GMST when a data set has no per-tier entry.
+fn access_reward(esm: &EsmIndex, prefix: &str, difficulty: u8) -> u32 {
+    let Some(suffix) = ["VeryEasy", "Easy", "Average", "Hard", "VeryHard"].get(difficulty as usize) else {
+        return 0;
+    };
+    let default = esm.gmst_int(prefix, 20);
+    esm.gmst_int(&format!("{prefix}{suffix}"), default).max(0) as u32
+}
+
 /// Display a *present* XLOC or Lock command, including level zero.
 pub fn lock_label(level: u8, zh: bool) -> &'static str {
     let (en, cn) = if level >= 250 {
@@ -1331,14 +1341,18 @@ impl LockpickSession {
             }
 
             if self.cylinder_turn >= 0.995 {
-                rpg.unlocked_refs.insert(self.ref_id);
-                let _ = rpg.award_xp(15);
-                self.status_hint = if is_zh {
-                    "开锁成功！(+15 经验)".to_string()
+                let xp = if rpg.unlocked_refs.insert(self.ref_id) {
+                    access_reward(esm, "iXPRewardPickLock", required_lockpick_skill(self.lock.level) / 25)
                 } else {
-                    "UNLOCKED! (+15 XP)".to_string()
+                    0
                 };
-                return LockpickOutcome::Unlocked { xp_awarded: 15 };
+                if xp > 0 { let _ = rpg.award_xp(xp); }
+                self.status_hint = if is_zh {
+                    format!("开锁成功！(+{xp} 经验)")
+                } else {
+                    format!("UNLOCKED! (+{xp} XP)")
+                };
+                return LockpickOutcome::Unlocked { xp_awarded: xp };
             }
 
             if self.cylinder_turn >= max_turn - 0.005 && max_turn < 0.995 {
@@ -1447,6 +1461,7 @@ pub struct TerminalHackSession {
     pub terminal_name: String,
     pub difficulty: u8,
     pub required_science: u8,
+    pub unlock_xp: u32,
     pub player_science: u8,
     pub linked_ref_id: Option<u32>,
     pub attempts_left: u8,
@@ -1528,6 +1543,7 @@ impl TerminalHackSession {
             terminal_name: term_inst.name.clone(),
             difficulty,
             required_science,
+            unlock_xp: access_reward(esm, "iXPRewardHackComputer", difficulty),
             player_science,
             linked_ref_id: term_inst.linked_ref_id,
             attempts_left: 4,
@@ -1597,12 +1613,8 @@ impl TerminalHackSession {
         if idx == self.password_idx || likeness == wlen {
             self.unlocked = true;
             let first_hack = rpg.hacked_terminals.insert(self.terminal_ref_id);
-            let xp = if first_hack {
-                let _ = rpg.award_xp(25);
-                25
-            } else {
-                0
-            };
+            let xp = if first_hack { self.unlock_xp } else { 0 };
+            if xp > 0 { let _ = rpg.award_xp(xp); }
             // Only the terminal is hacked. A linked object may be a door, actor or
             // another device and changes only if an authored script acts on it.
             rpg.script_locals.remove(&(self.terminal_ref_id, 0xFF04));
@@ -3134,14 +3146,16 @@ mod tests {
             if let LockpickOutcome::Unlocked { xp_awarded } =
                 sess.step(0.04, 0.0, true, &esm, &mut rpg)
             {
-                assert_eq!(xp_awarded, 15);
+                assert_eq!(xp_awarded, 20);
                 unlocked = true;
                 break;
             }
         }
         assert!(unlocked, "expected lock to unlock inside sweet spot");
         assert!(rpg.unlocked_refs.contains(&0x0011_64c0));
-        assert_eq!(rpg.xp, 15);
+        assert_eq!(rpg.xp, 20);
+        assert_eq!(sess.step(0.04, 0.0, true, &esm, &mut rpg), LockpickOutcome::Unlocked { xp_awarded: 0 });
+        assert_eq!(rpg.xp, 20);
     }
 
     #[test]
@@ -3224,6 +3238,8 @@ mod tests {
         let mut rpg = RpgState::default();
         let mut esm = test_esm();
         esm.terminals.insert(rec.form_id, rec);
+        esm.gmst_by_name.insert("ixprewardhackcomputereasy".into(), openbryo_formats::esm::GmstValue::Int(37));
+        assert_eq!(access_reward(&esm, "iXPRewardHackComputer", 5), 0);
         let mut sess = TerminalHackSession::open(&inst, &esm, &rpg, None);
         assert_eq!(sess.attempts_left, 4);
         assert!(!sess.unlocked);
@@ -3242,7 +3258,7 @@ mod tests {
         let ok = sess.submit_guess(&mut rpg);
         assert_eq!(
             ok,
-            TerminalGuessOutcome::Unlocked { xp_awarded: 25 }
+            TerminalGuessOutcome::Unlocked { xp_awarded: 37 }
         );
         assert!(sess.unlocked);
         assert!(rpg.hacked_terminals.contains(&0x0011_a30a));
@@ -3250,7 +3266,9 @@ mod tests {
         let item = sess.selected_item(&esm, &rpg, None).unwrap();
         sess.show_result(item, &esm, &mut rpg, None);
         assert!(!rpg.unlocked_refs.contains(&0x0011_64c0), "text is not a command");
-        assert_eq!(rpg.xp, 25);
+        assert_eq!(rpg.xp, 37);
+        assert_eq!(sess.submit_guess(&mut rpg), TerminalGuessOutcome::AlreadyUnlocked);
+        assert_eq!(rpg.xp, 37);
     }
 
     #[test]
