@@ -978,6 +978,7 @@ impl ScriptDirector {
                 return;
             }
             rt.pos = Vec3::from_array(pos);
+            rt.invalidate_observation();
             rt.yaw_rad = yaw_rad;
             rt.update_aabb_public(&scene.actors[i]);
             if is_dead {

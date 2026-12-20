@@ -5109,6 +5109,11 @@ impl ActorRuntime {
         self.observation.is_some()
     }
 
+    /// A cached perception sample is valid only for the previous observer and target poses.
+    pub fn invalidate_observation(&mut self) {
+        self.observation = None;
+    }
+
     pub fn is_alive_active(&self) -> bool {
         !matches!(self.state, ActorAiState::Dead | ActorAiState::Inactive) && self.hp > 0.0
     }
