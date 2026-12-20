@@ -2,10 +2,13 @@
 """The runner must never treat missing or unrelated evidence as a route pass."""
 import io
 import json
+import struct
 import unittest
+import zlib
 from unittest.mock import Mock, patch
 
 from acceptance import parse_sample, validate_replay, validate_report, validate_tape
+from verify_cells import read_global_index, validate_cell
 
 
 class AcceptanceTests(unittest.TestCase):
@@ -22,6 +25,26 @@ class AcceptanceTests(unittest.TestCase):
             'quests': {'VCG01': {'completed': True}, 'VCG02': {'completed': True,
                        'completed_objectives': [10, 20, 30]}}, 'bottles': 3, 'geckos': 2,
         }
+
+    def test_cell_index_checks_independent_actor_stream_and_identity(self):
+        record = struct.pack('<II', 17, 19) + b'geometry'
+        header = struct.pack('<8sI', b'OBCEL01\0', 33)
+        z = zlib.compressobj()
+        pre = z.compress(header) + z.flush(zlib.Z_FULL_FLUSH)
+        block = z.compress(record) + z.flush(zlib.Z_FULL_FLUSH)
+        stream = pre + block + z.flush()
+        envelope = struct.pack('<4sI', b'OBC9', len(header + record)) + stream
+        row = struct.pack('<8I', 17, 19, 0, 0, 8 + len(pre), len(block), len(record), zlib.crc32(record))
+        blob = envelope + row + struct.pack('<II8s', zlib.crc32(row), 1, b'OBSEEK1\0')
+        index = struct.pack('<8sIIH4sIIII', b'OBACM01\0', 1, 1, 4, b'tile', 1, 17, 19, 0)
+        self.assertTrue(validate_cell(blob, 33, read_global_index(index)['tile']))
+        for bad in (blob[:-1], blob[:-17] + b'?' + blob[-16:], envelope):
+            with self.assertRaises(ValueError):
+                validate_cell(bad, 33, {(17, 19)})
+        with self.assertRaises(ValueError):
+            validate_cell(blob, 33, {(17, 21)})
+        with self.assertRaises(ValueError):
+            read_global_index(index[:-1])
 
     def test_clock_and_count(self):
         sample = ('FRAME_SAMPLE frames=10 warmup=60 seconds=1 fps=10 p50_ms=100 '

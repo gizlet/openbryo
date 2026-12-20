@@ -14,9 +14,13 @@ import os
 from pathlib import Path
 import platform
 import re
+import struct
 import subprocess
 import sys
 import time
+import zlib
+
+from verify_cells import inspect as inspect_cells
 
 
 COMPONENTS = {
@@ -240,6 +244,13 @@ def main() -> int:
                           'voice_count', 'texture_count', 'mode', 'source_plugin')}
         report['pack']['manifest_sha256'] = fingerprint(manifest)
         report['pack']['cells'] = len(fields['cells'])
+        if args.group in ('all', 'components') and fields['version'] >= 25:
+            try:
+                check_result = {'pass': True, 'evidence': inspect_cells(data)}
+            except (OSError, ValueError, KeyError, TypeError, IndexError, struct.error, zlib.error) as e:
+                check_result = {'pass': False, 'reason': str(e)}
+            report['checks']['verify_cells'] = check_result
+            print('verify_cells', 'PASS' if check_result['pass'] else 'FAIL', check_result.get('reason', ''), flush=True)
     width, height = ('640', '480') if args.tier == 'handheld' else ('1280', '720')
 
     def save():
