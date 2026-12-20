@@ -1454,13 +1454,14 @@ impl PlayerController {
                 if !was_grounded && !self.grounded && pre_land_vel_z < 0.0 {
                     self.landed_impact_speed = -pre_land_vel_z;
                 }
-                if self.vel.z < 0.0 {
-                    self.vel.z = 0.0;
-                }
                 if tn.z >= WALKABLE_NORMAL_Z {
+                    // An uphill jump can meet the slope while still rising.
+                    // Grounded actors skip gravity, so cancel either sign on landing.
+                    self.vel.z = 0.0;
                     self.grounded = true;
                     self.ground_material = 2;
                 } else {
+                    self.vel.z = self.vel.z.max(0.0);
                     self.grounded = false;
                     let nh = (tn.x * tn.x + tn.y * tn.y).sqrt();
                     if nh > 1e-4 {
@@ -2005,6 +2006,44 @@ mod tests {
             "player should slide east along wall, got x={}",
             player.foot_pos.x
         );
+    }
+
+    #[test]
+    fn uphill_jump_lands_without_drifting_above_the_terrain() {
+        use crate::terrain::{GRID_STEP, GRID_VERTS};
+        // A walkable slope that intercepts the last rising frame at both rates.
+        let heights = (0..GRID_VERTS * GRID_VERTS)
+            .map(|i| (i / GRID_VERTS) as f32 * GRID_STEP * 0.68)
+            .collect();
+        let mut terrain = TerrainHeightMap::default();
+        terrain.insert(0, 0, heights);
+        let mut col = SpatialCollider::default();
+        col.set_terrain(terrain);
+        for hz in [30, 60] {
+            let dt = 1.0 / hz as f32;
+            let mut pl = PlayerController::spawn_grounded(
+                Vec3::new(512.0, 512.0, 356.0), 0.0, 0.0, true, true, &col,
+            );
+            for frame in 0..hz {
+                pl.step(dt, MoveInput {
+                    forward: 1.0, jump_pressed: frame == 0, ..Default::default()
+                }, false, &col);
+                if frame == 0 {
+                    assert!(!pl.grounded && pl.vel.z > 0.0);
+                }
+                if pl.grounded {
+                    assert_eq!(pl.vel.z, 0.0, "residual velocity at {hz} Hz, frame {frame}");
+                    break;
+                }
+            }
+            assert!(pl.grounded);
+            assert_eq!(pl.landed_impact_speed, 0.0);
+            let floor = col.terrain().sample(pl.foot_pos.x, pl.foot_pos.y).unwrap();
+            for _ in 0..5 * hz {
+                pl.step(dt, MoveInput::default(), false, &col);
+                assert!(pl.grounded && (pl.foot_pos.z - floor).abs() < 0.01);
+            }
+        }
     }
 
     #[test]
