@@ -128,6 +128,15 @@ pub(crate) struct View<'a> {
 }
 
 impl View<'_> {
+    // A skill check's own conditions do not establish how the player got to
+    // that reply. A link, learned topic or genuine top-level row is needed.
+    fn available_topic(&self, session: &crate::DialogueSession, id: u32) -> bool {
+        self.esm.dialogue().topics.get(&id).is_some_and(|topic| {
+            session.current_linked.contains(&id)
+                || self.rpg.known_topics.contains(&id)
+                || topic.is_top_level()
+        })
+    }
     fn stage(&self, edid: &str) -> u16 {
         self.esm
             .find_quest_by_edid(edid)
@@ -299,6 +308,25 @@ impl Driver {
                 self.decide(&view, dt as f32)?
             }
         };
+        // Validate the pre-input menu in replay as well as generated play.
+        // Continue, page turns and the explicit merchant shortcut aren't DIALs.
+        if next.held(crate::CONTROLLER_BUTTON_A) && !self.previous.held(crate::CONTROLLER_BUTTON_A)
+        {
+            if let AppOverlay::Dialogue(s) = view.overlay {
+                if let Some(c) = s.choices.get(s.selected).filter(|_| !s.has_more_pages()) {
+                    if !c.is_goodbye
+                        && !c.is_continue_followup
+                        && !c.is_barter_shortcut
+                        && !view.available_topic(s, c.dial_id)
+                    {
+                        return Err(format!(
+                            "Unlinked, unlearned dialogue topic {:08X} for {}",
+                            c.dial_id, s.speaker_edid
+                        ));
+                    }
+                }
+            }
+        }
         self.tape.record(self.frame + 1, next, None)?;
         self.frame += 1;
         self.previous = next;

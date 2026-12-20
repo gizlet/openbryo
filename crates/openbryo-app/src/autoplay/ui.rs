@@ -90,6 +90,7 @@ impl Menus {
                                 return false;
                             };
                             !c.is_barter_shortcut
+                                && view.available_topic(s, c.dial_id)
                                 && !s.visited_dials.contains(&c.dial_id)
                                 && c.skill_check.as_ref().is_none_or(|k| k.passed)
                                 && info.result_scripts.iter().chain(&info.end_scripts).any(
@@ -117,6 +118,7 @@ impl Menus {
                     .or_else(|| {
                         s.choices.iter().position(|c| {
                             !c.is_goodbye
+                                && view.available_topic(s, c.dial_id)
                                 && !c.is_barter_shortcut
                                 && !s.visited_dials.contains(&c.dial_id)
                                 && c.skill_check.as_ref().is_none_or(|k| k.passed)
