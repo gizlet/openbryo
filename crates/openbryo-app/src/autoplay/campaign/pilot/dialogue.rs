@@ -166,7 +166,17 @@ pub(super) fn check_persuasion(esm: &crate::EsmIndex) {
                 scda_calls_function(&script.bytecode, openbryo_world::script::FN_REWARD_XP)
             }));
     }
+    let question = id("VDialogueBennyBennyTopic012");
     let challenge = speech(id("VDialogueBennyBennyTopic022"), 35.);
+    assert!(db.infos.iter().any(|i| {
+        i.conditions.iter().any(|c| {
+            c.func_id == openbryo_formats::esm::CTDA_IS_ACTOR_TALKING_THROUGH_ACTIVATOR
+                && c.comp_val == 1.
+        }) && i.linked_topics.contains(&question)
+    }));
+    assert!(db.topic_infos[&question]
+        .iter()
+        .any(|&i| db.infos[i].linked_topics.contains(&challenge.dial_id)));
     let resolution = speech(id("VDialogueBennyBennyTopic024"), 50.);
     assert!(challenge.linked_topics.contains(&resolution.dial_id));
     let quest = esm.find_quest_by_edid("VMQTops").unwrap();
@@ -194,19 +204,9 @@ pub(super) fn conversation(
         return Ok(InputFrame::press(CONTROLLER_BUTTON_A));
     }
     let dialogue = view.esm.dialogue();
-    // Some versions of the dialogue overlay expose named linked INFOs even
-    // after a failed condition. A visible row alone cannot authorize a branch.
-    let mut ctx = view.rpg.build_condition_context_for_actor(
-        view.esm,
-        s.speaker_base_id,
-        s.speaker_race_id,
-        s.speaker_is_creature,
-        s.cell_form_id,
-    );
-    ctx.speaker_ref_id = s.speaker_ref_id;
-    ctx.talking_refs.proxy_speech = s
-        .talking_activator_ref
-        .map(|device| (device, s.speaker_ref_id));
+    // Check present and linked replies with the game's read-only context,
+    // including any device carrying the current speaker's voice.
+    let ctx = s.condition_context(view.esm, view.rpg);
     let eligible = |i: &DialogueInfo| {
         i.speaker_id.is_none_or(|id| id == s.speaker_base_id)
             && eval_conditions_with_esm(&i.conditions, &ctx, view.esm)
@@ -269,6 +269,12 @@ pub(super) fn conversation(
                     "SwankBennyBetrayalSpeech" => 11,
                     "VMQTopsVMQTopsSwankTopic015" | "VMQTopsVMQTopsSwankTopic018" => 14,
                     "VMQTopsVMQTopsSwankTopic011" => 12,
+                    "VDialogueBennyBennyTopic012"
+                        if s.talking_activator_ref.is_some()
+                            && view.rpg.skill(crate::Skill::Speech) >= 50 =>
+                    {
+                        11
+                    }
                     "VDialogueBennyBennyTopic022" if view.rpg.skill(crate::Skill::Speech) >= 35 => {
                         12
                     }
