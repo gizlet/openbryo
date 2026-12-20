@@ -207,6 +207,8 @@ pub(super) fn objective<'a>(v: &View<'a>, q: &'a QuestRecord) -> Option<&'a Ques
         "VMQHouse3" => &[45, 47, 40, 42],
         "VMQHouse4" => &[52, 53, 50],
         "VMQHouse5" => &[64, 62, 60],
+        "VMQHouse6" => &[72, 71, 70],
+        "VMQHouse7" => &[78, 76],
         "VMQ02" => &[25],
         "VMQYesMan02" => &[22],
         "VHDLegionBattle" => &[41, 40, 30, 20, 10],
@@ -473,11 +475,20 @@ impl Pilot {
         }
         if matches!(
             q.edid.as_str(),
-            "VMQHouse1" | "VMQHouse3" | "VMQHouse4" | "VMQHouse5"
+            "VMQHouse1"
+                | "VMQHouse3"
+                | "VMQHouse4"
+                | "VMQHouse5"
+                | "VMQHouse6"
+                | "VMQHouse7"
+                | "VMQHouse8"
         ) {
             if let Some(waypoint) = super::lucky38::house_goal(v, obj.map_or(-1, |o| o.index))? {
                 return Ok(Some(waypoint));
             }
+        }
+        if let Some((rid, goal)) = self.substation.goal(v, q, obj.map_or(-1, |o| o.index))? {
+            return Ok(strip_gate(v, goal).or(Some((rid, goal))));
         }
         if q.edid == "VMQYesMan02" {
             let floor = match obj.map(|o| o.index) {

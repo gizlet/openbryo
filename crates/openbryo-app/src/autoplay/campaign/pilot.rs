@@ -20,6 +20,7 @@ mod lucky38;
 mod nellis;
 mod regulators;
 mod republic;
+mod substation;
 mod takeover;
 mod travel;
 mod valley;
@@ -44,6 +45,7 @@ pub(super) struct Pilot {
     republic: republic::Road,
     valley: valley::Road,
     valley_visit: valley::Visit,
+    substation: substation::Visit,
     house_investigation: Option<republic::omertas::Investigation>,
     kings: Option<kings::Observation>,
     demo: lucky38::Demonstration,
@@ -264,6 +266,9 @@ impl Pilot {
             AppOverlay::Dialogue(s) => return conversation(v, plan, id, s).map(Some),
             AppOverlay::MessageBox(m) if !plan.route.local() => {
                 let q = &v.esm.quests[&id];
+                if let Some(pad) = substation::prompt(v, q, self.goal, m)? {
+                    return Ok(Some(pad));
+                }
                 if let Some((_, _, rid)) = self.goal.filter(|(qid, _, _)| *qid == id) {
                     if matches!(
                         q.edid.as_str(),
@@ -271,6 +276,10 @@ impl Pilot {
                             | "VMQHouse3"
                             | "VMQHouse4"
                             | "VMQHouse5"
+                            | "VMQHouse6"
+                            | "VMQHouse7"
+                            | "VMQHouse8"
+                            | "VMQYesMan03"
                             | "VMQYesMan01"
                             | "VMQYesMan02"
                             | "VMQ02"
@@ -857,6 +866,12 @@ impl Pilot {
             let marker = match (q.edid.as_str(), obj.map(|o| o.index), rid) {
                 _ if debrief::gate(v, q) => Some(debrief::STRIP_GATE),
                 (_, _, valley::SPRING) if valley_bound && !self.valley.on_bend(rid) => Some(rid),
+                ("VMQHouse7", Some(76), substation::TRADING_POST)
+                | ("VMQYesMan03", Some(77 | 80), substation::TRADING_POST)
+                    if !self.substation.bend(rid) =>
+                {
+                    Some(rid)
+                }
                 ("VMQ02", Some(15 | 25), _)
                     if !w.scene.is_interior
                         && matches!(
@@ -886,6 +901,8 @@ impl Pilot {
                 ("VMS23", Some(30), _)
                 | ("VMQHouse3", Some(45), _)
                 | ("VMQHouse5", Some(64), _)
+                | ("VMQHouse6", Some(71 | 72), _)
+                | ("VMQHouse7", Some(78), _)
                 | ("VMS29", Some(70), _)
                 | ("VMQYesMan02", Some(22), _)
                     if !w.scene.is_interior && w.world_edid == "WastelandNV" =>
@@ -909,6 +926,7 @@ impl Pilot {
             (None, Goal::Reach(point))
                 if (fort_bound && travelling && travel::canyon_bend(self.cove_leg))
                     || (valley_bound && self.valley.on_bend(rid))
+                    || self.substation.bend(rid)
                     || fort::on_trail(rid)
                     || republic::on_road(q, rid) =>
             {
@@ -1169,6 +1187,7 @@ pub(super) fn check_route_metadata(esm: &crate::EsmIndex) {
     regulators::check(esm);
     weather::check(esm);
     valley::check(esm);
+    substation::check(esm);
     let graph = CellPortalGraph::from_esm(esm);
     let mut from = PortalNode::Worldspace(esm.default_world().unwrap().form_id);
     for (name, indices) in [
