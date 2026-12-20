@@ -2887,6 +2887,8 @@ pub const CTDA_IS_TRESPASSING: u16 = 145;
 pub const CTDA_GET_HEADING_ANGLE: u16 = 99;
 pub const CTDA_IS_RAINING: u16 = 62;
 pub const CTDA_GET_ATTACKED: u16 = 63;
+pub const CTDA_GET_ANIM_ACTION: u16 = 219;
+pub const CTDA_GET_PLANTED_EXPLOSIVE: u16 = 428;
 pub const CTDA_GET_ARMOR_RATING: u16 = 81;
 pub const CTDA_GET_IS_USED_ITEM: u16 = 246;
 pub const CTDA_GET_IS_USED_ITEM_TYPE: u16 = 247;
@@ -3575,6 +3577,9 @@ fn eval_condition_inner(
             total?
         }
         CTDA_IS_PLAYER_MOVING_INTO_NEW_SPACE => flag(ctx.world.player_moving_into_new_space()?),
+        CTDA_GET_PLANTED_EXPLOSIVE => flag(activity?.planted_explosive?),
+        CTDA_GET_RADIATION_LEVEL => activity?.radiation_rate?,
+        CTDA_GET_ANIM_ACTION => f32::from(activity?.anim_action?),
         CTDA_IS_RAINING => flag(frame?.raining?),
         CTDA_IS_SWIMMING => flag(activity?.swimming?),
         CTDA_IS_RUNNING => flag(activity?.running?),
@@ -4935,6 +4940,31 @@ pub struct WatrRecord {
 }
 
 impl WatrRecord {
+    /// Radiation applied by this water's contact spell, in rads per second.
+    /// A missing effect cannot establish clean water. It also must not mask a
+    /// known radiation effect in the same contact spell.
+    pub fn radiation_rate(&self, esm: &EsmIndex) -> Option<f32> {
+        let spell = esm.spells.get(&self.actor_effect_id?)?;
+        if spell.effects.is_empty() {
+            return None;
+        }
+        let mut rate = 0.0f32;
+        let mut resolved = true;
+        for effect in &spell.effects {
+            let av = if effect.actor_value == -1 {
+                esm.magic_effects.get(&effect.mgef_id).map(|m| m.actor_value)
+            } else {
+                Some(effect.actor_value)
+            };
+            match av {
+                Some(54) if effect.magnitude.is_finite() => rate = rate.max(effect.magnitude.abs()),
+                Some(54) | Some(..=-1) | None => resolved = false,
+                _ => {}
+            }
+        }
+        (resolved || rate > 0.0).then_some(rate)
+    }
+
     #[inline]
     pub fn causes_damage(&self) -> bool {
         (self.flags & WATR_FLAG_CAUSES_DAMAGE) != 0

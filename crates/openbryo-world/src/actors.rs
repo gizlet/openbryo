@@ -372,6 +372,43 @@ impl ActorAnimKind {
     }
 }
 
+/// FNV TESAnimGroup (xNVSE NiNodes.h) to HighProcess::kAnimAction
+/// (GameProcess.h). Group IDs are not themselves action codes. A throw group
+/// alone does not tell us whether the attack is attaching or releasing.
+pub(crate) fn anim_action_for_group(group: u16) -> Option<u8> {
+    match group {
+        11..=14 => Some(10), // dodge
+        24 => Some(0),       // equip
+        25 => Some(1),       // unequip
+        26..=101 | 144..=149 => Some(2), // attack
+        170 | 171 => Some(7), // block idle/hit
+        173..=199 => Some(9), // reload
+        223 => Some(8), // stagger
+        _ => None,
+    }
+}
+
+/// Use the resolved NiControllerSequence, since the requested animation can
+/// fall back to Aim or Idle. Never infer a hit or attack from the file path.
+fn anim_action_for_sequence(name: &str) -> Option<u8> {
+    let name = name.to_ascii_lowercase();
+    let name = name.strip_suffix("_a").or_else(|| name.strip_suffix("_b")).unwrap_or(&name);
+    match name {
+        "equip" => Some(0),
+        "unequip" => Some(1),
+        "attackleft" | "attackright" | "attackloop" | "attackspin" | "attackspin2"
+        | "attack3" | "attack4" | "attack5" | "attack6" | "attack7" | "attack8" | "attack9"
+        | "attackpower" | "attackforwardpower" | "attackbackpower" | "attackleftpower"
+        | "attackrightpower" => Some(2),
+        "blockidle" | "blockhit" => Some(7),
+        "stagger" => Some(8),
+        _ => match name.strip_prefix("reload")?.as_bytes() {
+            [b'a'..=b's' | b'w'..=b'z'] | [b'w'..=b'z', b's', b't', b'a', b'r', b't'] => Some(9),
+            _ => None,
+        },
+    }
+}
+
 /// Map a numeric Gamebryo `PlayGroup` ID (`0..=170`) to an `ActorAnimKind`.
 pub fn map_play_group_id_to_kind(group_id: u16) -> Option<ActorAnimKind> {
     match group_id {
@@ -452,6 +489,8 @@ pub struct ActorAnimState {
     pub blend_alpha: f32,
     pub blend_duration: f32,
     pub upper_clip_key: Option<String>,
+    /// HighProcess action of an observed upper-body KF, cleared with the clip.
+    pub(crate) upper_action: Option<u8>,
     pub upper_time: f32,
     pub upper_blend: f32,
     pub upper_looping: bool,
@@ -484,6 +523,7 @@ impl Default for ActorAnimState {
             blend_alpha: 1.0,
             blend_duration: 0.18,
             upper_clip_key: None,
+            upper_action: None,
             upper_time: 0.0,
             upper_blend: 0.0,
             upper_looping: false,
@@ -556,6 +596,7 @@ impl ActorAnimState {
     /// starting cleanly from `t = 0.0`.
     pub fn trigger_upper(&mut self, clip_key: &str, looping: bool) {
         self.upper_clip_key = Some(clip_key.to_string());
+        self.upper_action = None;
         self.upper_time = 0.0;
         self.upper_blend = 0.0;
         self.upper_looping = looping;
@@ -564,6 +605,7 @@ impl ActorAnimState {
     /// Clear any active upper-body overlay clip.
     pub fn clear_upper(&mut self) {
         self.upper_clip_key = None;
+        self.upper_action = None;
         self.upper_time = 0.0;
         self.upper_blend = 0.0;
         self.upper_looping = false;
@@ -684,6 +726,9 @@ impl ActorAnimState {
             let prev_u = self.upper_time;
             self.upper_time += dt;
             if let Some(clip) = lib.peek_by_key(ukey) {
+                if prev_u == 0.0 {
+                    self.upper_action = anim_action_for_sequence(&clip.name);
+                }
                 let dur = clip.duration.max(0.05);
                 let new_u = if self.upper_looping {
                     self.upper_time.rem_euclid(dur)
@@ -4738,6 +4783,24 @@ pub fn apply_facegen_to_head_meshes(
 #[cfg(test)]
 mod blend_tests {
     use super::*;
+
+    #[test]
+    fn active_action_follows_the_resolved_clip_until_completion() {
+        let mut lib = AnimLibrary::new();
+        let mut anim = ActorAnimState::default();
+        for (sequence, action) in [("AttackLeft_A", Some(2)), ("BlockHit", Some(7)), ("Aim", None),
+            ("AttackThrow", None), ("ReloadXStart", Some(9)), ("Idle", None)] {
+            lib.insert_prebaked("attack.kf".into(), KfClip {
+                name: sequence.into(), duration: 0.25, ..Default::default()
+            });
+            anim.trigger_upper("attack.kf", false);
+            assert_eq!(anim.upper_action, None);
+            anim.advance(0.05, &lib);
+            assert_eq!(anim.upper_action, action, "{sequence}");
+            anim.advance(0.25, &lib);
+            assert_eq!(anim.upper_action, None);
+        }
+    }
 
     #[test]
     fn scripted_idle_emits_keys_and_fades_into_locomotion() {

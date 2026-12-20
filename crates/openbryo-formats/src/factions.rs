@@ -106,6 +106,10 @@ pub struct ActorActivity {
     pub moving: Option<bool>,
     pub running: Option<bool>,
     pub swimming: Option<bool>,
+    pub planted_explosive: Option<bool>,
+    /// Live WATR contact rate, not the cumulative RadiationRads actor value.
+    pub radiation_rate: Option<f32>,
+    pub anim_action: Option<u8>,
     /// World-space facing, including the skeleton's local forward axis.
     pub forward_xy: Option<[f32; 2]>,
     /// Signs of the actor root's forward/left projections on world up.

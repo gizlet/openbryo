@@ -902,7 +902,9 @@ pub struct ScriptDirector {
     pub first_person: Option<bool>,
     player_running: Option<bool>,
     player_swimming: Option<bool>,
+    player_anim_action: Option<u8>,
     pub raining: Option<bool>,
+    planted_on: Option<HashSet<u32>>,
     /// Latest resolved VATS shot, cleared by the caller when playback ends.
     vats: Option<VatsConditionState>,
     /// Per `TriggerVolume.form_id` -> set of actor FormIDs currently inside (`PLAYER_REF_ID` + scene actors).
@@ -1549,6 +1551,7 @@ impl ScriptDirector {
             BLOCK_ON_ADD,
             item_base_id,
             container_ref_id,
+            None,
             scene,
             esm,
             rpg,
@@ -1578,6 +1581,7 @@ impl ScriptDirector {
             BLOCK_ON_EQUIP,
             item_base_id,
             actor_ref_id,
+            None,
             scene,
             esm,
             rpg,
@@ -1640,6 +1644,7 @@ impl ScriptDirector {
             BLOCK_ON_UNEQUIP,
             item_base_id,
             actor_ref_id,
+            None,
             scene,
             esm,
             rpg,
@@ -1668,6 +1673,7 @@ impl ScriptDirector {
             BLOCK_ON_DROP,
             item_base_id,
             dropper_ref_id,
+            None,
             scene,
             esm,
             rpg,
@@ -1684,6 +1690,7 @@ impl ScriptDirector {
         block_type: u16,
         item_base_id: u32,
         container_ref_id: u32,
+        hit_target: Option<(u32, u32)>,
         scene: &Scene,
         esm: &EsmIndex,
         rpg: &mut RpgState,
@@ -1716,8 +1723,8 @@ impl ScriptDirector {
             hour,
             0.0,
             Some(block_type),
-            Some(container_ref_id),
-            None,
+            Some(hit_target.map_or(container_ref_id, |(id, _)| id)),
+            hit_target.map(|(_, base)| base),
             container_ref_id,
             None,
         );
@@ -2114,7 +2121,9 @@ impl ScriptDirector {
         rpg.begin_player_space_entry();
         self.player_running = None;
         self.player_swimming = None;
+        self.player_anim_action = None;
         self.raining = None;
+        self.planted_on = None;
         self.trigger_inside.clear();
         self.fired_onload.clear();
         self.pending_talking_activator = None;
@@ -2464,6 +2473,19 @@ impl ScriptDirector {
         }
     }
 
+    /// Use only the player rig currently being stepped by the host.
+    pub fn sample_player_animation(&mut self, anim: Option<&crate::actors::ActorAnimState>) {
+        self.player_anim_action = anim.and_then(|a| a.upper_action);
+    }
+
+    /// Sample the scene's actual placed explosives. A proximity mine near an
+    /// actor does not count as a reverse-pickpocketed live charge.
+    pub fn sample_planted_explosives(&mut self, placed: &[crate::gameplay::PlacedExplosive]) {
+        let refs = self.planted_on.get_or_insert_with(HashSet::new);
+        refs.clear();
+        refs.extend(placed.iter().filter(|ex| ex.armed).filter_map(|ex| ex.attached_actor_ref_id));
+    }
+
     /// Observe displacement after collision. Input alone also moves against a wall.
     pub fn sample_player_motion(&mut self, player: &crate::physics::PlayerController, before: Vec3, dt: f32) {
         self.player_swimming = player.walk_mode.then_some(player.is_swimming);
@@ -2595,6 +2617,22 @@ impl ScriptDirector {
                 rt.flee_timer > 0.0,
             );
         }
+        let exposure = |pos: Vec3, water: Option<crate::scene::WaterPlane>| {
+            let water = water?;
+            let depth = water.height - pos.z;
+            if !depth.is_finite() || depth <= crate::physics::WATER_CONTACT_DEPTH {
+                return None;
+            }
+            esm.waters.get(&water.water_id?)?.radiation_rate(esm)
+        };
+        if let Some(player) = frame.actors.get_mut(&PLAYER_REF_ID) {
+            player.anim_action = match rpg.actor_anim_groups.get(&PLAYER_REF_ID) {
+                Some(&g) => crate::actors::anim_action_for_group(g),
+                None => self.player_anim_action,
+            };
+            player.planted_explosive = self.planted_on.as_ref().map(|refs| refs.contains(&PLAYER_REF_ID));
+            player.radiation_rate = exposure(player_pos, scene.water_at(player_pos.x, player_pos.y));
+        }
         for (actor, rt) in scene.actors.iter().zip(runtimes) {
             // An inactive slot may be retained in the previous cell after MoveTo.
             // Only a live placement supersedes the registry entry sampled above.
@@ -2614,7 +2652,14 @@ impl ScriptDirector {
                     use crate::actors::ActorAnimKind;
                     let clip = (!rt.anim.base_clip_key.is_empty()).then_some(rt.anim.base_kind);
                     a.running = clip.map(|kind| kind == ActorAnimKind::Run);
-                    a.swimming = match scene.water_at(rt.pos.x, rt.pos.y) {
+                    a.anim_action = match rt.active_anim_group {
+                        Some(g) => crate::actors::anim_action_for_group(g),
+                        None => rt.anim.upper_action,
+                    };
+                    a.planted_explosive = self.planted_on.as_ref().map(|refs| refs.contains(&actor.form_id));
+                    let water = scene.water_at(rt.pos.x, rt.pos.y);
+                    a.radiation_rate = exposure(rt.pos, water);
+                    a.swimming = match water {
                         None => Some(false),
                         Some(water) if water.height <= rt.pos.z => Some(false),
                         Some(water) if water.height.is_finite()
@@ -2930,6 +2975,16 @@ impl ScriptDirector {
             activity.friend_hits = if friendly { activity.friend_hits.saturating_add(1) } else { 0 };
         }
         let mut out = DirectorTickOutput::default();
+        // Weapon OnHit is a separate item event. Its owner is the attacking
+        // actor, and its target is the actual impact, even on an unscripted actor.
+        if let Some(wid) = weapon_id.filter(|id| {
+            attacker_id != 0 && victim_ref_id != 0 && esm.weapons.contains_key(id)
+        }) {
+            out.merge(self.dispatch_item_lifecycle_block(
+                BLOCK_ON_HIT, wid, attacker_id, Some((victim_ref_id, victim_base_id)),
+                scene, esm, rpg, radiant, runtimes, player_pos, hour,
+            ));
+        }
         let Some(sid) = esm.resolve_object_script(victim_base_id) else {
             return out;
         };
@@ -3674,7 +3729,7 @@ impl ScriptDirector {
                 actor_knocked_states.push((a.form_id, ks));
             }
             actor_limb_conditions.push((a.form_id, rt.limb_conditions));
-            if let Some(g) = rt.active_anim_group {
+            if let Some(g) = rt.active_anim_group.filter(|_| rt.is_alive_active()) {
                 playing_anims.push((a.form_id, g));
             }
             if rt.active_idle_edid.is_some() {
@@ -6048,6 +6103,50 @@ mod tests {
         let mut payload = vec![kind, slot, 0, expression.len() as u8, 0];
         payload.extend(expression);
         statement(0x15, &payload)
+    }
+
+    #[test]
+    fn weapon_on_hit_sees_the_exact_impact_ref_without_a_victim_script() {
+        use crate::combat::test_support::{pistol, WEAP_PISTOL};
+        use crate::script::{FN_GET_CONTAINER, FN_GET_OWNER_LAST_TARGET};
+        use openbryo_formats::esm::{BaseObject, SCRV_REF_TAG};
+        let (mut esm, mut scene) = empty_test_world();
+        let victim = 0x0300_0123;
+        scene.actors.push(make_actor(victim, 201, "Target", Vec3::Y));
+        esm.weapons.insert(WEAP_PISTOL, pistol());
+        esm.base_objects.insert(WEAP_PISTOL, BaseObject {
+            form_id: WEAP_PISTOL, sig: *b"WEAP", edid: String::new(), full_name: String::new(),
+            desc: String::new(), model: None, alt_textures: vec![], open_sound_id: None,
+            close_sound_id: None, script_id: Some(301), furn_marker_flags: 0,
+        });
+        let target = assign_call(b'f', 1, FN_GET_OWNER_LAST_TARGET, &[]);
+        let owner = assign_call(b'f', 2, FN_GET_CONTAINER, &[]);
+        let bytecode = [
+            event_block(BLOCK_ON_EQUIP, &[], &target),
+            event_block(BLOCK_ON_HIT, &[], &[target, owner].concat()),
+        ].concat();
+        esm.scripts.insert(301, ScriptRecord {
+            form_id: 301, edid: String::new(), script_type: 0, ref_count: 2,
+            compiled_size: bytecode.len() as u32, var_count: 2, bytecode, vars: vec![],
+            refs: vec![SCRV_REF_TAG | 1, SCRV_REF_TAG | 2],
+        });
+        let mut rpg = RpgState::default();
+        let mut ai = RadiantAiState::new(&scene, &esm);
+        let mut actors = ActorRuntime::from_scene_actors(&scene.actors, &rpg);
+        let mut director = ScriptDirector::new();
+        director.on_item_equip(WEAP_PISTOL, PLAYER_REF_ID, &scene, &esm, &mut rpg, &mut ai, &mut actors, Vec3::ZERO, 12.0);
+        assert!(!rpg.script_locals.contains_key(&(WEAP_PISTOL, 1)));
+        for (attacker, hit) in [(PLAYER_REF_ID, victim), (victim, PLAYER_REF_ID)] {
+            let base = if hit == victim { 201 } else { crate::polish::PLAYER_BASE_ID };
+            director.on_hit(hit, base, attacker, Some(WEAP_PISTOL), &scene, &esm,
+                &mut rpg, &mut ai, &mut actors, Vec3::ZERO, 12.0);
+            assert_eq!(rpg.script_ref_locals[&(WEAP_PISTOL, 1)], hit);
+            assert_eq!(rpg.script_ref_locals[&(WEAP_PISTOL, 2)], attacker);
+        }
+        director.on_hit(victim, 201, 0, Some(WEAP_PISTOL), &scene, &esm,
+            &mut rpg, &mut ai, &mut actors, Vec3::ZERO, 12.0);
+        assert_eq!(rpg.script_ref_locals[&(WEAP_PISTOL, 1)], PLAYER_REF_ID);
+        assert_eq!(director.block_type_counts[&BLOCK_ON_HIT], 2);
     }
 
     #[test]

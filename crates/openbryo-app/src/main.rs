@@ -15793,7 +15793,7 @@ fn main() {
                                         act.form_id,
                                         act.base_id,
                                         openbryo_world::script::PLAYER_REF_ID,
-                                        rpg.equipped_weapon,
+                                        attack.weapon,
                                         Some(hit.limb),
                                         scene,
                                         &esm,
@@ -17048,6 +17048,14 @@ fn main() {
             };
             director.sample_player_motion(player, before_motion, dt);
             director.raining = weather_engine.is_raining(&esm);
+            director.sample_planted_explosives(&placed_explosives);
+            director.sample_player_animation(if *third_person {
+                player_actor.as_ref().map(|_| &*player_anim)
+            } else if !rpg.weapon_holstered {
+                fp_rig.as_ref().map(|rig| &rig.anim_state)
+            } else {
+                None
+            });
             world_ambience.player_was_grounded = was_grounded;
             if step_sfx {
                 let mode = if player.crouching {
@@ -17155,7 +17163,7 @@ fn main() {
                 } else {
                     rpg.breath_secs = (rpg.breath_secs + 12.0 * dt).min(max_breath);
                 }
-                if player.submerged_depth > 12.0 {
+                if player.submerged_depth > openbryo_world::physics::WATER_CONTACT_DEPTH {
                     if let Some(wid) = player.water_id {
                         if let Some(watr) = esm.waters.get(&wid) {
                             if watr.causes_damage()
@@ -17164,23 +17172,8 @@ fn main() {
                             {
                                 damage_flash = damage_flash.max(0.28);
                             }
-                            if let Some(sp_id) = watr.actor_effect_id {
-                                let rad_rate = esm
-                                    .spells
-                                    .get(&sp_id)
-                                    .map(|sp| {
-                                        sp.effects
-                                            .iter()
-                                            .filter(|ef| {
-                                                ef.actor_value == 54
-                                            })
-                                            .map(|ef| ef.magnitude.abs())
-                                            .fold(0.0f32, f32::max)
-                                    })
-                                    .unwrap_or(0.0);
-                                if rad_rate > 0.0 && !rpg.god_mode {
-                                    rpg.add_rads(rad_rate * dt, &esm);
-                                }
+                            if let Some(rate) = watr.radiation_rate(&esm).filter(|r| *r > 0.0 && !rpg.god_mode) {
+                                rpg.add_rads(rate * dt, &esm);
                             }
                         }
                     }
@@ -17482,6 +17475,14 @@ fn main() {
                 Some(&esm),
                 &mut rpg,
             );
+
+            // Dispatch hits before the director drains OnDeath for this tick.
+            for hit in &ai_events.npc_hits {
+                interaction_events.merge(director.on_hit_with_limb(
+                    hit.victim_ref_id, hit.victim_base_id, hit.attacker_ref_id, hit.weapon_id,
+                    Some(hit.limb), scene, &esm, &mut rpg, radiant, runtimes, player.foot_pos, hour,
+                ));
+            }
 
             // Step generic Radiant AI (`PACK` schedules, `NAVM` A* pathing, `AddScriptPackage`/`evp`,
             // `FURN` sitting, `PACK_TYPE_DIALOGUE` ForceGreet, `Look`/`StopLook`, `HELLO` barks)
@@ -18315,7 +18316,7 @@ fn main() {
                 if let Some(attacker) = scene.actors.get(ph.attacker_idx) {
                     let hit = director.on_hit_with_limb(
                         PLAYER_REF_ID, openbryo_world::polish::PLAYER_BASE_ID,
-                        attacker.form_id, attacker.equipped_weapon_id, Some(hit_limb),
+                        attacker.form_id, ph.weapon_id, Some(hit_limb),
                         scene, &esm, &mut rpg, radiant, runtimes, player.foot_pos, hour,
                     );
                     for rb in hit.reputation_banners {
