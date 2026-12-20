@@ -2168,7 +2168,7 @@ mod tests {
         use crate::streaming::WorldStreamer;
         use crate::terrain::TerrainHeightMap;
         use openbryo_formats::esm::{DoorOwner, PersistentActorMeta, WorldMeta};
-        let mut esm = crate::portal::tests::make_two_interior_esm();
+        let mut esm = crate::portal::make_two_interior_esm();
         let world = esm.worlds[0].form_id;
         let cell = esm.worlds[0].cells[0].form_id;
         esm.worlds.push(WorldMeta { form_id: 77, edid: "Other".into(), ..Default::default() });
@@ -2196,13 +2196,15 @@ mod tests {
         let stale = ActorWorldPlacement { pos: start.to_array(), cell_id: world,
             active_pack_id: Some(74), ..reg.get(81).unwrap().clone() };
         reg.record(stale.clone());
-        for mut invalid in [live[0].clone(), live[0].clone(), live[0].clone()].into_iter().enumerate() {
-            match invalid.0 {
-                0 => invalid.1.state = ActorAiState::Inactive,
-                1 => invalid.1.pos.x = f32::NAN,
-                _ => invalid.1.form_id += 1,
+        for case in 0..4 {
+            let mut invalid = live[0].clone();
+            match case {
+                0 => invalid.state = ActorAiState::Inactive,
+                1 => invalid.pos.x = f32::NAN,
+                2 => invalid.state = ActorAiState::Dead,
+                _ => invalid.form_id += 1,
             }
-            reg.capture_exterior_walkers(&scene, &[invalid.1], &esm);
+            reg.capture_exterior_walkers(&scene, &[invalid], &esm);
             assert_eq!(reg.get(81), Some(&stale));
         }
         for other in [77, esm.interior_cells[0].form_id] {
@@ -2298,7 +2300,7 @@ mod tests {
     #[test]
     fn distant_travel_uses_only_same_world_finite_marker_coordinates() {
         use openbryo_formats::esm::{DoorOwner, WorldMeta};
-        let mut esm = crate::portal::tests::make_two_interior_esm();
+        let mut esm = crate::portal::make_two_interior_esm();
         esm.worlds.push(WorldMeta { form_id: 77, edid: "Other".into(), ..Default::default() });
         let mut scene = make_test_scene("outside", vec![], vec![]);
         scene.cell_form_id = Some(esm.worlds[0].form_id);
