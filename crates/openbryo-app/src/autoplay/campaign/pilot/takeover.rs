@@ -25,6 +25,7 @@ const INNER_MENU: u32 = 0x14b260;
 const CASINO_EXIT: u32 = 0x112078;
 pub(super) const FORT: u32 = 0xcdf0d;
 const HOUSE_STATE: u32 = 0x136fce;
+const OVERRIDE_SCIENCE: u8 = 85;
 const UNSEAL: u32 = 0x15c1a5;
 const DISCONNECT: u32 = 0x15c1bc;
 
@@ -42,6 +43,31 @@ pub(super) fn prepare(v: &View<'_>, q: &QuestRecord) -> bool {
         && (q.edid == "VMQ05" || v.rpg.completed_objectives.contains(&(0x129d14, 7)))
 }
 
+// A keycard is an alternative to playing the terminal word games. Even
+// with the skill to attempt both, the player must still solve each lock.
+fn can_attempt(science: u8, live: impl Fn(i32) -> bool) -> bool {
+    science >= OVERRIDE_SCIENCE && live(40) && live(42)
+}
+
+pub(super) fn ncr_access(v: &View<'_>, q: &QuestRecord) -> bool {
+    v.rpg.quest_stage(q.form_id) == 40
+        && !v.rpg.failed_quests.contains(&q.form_id)
+        && !v.rpg.stopped_quests.contains(&q.form_id)
+        && can_attempt(v.rpg.skill(crate::Skill::Science), |step| {
+            active(v, q.form_id, step)
+        })
+}
+
+#[test]
+fn the_keycard_remains_available_without_the_live_science_route() {
+    let route = |skill, steps: &[i32]| can_attempt(skill, |step| steps.contains(&step));
+    assert!(route(100, &[40, 42]));
+    assert!(route(85, &[40, 42]));
+    assert!(!route(84, &[40, 42]));
+    assert!(!route(100, &[42, 45]));
+    assert!(!route(100, &[40]));
+}
+
 fn stood_down(v: &View<'_>) -> bool {
     matches!(
         v.rpg
@@ -55,7 +81,7 @@ fn stood_down(v: &View<'_>) -> bool {
 // requirement. Guard robots can engage immediately on entering the tower.
 pub(super) fn run_to_controls(v: &View<'_>, q: &QuestRecord) -> bool {
     let Some(w) = v.world else { return false };
-    if !prepare(v, q) || v.rpg.skill(crate::Skill::Science) < 85 {
+    if !prepare(v, q) || v.rpg.skill(crate::Skill::Science) < OVERRIDE_SCIENCE {
         return false;
     }
     if w.scene.cell_form_id == Some(CONTROL) {
@@ -79,7 +105,7 @@ fn seeking_override(v: &View<'_>, q: &QuestRecord) -> bool {
     !w.scene.is_interior
         && w.world_edid == "Lucky38World"
         && prepare(v, q)
-        && v.rpg.skill(crate::Skill::Science) >= 85
+        && v.rpg.skill(crate::Skill::Science) >= OVERRIDE_SCIENCE
         && !stood_down(v)
         && w.scene
             .swing_doors
@@ -465,11 +491,20 @@ pub(super) fn check(esm: &crate::EsmIndex) {
             .iter()
             .any(|o| Some(o.index) == assignment(name) && o.target_refs.contains(&rid)));
     }
+    for terminal in [0x14b08e, 0x15d878] {
+        assert_eq!(esm.terminals[&terminal].required_science(), 75);
+        assert_eq!(esm.resolve_object_script(terminal), Some(0x1746c1));
+    }
+    let ncr = esm.find_quest_by_edid("VMQ05").unwrap();
+    assert!(ncr
+        .objectives
+        .iter()
+        .any(|o| o.index == 42 && o.target_refs.contains(&0x116a56)));
     assert!(esm.terminals[&SECURITY_PAGE].items.iter().any(|m| {
         m.conditions.iter().any(|c| {
             c.func_id == openbryo_formats::esm::CTDA_GET_ACTOR_VALUE
                 && c.param1 == crate::Skill::Science.av_index()
-                && c.comp_val == 85.
+                && c.comp_val == f32::from(OVERRIDE_SCIENCE)
         }) && m.result_refs.contains(&SECURITY_FACTION)
             && m.result_refs.contains(&PLAYER_FACTION_ID)
     }));
