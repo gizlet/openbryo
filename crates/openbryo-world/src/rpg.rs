@@ -3723,7 +3723,10 @@ pub struct DialogueSession {
     pub current_response_numbers: Vec<u8>,
     pub current_info_id: Option<u32>,
     pub current_quest_id: u32,
+    /// Player-selected topic, including DIALs sharing a reply through INFC.
     pub current_dial_id: u32,
+    /// Physical INFO parent used in the original recording's filename.
+    voice_dial_id: u32,
     pub current_page: usize,
     pub current_linked: Vec<u32>,
     pub current_follow_ups: Vec<u32>,
@@ -3905,6 +3908,7 @@ impl DialogueSession {
         let mut greeting_info_id = None;
         let mut greeting_quest_id = 0u32;
         let mut greeting_dial_id = 0u32;
+        let mut voice_dial_id = 0u32;
         let mut greeting_linked = Vec::new();
         let mut greeting_follow_ups = Vec::new();
         let mut greeting_end_scripts = Vec::new();
@@ -3919,19 +3923,24 @@ impl DialogueSession {
             None => db.speaker_infos.get(&speaker_base_id),
         };
         if let Some(indices) = indices {
-            let mut candidates: Vec<(bool, u8, usize, &DialogueInfo)> = Vec::new();
-            for &idx in indices {
+            let mut candidates: Vec<(bool, u8, usize, u32, &DialogueInfo)> = Vec::new();
+            for (rank, &idx) in indices.iter().enumerate() {
                 let info = &db.infos[idx];
-                let Some(topic) = db.topics.get(&requested_topic.unwrap_or(info.dial_id)) else {
-                    continue;
-                };
-                if requested_topic.is_some() {
-                    if info.speaker_id.is_some_and(|base| base != speaker_base_id) {
+                let (topic, order) = if let Some(id) = requested_topic {
+                    if !db.topics.contains_key(&id) || info.speaker_id.is_some_and(|base| base != speaker_base_id) {
                         continue;
                     }
-                } else if !topic.edid.eq_ignore_ascii_case("GREETING") {
-                    continue;
-                }
+                    (id, rank)
+                } else {
+                    let Some(id) = db.topics_for_info(idx).find(|id| {
+                        db.topics.get(id).is_some_and(|t| t.edid.eq_ignore_ascii_case("GREETING"))
+                    }) else { continue };
+                    // Shared INFOs live elsewhere in db.infos. Their position in
+                    // the greeting list determines precedence within a quest.
+                    let position = db.topic_infos.get(&id)
+                        .and_then(|list| list.iter().position(|&i| i == idx)).unwrap_or(idx);
+                    (id, position)
+                };
                 if info.is_say_once() && rpg.said_infos.contains(&info.form_id) {
                     continue;
                 }
@@ -3952,7 +3961,7 @@ impl DialogueSession {
                     .get(&info.quest_id)
                     .map(|q| q.priority)
                     .unwrap_or(0);
-                candidates.push((q_running, q_prio, idx, info));
+                candidates.push((q_running, q_prio, order, topic, info));
             }
             candidates.sort_by(|a, b| {
                 b.0.cmp(&a.0)
@@ -3963,10 +3972,9 @@ impl DialogueSession {
             // Running quests are already sorted first. A named speaker does not
             // make an unavailable or false condition eligible for a greeting.
             let chosen = candidates.into_iter()
-                .find(|(_, _, _, info)| info.conditions_pass(&ctx, esm))
-                .map(|(_, _, _, info)| info);
+                .find(|(_, _, _, _, info)| info.conditions_pass(&ctx, esm));
 
-            if let Some(info) = chosen {
+            if let Some((_, _, _, topic, info)) = chosen {
                 for (i, r) in info.responses.iter().enumerate() {
                     let cleaned = strip_dialogue_stage_tags(r);
                     if !cleaned.is_empty() {
@@ -3981,7 +3989,8 @@ impl DialogueSession {
                 }
                 greeting_info_id = Some(info.form_id);
                 greeting_quest_id = info.quest_id;
-                greeting_dial_id = requested_topic.unwrap_or(info.dial_id);
+                greeting_dial_id = topic;
+                voice_dial_id = info.dial_id;
                 greeting_linked = info.linked_topics.clone();
                 greeting_follow_ups = info.follow_up_infos.clone();
                 greeting_end_scripts = info.end_scripts.clone();
@@ -4015,6 +4024,7 @@ impl DialogueSession {
             current_info_id: greeting_info_id,
             current_quest_id: greeting_quest_id,
             current_dial_id: greeting_dial_id,
+            voice_dial_id,
             current_page: 0,
             current_linked: greeting_linked,
             current_follow_ups: greeting_follow_ups,
@@ -4083,7 +4093,7 @@ impl DialogueSession {
             .get(self.current_page)
             .copied()
             .unwrap_or((self.current_page + 1).min(255) as u8);
-        Some((self.current_quest_id, self.current_dial_id, info_id, rnum))
+        Some((self.current_quest_id, self.voice_dial_id, info_id, rnum))
     }
 
     pub fn current_text(&self) -> &str {
@@ -4160,6 +4170,7 @@ impl DialogueSession {
         self.current_info_id = Some(info.form_id);
         self.current_quest_id = info.quest_id;
         self.current_dial_id = info.dial_id;
+        self.voice_dial_id = info.dial_id;
         self.current_linked = info.linked_topics.clone();
         self.current_follow_ups = info.follow_up_infos.clone();
         self.current_end_scripts = info.end_scripts.clone();
@@ -4201,7 +4212,8 @@ impl DialogueSession {
                     self.current_response_numbers = rnums;
                     self.current_info_id = Some(info.form_id);
                     self.current_quest_id = info.quest_id;
-                    self.current_dial_id = info.dial_id;
+                    self.current_dial_id = choice.dial_id;
+                    self.voice_dial_id = info.dial_id;
                     self.current_page = 0;
                 }
                 self.current_linked = info.linked_topics.clone();
@@ -4314,6 +4326,7 @@ impl DialogueSession {
                 }
 
                 self.enter_info_record(&info, esm, rpg, current_hour, &mut combined);
+                self.current_dial_id = choice.dial_id;
                 self.rebuild_choices(esm, rpg);
 
                 let open_barter_discount = combined.open_barter_discount;
@@ -4483,8 +4496,7 @@ impl DialogueSession {
         if let Some(indices) = db.speaker_infos.get(&self.speaker_base_id) {
             let mut candidate_dials: Vec<u32> = Vec::new();
             let mut seen_dials = HashSet::new();
-            for &idx in indices {
-                let dial_id = db.infos[idx].dial_id;
+            for dial_id in indices.iter().flat_map(|&idx| db.topics_for_info(idx)) {
                 if !seen_dials.insert(dial_id) {
                     continue;
                 }
@@ -6925,6 +6937,80 @@ mod tests {
             HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(),
             vec![], vec![], HashMap::new(), None, Some(db),
         )
+    }
+
+    #[test]
+    fn shared_choices_keep_topic_prompts_and_run_the_same_reply_once() {
+        use openbryo_formats::esm::{Condition, DialogueDatabase, DialogueTopic, SharedInfo,
+            CTDA_GET_ITEM_COUNT, INFO_FLAG_SAY_ONCE};
+        let mut db = DialogueDatabase::default();
+        for (id, name) in [(700, "GREETING"), (701, "Source"), (702, "Ask"), (703, "Again"), (704, "Fallback")] {
+            db.topics.insert(id, DialogueTopic {
+                form_id: id, edid: name.into(), full_name: name.into(), dialogue_type: 0,
+                flags: if id == 702 { 2 } else { 0 },
+            });
+        }
+        let reward = |n| CompiledScript {
+            bytecode: vec![0x77, 0x11, 7, 0, 1, 0, b'n', n, 0, 0, 0], refs: vec![],
+        };
+        let mut reply = DialogueInfo {
+            form_id: 801, dial_id: 701, quest_id: 1, flags: INFO_FLAG_SAY_ONCE, prev_info_id: None,
+            prompt_override: None, responses: vec!["Reply".into()], response_numbers: vec![3],
+            response_sound_id: None, conditions: vec![Condition { operator: 0, comp_val: 1.0,
+                func_id: CTDA_GET_ITEM_COUNT, param1: 90, param2: 0, run_on: 1, reference: 0 }],
+            linked_topics: vec![], follow_up_infos: vec![], add_topics: vec![], speaker_id: Some(41),
+            result_scripts: vec![reward(5)], end_scripts: vec![reward(7)],
+        };
+        db.infos.push(reply.clone());
+        db.topic_infos.insert(701, vec![0]);
+        reply.flags = 0;
+        reply.conditions.clear();
+        reply.result_scripts.clear();
+        reply.end_scripts.clear();
+        for (id, topic) in [(802, 700), (803, 704)] {
+            reply.form_id = id;
+            reply.dial_id = topic;
+            if topic == 704 { reply.linked_topics = vec![702, 702, 703]; }
+            db.topic_infos.insert(topic, vec![db.infos.len()]);
+            db.infos.push(reply.clone());
+        }
+        db.speaker_infos.insert(41, vec![0, 1, 2]);
+        let mut esm = test_dialogue_esm(db);
+        let link = |id| vec![SharedInfo { quest_id: 1, info_id: id, index: 0 }];
+        esm.install_shared_infos([(700, link(803)), (702, link(801)), (703, link(801))].into()).unwrap();
+        let mut rpg = RpgState::default();
+        rpg.add_item(&esm, 90, 1);
+        let mut d = DialogueSession::start(&esm, &rpg, 41, "Test", None, false, None);
+        assert_eq!((d.current_info_id, d.current_dial_id), (Some(803), 700));
+        assert_eq!(d.current_voice_line(), Some((1, 704, 803, 3)));
+        assert_eq!(d.choices.iter().map(|c| (c.dial_id, c.prompt.as_str())).collect::<Vec<_>>(),
+            [(702, "Ask"), (703, "Again")]);
+        d.current_linked.clear();
+        d.rebuild_choices(&esm, &rpg);
+        assert_eq!(d.choices[0].dial_id, 702);
+        assert!(!d.choices.iter().any(|c| c.dial_id == 703));
+        rpg.known_topics.insert(703);
+        d.rebuild_choices(&esm, &rpg);
+        assert_eq!(d.choices[1].dial_id, 703);
+        d.selected = 1;
+        let mut stale = d.clone();
+        let mut preview = d.clone();
+        preview.choose_selected(&esm, &rpg);
+        assert_eq!((preview.current_dial_id, preview.current_info_id), (703, Some(801)));
+        let begin = d.choose_selected_with_scripts(&esm, &mut rpg, 12.0);
+        assert_eq!(begin.script_report.xp_awarded, 5);
+        assert_eq!(d.current_dial_id, 703);
+        assert!(d.visited_dials.contains(&703));
+        assert_eq!(d.current_voice_line(), Some((1, 701, 801, 3)));
+        assert!(d.choices.iter().all(|c| c.info_form_id != Some(801)));
+        assert_eq!(stale.choose_selected_with_scripts(&esm, &mut rpg, 12.0).script_report.xp_awarded, 0);
+        assert_eq!(d.flush_end_scripts(&esm, &mut rpg, 12.0).xp_awarded, 7);
+        assert_eq!(d.flush_end_scripts(&esm, &mut rpg, 12.0).xp_awarded, 0);
+        rpg.said_infos.clear();
+        rpg.remove_item(90, 1);
+        d.rebuild_choices(&esm, &rpg);
+        assert!(d.choices.iter().all(|c| c.info_form_id != Some(801)));
+        assert_eq!(rpg.xp, 12);
     }
 
     #[test]
