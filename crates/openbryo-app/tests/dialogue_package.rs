@@ -85,6 +85,14 @@ fn offer(data: &Path) -> HashMap<u32, PackageDialogue> {
         let scene = load_scene(&vfs, &esm, "WastelandNV", &target, 1).unwrap();
         (esm, scene)
     };
+    // The stage door is under a balcony. A step sideways off a triangle at
+    // the entrance must not route the visitor onto the floor 320 units above.
+    let graph = openbryo_world::navmesh::NavMeshGraph::from_records(&scene.navmeshes);
+    for (x, y, z) in [(-19.7, -2713.7, 448.), (13.52, -2726., 448.), (13.52, -2726., 768.)] {
+        let pos = Vec3::new(x, y, z);
+        let (_, projected) = graph.find_nearest_triangle(pos).unwrap();
+        assert!((projected.z - z).abs() <= 1., "wrong floor at {pos:?}: {projected:?}");
+    }
     assert_eq!(
         esm.package_dialogues[&OFFER],
         PackageDialogue { fov: 100.0, topic: Some(0x1563ed), flags: 0, say_to: false }
