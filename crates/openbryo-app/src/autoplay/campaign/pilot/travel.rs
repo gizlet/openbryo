@@ -431,6 +431,9 @@ impl Pilot {
         if let Some(waypoint) = self.nellis.goal(v, q)? {
             return Ok(Some(waypoint));
         }
+        if let Some(waypoint) = self.republic.goal(v, q, obj)? {
+            return Ok(Some(waypoint));
+        }
         if let Some((rid, goal)) = super::kings::goal(v, q, obj) {
             return Ok(strip_gate(v, goal).or(Some((rid, goal))));
         }
