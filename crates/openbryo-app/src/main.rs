@@ -1,4 +1,5 @@
 mod authentic_polish_test;
+pub mod autoplay;
 mod ch1_complete_test;
 mod engine_b1_test;
 mod engine_b2_test;
@@ -8354,7 +8355,8 @@ fn main() {
     let mut running = true;
     let mut mouse_captured = false;
     let mut saved_capture_before_modal = false;
-    let mut last_time = window.now_seconds();
+    let mut input = autoplay::input::InputHub::default();
+    let mut last_time = input.now_seconds(&window);
     let start_time = last_time;
     let mut fps_timer = 0.0f64;
     let mut fps_frames = 0u32;
@@ -8495,7 +8497,7 @@ fn main() {
     let mut gib_rng: u32 = 0xD15B_CAFE;
 
     while running {
-        let now = window.now_seconds();
+        let now = input.now_seconds(&window);
         let dt = ((now - last_time) as f32).clamp(0.0001, 0.05);
         last_time = now;
         let elapsed = (now - start_time) as f32;
@@ -8560,14 +8562,14 @@ fn main() {
                 | AppOverlay::Ending(_)
         );
 
-        while let Some(ev) = window.poll_event() {
+        while let Some(ev) = input.poll_event(&window) {
             match ev {
                 SdlEvent::Quit => running = false,
                 SdlEvent::KeyDown { scancode, repeat } => {
                     if modal_open {
                         if in_chargen_name_row {
-                            let shift_down = window.key_down(SCANCODE_LSHIFT)
-                                || window.key_down(SCANCODE_RSHIFT);
+                            let shift_down = input.key_down(&window, SCANCODE_LSHIFT)
+                                || input.key_down(&window, SCANCODE_RSHIFT);
                             if scancode == SCANCODE_BACKSPACE {
                                 backspace_pressed = true;
                             } else if let Some(ch) = scancode_to_ascii(scancode, shift_down) {
@@ -8754,15 +8756,15 @@ fn main() {
                 SdlEvent::ControllerButtonDown { button } => {
                     let b = button as i32;
                     // Select + Start held together ALWAYS quits immediately on handhelds!
-                    if window.controller_button(CONTROLLER_BUTTON_BACK)
-                        && window.controller_button(CONTROLLER_BUTTON_START)
+                    if input.controller_button(&window, CONTROLLER_BUTTON_BACK)
+                        && input.controller_button(&window, CONTROLLER_BUTTON_START)
                     {
                         running = false;
                     } else if args.cheats
                         && active_world.is_some()
-                        && window.controller_button(CONTROLLER_BUTTON_LEFTSHOULDER)
-                        && window.controller_button(CONTROLLER_BUTTON_RIGHTSHOULDER)
-                        && window.controller_button(CONTROLLER_BUTTON_BACK)
+                        && input.controller_button(&window, CONTROLLER_BUTTON_LEFTSHOULDER)
+                        && input.controller_button(&window, CONTROLLER_BUTTON_RIGHTSHOULDER)
+                        && input.controller_button(&window, CONTROLLER_BUTTON_BACK)
                     {
                         toggle_cheats = true;
                     } else if modal_open {
@@ -8831,8 +8833,8 @@ fn main() {
         }
 
         // Select + Start held together exits cleanly on handhelds
-        if window.controller_button(CONTROLLER_BUTTON_BACK)
-            && window.controller_button(CONTROLLER_BUTTON_START)
+        if input.controller_button(&window, CONTROLLER_BUTTON_BACK)
+            && input.controller_button(&window, CONTROLLER_BUTTON_START)
         {
             break;
         }
@@ -8840,8 +8842,8 @@ fn main() {
         // Left Stick menu navigation with deadzone + repeat debounce (disabled in Lockpick where
         // Left Stick rotates the bobby pin continuously).
         if modal_open && !in_lockpick {
-            let lx = window.controller_axis(CONTROLLER_AXIS_LEFTX);
-            let ly = window.controller_axis(CONTROLLER_AXIS_LEFTY);
+            let lx = input.controller_axis(&window, CONTROLLER_AXIS_LEFTX);
+            let ly = input.controller_axis(&window, CONTROLLER_AXIS_LEFTY);
             let (su, sd, sl, sr) = menu_stick.update(dt, lx, ly);
             nav_up |= su;
             nav_down |= sd;
@@ -9666,8 +9668,8 @@ fn main() {
         }
 
         // Analog L2/R2 trigger edges for firing, V.A.T.S. execute, or Pip-Boy Local Map zoom
-        let r2_now = window.controller_trigger(CONTROLLER_AXIS_TRIGGERRIGHT) > 0.35;
-        let l2_now = window.controller_trigger(CONTROLLER_AXIS_TRIGGERLEFT) > 0.35;
+        let r2_now = input.controller_trigger(&window, CONTROLLER_AXIS_TRIGGERRIGHT) > 0.35;
+        let l2_now = input.controller_trigger(&window, CONTROLLER_AXIS_TRIGGERLEFT) > 0.35;
         let in_pipboy_map = matches!(&overlay, AppOverlay::PipBoy(pb) if pb.tab == PipBoyTab::Map);
         if r2_now && !prev_r2_pressed {
             if !modal_open && !wakeup_active {
@@ -12717,17 +12719,17 @@ fn main() {
                 if nav_back {
                     close_overlay = true;
                 } else {
-                    let mut rot_axis = window.controller_axis(CONTROLLER_AXIS_LEFTX);
-                    if window.key_down(SCANCODE_A) || window.key_down(SCANCODE_LEFT) {
+                    let mut rot_axis = input.controller_axis(&window, CONTROLLER_AXIS_LEFTX);
+                    if input.key_down(&window, SCANCODE_A) || input.key_down(&window, SCANCODE_LEFT) {
                         rot_axis -= 1.0;
                     }
-                    if window.key_down(SCANCODE_D) || window.key_down(SCANCODE_RIGHT) {
+                    if input.key_down(&window, SCANCODE_D) || input.key_down(&window, SCANCODE_RIGHT) {
                         rot_axis += 1.0;
                     }
-                    let turning = window.key_down(SCANCODE_W)
-                        || window.key_down(SCANCODE_SPACE)
-                        || window.controller_trigger(CONTROLLER_AXIS_TRIGGERRIGHT) > 0.35
-                        || window.controller_button(CONTROLLER_BUTTON_A);
+                    let turning = input.key_down(&window, SCANCODE_W)
+                        || input.key_down(&window, SCANCODE_SPACE)
+                        || input.controller_trigger(&window, CONTROLLER_AXIS_TRIGGERRIGHT) > 0.35
+                        || input.controller_button(&window, CONTROLLER_BUTTON_A);
                     match lp.step_localized(dt, rot_axis.clamp(-1.0, 1.0), turning, &esm, &mut rpg, lang.is_zh()) {
                         LockpickOutcome::InProgress => {}
                         LockpickOutcome::Unlocked { xp_awarded } => {
@@ -15037,16 +15039,16 @@ fn main() {
                 ));
             }
 
-            if window.key_down(SCANCODE_LEFTBRACKET) {
+            if input.key_down(&window, SCANCODE_LEFTBRACKET) {
                 hour = (hour - 4.0 * dt).rem_euclid(24.0);
             }
-            if window.key_down(SCANCODE_RIGHTBRACKET) {
+            if input.key_down(&window, SCANCODE_RIGHTBRACKET) {
                 hour = (hour + 4.0 * dt).rem_euclid(24.0);
             }
 
             // Smooth Aim/Zoom (Right Mouse or Gamepad L2) + smooth post-dialogue FOV/angle restore
             let aiming =
-                mouse_rmb_held || window.controller_trigger(CONTROLLER_AXIS_TRIGGERLEFT) > 0.25;
+                mouse_rmb_held || input.controller_trigger(&window, CONTROLLER_AXIS_TRIGGERLEFT) > 0.25;
             let target_aim = if aiming { 1.0 } else { 0.0 };
             vm_anim.aim_blend += (target_aim - vm_anim.aim_blend) * (dt * 12.0).min(1.0);
             if let Some(dc) = dialogue_cam {
@@ -15381,7 +15383,7 @@ fn main() {
 
             // Reload / Holster / Draw (`X` / `R`: tap = reload or draw/holster; hold ~0.45s = holster/draw)
             let reload_down = !ctrl_flags.fighting_disabled
-                && (window.controller_button(CONTROLLER_BUTTON_X) || window.key_down(SCANCODE_R));
+                && (input.controller_button(&window, CONTROLLER_BUTTON_X) || input.key_down(&window, SCANCODE_R));
             if reload_down {
                 reload_hold_secs += dt;
                 if !reload_hold_fired && reload_hold_secs >= 0.45 {
@@ -17041,8 +17043,8 @@ fn main() {
 
             // Controller look (scaled by live Look Sensitivity setting; respects `looking_disabled`!)
             if !wakeup_active && !ctrl_flags.looking_disabled {
-                let rx = window.controller_axis(CONTROLLER_AXIS_RIGHTX);
-                let ry = window.controller_axis(CONTROLLER_AXIS_RIGHTY);
+                let rx = input.controller_axis(&window, CONTROLLER_AXIS_RIGHTX);
+                let ry = input.controller_axis(&window, CONTROLLER_AXIS_RIGHTY);
                 let dyaw = rx * 130.0 * settings.look_sensitivity * dt;
                 let dpitch = -(ry * 100.0 * settings.look_sensitivity * dt);
                 player.yaw_deg += dyaw;
@@ -17057,36 +17059,36 @@ fn main() {
             let mut fly_v = 0.0f32;
 
             if !ctrl_flags.movement_disabled {
-                if window.key_down(SCANCODE_W) {
+                if input.key_down(&window, SCANCODE_W) {
                     fwd_in += 1.0;
                 }
-                if window.key_down(SCANCODE_S) {
+                if input.key_down(&window, SCANCODE_S) {
                     fwd_in -= 1.0;
                 }
-                if window.key_down(SCANCODE_D) {
+                if input.key_down(&window, SCANCODE_D) {
                     strafe_in += 1.0;
                 }
-                if window.key_down(SCANCODE_A) {
+                if input.key_down(&window, SCANCODE_A) {
                     strafe_in -= 1.0;
                 }
                 if !player.walk_mode || player.is_swimming {
-                    if window.key_down(SCANCODE_SPACE)
-                        || window.controller_button(CONTROLLER_BUTTON_Y)
-                        || window.controller_button(CONTROLLER_BUTTON_RIGHTSHOULDER)
+                    if input.key_down(&window, SCANCODE_SPACE)
+                        || input.controller_button(&window, CONTROLLER_BUTTON_Y)
+                        || input.controller_button(&window, CONTROLLER_BUTTON_RIGHTSHOULDER)
                     {
                         fly_v += 1.0;
                     }
-                    if window.key_down(SCANCODE_LCTRL)
-                        || window.key_down(SCANCODE_RCTRL)
-                        || window.key_down(SCANCODE_Q)
-                        || window.controller_button(CONTROLLER_BUTTON_LEFTSHOULDER)
+                    if input.key_down(&window, SCANCODE_LCTRL)
+                        || input.key_down(&window, SCANCODE_RCTRL)
+                        || input.key_down(&window, SCANCODE_Q)
+                        || input.controller_button(&window, CONTROLLER_BUTTON_LEFTSHOULDER)
                     {
                         fly_v -= 1.0;
                     }
                 }
 
-                fwd_in -= window.controller_axis(CONTROLLER_AXIS_LEFTY);
-                strafe_in += window.controller_axis(CONTROLLER_AXIS_LEFTX);
+                fwd_in -= input.controller_axis(&window, CONTROLLER_AXIS_LEFTY);
+                strafe_in += input.controller_axis(&window, CONTROLLER_AXIS_LEFTX);
             }
 
             let moving_mag = (fwd_in * fwd_in + strafe_in * strafe_in).sqrt().min(1.0);
@@ -17103,9 +17105,9 @@ fn main() {
             if toggle_crouch && player.walk_mode && !player.is_seated && !wakeup_active {
                 crouch_toggled = !crouch_toggled;
             }
-            let sprint_held = window.key_down(SCANCODE_LSHIFT)
-                || window.key_down(SCANCODE_RSHIFT)
-                || (player.walk_mode && window.controller_button(CONTROLLER_BUTTON_LEFTSHOULDER));
+            let sprint_held = input.key_down(&window, SCANCODE_LSHIFT)
+                || input.key_down(&window, SCANCODE_RSHIFT)
+                || (player.walk_mode && input.controller_button(&window, CONTROLLER_BUTTON_LEFTSHOULDER));
             if sprint_held && moving_mag > 0.15 {
                 crouch_toggled = false;
             }
