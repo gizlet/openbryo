@@ -32,7 +32,7 @@ pub(super) struct Pilot {
     level_menu_attempts: u8,
     bought_supplies: bool,
     primm_leg: usize,
-    passed_racetrack: bool,
+    highway_leg: usize,
     first_exit: Option<Vec3>,
     rescue_cell: Option<u32>,
     rescue_walk: Vec<Vec3>,
@@ -964,23 +964,30 @@ impl Pilot {
                 }
             }
         }
-        // Cross the dry lake by the racetrack instead of climbing the
-        // cliffs above the springs on the direct line from Primm to Nipton.
-        let lake = if q.edid == "VMQ01"
-            && !self.passed_racetrack
-            && !w.scene.is_interior
-            && obj.is_some_and(|o| o.index == 40)
-        {
-            v.esm
-                .find_map_marker_by_edid_or_name("IvanpahRacetrackMapMarker")
-                .and_then(|marker| {
-                    let point = Vec3::from_array(marker.pos);
-                    self.passed_racetrack = dist(w.player.foot_pos, point) < 550.;
-                    (!self.passed_racetrack).then_some((marker.form_id, Goal::Reach(point)))
-                })
-        } else {
-            None
-        };
+        // Head south on the highway and east at the road stop. Neither
+        // landmark has an EDID. Use the authored XMRK references so the
+        // same walk works with localized marker names and map text.
+        let highway =
+            if q.edid == "VMQ01" && !w.scene.is_interior && obj.is_some_and(|o| o.index == 40) {
+                const STOPS: [u32; 2] = [0x0015_3403, 0x0015_3942];
+                let mut next = None;
+                while let Some(&reference) = STOPS.get(self.highway_leg) {
+                    let marker = v
+                        .esm
+                        .find_map_marker_by_id(reference)
+                        .ok_or_else(|| format!("Missing highway map marker {reference:08X}"))?;
+                    let position = Vec3::from_array(marker.pos);
+                    if dist(w.player.foot_pos, position) < 1200.0 {
+                        self.highway_leg += 1;
+                    } else {
+                        next = Some((reference, Goal::Reach(position)));
+                        break;
+                    }
+                }
+                next
+            } else {
+                None
+            };
         let town_road = if self.returning_to_town {
             v.esm
                 .find_quest_by_edid("VCG02")
@@ -990,7 +997,7 @@ impl Pilot {
         } else {
             None
         };
-        let candidate = threat.or(town_road).or(road).or(lake).or_else(|| {
+        let candidate = threat.or(town_road).or(road).or(highway).or_else(|| {
             let o = obj?;
             let attack = matches!(
                 (q.edid.as_str(), o.index),
