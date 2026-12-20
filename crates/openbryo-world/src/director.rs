@@ -14,7 +14,7 @@ use crate::radiant::{
     apply_actor_gaze_toward, PackageLifecycleKind, PortalTransitionEvent, RadiantAiState,
     RadiantTickEvents,
 };
-use crate::rpg::{ActiveScriptEffect, ActorAiState, ActorRuntime, DetectionNoiseEvent, RpgState};
+use crate::rpg::{ActiveScriptEffect, ActorAiState, ActorRuntime, DetectionNoiseEvent, DialogueSession, RpgState};
 use crate::scene::{DoorCellTarget, Scene};
 use crate::script::{
     inspect_scda_blocks, reputation_tier_for_score, CharGenHookRequest, PipBoyRadioCommand,
@@ -891,6 +891,8 @@ pub struct ScriptDirector {
     message_terminal: Option<u32>,
     /// A delayed script Activate can request a terminal after a modal closes.
     pub pending_terminal: Option<u32>,
+    /// Device awaiting the dialogue menu, independent of the remote actor's cell.
+    pub pending_talking_activator: Option<u32>,
     /// Queued character creation hooks (`GetPlayerName`, `ShowRaceMenu`, `ShowLoveTesterMenuParams`, `SetTagSkills`, `ShowTraitMenu`).
     pub pending_chargen_hooks: VecDeque<CharGenHookRequest>,
     /// Queued `PlayBink` video requests.
@@ -2055,8 +2057,13 @@ impl ScriptDirector {
         } else {
             self.scene_response()
         };
-        if rpg.world_snapshot.condition_frame().and_then(|frame| frame.speech) != speech {
-            std::sync::Arc::make_mut(&mut rpg.world_snapshot).condition_frame_mut().speech = speech;
+        let proxy = session.and_then(|s| s.talking_activator_ref.map(|id| (id, s.speaker_ref_id)));
+        if rpg.world_snapshot.condition_frame().and_then(|frame| frame.speech) != speech
+            || rpg.world_snapshot.talking.proxy_speech != proxy
+        {
+            let snapshot = std::sync::Arc::make_mut(&mut rpg.world_snapshot);
+            snapshot.talking.proxy_speech = proxy;
+            snapshot.condition_frame_mut().speech = speech;
         }
     }
 
@@ -2089,6 +2096,7 @@ impl ScriptDirector {
         self.raining = None;
         self.trigger_inside.clear();
         self.fired_onload.clear();
+        self.pending_talking_activator = None;
         self.in_combat_actors.clear();
         self.stop_trespass(PLAYER_REF_ID, rpg);
         self.current_scene_line = None;
@@ -2614,10 +2622,9 @@ impl ScriptDirector {
     ) -> DirectorTickOutput {
         rpg.record_item_use(activator_id, base_id, true);
         let mut out = DirectorTickOutput::default();
-        let Some(sid) = esm.resolve_object_script(base_id) else {
-            return out;
-        };
-        let Some(sc) = esm.scripts.get(&sid) else {
+        let script = esm.resolve_object_script(base_id).and_then(|id| esm.scripts.get(&id));
+        let Some(sc) = script else {
+            self.queue_talking_activator(ref_id, base_id, activator_id, esm, rpg);
             return out;
         };
         let self_pos = self
@@ -2654,7 +2661,39 @@ impl ScriptDirector {
         });
         out.activation_consumed = !run_default;
         self.apply_report(rep, scene, esm, rpg, radiant, runtimes, player_pos, hour, &mut out);
+        if !out.activation_consumed && out.player_teleport.is_none() {
+            self.queue_talking_activator(ref_id, base_id, activator_id, esm, rpg);
+        }
         out
+    }
+
+    fn queue_talking_activator(
+        &mut self, device: u32, base: u32, activator: u32, esm: &EsmIndex, rpg: &RpgState,
+    ) {
+        if activator != PLAYER_REF_ID || !esm.talking_activators.contains_key(&base)
+            || !rpg.is_ref_enabled(esm, device) || rpg.destroyed_refs.contains(&device)
+        {
+            return;
+        }
+        // Leave ordinary radio toggles alone. A device with its own dialogue
+        // can also speak directly, without a SetTalkingActivatorActor binding.
+        if rpg.talking_activator_actor(device).is_some() || esm.dialogue().speaker_infos.contains_key(&base) {
+            self.pending_talking_activator = Some(device);
+        }
+    }
+
+    /// Revalidate the physical device when the menu becomes available. The actor
+    /// on the other end may be disabled or entirely outside the loaded scene.
+    pub fn take_talking_activator_dialogue(
+        &mut self, scene: &Scene, esm: &EsmIndex, rpg: &mut RpgState, hour: f32,
+    ) -> Option<(DialogueSession, ScriptExecReport)> {
+        let device = self.pending_talking_activator.take()?;
+        if !rpg.is_ref_enabled(esm, device) || rpg.destroyed_refs.contains(&device) {
+            return None;
+        }
+        let session = DialogueSession::through_activator(device, scene, esm, rpg)?;
+        self.sample_dialogue(rpg, Some(&session));
+        Some(session.begin_greeting(esm, rpg, hour))
     }
 
     /// Result scripts are top-level bytecode with their own SCRO/SCRV table, even on
@@ -4155,11 +4194,33 @@ impl ScriptDirector {
                     }
                     continue;
                 }
-                let base_id = scene
-                    .activators
-                    .iter()
-                    .find(|a| a.form_id == target_ref)
-                    .map(|a| a.base_id)
+                let device = scene.activators.iter().find(|a| a.form_id == target_ref);
+                if let Some(tact) = device.filter(|a| esm.talking_activators.contains_key(&a.base_id)) {
+                    if !rpg.is_ref_enabled(esm, target_ref) || rpg.destroyed_refs.contains(&target_ref) {
+                        continue;
+                    }
+                    // Activate <actor> defaults to the native action. Only an explicit
+                    // nonzero second argument dispatches the target's OnActivate.
+                    if scripted {
+                        out.merge(self.on_activate(target_ref, tact.base_id, activator_ref, scene, esm,
+                            rpg, radiant, runtimes, player_pos, hour));
+                    } else {
+                        rpg.record_item_use(activator_ref, tact.base_id, true);
+                        self.queue_talking_activator(target_ref, tact.base_id, activator_ref, esm, rpg);
+                    }
+                    continue;
+                }
+                // Packs predating TACT placement have only the named REFR marker.
+                // A binding and the native Activate request are sufficient for a
+                // remote call. Never infer an absent object's script or base ID.
+                if device.is_none() && !scripted && activator_ref == PLAYER_REF_ID
+                    && rpg.talking_activator_actor(target_ref).is_some()
+                    && scene.markers.iter().any(|m| m.form_id == target_ref)
+                {
+                    self.pending_talking_activator = Some(target_ref);
+                    continue;
+                }
+                let base_id = device.map(|a| a.base_id)
                     .or_else(|| {
                         scene
                             .triggers

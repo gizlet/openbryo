@@ -1426,6 +1426,7 @@ fn compute_look_hit_filtered(
     // 3b. Scripted activators, including legacy saves with already-picked references.
     for (idx, act) in scene.activators.iter().enumerate() {
         if !is_enabled(act.form_id)
+            || act.name.trim().is_empty()
             || picked_up_refs.contains(&act.form_id)
         {
             continue;
@@ -5391,8 +5392,9 @@ fn build_hud_state(
                 .iter()
                 .zip(runtimes.iter())
                 .find(|(a, _)| {
-                    (sess.speaker_ref_id != 0 && a.form_id == sess.speaker_ref_id)
-                        || a.base_id == sess.speaker_base_id
+                    sess.talking_activator_ref.is_none()
+                        && ((sess.speaker_ref_id != 0 && a.form_id == sess.speaker_ref_id)
+                            || a.base_id == sess.speaker_base_id)
                 })
                 .map(|(_, r)| r.lip_pose)
                 .filter(|p| p.active),
@@ -16750,7 +16752,7 @@ fn main() {
                     }
                     LookHit::Activator(idx) => {
                         let act = &scene.activators[idx];
-                        if act.is_radio() {
+                        if act.is_radio() && director.pending_talking_activator != Some(act.form_id) {
                             let now_on = toggle_world_radio(act, &mut rpg);
                             let sfx = if now_on {
                                 radio_on_wav.as_deref().or(radio_click_wav.as_deref())
@@ -17661,6 +17663,26 @@ fn main() {
             dir_out.merge(interaction_events);
             if let Some(out) = terminal_effects.take() {
                 dir_out.merge(out);
+            }
+            // Scripted and physical TACT activations use the same dialogue menu.
+            // A remote speaker has no local face to move the camera toward. Dispatch
+            // the greeting before draining effects so its scripts run exactly once.
+            if matches!(overlay, AppOverlay::None) && dir_out.player_teleport.is_none()
+                && !director.has_blocking_modal_prompt(&esm) && !director.has_unconsumed_button_press()
+            {
+                if let Some((session, report)) = director.take_talking_activator_dialogue(
+                    scene, &esm, &mut rpg, hour,
+                ) {
+                    dir_out.merge(director.ingest_external_report(report, scene, &esm, &mut rpg,
+                        radiant, runtimes, player.foot_pos, hour));
+                    play_dialogue_voice_line(&session, &esm, packed.as_ref(), &vfs, &mut audio);
+                    dialogue_cam = None;
+                    saved_capture_before_modal = mouse_captured;
+                    mouse_captured = false;
+                    window.set_relative_mouse(false);
+                    hint_dismissed_by_action = true;
+                    overlay = AppOverlay::Dialogue(session);
+                }
             }
             // Milestone M12: `SetOpenState` drives the real in-cell swing doors.
             for &(door_ref, open) in &dir_out.open_state_changes {
