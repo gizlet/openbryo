@@ -479,9 +479,13 @@ pub struct DoorInstance {
 }
 
 impl DoorInstance {
-    /// XTEL instances predate storing the base ID. On activation look up the
-    /// original reference when mounted. A packed-only label must be unambiguous.
+    /// XTEL instances predate storing the base ID. Prefer the source REFR's
+    /// NAME, even when many different scripts share one localized display name.
     pub fn activation_base(&self, esm: &EsmIndex) -> Option<u32> {
+        if let Some(&base) = esm.door_bases.get(&self.form_id) {
+            return esm.base_objects.get(&base).filter(|obj| &obj.sig == b"DOOR").map(|_| base);
+        }
+        // Older packs may still have the original plugin mounted, or one unique label.
         if esm.path().is_file() {
             let contents = match *esm.door_owners.get(&self.form_id)? {
                 DoorOwner::Interior { cell_idx } => {
