@@ -207,7 +207,8 @@ impl Progress {
                 self.new_game
                     && self.intro
                     && pad.held(CONTROLLER_BUTTON_START)
-                    && w.current_cell.eq_ignore_ascii_case("GSDocMitchellHouse")
+                    && crate::ScriptDirector::new_game_start_location(view.esm)
+                        .is_some_and(|start| w.current_cell.eq_ignore_ascii_case(&start.cell_spec))
             }
             1 => {
                 self.hooks.contains("Name")

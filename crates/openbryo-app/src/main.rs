@@ -1,7 +1,5 @@
 mod authentic_polish_test;
 pub mod autoplay;
-#[cfg(test)]
-mod autoplay_guard_tests;
 mod ch1_complete_test;
 mod engine_b1_test;
 mod engine_b2_test;
@@ -20256,6 +20254,9 @@ fn emit_dismemberment_vfx(
         decal_ring.push(dec, max_decals);
     }
 }
+
+#[cfg(test)]
+mod autoplay_guard_tests;
 
 #[cfg(test)]
 mod tests {
