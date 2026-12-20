@@ -950,7 +950,24 @@ pub fn run_test_engine_b3(
     // -------------------------------------------------------------------------
     // 4. Gizlet OS Schema 4 `.gzla` split-pack & split-mount runtime loading
     // -------------------------------------------------------------------------
-    if packed.is_some() && is_v19_or_raw {
+    if let Some(ds) = packed.filter(|_| is_v19_or_raw) {
+        // An older installation can lack the optional water table. A present
+        // file must survive validation against its index before and after
+        // splitting, even if the playable runtime fell back on a load error.
+        let check_activation = |data: &PackedDataset, index: &EsmIndex| -> Result<Option<Vec<u8>>, String> {
+            let path = data.resolve_pack_file(openbryo_pack::activation::FILE_NAME);
+            if !path.try_exists().map_err(|e| e.to_string())? {
+                return Ok(None);
+            }
+            let encoded = openbryo_pack::activation::encode(index).map_err(|e| e.to_string())?;
+            if fs::metadata(&path).map_err(|e| e.to_string())?.len() != encoded.len() as u64
+                || fs::read(&path).map_err(|e| e.to_string())? != encoded
+            {
+                return Err("activation table did not round-trip through the installed index".into());
+            }
+            Ok(Some(encoded))
+        };
+        let activation = check_activation(ds, esm)?;
         let tmp_root = std::env::temp_dir().join(format!(
             "openbryo-b3-gzla-{}",
             std::time::SystemTime::now()
@@ -1047,6 +1064,12 @@ pub fn run_test_engine_b3(
             || split_esm.destruction_statics != esm.destruction_statics
         {
             return Err("split-mount object health, destruction stages or placement owners differ from input".into());
+        }
+        if check_activation(&split_ds, &split_esm)? != activation {
+            return Err("split-mount water links or activation idles differ from input".into());
+        }
+        if let Some(table) = activation {
+            println!("Activation metadata verified across split mounts ({} bytes)", table.len());
         }
         if split_esm.package_dialogues != esm.package_dialogues {
             return Err("split-mount dialogue packages differ from input".into());
