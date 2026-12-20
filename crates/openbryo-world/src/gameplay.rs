@@ -108,6 +108,10 @@ pub struct VatsQueuedShot {
 
 #[derive(Clone, Debug)]
 pub struct VatsShotEvent {
+    /// The resolved attack, retained across last-item removal and OnFire equipment changes.
+    pub weapon: Option<u32>,
+    /// GetVATSValue selector 6. Ordinary lethal hits retain their original action.
+    pub action: Option<u32>,
     pub actor_idx: usize,
     pub actor_name: String,
     pub hit_point: Vec3,
@@ -122,6 +126,24 @@ pub struct VatsShotEvent {
     pub quest_toast: Option<String>,
     /// Milestone M11: `BPTD::BPND` dismemberment outcome on a lethal V.A.T.S. shot.
     pub dismemberment: DismemberOutcome,
+}
+
+/// FNV WEAP::DNAM weapon animation type and GetVATSValue's VATS Action
+/// are distinct enums. This execution path handles ordinary attacks only.
+fn ordinary_vats_action(attack: PlayerAttack, esm: &EsmIndex) -> Option<u32> {
+    let Some(id) = attack.weapon else { return attack.melee.then_some(0) };
+    let anim = esm.weapons.get(&id)?.anim_type;
+    Some(match anim {
+        0..=2 => anim,  // hand-to-hand, one- and two-handed melee
+        3 | 4 => 3,    // pistol
+        5..=7 => 4,    // rifle
+        8 => 5,        // handle weapon
+        9 => 6,        // launcher
+        10 => 7,       // grenade
+        11 | 12 => 8,  // placed or dropped mine
+        13 => 19,      // thrown weapon
+        _ => return None,
+    })
 }
 
 #[derive(Clone, Debug)]
@@ -612,6 +634,7 @@ impl VatsSession {
             self.executing = false;
             return (None, true);
         }
+        let action = ordinary_vats_action(attack, esm);
         if !attack.consume(esm, rpg) {
             if rpg.reload_equipped(esm) == 0 || !attack.consume(esm, rpg) {
                 self.executing = false;
@@ -658,6 +681,8 @@ impl VatsSession {
 
         (
             Some(VatsShotEvent {
+                weapon: attack.weapon,
+                action,
                 actor_idx: shot.actor_idx,
                 actor_name: actor.name.clone(),
                 hit_point: point,
@@ -3053,6 +3078,30 @@ mod tests {
             None,
             None,
         )
+    }
+
+    #[test]
+    fn vats_ordinary_action_follows_the_fired_weapon_animation_enum() {
+        use crate::combat::test_support::{esm_with, WEAP_PISTOL};
+        let mut esm = esm_with(vec![]);
+        let mut rpg = RpgState::default();
+        let equipped = |esm: &EsmIndex, rpg: &RpgState| {
+            PlayerAttack::equipped(esm, rpg, true, crate::rpg::StealthMovementKind::Still)
+        };
+        assert_eq!(ordinary_vats_action(equipped(&esm, &rpg), &esm), Some(0));
+        rpg.add_item(&esm, WEAP_PISTOL, 1);
+        rpg.equipped_weapon = Some(WEAP_PISTOL);
+        for (anim, action) in [0, 1, 2, 3, 3, 4, 4, 4, 5, 6, 7, 8, 8, 19].into_iter().enumerate() {
+            esm.weapons.get_mut(&WEAP_PISTOL).unwrap().anim_type = anim as u32;
+            let attack = equipped(&esm, &rpg);
+            assert_eq!(attack.weapon, Some(WEAP_PISTOL));
+            assert_eq!(ordinary_vats_action(attack, &esm), Some(action), "animation {anim}");
+        }
+        esm.weapons.get_mut(&WEAP_PISTOL).unwrap().anim_type = 99;
+        let unknown = equipped(&esm, &rpg);
+        assert_eq!(ordinary_vats_action(unknown, &esm), None);
+        esm.weapons.clear();
+        assert_eq!(ordinary_vats_action(unknown, &esm), None);
     }
 
     #[test]

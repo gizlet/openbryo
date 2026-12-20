@@ -6,6 +6,8 @@ Keep game files, generated packs, saves, logs, input recordings and screenshots 
 
 Use one commit and one data set per comparison. The `DATA` variable below points to a user-provided PC Data directory. `RUNS` points to a writable workspace with room for the pack, isolated profiles and evidence. On macOS, install SDL2 and use an active graphical login for controller and frame runs.
 
+For backward compatibility checks, point `OPENBRYO_PACK_V13`, `OPENBRYO_PACK_V17`, `OPENBRYO_PACK_V18`, `OPENBRYO_PACK_V25` and `OPENBRYO_PACK_V29` at the corresponding private pack roots before running the commands below. The first three exercise the historical index decoders in the workspace tests. The last two exercise installed assets in the component suite. A configured directory must contain the requested version. An unset variable leaves that sample untested. `OPENBRYO_M11_LEGACY_PACK` remains an alias for v25.
+
 ```sh
 export GIT_SHA="$(git rev-parse HEAD)"
 cargo test --locked --workspace --release
@@ -62,6 +64,15 @@ To include the NCR dialogue from the school and check the shared House offers, s
 ```sh
 OPENBRYO_SOURCE_DATA="$DATA" OPENBRYO_DATA="$RUNS/packed" OPENBRYO_KING_SAVE="$SCHOOL_ARRIVAL" \
   cargo test --locked --release -p openbryo-app --test dialogue_package --test shared_infos \
+  -- --ignored --nocapture --test-threads=1
+```
+
+To check scripted greetings against older saves with pending dialogue packages, set `REGIS_RETURN` to the NCR autosave just outside the Great Khan Longhouse after taking Karl’s journal. Its sibling `autosave.json.bak` must be the preceding interior save. Set `VICTOR_RETURN` to the House autosave on returning to the Lucky 38 casino after the Fort. The tests read these saves without writing them. They check four exterior streaming crossings and a save restore for Regis, then a fresh activation and the elevator menu for Victor.
+
+```sh
+OPENBRYO_SOURCE_DATA="$DATA" OPENBRYO_DATA="$RUNS/packed" \
+  OPENBRYO_REGIS_SAVE="$REGIS_RETURN" OPENBRYO_VICTOR_SAVE="$VICTOR_RETURN" \
+  cargo test --locked --release -p openbryo-app --test scripted_greetings \
   -- --ignored --nocapture --test-threads=1
 ```
 

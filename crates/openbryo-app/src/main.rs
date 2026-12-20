@@ -12,6 +12,7 @@ mod engine_stage4_test;
 mod frame_meter;
 mod frontend;
 mod frontend_test;
+mod legacy_pack_test;
 mod living_world_test;
 mod m4_test;
 mod m5_test;
@@ -5658,8 +5659,8 @@ fn build_fp_rig_for_player(
     )
 }
 
-fn resolve_weapon_fire_wav(vfs: &Vfs, esm: &EsmIndex, rpg: &RpgState) -> String {
-    if let Some(wid) = rpg.equipped_weapon {
+fn resolve_weapon_fire_wav(vfs: &Vfs, esm: &EsmIndex, weapon: Option<u32>) -> String {
+    if let Some(wid) = weapon {
         if let Some(weap) = esm.weapons.get(&wid) {
             if let Some(sid) = weap.fire_sound_id {
                 if let Some(soun) = esm.sounds.get(&sid) {
@@ -12367,18 +12368,17 @@ fn main() {
                 vm_anim.muzzle_flash = (vm_anim.muzzle_flash - dt * 12.0).max(0.0);
 
                 if session.executing {
-                    let firing_weapon = rpg.equipped_weapon;
                     let (ev, done) =
                         session.step_execution(dt, &esm, scene, runtimes, &mut rpg);
                     if let Some(shot) = ev {
-                        if firing_weapon.is_some_and(|id| openbryo_world::script::has_fire_event(&esm, id)) {
+                        if shot.weapon.is_some_and(|id| openbryo_world::script::has_fire_event(&esm, id)) {
                             pending_world_events.get_or_insert_with(Default::default).merge(
-                                director.on_weapon_fire(firing_weapon, PLAYER_REF_ID, scene, &esm,
+                                director.on_weapon_fire(shot.weapon, PLAYER_REF_ID, scene, &esm,
                                     &mut rpg, radiant, runtimes, player.foot_pos, hour));
                         }
                         director.set_vats_shot(&mut rpg, Some(&shot), runtimes, player.foot_pos);
-                        let (pfx, edid) = rpg
-                            .equipped_weapon
+                        let (pfx, edid) = shot
+                            .weapon
                             .and_then(|id| esm.weapons.get(&id))
                             .map(|w| (w.anim_prefix(), w.edid.as_str()))
                             .unwrap_or(("h2h", ""));
@@ -12395,7 +12395,7 @@ fn main() {
                                 vcam.forward(),
                                 max_particles,
                             );
-                            if weapon_ejects_brass(&esm, rpg.equipped_weapon) {
+                            if weapon_ejects_brass(&esm, shot.weapon) {
                                 physics_props.spawn_shell_casing(
                                     eject_w,
                                     vcam.right(),
@@ -12405,7 +12405,7 @@ fn main() {
                                 );
                             }
                         }
-                        let shot_wav = resolve_weapon_fire_wav(&vfs, &esm, &rpg);
+                        let shot_wav = resolve_weapon_fire_wav(&vfs, &esm, shot.weapon);
                         audio.play_vfs_wav(&vfs, &shot_wav, 0.88);
                         if shot.hit {
                             {
@@ -12422,7 +12422,7 @@ fn main() {
                                 decal_seed = decal_seed.wrapping_add(1);
                                 let blood_imp = resolve_impact(
                                     &esm,
-                                    rpg.equipped_weapon,
+                                    shot.weapon,
                                     IMPACT_MAT_ORGANIC,
                                     decal_seed,
                                 );
@@ -12499,7 +12499,7 @@ fn main() {
                                     act.form_id,
                                     act.base_id,
                                     openbryo_world::script::PLAYER_REF_ID,
-                                    rpg.equipped_weapon,
+                                    shot.weapon,
                                     Some(shot.part.to_limb()),
                                     scene,
                                     &esm,
@@ -15623,7 +15623,7 @@ fn main() {
                             .equipped_weapon
                             .and_then(|wid| esm.weapons.get(&wid))
                             .and_then(|w| w.fire_sound_id);
-                        let shot_wav = resolve_weapon_fire_wav(&vfs, &esm, &rpg);
+                        let shot_wav = resolve_weapon_fire_wav(&vfs, &esm, rpg.equipped_weapon);
                         play_soun_or_path(
                             &mut audio,
                             &vfs,
@@ -17932,7 +17932,7 @@ fn main() {
                     .unwrap_or_else(|| shooter_pos.add(Vec3::new(0.0, 420.0, 0.0)));
                 live_tracers.push((shooter_pos, target_pos, [1.0, 0.85, 0.35], 0.14, 0.14));
                 if now - last_npc_gun_sfx > 0.12 {
-                    let sfx = resolve_weapon_fire_wav(&vfs, &esm, &rpg);
+                    let sfx = resolve_weapon_fire_wav(&vfs, &esm, rpg.equipped_weapon);
                     play_soun_or_path(
                         &mut audio,
                         &vfs,
