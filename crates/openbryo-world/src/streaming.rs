@@ -919,15 +919,9 @@ impl WorldStreamer {
         let mut fresh = ActorRuntime::from_scene_actors(&new_scene.actors, rpg);
         for rt in &mut fresh {
             if let Some(prev) = old_by_id.get(&rt.form_id) {
-                rt.hp = prev.hp;
-                rt.hostile = prev.hostile;
-                rt.state = prev.state;
-                rt.pos = prev.pos;
-                rt.yaw_rad = prev.yaw_rad;
-                rt.death_pitch = prev.death_pitch;
-                rt.attack_cooldown = prev.attack_cooldown;
-                rt.hurt_flash = prev.hurt_flash;
-                rt.world_aabb = prev.world_aabb;
+                // A continuous tile shift must not reset combat targets, followers,
+                // animation clocks or script state on actors that never left the scene.
+                rt.clone_from(*prev);
             }
         }
         fresh
