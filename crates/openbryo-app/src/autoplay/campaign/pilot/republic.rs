@@ -3,7 +3,7 @@
 use super::{active, dist, target, travel, Goal, Vec3, View};
 use openbryo_formats::esm::{QuestObjective, QuestRecord};
 
-mod omertas;
+pub(super) mod omertas;
 mod visits;
 pub(super) use omertas::{counteroffer, offer};
 use visits::{GOODSPRINGS, MEMORIAL};

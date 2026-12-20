@@ -10,8 +10,8 @@ const ROOM: u32 = 0x0010_f972;
 const KEY: u32 = 0x0011_c54a;
 const ELEVATOR: u32 = 0x0010_d6ac;
 const PRICE: u32 = 300;
-pub(super) const DESK: u32 = 0x0011_122c;
-pub(super) const LEDGER: u32 = 0x000f_a299;
+pub(in super::super) const DESK: u32 = 0x0011_122c;
+pub(in super::super) const LEDGER: u32 = 0x000f_a299;
 const VMS21: u32 = 0x0011_0a63;
 const VMS46: u32 = 0x0014_0c3b;
 
@@ -19,7 +19,7 @@ fn has_ledger(v: &View<'_>) -> bool {
     v.rpg.has_note(v.esm, LEDGER)
 }
 
-pub(super) fn at_desk(v: &View<'_>) -> bool {
+pub(in super::super) fn at_desk(v: &View<'_>) -> bool {
     active(v, VMS21, 20)
         && !has_ledger(v)
         && v.world.is_some_and(|w| {
@@ -72,7 +72,7 @@ pub(in super::super) fn counteroffer(
 }
 
 #[derive(PartialEq)]
-pub(super) struct Investigation {
+pub(in super::super) struct Investigation {
     lessons: u8,
     caps: u32,
     task: Option<i32>,
@@ -86,7 +86,7 @@ pub(super) struct Investigation {
     dialogue: Option<u32>,
 }
 
-pub(super) fn observe(
+pub(in super::super) fn observe(
     v: &View<'_>,
     frame: u64,
     last: &mut Option<Investigation>,
@@ -147,7 +147,7 @@ pub(super) fn observe(
     Ok(())
 }
 
-pub(super) fn goal(v: &View<'_>) -> Result<Option<(u32, Goal)>, String> {
+pub(in super::super) fn goal(v: &View<'_>) -> Result<Option<(u32, Goal)>, String> {
     let Some(w) = v.world else { return Ok(None) };
     let q = v
         .esm
@@ -226,7 +226,7 @@ pub(super) fn goal(v: &View<'_>) -> Result<Option<(u32, Goal)>, String> {
     Ok(None)
 }
 
-pub(super) fn priority(topic: &str) -> u8 {
+pub(in super::super) fn priority(topic: &str) -> u8 {
     match topic {
         "vFreeformTheStreet02VMS21LizaTopic003"
         | "vDialogueGomorrahGenericvGOMEntranceGuardTopic000"

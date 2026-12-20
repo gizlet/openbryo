@@ -22,6 +22,7 @@ pub(super) struct Observation {
     door: Option<(bool, bool)>,
     dialogue: Option<(u32, u32)>,
     argument: Option<(u32, u8)>,
+    crossfire: [(u32, Option<(i32, Option<u32>)>); 4],
 }
 
 impl super::Pilot {
@@ -53,7 +54,19 @@ impl super::Pilot {
             .as_ref()
             .filter(|line| line.started && line.topic_id == 0x0015_63e9)
             .map(|line| (line.info_form_id, line.response_num));
+        let crossfire = [KING, PACER, 0x0015_58d0, 0x0012_07aa].map(|who| {
+            let state = door
+                .filter(|_| matches!(assignment, Some(70 | 75 | 90)))
+                .and_then(|_| {
+                    w.runtimes
+                        .iter()
+                        .find(|rt| rt.form_id == who)
+                        .map(|rt| (rt.hp.ceil() as i32, rt.combat_target))
+                });
+            (who, state)
+        });
         let sample = Observation {
+            crossfire,
             assignment,
             caps: v.rpg.caps,
             door,
@@ -62,6 +75,13 @@ impl super::Pilot {
         };
         if self.kings.as_ref() != Some(&sample) {
             println!("[kings] f={frame} assignment={assignment:?} caps={} door(locked,open)={door:?} speaker/info={dialogue:X?} argument={argument:X?}",sample.caps);
+            if crossfire.iter().any(|(_, state)| state.is_some()) {
+                for (id, state) in crossfire {
+                    if let Some((hp, target)) = state {
+                        println!("[crossfire] f={frame} actor={id:08X} hp={hp} target={target:X?} killer={:X?}", v.rpg.actor_killers.get(&id));
+                    }
+                }
+            }
             self.kings = Some(sample);
         }
     }
@@ -69,7 +89,7 @@ impl super::Pilot {
 
 // Pacer and his followers break with the Kings at the end of the argument.
 // Firing through the King's supporters can turn them against the courier.
-// Let the King defend the deal, then take the front exit for the report.
+// Close on Pacer without firing, then take the front exit for the report.
 pub(super) fn crossfire(v: &View<'_>, q: &QuestRecord) -> bool {
     q.edid == "VMS29"
         && v.rpg.completed_objectives.contains(&(q.form_id, 70))
@@ -122,6 +142,13 @@ pub(super) fn goal(
         if !w.scene.is_interior && w.world_edid == "WastelandNVmini" {
             return approach(CAMP_EXIT);
         }
+    }
+    if o.index == 75 && candidates.contains(&PACER) && crossfire(v, q) {
+        let actor = w
+            .runtimes
+            .iter()
+            .position(|rt| rt.form_id == PACER && rt.is_alive_active())?;
+        return Some((PACER, Goal::Follow(actor)));
     }
     if o.index != 10 {
         return None;

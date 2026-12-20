@@ -694,9 +694,6 @@ impl Pilot {
         let evacuating = regulators::evacuating(v, q);
         let approach_security = takeover::seeking_override(v, q);
         let crossfire = kings::crossfire(v, q);
-        if crossfire && active(v, id, 75) {
-            return Ok(Some(InputFrame::default()));
-        }
         let threat = w
             .runtimes
             .iter()
