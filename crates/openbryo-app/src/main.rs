@@ -15959,7 +15959,16 @@ fn main() {
                                 hitmarker = Some((msg.clone(), false, false, now + 0.55));
                                 toast_msg = Some((msg, now + 2.8));
                             }
-                            ShotOutcome::Miss { end_point, surface, .. } => {
+                            ShotOutcome::Miss { end_point, surface, damage } => {
+                                if let Some(reference) = surface.and_then(|hit| hit.reference) {
+                                    let hit = openbryo_world::layer3::ObjectHit {
+                                        reference, attacker: openbryo_world::script::PLAYER_REF_ID,
+                                        weapon: attack.weapon, damage,
+                                    };
+                                    interaction_events.merge(director.on_object_hit(
+                                        hit, scene, &esm, &mut rpg, radiant, runtimes, player.foot_pos, hour,
+                                    ));
+                                }
                                 if !is_melee {
                                     live_tracers.push((
                                         muzzle_start,
@@ -18358,6 +18367,13 @@ fn main() {
                 &mut rpg,
             );
             for imp in proj_impacts {
+                if let Some(hit) = imp.object_hit {
+                    let effects = director.on_object_hit(
+                        hit, scene, &esm, &mut rpg, radiant, runtimes, player.foot_pos, hour,
+                    );
+                    // Ballistic impacts happen after this frame's normal event drain.
+                    pending_world_events.get_or_insert_with(Default::default).merge(effects);
+                }
                 if imp.exploded {
                     active_explosions.push(ExplosionEffect {
                         pos: imp.pos,

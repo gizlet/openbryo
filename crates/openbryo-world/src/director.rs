@@ -890,6 +890,7 @@ fn opening_quest(esm: &EsmIndex) -> Option<&openbryo_formats::esm::QuestRecord> 
     esm.find_quest_by_edid("VCG00")
 }
 
+mod object_hit;
 mod trespass;
 
 #[derive(Clone, Debug, Default)]
