@@ -710,7 +710,7 @@ pub struct RpgState {
     pub pending_perks: u32,
     /// True once the player confirms S.P.E.C.I.A.L. & Tag Skills during character creation.
     pub char_created: bool,
-    /// Dialogue skill-check `INFO` FormIDs that have already awarded first-pass `+15 XP`.
+    /// Passed dialogue checks. XP is controlled by the selected INFO's scripts.
     pub passed_skill_checks: HashSet<u32>,
     pub inventory: Vec<InventoryItem>,
     pub equipped_weapon: Option<u32>,
@@ -4188,7 +4188,7 @@ impl DialogueSession {
     }
 
     /// Choose the currently highlighted topic and execute compiled `INFO` `Begin` + `End` `SCDA`
-    /// result scripts, follow `TCFU` follow-up chains, award first-pass `+15 XP` dialogue skill checks,
+    /// result scripts, follow `TCFU` chains, record passed skill checks,
     /// and handle `Goodbye` (`DATA[2] & 0x01`) cleanly!
     pub fn choose_selected_with_scripts(
         &mut self,
@@ -4279,19 +4279,11 @@ impl DialogueSession {
                 let mut combined = self.flush_end_scripts(esm, rpg, current_hour);
                 self.visited_dials.insert(choice.dial_id);
 
-                // Award +15 XP on first successful dialogue skill check!
-                let mut skill_check_passed = false;
-                let mut level_up_toast = None;
-                if let Some(sc) = choice.skill_check {
-                    if sc.passed {
-                        skill_check_passed = true;
-                        if rpg.passed_skill_checks.insert(info.form_id) {
-                            combined.xp_awarded = combined.xp_awarded.saturating_add(15);
-                            level_up_toast = rpg.award_xp(15);
-                            let tag = sc.format_tag_en();
-                            combined.messages.push(format!("Skill Check Passed {tag} (+15 XP)"));
-                        }
-                    }
+                // Most skill checks pay through RewardXP in their End script.
+                // Preserve authored amounts and timing, including non-paying replies.
+                let skill_check_passed = choice.skill_check.is_some_and(|sc| sc.passed);
+                if skill_check_passed {
+                    rpg.passed_skill_checks.insert(info.form_id);
                 }
 
                 self.enter_info_record(&info, esm, rpg, current_hour, &mut combined);
@@ -4304,7 +4296,7 @@ impl DialogueSession {
                     open_barter_discount,
                     open_repair_menu,
                     skill_check_passed,
-                    level_up_toast,
+                    level_up_toast: None,
                     script_report: combined,
                 };
             }
@@ -6916,6 +6908,11 @@ mod tests {
         assert_eq!(dlg.choices.len(), 1);
         assert_eq!(dlg.choices[0].dial_id, 707);
         assert!(dlg.choices[0].skill_check.is_some_and(|check| check.passed));
+        let before = rpg.xp;
+        let outcome = dlg.choose_selected_with_scripts(&esm, &mut rpg, 8.0);
+        assert!(outcome.skill_check_passed && rpg.passed_skill_checks.contains(&807));
+        assert_eq!(outcome.script_report.xp_awarded, 0);
+        assert_eq!(rpg.xp, before, "an unscripted reply cannot add a second XP source");
     }
 
     #[test]

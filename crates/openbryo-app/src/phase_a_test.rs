@@ -4,7 +4,7 @@
 //!    Stimpak healing, Barter buy/sell prices, Lockpick sweet-spot, and Guns damage scaling.
 //! 3. Level-Up grants `10 + INT/2` skill points + 1 Perk and Perks apply real mechanical gains.
 //! 4. Real `FalloutNV.esm` `CTDA` dialogue skill checks detected (Easy Pete / Chet / Doc Mitchell /
-//!    Trudy), enforce pass/fail cleanly, and award `+15 XP` on first pass.
+//!    Trudy), require the correct opening question, and verify the scripted XP reward.
 //! 5. Real Chapter 1 voice clip loads (from `voices.obvox` when packed, or `Voices1.bsa` when raw)
 //!    and decodes real PCM samples (`> 0` samples) via pure-Rust Ogg Vorbis (`lewton`).
 //! 6. Mojave Music Radio MP3 tracks discovered.
@@ -255,11 +255,14 @@ pub fn run_test_phase_a(
     let xp_before_sc = rpg.xp;
     dlg_sess.selected = sc_idx;
     let outcome = dlg_sess.choose_selected_with_scripts(esm, &mut rpg, 15.0);
-    if !outcome.skill_check_passed || rpg.xp < xp_before_sc + 15 {
-        return Err(format!(
-            "passing skill-check choice '{sc_prompt}' did not award +15 XP ({xp_before_sc} -> {})",
-            rpg.xp
-        ));
+    if !outcome.skill_check_passed || outcome.script_report.xp_awarded != 0 || rpg.xp != xp_before_sc {
+        return Err("explosives reply did not pass or paid XP before its End script".into());
+    }
+    while dlg_sess.advance_page() {}
+    let end = dlg_sess.flush_end_scripts(esm, &mut rpg, 15.0);
+    let repeated = dlg_sess.flush_end_scripts(esm, &mut rpg, 15.0);
+    if end.xp_awarded != 25 || repeated.xp_awarded != 0 || rpg.xp != xp_before_sc + 25 {
+        return Err(format!("wrong explosives check reward ({xp_before_sc} -> {})", rpg.xp));
     }
     println!(
         "[PASS 5/9] Real CTDA Skill Checks verified ({skill_check_infos} ESM checks): surfaced '{sc_prompt}' on '{}' (+{} XP awarded)",
