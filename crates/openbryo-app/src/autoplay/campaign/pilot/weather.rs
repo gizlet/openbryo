@@ -30,6 +30,7 @@ const MONITOR: u32 = 0x14b0ea;
 const SECURITY_DOOR: u32 = 0x12af42;
 const GALLERY_TRIGGER: u32 = 0x16ac72;
 const MAIN_CONSOLE: u32 = 0x12a410;
+const CONSOLE_DOOR: u32 = 0x12a92e;
 const UPGRADE_MENU: u32 = 0x12af2a;
 
 // Caesar's invitation can send several factions here. Require a live task
@@ -96,7 +97,31 @@ pub(super) fn goal(v: &View<'_>, q: &QuestRecord) -> Result<Option<(u32, Goal)>,
                 return Err("Weather station accepted the chip but the hatch did not open".into());
             }
         }
-        Some(VAULT) if leaving => UP,
+        Some(VAULT) if leaving => {
+            // A diagonal from the main console runs into the east jamb of
+            // the open doorway above the stairs. Line up on the room side
+            // before taking the normal route back to the elevator.
+            if q.form_id != CAESAR {
+                if let Some(door) = w
+                    .scene
+                    .swing_doors
+                    .iter()
+                    .find(|d| d.refr_form_id == CONSOLE_DOOR)
+                {
+                    let foot = w.player.foot_pos;
+                    if foot.y > door.pos.y
+                        && foot.x > door.pos.x + 84.
+                        && dist(foot, door.pos) < 500.
+                    {
+                        let mut point = door.pos;
+                        point.x += 44.;
+                        point.y += 170.;
+                        return Ok(Some((CONSOLE_DOOR, Goal::Reach(point))));
+                    }
+                }
+            }
+            UP
+        }
         Some(VAULT) => {
             let locked = w
                 .scene
