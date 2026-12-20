@@ -20,7 +20,7 @@ use openbryo_pack::runtime::PackedDataset;
 use openbryo_world::director::ScriptDirector;
 use openbryo_world::gameplay::{
     npc_offers_repair, npc_repair_cost, npc_repair_skill, CampfireCraftSession, CraftStationKind,
-    LockpickSession, LockpickTargetKind, NpcRepairOutcome, NpcRepairSession, TerminalEntryMeta,
+    LockpickSession, LockpickTargetKind, NpcRepairOutcome, NpcRepairSession,
     TerminalHackSession,
 };
 use openbryo_world::layer3::eligible_esm_traits;
@@ -346,71 +346,54 @@ pub fn run_test_m8b(
         println!("  [{passed}/{total}] PASS: MessageBox 5-button layout fits 640px ({min_x:.1}..{max_x:.1})");
     }
 
-    // 6. Terminal Chinese ITXT linked-safe unlock + SCDA FN_UNLOCK unlock + ZH status message.
+    // 6. Localized labels have no side effects. Only an executed script may unlock a ref.
     {
-        let safe_ref = 0x00AA_BBCCu32;
-        let mut rpg = RpgState::new_game(esm);
-        let mut term = TerminalHackSession {
-            terminal_ref_id: 0x00AA_0001,
-            terminal_base_id: 0x00AA_0002,
-            terminal_edid: "TestTermZh".into(),
-            terminal_name: "测试终端".into(),
-            difficulty: 0,
-            required_science: 0,
-            player_science: 50,
-            linked_ref_id: Some(safe_ref),
-            attempts_left: 4,
-            max_attempts: 4,
-            words: Vec::new(),
-            password_idx: 0,
-            tried: Vec::new(),
-            selected: 0,
-            history: Vec::new(),
-            unlocked: true,
-            locked_out: false,
-            header_desc: "终端".into(),
-            entries: vec![("解锁保险箱".into(), "已执行".into())],
-            entry_meta: vec![TerminalEntryMeta::default()],
-            selected_entry: 0,
-            active_entry_body: None,
-            body_scroll: 0,
-            safe_unlocked: false,
-            status_line: String::new(),
+        use std::collections::HashMap;
+        use openbryo_formats::esm::{TerminalMenuItem, TerminalRecord};
+        use openbryo_world::scene::TerminalInstance;
+        let mut idx = EsmIndex::from_parts(
+            std::path::PathBuf::new(),
+            HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(),
+            HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(),
+            HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(),
+            HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(),
+            HashMap::new(), HashMap::new(), HashMap::new(),
+            Vec::new(), Vec::new(), HashMap::new(), None, None,
+        );
+        let mut scene = empty_scene();
+        let safe_ref = 0x00AA_BBCC;
+        let terminal = TerminalInstance {
+            form_id: 0x00AA_0001, base_id: 0x00AA_0002, edid: "TestSafe".into(),
+            name: "测试终端".into(), pos: Vec3::ZERO, aabb: openbryo_formats::math::Aabb::EMPTY,
+            difficulty: 0, unlocked_by_default: true, linked_ref_id: Some(safe_ref),
         };
-        // A translated label alone must not authorize a linked lock change.
-        term.activate_entry_localized(&mut rpg, true);
-        if term.safe_unlocked || rpg.unlocked_refs.contains(&safe_ref) {
-            return Err("Terminal text alone changed a linked lock".into());
-        }
-        push_stmt(&mut term.entry_meta[0].result_script, FN_UNLOCK, &[]);
-        let msg = term
-            .activate_entry_localized(&mut rpg, true)
-            .ok_or("ZH terminal ITXT '解锁保险箱' did not unlock linked safe")?;
-        if !term.safe_unlocked || !rpg.unlocked_refs.contains(&safe_ref) || !msg.contains("关联保险箱已解锁") {
-            return Err(format!("ZH terminal unlock failed: safe={}, msg={msg:?}", term.safe_unlocked));
-        }
-
-        // Also verify SCDA FN_UNLOCK triggers even with arbitrary entry title.
-        let safe_ref2 = 0x00AA_BBDDu32;
-        let mut rpg2 = RpgState::new_game(esm);
-        let mut scda = Vec::new();
-        push_stmt(&mut scda, FN_UNLOCK, &[]);
-        let mut term2 = term;
-        term2.linked_ref_id = Some(safe_ref2);
-        term2.safe_unlocked = false;
-        term2.entries = vec![("诊断例程".into(), "OK".into())];
-        term2.entry_meta = vec![TerminalEntryMeta {
-            result_script: scda,
-            ..Default::default()
-        }];
-        let _ = term2
-            .activate_entry_localized(&mut rpg2, true)
-            .ok_or("SCDA FN_UNLOCK entry did not unlock linked safe")?;
-        if !rpg2.unlocked_refs.contains(&safe_ref2) {
-            return Err("SCDA FN_UNLOCK did not insert safe_ref2 into unlocked_refs".into());
+        let mut scda = vec![0x1c, 0, 1, 0]; // OP_REF SCRO[1]
+        push_stmt(&mut scda, FN_UNLOCK, &[0, 0]);
+        idx.terminals.insert(terminal.base_id, TerminalRecord {
+            form_id: terminal.base_id, edid: terminal.edid.clone(), full_name: terminal.name.clone(),
+            desc: String::new(), difficulty: 0, flags: 2, items: vec![
+                // Incidental opcode bytes in another statement's payload must do nothing.
+                TerminalMenuItem { label: "解锁保险箱".into(), result_text: "已执行".into(),
+                    result_script: vec![0x15, 0, 2, 0, 0x73, 0x10], ..Default::default() },
+                TerminalMenuItem { label: "诊断例程".into(), result_script: scda,
+                    result_refs: vec![safe_ref], ..Default::default() },
+            ],
+        });
+        let mut rpg = RpgState::default();
+        let mut session = TerminalHackSession::open(&terminal, &idx, &rpg, None);
+        scene.terminals.push(terminal);
+        let mut director = ScriptDirector::new();
+        let mut radiant = RadiantAiState::default();
+        for row in 0..2 {
+            session.selected_entry = row;
+            director.activate_terminal_entry(&mut session, &scene, &idx, &mut rpg,
+                &mut radiant, &mut [], Vec3::ZERO, 12.0).ok_or("Missing terminal entry")?;
+            if rpg.unlocked_refs.contains(&safe_ref) != (row == 1) || session.safe_unlocked != (row == 1) {
+                return Err(format!("Incorrect terminal effect for row {row}"));
+            }
         }
         passed += 1;
-        println!("  [{passed}/{total}] PASS: Terminal ZH status follows SCDA FN_UNLOCK, never ITXT alone");
+        println!("  [{passed}/{total}] PASS: Localized terminal text and SCDA target selection");
     }
 
     // 7. PERK first-DATA parsing yields the exact 10 base FNV playable traits.

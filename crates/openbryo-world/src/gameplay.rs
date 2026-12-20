@@ -4,7 +4,7 @@
 //! - Lockpicking Mini-Game (`XLOC` lock cylinder + bobby pin physics)
 
 use openbryo_formats::esm::{
-    eval_conditions_with_esm, EsmIndex, LockData, PlacedGrenadeRef, RcpeRecord, TerminalRecord,
+    eval_conditions_with_esm, EsmIndex, LockData, PlacedGrenadeRef, RcpeRecord, TerminalMenuItem,
     AIDT_SERVICE_REPAIR,
 };
 use openbryo_formats::math::Vec3;
@@ -1435,42 +1435,15 @@ pub fn required_science_skill(difficulty: u8) -> u8 {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TerminalGuessOutcome {
     Wrong { likeness: usize, word_len: usize, attempts_left: u8 },
-    Unlocked { xp_awarded: u32, linked_safe_unlocked: bool },
+    Unlocked { xp_awarded: u32 },
     LockedOut,
     AlreadyUnlocked,
-}
-
-#[derive(Clone, Debug, Default)]
-pub struct TerminalEntryMeta {
-    pub flags: u8,
-    pub item_id: Option<u32>,
-    pub sub_menu_id: Option<u32>,
-    pub result_script: Vec<u8>,
-}
-
-/// A terminal may have arbitrary logs and conditional quest scripts. Only
-/// accept a standalone Unlock command or the simple linked-reference idiom
-/// `set ref to GetLinkedRef` followed by `ref.Unlock`. A byte pair inside
-/// another argument, a branch, or a text label does not authorize an unlock.
-fn linked_unlock_command(scda: &[u8]) -> bool {
-    use crate::script::{FN_GET_LINKED_REF, FN_UNLOCK};
-    let command = match scda {
-        [0x15, 0, 11, 0, b'f', _, _, 6, 0, b' ', b'X', lo, hi, 0, 0, 0x1c, 0, _, _, rest @ ..]
-            if u16::from_le_bytes([*lo, *hi]) == FN_GET_LINKED_REF =>
-        {
-            rest
-        }
-        other => other,
-    };
-    matches!(command, [lo, hi, 0, 0] | [lo, hi, 2, 0, 0, 0]
-        if u16::from_le_bytes([*lo, *hi]) == FN_UNLOCK)
 }
 
 #[derive(Clone, Debug)]
 pub struct TerminalHackSession {
     pub terminal_ref_id: u32,
     pub terminal_base_id: u32,
-    pub terminal_edid: String,
     pub terminal_name: String,
     pub difficulty: u8,
     pub required_science: u8,
@@ -1487,7 +1460,11 @@ pub struct TerminalHackSession {
     pub locked_out: bool,
     pub header_desc: String,
     pub entries: Vec<(String, String)>,
-    pub entry_meta: Vec<TerminalEntryMeta>,
+    /// Form providing the current page. Self and GetLinkedRef still use the placed root.
+    pub menu_id: u32,
+    pub menu_stack: Vec<(u32, usize)>,
+    /// Visible row -> index in the current TERM, before applying CTDA filters.
+    pub entry_indices: Vec<usize>,
     pub selected_entry: usize,
     pub active_entry_body: Option<String>,
     pub body_scroll: usize,
@@ -1496,17 +1473,23 @@ pub struct TerminalHackSession {
 }
 
 impl TerminalHackSession {
+    pub fn is_unlocked(term: &TerminalInstance, rpg: &RpgState) -> bool {
+        !rpg.lock_state(term.form_id, None).1 && (term.unlocked_by_default
+            || rpg.hacked_terminals.contains(&term.form_id)
+            || rpg.unlocked_refs.contains(&term.form_id))
+    }
+
     pub fn open(
         term_inst: &TerminalInstance,
-        term_rec: Option<&TerminalRecord>,
+        esm: &EsmIndex,
         rpg: &RpgState,
+        cell_id: Option<u32>,
     ) -> Self {
+        let term_rec = esm.terminals.get(&term_inst.base_id);
         let player_science = rpg.skill(Skill::Science);
         let difficulty = term_rec.map(|r| r.difficulty).unwrap_or(term_inst.difficulty);
         let required_science = required_science_skill(difficulty);
-        let already_unlocked = term_inst.unlocked_by_default
-            || term_rec.map(|r| r.is_unlocked_by_default()).unwrap_or(false)
-            || rpg.hacked_terminals.contains(&term_inst.form_id);
+        let already_unlocked = Self::is_unlocked(term_inst, rpg);
 
         let bank: &[&str] = match difficulty {
             0 | 1 => WORDS_5,
@@ -1539,46 +1522,9 @@ impl TerminalHackSession {
         seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
         let password_idx = ((seed >> 16) as usize) % words.len().max(1);
 
-        let header_desc = term_rec
-            .map(|r| r.desc.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| {
-                "ROBCO INDUSTRIES UNIFIED OPERATING SYSTEM\nCOPYRIGHT 2075-2077 ROBCO INDUSTRIES"
-                    .to_string()
-            });
-        let mut entries: Vec<(String, String)> = Vec::new();
-        let mut entry_meta: Vec<TerminalEntryMeta> = Vec::new();
-        if let Some(r) = term_rec {
-            for it in r.items.iter().filter(|it| !it.label.trim().is_empty()) {
-                let body = if !it.result_text.trim().is_empty() {
-                    it.result_text.trim().to_string()
-                } else {
-                    "Command executed successfully.".to_string()
-                };
-                entries.push((it.label.trim().to_string(), body));
-                entry_meta.push(TerminalEntryMeta {
-                    flags: it.flags,
-                    item_id: it.item_id.or(it.note_id),
-                    sub_menu_id: it.sub_menu_id,
-                    result_script: it.result_script.clone(),
-                });
-            }
-        }
-        let safe_unlocked = term_inst
-            .linked_ref_id
-            .map(|lid| rpg.unlocked_refs.contains(&lid))
-            .unwrap_or(false);
-
-        let terminal_edid = if !term_inst.edid.is_empty() {
-            term_inst.edid.clone()
-        } else {
-            term_rec.map(|r| r.edid.clone()).unwrap_or_default()
-        };
-
-        Self {
+        let mut session = Self {
             terminal_ref_id: term_inst.form_id,
             terminal_base_id: term_inst.base_id,
-            terminal_edid,
             terminal_name: term_inst.name.clone(),
             difficulty,
             required_science,
@@ -1593,19 +1539,23 @@ impl TerminalHackSession {
             history: Vec::new(),
             unlocked: already_unlocked,
             locked_out: false,
-            header_desc,
-            entries,
-            entry_meta,
+            header_desc: String::new(),
+            entries: Vec::new(),
+            menu_id: term_inst.base_id,
+            menu_stack: Vec::new(),
+            entry_indices: Vec::new(),
             selected_entry: 0,
             active_entry_body: None,
             body_scroll: 0,
-            safe_unlocked,
+            safe_unlocked: false,
             status_line: if already_unlocked {
                 "ACCESS GRANTED — Select a terminal command.".to_string()
             } else {
                 "ENTER PASSWORD NOW".to_string()
             },
-        }
+        };
+        session.refresh_menu(esm, rpg, cell_id);
+        session
     }
 
     pub fn password(&self) -> &str {
@@ -1653,27 +1603,16 @@ impl TerminalHackSession {
             } else {
                 0
             };
-            let mut linked_safe_unlocked = false;
-            // A single-purpose unlock terminal can run its sole command on success.
-            let auto_unlock = matches!(self.entry_meta.as_slice(), [entry]
-                if linked_unlock_command(&entry.result_script));
-            if let Some(lid) = self.linked_ref_id.filter(|_| auto_unlock) {
-                if rpg.unlocked_refs.insert(lid) {
-                    linked_safe_unlocked = true;
-                }
-                self.safe_unlocked = true;
-            }
-            self.status_line = if linked_safe_unlocked {
-                format!("EXACT MATCH! Access Granted (+{xp} XP) — Linked Safe Unlocked!")
-            } else if xp > 0 {
+            // Only the terminal is hacked. A linked object may be a door, actor or
+            // another device and changes only if an authored script acts on it.
+            rpg.script_locals.remove(&(self.terminal_ref_id, 0xFF04));
+            rpg.unlocked_refs.insert(self.terminal_ref_id);
+            self.status_line = if xp > 0 {
                 format!("EXACT MATCH! Access Granted (+{xp} XP)")
             } else {
                 "EXACT MATCH! Access Granted.".to_string()
             };
-            TerminalGuessOutcome::Unlocked {
-                xp_awarded: xp,
-                linked_safe_unlocked,
-            }
+            TerminalGuessOutcome::Unlocked { xp_awarded: xp }
         } else {
             self.attempts_left = self.attempts_left.saturating_sub(1);
             if self.attempts_left == 0 {
@@ -1694,46 +1633,91 @@ impl TerminalHackSession {
         }
     }
 
-    /// Execute the selected menu entry once the terminal is unlocked (e.g. Disengage Safe Lock).
-    pub fn activate_entry(&mut self, rpg: &mut RpgState) -> Option<String> {
-        self.activate_entry_localized(rpg, false)
-    }
-
-    pub fn activate_entry_localized(&mut self, rpg: &mut RpgState, is_zh: bool) -> Option<String> {
-        if !self.unlocked || self.entries.is_empty() {
-            return None;
-        }
-        let sel_idx = self.selected_entry.min(self.entries.len() - 1);
-        let (label, body) = self.entries[sel_idx].clone();
-        self.active_entry_body = Some(body.clone());
-        self.body_scroll = 0;
-
-        let meta = self.entry_meta.get(sel_idx);
-        let has_unlock_scda = meta
-            .map(|m| linked_unlock_command(&m.result_script))
-            .unwrap_or(false);
-        if let Some(m) = meta {
-            if (m.flags & 0x01) != 0 {
-                if let Some(nid) = m.item_id {
-                    rpg.notes.insert(nid);
+    pub fn refresh_menu(&mut self, esm: &EsmIndex, rpg: &RpgState, cell_id: Option<u32>) {
+        let previous = self.entry_indices.get(self.selected_entry).copied();
+        self.entries.clear();
+        self.entry_indices.clear();
+        self.safe_unlocked = self.linked_ref_id.is_some_and(|id| rpg.unlocked_refs.contains(&id));
+        let Some(page) = esm.terminals.get(&self.menu_id) else { return };
+        self.header_desc = page.desc.trim().to_string();
+        // The user supplies skills/inventory for Subject conditions. Run On Linked
+        // Reference still points to the device wired to this terminal placement.
+        let mut ctx = rpg.build_condition_context(crate::polish::PLAYER_BASE_ID, None, false, cell_id);
+        ctx.linked_ref_id = self.linked_ref_id;
+        for (index, item) in page.items.iter().enumerate() {
+            if item.label.trim().is_empty() || !eval_conditions_with_esm(&item.conditions, &ctx, esm) {
+                continue;
+            }
+            let mut body = item.result_text.trim().to_string();
+            if let Some(note) = item.item_id.or(item.note_id).and_then(|id| esm.notes.get(&id)) {
+                let text = note.text.trim();
+                if !text.is_empty() {
+                    if !body.is_empty() { body.push_str("\n\n"); }
+                    body.push_str(text);
                 }
             }
+            self.entries.push((item.label.trim().to_string(), body));
+            self.entry_indices.push(index);
         }
-        if has_unlock_scda {
-            if let Some(lid) = self.linked_ref_id {
-                rpg.unlocked_refs.insert(lid);
-                self.safe_unlocked = true;
-                let msg = if is_zh {
-                    "关联保险箱已解锁！".to_string()
-                } else {
-                    "Linked Safe Unlocked!".to_string()
-                };
-                self.status_line = msg.clone();
-                return Some(msg);
+        self.selected_entry = previous
+            .and_then(|index| self.entry_indices.iter().position(|&i| i == index))
+            .unwrap_or_else(|| self.selected_entry.min(self.entries.len().saturating_sub(1)));
+    }
+
+    /// Recheck the selected command before dispatch. If a MenuMode script hid it,
+    /// cancel this press instead of running the next visible row by mistake.
+    pub(crate) fn selected_item<'a>(
+        &mut self, esm: &'a EsmIndex, rpg: &RpgState, cell_id: Option<u32>,
+    ) -> Option<&'a TerminalMenuItem> {
+        if !self.unlocked { return None; }
+        let index = self.entry_indices.get(self.selected_entry).copied();
+        self.refresh_menu(esm, rpg, cell_id);
+        let index = index?;
+        if self.entry_indices.get(self.selected_entry) != Some(&index) { return None; }
+        esm.terminals.get(&self.menu_id)?.items.get(index)
+    }
+
+    pub(crate) fn show_result(
+        &mut self, item: &TerminalMenuItem, esm: &EsmIndex, rpg: &mut RpgState, cell_id: Option<u32>,
+    ) {
+        if item.flags & 1 != 0 {
+            if let Some(id) = item.item_id.or(item.note_id).filter(|id| esm.notes.contains_key(id)) {
+                rpg.notes.insert(id);
             }
         }
-        self.status_line = label;
-        Some(body)
+        let (label, body) = &self.entries[self.selected_entry];
+        self.status_line = label.clone();
+        self.active_entry_body = (!body.is_empty()).then(|| body.clone());
+        self.body_scroll = 0;
+        // Old packs only carried note_id and could store TNAM there.
+        if let Some(next) = item.sub_menu_id.or(item.note_id).filter(|id| esm.terminals.contains_key(id)) {
+            if next != self.menu_id {
+                if let Some(index) = self.menu_stack.iter().position(|&(id, _)| id == next) {
+                    self.selected_entry = self.menu_stack[index].1;
+                    self.menu_stack.truncate(index);
+                } else {
+                    self.menu_stack.push((self.menu_id, self.selected_entry));
+                    self.selected_entry = 0;
+                }
+                self.menu_id = next;
+                self.entry_indices.clear();
+            }
+        }
+        // Includes ANAM Force Redraw, as well as any new eligibility after a script.
+        self.refresh_menu(esm, rpg, cell_id);
+    }
+
+    /// Return false at the root so the caller can close the terminal.
+    pub fn back(&mut self, esm: &EsmIndex, rpg: &RpgState, cell_id: Option<u32>) -> bool {
+        let Some((parent, selected)) = self.menu_stack.pop() else { return false };
+        self.menu_id = parent;
+        self.selected_entry = selected;
+        self.entry_indices.clear();
+        self.active_entry_body = None;
+        self.body_scroll = 0;
+        self.status_line.clear();
+        self.refresh_menu(esm, rpg, cell_id);
+        true
     }
 }
 
@@ -3203,7 +3187,7 @@ mod tests {
     }
 
     #[test]
-    fn terminal_hacking_likeness_unlocks_and_frees_linked_safe() {
+    fn terminal_hacking_grants_access_without_touching_the_linked_ref() {
         assert_eq!(word_likeness("VAULT", "VAULT"), 5);
         assert_eq!(word_likeness("VAULT", "FAULT"), 4);
         assert_eq!(word_likeness("POWER", "GHOST"), 0);
@@ -3238,19 +3222,11 @@ mod tests {
         };
 
         let mut rpg = RpgState::default();
-        let mut sess = TerminalHackSession::open(&inst, Some(&rec), &rpg);
+        let mut esm = test_esm();
+        esm.terminals.insert(rec.form_id, rec);
+        let mut sess = TerminalHackSession::open(&inst, &esm, &rpg, None);
         assert_eq!(sess.attempts_left, 4);
         assert!(!sess.unlocked);
-
-        let mut log_only = sess.clone();
-        log_only.entry_meta[0].result_script = vec![0x15, 0, 2, 0, 0x73, 0x10];
-        log_only.selected = log_only.password_idx;
-        let mut separate = rpg.clone();
-        assert!(matches!(log_only.submit_guess(&mut separate),
-            TerminalGuessOutcome::Unlocked { linked_safe_unlocked: false, .. }));
-        log_only.activate_entry(&mut separate);
-        assert!(!separate.unlocked_refs.contains(&0x0011_64c0));
-        assert!(!log_only.safe_unlocked);
 
         // Wrong guess decrements attempts and returns accurate likeness
         let wrong_idx = (sess.password_idx + 1) % sess.words.len();
@@ -3261,19 +3237,19 @@ mod tests {
             other => panic!("expected Wrong, got {other:?}"),
         }
 
-        // Correct password unlocks terminal (+25 XP), records hacked_terminals, and unlocks linked safe!
+        // A correct password grants terminal access. Linked locks require a command.
         sess.selected = sess.password_idx;
         let ok = sess.submit_guess(&mut rpg);
         assert_eq!(
             ok,
-            TerminalGuessOutcome::Unlocked {
-                xp_awarded: 25,
-                linked_safe_unlocked: true
-            }
+            TerminalGuessOutcome::Unlocked { xp_awarded: 25 }
         );
         assert!(sess.unlocked);
         assert!(rpg.hacked_terminals.contains(&0x0011_a30a));
-        assert!(rpg.unlocked_refs.contains(&0x0011_64c0));
+        assert!(!rpg.unlocked_refs.contains(&0x0011_64c0));
+        let item = sess.selected_item(&esm, &rpg, None).unwrap();
+        sess.show_result(item, &esm, &mut rpg, None);
+        assert!(!rpg.unlocked_refs.contains(&0x0011_64c0), "text is not a command");
         assert_eq!(rpg.xp, 25);
     }
 

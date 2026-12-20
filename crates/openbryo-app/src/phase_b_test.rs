@@ -219,9 +219,8 @@ pub fn run_test_phase_b(
     let linked_safe = term_inst
         .linked_ref_id
         .ok_or("GSSchoolHouse terminal missing XLKR linked safe reference")?;
-    let term_rec = esm.terminals.get(&term_inst.base_id);
     rpg.skill_points_spent[Skill::Science.index()] = 25;
-    let mut term_sess = TerminalHackSession::open(term_inst, term_rec, &rpg);
+    let mut term_sess = TerminalHackSession::open(term_inst, esm, &rpg, school_scene.cell_form_id);
     if term_sess.unlocked {
         return Err("GSSchoolHouse Easy terminal unexpectedly unlocked before hacking".into());
     }
@@ -243,14 +242,22 @@ pub fn run_test_phase_b(
     match ok_out {
         TerminalGuessOutcome::Unlocked {
             xp_awarded: 25,
-            linked_safe_unlocked: true,
         } => {}
         other => {
             return Err(format!(
-                "expected Unlocked(+25 XP, linked_safe=true), got {other:?}"
+                "expected Unlocked(+25 XP), got {other:?}"
             ))
         }
     }
+    if term_inst.linked_ref_id.is_some_and(|id| rpg.unlocked_refs.contains(&id)) {
+        return Err("Hacking alone incorrectly affected the linked object".into());
+    }
+    let mut school_runtimes = ActorRuntime::from_scene_actors(&school_scene.actors, &rpg);
+    openbryo_world::director::ScriptDirector::new().activate_terminal_entry(
+        &mut term_sess, &school_scene, esm, &mut rpg,
+        &mut openbryo_world::radiant::RadiantAiState::new(&school_scene, esm),
+        &mut school_runtimes, term_inst.pos, 12.0,
+    ).ok_or("No terminal command available after hacking")?;
     if !rpg.hacked_terminals.contains(&term_inst.form_id)
         || !rpg.unlocked_refs.contains(&linked_safe)
     {

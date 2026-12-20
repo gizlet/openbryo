@@ -28,7 +28,7 @@ pub(super) struct Pilot {
     delay: f32,
     waiting: f32,
     attempts: usize,
-    last_terminal: Option<(u32, usize)>,
+    last_terminal: Option<(u32, u32, usize)>,
     goal: Option<(u32, i32, u32)>,
 }
 
@@ -478,14 +478,15 @@ impl Pilot {
                 })));
             }
             AppOverlay::Terminal(term) if term.unlocked => {
-                let entry = term
-                    .entry_meta
-                    .iter()
-                    .position(|m| !m.result_script.is_empty());
+                let page = v.esm.terminals.get(&term.menu_id)
+                    .ok_or_else(|| format!("Unknown page at {}", term.terminal_edid))?;
+                let entry = term.entry_indices.iter().position(|&index| {
+                    page.items.get(index).is_some_and(|m| !m.result_script.is_empty() || m.sub_menu_id.is_some())
+                });
                 let Some(entry) = entry else {
                     return Err(format!("No actionable entry at {}", term.terminal_edid));
                 };
-                let key = (term.terminal_ref_id, entry);
+                let key = (term.terminal_ref_id, term.menu_id, term.entry_indices[entry]);
                 if self.last_terminal == Some(key) {
                     return Ok(Some(InputFrame::press(CONTROLLER_BUTTON_B)));
                 }
