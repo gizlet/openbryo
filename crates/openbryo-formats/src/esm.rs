@@ -6105,7 +6105,8 @@ pub struct EsmIndex {
     /// O(1) world positions for quest-objective (`QSTA`), `PACK`, & script-referenced persistent refs.
     pub persistent_positions: HashMap<u32, [f32; 3]>,
     /// Source-only initially disabled ACTIs with executable activation paths,
-    /// plus their directly linked static models. Baked cells retain the placements.
+    /// their directly linked statics, and placed NOTEs that scripts can enable.
+    /// Baked cells retain the placements.
     pub scripted_disabled_refs: HashMap<u32, PlacedRef>,
     /// Route A Phase 4: All persistent Worldspace Map Marker `REFR`s (`XMRK` + `FULL`/`FNAM`/`TNAM`).
     pub map_markers: Vec<MapMarkerRecord>,
@@ -19938,7 +19939,14 @@ fn retain_scripted_placements(
     let mut kept = HashSet::new();
     for (&id, r) in refs.iter() {
         let Some(base) = bases.get(&r.base_id) else { continue };
-        if &base.sig != b"ACTI" || base.model.is_none() { continue; }
+        if base.model.is_none() { continue; }
+        // A quest or dialogue result can enable a persistent loose NOTE even
+        // when the item has no script of its own. Keep the disabled placement.
+        if &base.sig == b"NOTE" {
+            kept.insert(id);
+            continue;
+        }
+        if &base.sig != b"ACTI" { continue; }
         let Some(script) = base.script_id.and_then(|sid| scripts.get(&sid)) else { continue };
         let device = !base.full_name.trim().is_empty()
             && (script.self_enables_in_game_mode() || forced.contains(&id));
@@ -24268,6 +24276,8 @@ mod tests {
             reference(106, 11, sub(b"XESP", &107u32.to_le_bytes())),
             reference(108, 14, vec![]), // explicitly targeted model
             reference(109, 14, vec![]), // same model and script, never targeted
+            reference(110, 15, vec![]), // modeled NOTE enabled by an external script
+            reference(111, 16, vec![]), // NOTE without a world model
         ].concat();
         let acti = |id: u32, script: u32| rec(b"ACTI", 0, id, &[
             sub(b"FULL", b"Gate\0"), sub(b"MODL", b"gate.nif\0"), sub(b"SCRI", &script.to_le_bytes()),
@@ -24311,6 +24321,10 @@ mod tests {
                 sub(b"MODL", b"test.nif\0"), sub(b"SCRI", &24u32.to_le_bytes()),
             ].concat())].concat()),
             grup(b"STAT", 0, &rec(b"STAT", 0, 13, &sub(b"MODL", b"block.nif\0"))),
+            grup(b"NOTE", 0, &[
+                rec(b"NOTE", 0, 15, &sub(b"MODL", b"paper.nif\0")),
+                rec(b"NOTE", 0, 16, &sub(b"FULL", b"Entry\0")),
+            ].concat()),
             grup(b"WRLD", 0, &world),
         ].concat();
         let tmp = std::env::temp_dir().join(format!("ob_disabled_{}.esm", std::process::id()));
@@ -24319,9 +24333,10 @@ mod tests {
         assert!(esm.scripts[&21].self_enables_in_game_mode());
         assert!(!esm.scripts[&22].self_enables_in_game_mode());
         let selected: HashSet<_> = esm.scripted_disabled_refs.keys().copied().collect();
-        assert_eq!(selected, HashSet::from([101, 102, 103, 108]));
+        assert_eq!(selected, HashSet::from([101, 102, 103, 108, 110]));
+        assert!(!esm.is_ref_initially_enabled(110));
         let refs = esm.load_persistent_refrs_in_bounds(&esm.worlds[0], -1., 1., -1., 1.).unwrap();
-        assert_eq!(refs.iter().map(|r| r.form_id).collect::<Vec<_>>(), [101, 102, 103, 106, 108]);
+        assert_eq!(refs.iter().map(|r| r.form_id).collect::<Vec<_>>(), [101, 102, 103, 106, 108, 110]);
         assert_eq!(refs[0].linked_ref_id, Some(102));
         assert_eq!(refs[3].enable_parent_id, Some(107));
         assert!(refs.iter().all(|r| r.initially_disabled));

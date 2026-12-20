@@ -20150,6 +20150,8 @@ mod autoplay_guard_tests;
 #[cfg(test)]
 mod door_state_tests;
 #[cfg(test)]
+mod placed_note_tests;
+#[cfg(test)]
 mod waypoint_tests;
 
 #[cfg(test)]
