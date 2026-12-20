@@ -21,6 +21,10 @@ pub(super) fn priority(v: &View<'_>, speaker: u32, info: u32) -> u8 {
         return 0;
     }
     match info {
+        // After Benny flees, ask where he took the chip, then hear House's
+        // plan. The alternative farewell adds the optional return objective.
+        0x14eac0 if v.rpg.item_count(CHIP) == 0 => 26,
+        0x1599c7 | 0x120f0f | 0x155104 if active(v, 0x147885, 12) => 26,
         0x120f26 | 0x120f0e if v.rpg.item_count(CHIP) > 0 => 26,
         0x120f24 | 0x120efe if v.rpg.item_count(CHIP) > 0 => 24,
         0x14b644 | 0x120f08 | 0x14b65c | 0x120f00 => 25,
@@ -219,6 +223,25 @@ pub(super) fn check(esm: &crate::EsmIndex) {
     let screen = esm.persistent_actors[&BASEMENT_SCREEN].base_id;
     assert_eq!(esm.persistent_actors[&PENTHOUSE_SCREEN].base_id, screen);
     let dialogue = esm.dialogue();
+    // The briefing is a linked response, a TCFU and two linked answers.
+    let info = |id| dialogue.infos.iter().find(|i| i.form_id == id).unwrap();
+    for (from, answer) in [
+        (0x14eac0, 0x1599c7),
+        (0x120f07, 0x120f0f),
+        (0x120f0f, 0x155104),
+    ] {
+        assert!(info(from).linked_topics.contains(&info(answer).dial_id));
+    }
+    assert!(info(0x1599c7).follow_up_infos.contains(&0x120f07));
+    let mut assigned = false;
+    for script in &info(0x155104).result_scripts {
+        super::dialogue::effects(script, |op, quest, index| {
+            assigned |= op == openbryo_world::script::FN_SET_OBJECTIVE_DISPLAYED
+                && quest == 0x147886
+                && index == Some(30);
+        });
+    }
+    assert!(assigned);
     for info in [0x1564fa, 0x15827c] {
         assert!(dialogue.topic_infos[&DEMONSTRATION].iter().any(|&index| {
             let line = &dialogue.infos[index];
