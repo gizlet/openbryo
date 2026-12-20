@@ -326,8 +326,18 @@ impl Pilot {
                     (Skill::Speech, speech),
                     (Skill::Science, science),
                     (Skill::Medicine, medicine),
-                    (Skill::Speech, 100),
+                    // Gomorrah needs Speech 80. Keep the remaining points for
+                    // the very hard Hidden Valley terminal before maxing Speech.
+                    (
+                        Skill::Speech,
+                        if q.edid == "VMQ05" {
+                            republic::MEETING_SPEECH
+                        } else {
+                            100
+                        },
+                    ),
                     (Skill::Science, 100),
+                    (Skill::Speech, 100),
                     (Skill::Guns, 100),
                 ] {
                     let i = skill.index();
