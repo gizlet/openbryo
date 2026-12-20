@@ -224,6 +224,34 @@ class AcceptanceTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 validate_report(dict(doc, campaign=dict(campaign, **patch)), 'legion', 'autoplay', 42)
 
+    def test_house_pledge_requires_its_own_earlier_frame(self):
+        names = ['VMQ01', 'VMQTops', *[f'VMQHouse{i}' for i in range(1, 9)], 'VHDHouseBattle']
+        quests = [dict(edid=name, objective=10, objective_frame=250 + i * 30,
+                       stage=100, frame=270 + i * 30) for i, name in enumerate(names)]
+        alliance = dict(quests[4], first_objective=40, first_objective_frame=315,
+                        pledge_objective=45, pledge_frame=365, objective=42)
+        quests[4] = alliance
+        ending = dict(battle='VHDHouseBattle', story_state=63, topic='VEndingMrHouse',
+                      faction_frame=600, conclusion_frame=640, screen_frame=695)
+        campaign = dict(complete=True, quests=quests, ending=ending,
+                        battle_objectives=[dict(objective=o, frame=545 + i * 3)
+                                           for i, o in enumerate([10, 20, 30, 40, 50, 90])])
+        doc = dict(self.doc, route='house', campaign=campaign)
+        validate_report(doc, 'house', 'autoplay', 42)
+        for patch in (dict(pledge_objective=42), dict(pledge_objective=25),
+                      dict(pledge_frame=True), dict(pledge_frame=314), dict(pledge_frame=315),
+                      dict(pledge_frame=370), dict(pledge_frame=390), dict(first_objective_frame=239),
+                      dict(first_objective_frame=371), dict(first_objective=None)):
+            quests[4] = dict(alliance, **patch)
+            with self.assertRaises(ValueError, msg=str(patch)):
+                validate_report(doc, 'house', 'autoplay', 42)
+        for field in ('pledge_objective', 'pledge_frame', 'first_objective', 'first_objective_frame'):
+            quests[4] = {k: v for k, v in alliance.items() if k != field}
+            with self.assertRaises(ValueError, msg=field):
+                validate_report(doc, 'house', 'autoplay', 42)
+        quests[4] = dict(alliance, objective=45, objective_frame=365)
+        validate_report(doc, 'house', 'autoplay', 42)
+
     def test_autosave_generation_order_and_checksum(self):
         def save(name, seconds, date=100, hp=102):
             state = dict(version=15, cell_spec='test', play_time_secs=seconds, saved_at_unix=date, hp=hp)
