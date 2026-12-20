@@ -4262,7 +4262,8 @@ impl DialogueSession {
                     return None;
                 }
                 let info_list = db.topic_infos.get(&dial_id)?;
-                let mut best: Option<(i32, usize, u32, String, Option<DialogueSkillCheck>)> = None;
+                // INFO order is significant. A later generic reply is often also
+                // the TCFU continuation of an earlier conditional reward.
                 for &idx in info_list {
                     let info = &db.infos[idx];
                     if info.is_say_once() && rpg.said_infos.contains(&info.form_id) {
@@ -4306,22 +4307,9 @@ impl DialogueSession {
                     } else {
                         prompt
                     };
-                    let mut score = 100;
-                    if let Some(cond) = extract_skill_check(&info.conditions) {
-                        let cur = rpg.actor_value(cond.av_index).unwrap_or(15);
-                        let player_passes = cur >= cond.threshold;
-                        if cond.is_pass_branch == player_passes {
-                            score += 45;
-                        } else {
-                            score -= 35;
-                        }
-                    }
-                    score -= (info.conditions.len() as i32) * 3;
-                    if best.as_ref().map(|(bs, _, _, _, _)| score > *bs).unwrap_or(true) {
-                        best = Some((score, idx, info.form_id, prompt, sc));
-                    }
+                    return Some((idx, info.form_id, prompt, sc));
                 }
-                best.map(|(_, idx, fid, p, sc)| (idx, fid, p, sc))
+                None
             };
 
         // 3. Linked follow-up topics (`TCLT`) from the current response first!
@@ -6886,10 +6874,15 @@ mod tests {
         greeting.form_id = 711;
         greeting.conditions.push(gate);
         greeting.linked_topics.clear();
+        greeting.follow_up_infos.push(712);
+        db.infos.push(greeting.clone());
+        greeting.form_id = 712;
+        greeting.conditions.clear();
+        greeting.follow_up_infos.clear();
         db.infos.push(greeting);
-        db.speaker_infos.insert(speaker, vec![0, 1]);
+        db.speaker_infos.insert(speaker, vec![0, 1, 2]);
         db.topic_infos.insert(700, vec![0]);
-        db.topic_infos.insert(701, vec![1]);
+        db.topic_infos.insert(701, vec![1, 2]);
         let esm = EsmIndex::from_parts(
             Default::default(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(),
             HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(),
@@ -6903,6 +6896,7 @@ mod tests {
         assert_eq!(dlg.current_info_id, Some(710));
         let available = |s: &DialogueSession| s.choices.iter().position(|c| c.info_form_id == Some(711));
         assert_eq!(available(&dlg), None);
+        assert_eq!(dlg.choices[0].info_form_id, Some(712));
         rpg.displayed_objectives.insert((777, 10));
         dlg.rebuild_choices(&esm, &rpg);
         dlg.selected = available(&dlg).expect("visible after the objective starts");
@@ -6911,6 +6905,14 @@ mod tests {
         assert_eq!(dlg.current_info_id, Some(710));
         assert_eq!(available(&dlg), None);
         assert!(!dlg.visited_dials.contains(&701));
+        let mut enabled = dlg.clone();
+        let mut eligible = rpg.clone();
+        eligible.displayed_objectives.insert((777, 10));
+        enabled.rebuild_choices(&esm, &eligible);
+        enabled.choose_selected_with_scripts(&esm, &mut eligible, 8.0);
+        assert_eq!(enabled.current_info_id, Some(711));
+        enabled.choose_selected_with_scripts(&esm, &mut eligible, 8.0);
+        assert_eq!(enabled.current_info_id, Some(712));
         dlg.current_linked.clear();
         dlg.current_follow_ups.push(711);
         dlg.rebuild_choices(&esm, &rpg);
