@@ -2781,7 +2781,7 @@ fn exec_builtin_call(
         FN_ADD_SCRIPT_PACKAGE => {
             if let Some(pkg_id) = args.first().map(|a| a.as_u32()) {
                 if pkg_id != 0 {
-                    rpg.script_locals.insert((effective_target, 0xFF10), pkg_id as f32);
+                    rpg.script_locals.insert((effective_target, crate::radiant::SCRIPT_PACKAGE_SLOT), pkg_id as f32);
                     if let Some(pl) = rpg.world_actors.placements.get_mut(&effective_target) {
                         pl.active_pack_id = Some(pkg_id);
                     }
@@ -2791,7 +2791,7 @@ fn exec_builtin_call(
             0.0
         }
         FN_REMOVE_SCRIPT_PACKAGE => {
-            rpg.script_locals.remove(&(effective_target, 0xFF10));
+            rpg.script_locals.remove(&(effective_target, crate::radiant::SCRIPT_PACKAGE_SLOT));
             if let Some(pl) = rpg.world_actors.placements.get_mut(&effective_target) {
                 pl.active_pack_id = None;
             }
@@ -2811,7 +2811,7 @@ fn exec_builtin_call(
                 .get(&effective_target)
                 .map(|s| s.current_package)
                 .filter(|&p| p != 0)
-                .or_else(|| rpg.script_locals.get(&(effective_target, 0xFF10)).map(|&v| v as u32))
+                .or_else(|| rpg.script_locals.get(&(effective_target, crate::radiant::SCRIPT_PACKAGE_SLOT)).map(|&v| v as u32))
                 .unwrap_or(0);
             if pkg_id != 0 && active == pkg_id { 1.0 } else { 0.0 }
         }
@@ -2822,7 +2822,7 @@ fn exec_builtin_call(
                 .get(&effective_target)
                 .map(|s| s.current_package)
                 .filter(|&p| p != 0)
-                .or_else(|| rpg.script_locals.get(&(effective_target, 0xFF10)).map(|&v| v as u32))
+                .or_else(|| rpg.script_locals.get(&(effective_target, crate::radiant::SCRIPT_PACKAGE_SLOT)).map(|&v| v as u32))
                 .unwrap_or(0);
             if pkg_id == 0 {
                 -1.0
@@ -3919,8 +3919,7 @@ fn exec_builtin_call(
         FN_SET_OPEN_STATE => {
             let open = args.first().map(|a| a.as_i32()).unwrap_or(0);
             // GECK `GetOpenState`: `1` = open, `3` = closed. The app animates the real door.
-            rpg.script_locals
-                .insert((effective_target, 0xFF01), if open != 0 { 1.0 } else { 3.0 });
+            rpg.remember_open_state(effective_target, open != 0);
             report.open_state_requests.push((effective_target, open != 0));
             0.0
         }
@@ -3929,8 +3928,10 @@ fn exec_builtin_call(
             .open_states
             .get(&effective_target)
             .map(|&v| v as f64)
-            .or_else(|| rpg.script_locals.get(&(effective_target, 0xFF01)).map(|&v| v as f64))
-            .unwrap_or(3.0),
+            .unwrap_or_else(|| match rpg.remembered_open_state(effective_target) {
+                Some(true) => 1.0,
+                _ => 3.0,
+            }),
         FN_MOVE_TO => {
             if let Some(dest) = args.first().map(|a| a.as_u32()) {
                 if dest != 0 {

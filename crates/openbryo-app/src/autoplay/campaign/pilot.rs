@@ -40,6 +40,7 @@ pub(super) struct Pilot {
     kings: Option<kings::Observation>,
     demo: lucky38::Demonstration,
     visit: fort::Visit,
+    regulators: regulators::Observation,
     pub(super) custody: debrief::Custody,
     pub(super) returns: super::returns::Returns,
     delay: f32,
@@ -672,11 +673,15 @@ impl Pilot {
                 return Ok(Some(InputFrame::press(CONTROLLER_BUTTON_B)));
             }
         }
+        // Once the reactor alarm sounds, head straight for the stairs.
+        // Chasing the alarm reinforcements leaves the player exposed in the hall.
+        let evacuating = regulators::evacuating(v, q);
         let threat = w
             .runtimes
             .iter()
             .filter(|a| {
-                a.hostile
+                !evacuating
+                    && a.hostile
                     && a.is_alive_active()
                     && (!travelling
                         || (self.highway_leg >= 3
@@ -831,13 +836,14 @@ impl Pilot {
             }
             pad = self.combat.engage(v, pad, dt)?;
         }
-        if travelling
+        if (travelling || evacuating)
             && pad.ly < -0.65
             && w.player.grounded
             && pad.buttons == 0
-            && w.runtimes
-                .iter()
-                .any(|a| a.hostile && a.is_alive_active() && dist(a.pos, w.player.foot_pos) < 1550.)
+            && (evacuating
+                || w.runtimes.iter().any(|a| {
+                    a.hostile && a.is_alive_active() && dist(a.pos, w.player.foot_pos) < 1550.
+                }))
         {
             pad.buttons |= 1 << CONTROLLER_BUTTON_LEFTSHOULDER;
         }

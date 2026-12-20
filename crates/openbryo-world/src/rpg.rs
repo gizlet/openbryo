@@ -30,6 +30,7 @@ use crate::stage2::{
 };
 
 pub(crate) mod breath;
+mod doors;
 mod waypoint;
 
 pub const BOBBY_PIN_FORM_ID: u32 = 0x0000_000A;
@@ -3662,13 +3663,13 @@ impl DialogueSession {
         session.current_info_id.map(|_| session)
     }
 
-    /// An explicit PKDD topic has no generic greeting fallback. The normal
-    /// INFO hooks only run after the queued offer is accepted by the host.
+    /// Preview a queued opener without running its INFO. Only an ordinary
+    /// GREETING request uses the speaker index. Explicit topics never fall back.
     pub(crate) fn package_topic(
-        esm: &EsmIndex, rpg: &RpgState, actor: &ActorInstance, cell: Option<u32>, topic: u32,
+        esm: &EsmIndex, rpg: &RpgState, actor: &ActorInstance, cell: Option<u32>, topic: Option<u32>,
     ) -> Option<Self> {
         let session = Self::start_inner(esm, rpg, actor.form_id, actor.base_id, &actor.name,
-            actor.race_id, actor.is_creature, cell, None, Some(topic));
+            actor.race_id, actor.is_creature, cell, None, topic);
         session.current_info_id.map(|_| session)
     }
 

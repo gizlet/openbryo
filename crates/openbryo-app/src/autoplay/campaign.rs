@@ -224,8 +224,11 @@ impl Campaign {
             view.world.is_some(),
         )?;
         self.pilot.returns.observe(view, frame)?;
-        if matches!(route, Route::House | Route::YesMan) {
+        if matches!(route, Route::House | Route::YesMan | Route::Legion) {
             self.pilot.custody.observe(view, frame)?;
+        }
+        if route == Route::Legion {
+            self.pilot.observe_regulators(view, frame, previous)?;
         }
         let Some(w) = view.world else { return Ok(()) };
         let r = view.rpg;
@@ -300,6 +303,9 @@ impl Campaign {
                 self.pilot.observe_kings(view, q, frame);
             } else if matches!(q.edid.as_str(), "VMQTops" | "VMQ05") {
                 self.pilot.observe_water(view, frame);
+                if q.edid == "VMQ05" {
+                    self.pilot.observe_khans(view, frame)?;
+                }
             }
             if q.edid == "VMS23" && w.current_cell == "NellisMuseum" {
                 // Proximity to a marker alone is not a spoken line. Keep
