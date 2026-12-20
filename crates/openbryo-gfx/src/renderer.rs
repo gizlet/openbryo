@@ -38,7 +38,7 @@ use openbryo_world::terrain::{
     filter_grass_instances_for_tier, GrassInstance, DESKTOP_GRASS_FADE_DIST,
     HANDHELD_GRASS_FADE_DIST, HANDHELD_MAX_GRASS_INSTANCES,
 };
-use openbryo_world::{AlphaMode, MaterialProps, Vertex};
+use openbryo_world::{AlphaMode, MaterialProps, TextureTarget, Vertex};
 
 use crate::font::{FontAtlas, FontConfig};
 use crate::hud::{HudRenderer, HudState, LoadingUiState, UiOverlay};
@@ -1954,6 +1954,16 @@ pub fn compute_backdrop_uv_rect(
     ([sx, sy], [ox, oy])
 }
 
+/// A script-addressable static surface owns at most one replacement texture.
+/// Its original diffuse remains in the shared scene cache.
+struct ScriptSurface {
+    target: TextureTarget,
+    batch: usize,
+    original: TextureId,
+    requested: Option<String>,
+    replacement: Option<CachedTexture>,
+}
+
 struct CachedTexture {
     id: TextureId,
     width: u32,
@@ -2841,6 +2851,7 @@ pub struct Renderer {
     cache_gen: u64,
     evicted_textures_total: usize,
     batches: Vec<GpuBatch>,
+    script_surfaces: Vec<ScriptSurface>,
     actors: Vec<GpuActorGroup>,
     player_actor: Option<GpuActorGroup>,
     player_actor_pose: Option<ActorRenderPose>,
@@ -2979,6 +2990,7 @@ impl Renderer {
             cache_gen: 1,
             evicted_textures_total: 0,
             batches: Vec::new(),
+            script_surfaces: Vec::new(),
             actors: Vec::new(),
             player_actor: None,
             player_actor_pose: None,
@@ -3104,6 +3116,11 @@ impl Renderer {
 
     /// Clear current cell geometry while preserving the cross-cell GPU texture cache.
     pub fn clear_scene(&mut self) {
+        for surface in self.script_surfaces.drain(..) {
+            if let Some(texture) = surface.replacement {
+                self.gpu.destroy_texture(texture.id);
+            }
+        }
         for b in self.batches.drain(..) {
             delete_gpu_batch(&mut self.gpu, &b);
         }
@@ -3664,6 +3681,12 @@ impl Renderer {
                 compact_tex,
                 true,
             );
+            if let Some(target) = batch.material.texture_target.as_deref() {
+                self.script_surfaces.push(ScriptSurface {
+                    target: target.clone(), batch: self.batches.len(), original: gb.texture,
+                    requested: None, replacement: None,
+                });
+            }
             self.batches.push(gb);
         }
 
@@ -4862,23 +4885,19 @@ impl Renderer {
         payload: Option<DecodedTexPayload>,
         clamp_edge: bool,
     ) -> TextureId {
-        let cur_gen = self.cache_gen;
-        let Some(data) = payload else {
-            self.textures.insert(
-                path,
-                CachedTexture {
-                    id: self.missing_tex,
-                    width: 1,
-                    height: 1,
-                    bytes: 0,
-                    etc2_bytes: 0,
-                    last_used_gen: cur_gen,
-                    kind: TexStorageKind::Missing,
-                },
-            );
-            return self.missing_tex;
-        };
+        let texture = payload.and_then(|data| self.create_decoded_texture(data, clamp_edge))
+            .unwrap_or(CachedTexture {
+                id: self.missing_tex, width: 1, height: 1, bytes: 0, etc2_bytes: 0,
+                last_used_gen: self.cache_gen, kind: TexStorageKind::Missing,
+            });
+        let id = texture.id;
+        self.textures.insert(path, texture);
+        id
+    }
 
+    fn create_decoded_texture(
+        &mut self, data: DecodedTexPayload, clamp_edge: bool,
+    ) -> Option<CachedTexture> {
         let sampler = trilinear_sampler(clamp_edge);
         let uploaded = match data {
             DecodedTexPayload::Rgb565 {
@@ -4992,35 +5011,47 @@ impl Renderer {
             }
         };
 
-        let Some((tex_id, tex_w, tex_h, vram_bytes, etc2_bytes, kind)) = uploaded else {
-            self.textures.insert(
-                path,
-                CachedTexture {
-                    id: self.missing_tex,
-                    width: 1,
-                    height: 1,
-                    bytes: 0,
-                    etc2_bytes: 0,
-                    last_used_gen: cur_gen,
-                    kind: TexStorageKind::Missing,
-                },
-            );
-            return self.missing_tex;
-        };
+        let (id, width, height, bytes, etc2_bytes, kind) = uploaded?;
+        Some(CachedTexture {
+            id, width, height, bytes, etc2_bytes, last_used_gen: self.cache_gen, kind,
+        })
+    }
 
-        self.textures.insert(
-            path,
-            CachedTexture {
-                id: tex_id,
-                width: tex_w,
-                height: tex_h,
-                bytes: vram_bytes,
-                etc2_bytes,
-                last_used_gen: cur_gen,
-                kind,
-            },
-        );
-        tex_id
+    /// Synchronize only the small set of named surfaces registered at scene upload.
+    /// Rebuilding a streamed scene binds the current overrides again on its first draw.
+    pub fn sync_script_textures(
+        &mut self,
+        overrides: &HashMap<TextureTarget, String>,
+        vfs: &Vfs,
+        tex_pack: Option<&TexturePack>,
+        max_tex: u32,
+        compact_tex: bool,
+    ) {
+        let mut changed = false;
+        for index in 0..self.script_surfaces.len() {
+            let surface = &self.script_surfaces[index];
+            let path = overrides.get(&surface.target);
+            if surface.requested.as_ref() == path {
+                continue;
+            }
+            let replacement = path.and_then(|path| {
+                let data = decode_texture_payload(path, vfs, tex_pack, max_tex, compact_tex,
+                    self.gpu.caps().supports_etc2)?;
+                self.create_decoded_texture(data, false)
+            });
+            let surface = &mut self.script_surfaces[index];
+            // Record a missing path too. Do not retry an unavailable asset every frame.
+            surface.requested = path.cloned();
+            if let Some(old) = surface.replacement.take() {
+                self.gpu.destroy_texture(old.id);
+            }
+            self.batches[surface.batch].texture = replacement.as_ref().map_or(surface.original, |t| t.id);
+            surface.replacement = replacement;
+            changed = true;
+        }
+        if changed {
+            self.recompute_texture_stats();
+        }
     }
 
     fn get_or_upload_texture(
@@ -5093,7 +5124,11 @@ impl Renderer {
 
     /// Current live GPU VRAM texture cache footprint (bytes).
     pub fn texture_cache_bytes(&self) -> usize {
-        self.textures.values().map(|t| t.bytes).sum()
+        self.live_textures().map(|t| t.bytes).sum()
+    }
+
+    fn live_textures(&self) -> impl Iterator<Item = &CachedTexture> {
+        self.textures.values().chain(self.script_surfaces.iter().filter_map(|s| s.replacement.as_ref()))
     }
 
     /// Cumulative count of GPU textures evicted via `glDeleteTextures`.
@@ -5107,7 +5142,7 @@ impl Renderer {
     /// the strict `MAX_TEXTURE_CACHE_BYTES` cap (`<= 64 MiB` Linux, `<= 96 MiB` macOS).
     pub fn evict_unreferenced_textures(&mut self, aggressive: bool) -> usize {
         let cur_gen = self.cache_gen;
-        let mut total_bytes: usize = self.textures.values().map(|t| t.bytes).sum();
+        let mut total_bytes = self.texture_cache_bytes();
         let trigger_bytes = if aggressive {
             MAX_TEXTURE_CACHE_BYTES / 2
         } else {
@@ -5161,7 +5196,7 @@ impl Renderer {
         let mut missing = 0usize;
         let mut bytes = 0usize;
         let mut etc2_bytes = 0usize;
-        for t in self.textures.values() {
+        for t in self.live_textures() {
             match t.kind {
                 TexStorageKind::Missing => missing += 1,
                 TexStorageKind::Rgb565 => {

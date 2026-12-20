@@ -19582,6 +19582,8 @@ fn main() {
             };
 
             if !present { continue; }
+            renderer.sync_script_textures(&director.active_swap_textures, &vfs, tex_pack,
+                args.max_tex, args.compact_tex);
             let fstats = renderer.render(&camera, dw, dh, &params);
             window.swap();
 
