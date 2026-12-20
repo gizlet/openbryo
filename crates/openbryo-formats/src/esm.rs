@@ -5898,6 +5898,10 @@ pub struct PersistentActorMeta {
 pub struct PlacedRef {
     pub form_id: u32,
     pub edid: String,
+    /// Localized REFR `XATO` action for this placement only.
+    pub activation_prompt: Option<Box<str>>,
+    /// XAPD bit 0 permits activation only through an activate parent.
+    pub parent_activate_only: bool,
     pub base_id: u32,
     pub pos: [f32; 3],
     pub rot: [f32; 3],
@@ -20233,6 +20237,8 @@ fn parse_refr(
     remapper: Option<&FormIdRemapper>,
 ) -> Option<PlacedRef> {
     let mut edid = String::new();
+    let mut activation_prompt = None;
+    let mut parent_activate_only = false;
     let mut base_id = None;
     let mut pos_rot = None;
     let mut scale = 1.0f32;
@@ -20255,6 +20261,11 @@ fn parse_refr(
     for (sig, data) in SubrecordIter::new(body) {
         match &sig {
             b"EDID" => edid = read_cstr(data),
+            b"XATO" => {
+                let action = read_cstr(data);
+                activation_prompt = (!action.trim().is_empty()).then(|| Box::from(action.trim()));
+            }
+            b"XAPD" => parent_activate_only = data.first().is_some_and(|flags| flags & 1 != 0),
             b"NAME" if data.len() >= 4 => {
                 base_id = Some(remap_opt_id(u32_le(&data[0..4]), remapper));
             }
@@ -20386,6 +20397,8 @@ fn parse_refr(
     Some(PlacedRef {
         form_id,
         edid,
+        activation_prompt,
+        parent_activate_only,
         base_id,
         pos,
         rot,
@@ -23718,6 +23731,22 @@ mod tests {
         out.extend_from_slice(&(data.len() as u16).to_le_bytes());
         out.extend_from_slice(data);
         out
+    }
+
+    #[test]
+    fn activation_prompt_is_placement_local_and_not_an_editor_id() {
+        let parse = |id, action: &[u8], flags| {
+            let body = [sub(b"EDID", b"OnlyAnEditorName\0"), sub(b"NAME", &91u32.to_le_bytes()),
+                sub(b"XAPD", &[flags]), sub(b"XATO", action), sub(b"DATA", &[0; 24])].concat();
+            parse_refr(id, false, &body, None).unwrap()
+        };
+        let named = parse(1, b"  Call attendant  \0", 0);
+        let blank = parse(2, b"   \0", 0);
+        let parent = parse(3, b"Hidden\0", 1);
+        assert_eq!(named.base_id, blank.base_id);
+        assert_eq!(named.activation_prompt.as_deref(), Some("Call attendant"));
+        assert_eq!(blank.activation_prompt, None);
+        assert!(!named.parent_activate_only && parent.parent_activate_only);
     }
 
     fn rec(sig: &[u8; 4], flags: u32, form_id: u32, body: &[u8]) -> Vec<u8> {
