@@ -3,6 +3,7 @@
 //! including button-release and replay frames.
 mod evidence;
 mod pilot;
+mod returns;
 mod town;
 
 use super::{InputFrame, View};
@@ -174,6 +175,16 @@ pub(super) struct Campaign {
 }
 
 impl Campaign {
+    pub(super) fn check_input(
+        &mut self,
+        v: &View<'_>,
+        previous: InputFrame,
+        next: InputFrame,
+        frame: u64,
+    ) -> Result<(), String> {
+        self.pilot.returns.check_input(v, previous, next, frame)
+    }
+
     pub(super) fn checkpoint(&self) -> &'static str {
         self.plan
             .as_ref()
@@ -213,6 +224,7 @@ impl Campaign {
             view.world.is_some(),
         )?;
         let Some(w) = view.world else { return Ok(()) };
+        self.pilot.returns.observe(view, frame)?;
         let r = view.rpg;
         let done = |id| r.quests.iter().any(|q| q.quest_id == id && q.completed);
         let e = &mut self.evidence;
