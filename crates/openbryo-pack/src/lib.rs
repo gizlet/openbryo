@@ -6,6 +6,7 @@ pub mod destruction;
 pub mod door_bases;
 pub use game_kit_pack::etc2;
 pub mod gzla;
+mod inflate;
 pub mod manifest;
 pub mod obanim;
 pub mod obcell;

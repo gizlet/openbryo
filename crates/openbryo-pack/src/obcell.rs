@@ -13,7 +13,7 @@ mod actor_index;
 use std::path::Path;
 
 use flate2::write::ZlibEncoder;
-use flate2::{Compression, Decompress, FlushDecompress};
+use flate2::Compression;
 
 use openbryo_formats::esm::{
     FurnitureKind, LockData, NavMeshDoorPortal, NavMeshExtConn, NavMeshRecord, NavMeshTriangle,
@@ -622,13 +622,9 @@ fn inflate_obc9_if_needed<'a>(bytes: &'a [u8]) -> Result<std::borrow::Cow<'a, [u
                 "invalid OBC9 uncompressed size {uncomp_len}"
             )));
         }
-        let mut raw = Vec::with_capacity(uncomp_len);
-        let mut dec = Decompress::new(true);
-        let status = dec.decompress_vec(&bytes[8..], &mut raw, FlushDecompress::Finish)
-            .map_err(|e| FormatError::InvalidData(format!("OBC9 zlib inflate failed: {e}")))?;
-        if status != flate2::Status::StreamEnd || raw.len() != uncomp_len {
-            return Err(FormatError::InvalidData("incomplete OBC9 stream or length mismatch".into()));
-        }
+        let raw = crate::inflate::inflate_exact(&bytes[8..], uncomp_len).ok_or_else(|| {
+            FormatError::InvalidData("incomplete OBC9 stream or length mismatch".into())
+        })?;
         return Ok(std::borrow::Cow::Owned(raw));
     }
     Ok(std::borrow::Cow::Borrowed(bytes))
@@ -3259,11 +3255,11 @@ fn read_stats(r: &mut BinReader<'_>) -> Result<SceneStats> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use openbryo_formats::math::{Aabb, Vec3};
 
-    fn fixture_scene() -> Scene {
+    pub(crate) fn fixture_scene() -> Scene {
         let mut collider = SpatialCollider::default();
         collider.add_triangle(
             Vec3::new(0.0, 0.0, 10.0),

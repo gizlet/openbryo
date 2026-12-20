@@ -242,7 +242,11 @@ pub(super) fn prompt(
     Ok(Some(row(m.selected, choice, CONTROLLER_BUTTON_A)))
 }
 
-fn offered_floor(m: &crate::MessageBoxState, buttons: &[String], floor: usize) -> Option<usize> {
+pub(super) fn offered_floor(
+    m: &crate::MessageBoxState,
+    buttons: &[String],
+    floor: usize,
+) -> Option<usize> {
     let i = m.button_indices.iter().position(|&id| id == floor as i32)?;
     (m.buttons.get(i)? == buttons.get(floor)?).then_some(i)
 }

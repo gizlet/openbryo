@@ -686,11 +686,8 @@ impl Pilot {
         // Once the reactor alarm sounds, head straight for the stairs.
         // Chasing the alarm reinforcements leaves the player exposed in the hall.
         let evacuating = regulators::evacuating(v, q);
-        let approach_security = takeover::seeking_override(v, q);
+        let approach_security = takeover::run_to_controls(v, q);
         let crossfire = kings::crossfire(v, q);
-        if crossfire && active(v, id, 75) {
-            return Ok(Some(InputFrame::default()));
-        }
         let threat = w
             .runtimes
             .iter()
@@ -796,6 +793,18 @@ impl Pilot {
         if threat.is_none() && lake_input.is_none() {
             let marker = match (q.edid.as_str(), obj.map(|o| o.index), rid) {
                 _ if debrief::gate(v, q) => Some(debrief::STRIP_GATE),
+                ("VMQ02", Some(15 | 25), _)
+                    if !w.scene.is_interior
+                        && matches!(
+                            w.world_edid.as_str(),
+                            "TheStripWorldNew"
+                                | "FreesideWorld"
+                                | "FreesideNorthWorld"
+                                | "WastelandNV"
+                        ) =>
+                {
+                    Some(takeover::FORT)
+                }
                 ("VMQ05", _, _) => republic::return_marker(v, rid, goal),
                 (_, _, lake::REST_STOP) if recruiting => Some(rid),
                 (_, _, lake::FRONT_ROAD) if recruiting && v.stage("VMS15") >= 40 => Some(rid),

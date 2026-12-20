@@ -6739,6 +6739,87 @@ mod tests {
     }
 
     #[test]
+    fn get_has_note_tracks_inventory_and_separate_grants_across_saves() {
+        use crate::{rpg::InventoryItem, save::SaveData};
+        use openbryo_formats::esm::{eval_condition_with_esm, Condition, NoteRecord, CTDA_GET_HAS_NOTE};
+
+        let mut esm = empty_esm();
+        let (note, other, unrelated, zero) = (101, 102, 103, 104);
+        for form_id in [note, other, zero] {
+            esm.notes.insert(form_id, NoteRecord { form_id, ..Default::default() });
+        }
+        let mut rpg = RpgState::default();
+        let reload = |s: &RpgState| {
+            let save = SaveData::from_runtime("Room", "World", [0.; 3], 0., 0., true, 12., s);
+            SaveData::from_json(&save.to_json()).unwrap().into_rpg_state(&esm)
+        };
+        let run = |s: &mut RpgState, op: u16, id, count: Option<u8>| {
+            let mut args = vec![1, 0, b'r', 1, 0];
+            if let Some(n) = count {
+                args[0] = 2;
+                args.extend_from_slice(&[b'n', n, 0, 0, 0]);
+            }
+            let mut cmd = op.to_le_bytes().to_vec();
+            cmd.extend_from_slice(&(args.len() as u16).to_le_bytes());
+            cmd.extend_from_slice(&args);
+            ScriptVm::execute(&cmd, &[id], &esm, s, &ScriptContext::default());
+        };
+        let check = |s: &mut RpgState, id, held: bool| {
+            // Like dialogue on an NPC, both predicates must inspect the player.
+            let ctx = ScriptContext { self_ref_id: 31, self_base_id: 32, ..Default::default() };
+            let expr = query(FN_GET_HAS_NOTE, &[1, 0, b'r', 1, 0]);
+            assert_eq!(eval_rpn(&expr, &[id], &esm, s, &ctx, &mut ScriptExecReport::default(), &mut 0),
+                Some(if held { 1. } else { 0. }));
+            let mut frame = s.build_condition_context(32, None, false, None);
+            frame.speaker_ref_id = 31;
+            let cond = Condition { operator: 0, comp_val: 1., func_id: CTDA_GET_HAS_NOTE,
+                param1: id, param2: 0, run_on: 0, reference: 0 };
+            assert_eq!(eval_condition_with_esm(&cond, &frame, &esm), Some(held));
+        };
+        rpg.inventory.push(InventoryItem::new(zero, 0));
+        rpg.add_item(&esm, unrelated, 1);
+        run(&mut rpg, FN_REMOVE_NOTE, unrelated, None);
+        assert_eq!(rpg.item_count(unrelated), 1);
+        for id in [0, zero, unrelated, note] {
+            check(&mut rpg, id, false);
+        }
+        run(&mut rpg, FN_ADD_ITEM, note, Some(2));
+        run(&mut rpg, FN_ADD_NOTE, other, None);
+        let mut rpg = reload(&rpg);
+        assert_eq!(rpg.item_count(note), 2);
+        assert!(!rpg.notes.contains(&note));
+        check(&mut rpg, note, true);
+        run(&mut rpg, FN_REMOVE_ITEM, note, Some(1));
+        check(&mut rpg, note, true);
+        run(&mut rpg, FN_REMOVE_ITEM, note, Some(1));
+        check(&mut rpg, note, false);
+        rpg.add_item(&esm, note, 1);
+        assert_eq!(rpg.deposit_into_container(77, false, note, 1), 1);
+        let mut rpg = reload(&rpg);
+        check(&mut rpg, note, false);
+        assert_eq!(rpg.container_contents[&77][0].form_id, note);
+
+        run(&mut rpg, FN_ADD_NOTE, note, None);
+        run(&mut rpg, FN_ADD_NOTE, note, None);
+        assert_eq!(rpg.item_count(note), 0);
+        rpg.add_item(&esm, note, 1);
+        run(&mut rpg, FN_REMOVE_ITEM, note, Some(1));
+        let mut rpg = reload(&rpg);
+        check(&mut rpg, note, true);
+        run(&mut rpg, FN_REMOVE_NOTE, note, None);
+        check(&mut rpg, note, false);
+        run(&mut rpg, FN_ADD_NOTE, note, None);
+        rpg.add_item(&esm, note, 2);
+        run(&mut rpg, FN_REMOVE_NOTE, note, None);
+        let mut rpg = reload(&rpg);
+        assert_eq!(rpg.item_count(note), 0);
+        check(&mut rpg, note, false);
+        check(&mut rpg, other, true);
+        assert_eq!(rpg.item_count(unrelated), 1);
+        assert_eq!(rpg.container_contents[&77][0].count, 1);
+    }
+
+    #[test]
     fn swap_texture_inventory_uses_only_complete_statement_operands() {
         let mut args = vec![3, 0, b'r', 1, 0];
         for text in ["Screen:0", "Interface/Panel"] {

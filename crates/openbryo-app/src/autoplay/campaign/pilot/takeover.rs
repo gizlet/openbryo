@@ -19,6 +19,9 @@ const INNER: u32 = 0x15d879;
 const INNER_LIFT: u32 = 0x14b266;
 const PANEL: u32 = 0x14b271;
 const BACK: u32 = 0x166664;
+const INNER_MENU: u32 = 0x14b260;
+const CASINO_EXIT: u32 = 0x112078;
+pub(super) const FORT: u32 = 0xcdf0d;
 const HOUSE_STATE: u32 = 0x136fce;
 const UNSEAL: u32 = 0x15c1a5;
 const DISCONNECT: u32 = 0x15c1bc;
@@ -46,9 +49,30 @@ fn stood_down(v: &View<'_>) -> bool {
     )
 }
 
-// Run past the alerted guards to the security station, but only if this
-// character can actually use the override and the antechamber is open.
-pub(super) fn seeking_override(v: &View<'_>, q: &QuestRecord) -> bool {
+// Move directly to the alarm controls when the player meets the Science
+// requirement. Guard robots can engage immediately on entering the tower.
+pub(super) fn run_to_controls(v: &View<'_>, q: &QuestRecord) -> bool {
+    let Some(w) = v.world else { return false };
+    if !prepare(v, q) || v.rpg.skill(crate::Skill::Science) < 85 {
+        return false;
+    }
+    if w.scene.cell_form_id == Some(CONTROL) {
+        return true;
+    }
+    if w.scene.cell_form_id == Some(CASINO) {
+        return q.edid == "VMQ02" && active(v, q.form_id, 10);
+    }
+    !w.scene.is_interior
+        && w.world_edid == "Lucky38World"
+        && !stood_down(v)
+        && w.scene
+            .terminals
+            .iter()
+            .any(|t| t.form_id == SECURITY && t.base_id == SECURITY_PAGE)
+        && v.rpg.is_ref_enabled(v.esm, SECURITY)
+}
+
+fn seeking_override(v: &View<'_>, q: &QuestRecord) -> bool {
     let Some(w) = v.world else { return false };
     !w.scene.is_interior
         && w.world_edid == "Lucky38World"
@@ -79,11 +103,18 @@ pub(super) fn goal(
     let Some(task) = assignment(&q.edid) else {
         return Ok(None);
     };
-    let rid = if w.scene.cell_form_id == Some(CONTROL)
-        && v.rpg.completed_objectives.contains(&(q.form_id, task))
-        && v.rpg.get_global(v.esm, HOUSE_STATE) > 0.
-    {
+    let finished = v.rpg.completed_objectives.contains(&(q.form_id, task))
+        && v.rpg.get_global(v.esm, HOUSE_STATE) > 0.;
+    let report = matches!(
+        (q.edid.as_str(), objective),
+        ("VMQ02", 15) | ("VMQ05", 45) | ("VMQYesMan01", 36)
+    ) && active(v, q.form_id, objective);
+    let rid = if w.scene.cell_form_id == Some(CONTROL) && finished {
         BACK
+    } else if finished && report && !w.scene.is_interior && w.world_edid == "Lucky38World" {
+        return lucky38::elevator(v, lucky38::Floor::Casino);
+    } else if finished && report && w.scene.cell_form_id == Some(CASINO) {
+        CASINO_EXIT
     } else if !requested(v, q, objective) {
         return Ok(None);
     } else if w.scene.cell_form_id == Some(CASINO) {
@@ -150,6 +181,40 @@ impl Pilot {
         let Some((id, objective, rid)) = self.goal else {
             return Ok(None);
         };
+        if let AppOverlay::MessageBox(m) = v.overlay {
+            let Some(w) = v.world else { return Ok(None) };
+            let floor = match rid {
+                INNER_LIFT
+                    if id == q.form_id
+                        && requested(v, q, objective)
+                        && w.world_edid == "Lucky38World"
+                        && !w.scene.is_interior =>
+                {
+                    2
+                }
+                BACK if id == q.form_id
+                    && w.scene.cell_form_id == Some(CONTROL)
+                    && v.rpg.get_global(v.esm, HOUSE_STATE) > 0. =>
+                {
+                    1
+                }
+                _ => return Ok(None),
+            };
+            let menu = v
+                .esm
+                .messages
+                .get(&INNER_MENU)
+                .ok_or("Missing private lift menu")?;
+            if m.body != menu.cleaned_desc() {
+                return Ok(None);
+            }
+            let selected = lucky38::offered_floor(m, &menu.buttons, floor)
+                .ok_or_else(|| format!("Private lift {rid:08X} did not offer floor {floor}"))?;
+            if m.selected == selected {
+                println!("[route] private lift={rid:08X} floor={floor} row={selected}");
+            }
+            return Ok(Some(row(m.selected, selected, CONTROLLER_BUTTON_A)));
+        }
         if rid == SECURITY && id == q.form_id {
             if let AppOverlay::Terminal(term) = v.overlay {
                 if term.terminal_ref_id != SECURITY
@@ -280,6 +345,12 @@ pub(super) fn check(esm: &crate::EsmIndex) {
         }) && m.result_refs.contains(&SECURITY_FACTION)
             && m.result_refs.contains(&PLAYER_FACTION_ID)
     }));
+    assert!(esm.find_map_marker_by_id(FORT).is_some());
+    assert_eq!(esm.messages[&INNER_MENU].buttons.len(), 3);
+    for base in [0x14b265, 0x166663] {
+        let script = esm.resolve_object_script(base).unwrap();
+        assert!(esm.scripts[&script].refs.contains(&INNER_MENU));
+    }
     assert!(super::super::variable(esm, TIMER, "open").is_ok());
     for rid in [WALL, INNER, PANEL] {
         let (root, children) = commands(rid).unwrap();
