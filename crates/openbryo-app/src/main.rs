@@ -226,6 +226,7 @@ const ACTOR_INTERACT_REACH: f32 = 270.0;
 const ACTOR_AIM_REACH: f32 = 1800.0;
 
 struct CliArgs {
+    autoplay: autoplay::Options,
     data_dir: PathBuf,
     cell: String,
     world: String,
@@ -371,6 +372,7 @@ impl CliArgs {
 }
 
 fn parse_args() -> Result<CliArgs, String> {
+    let mut autoplay = autoplay::Options::default();
     let mut data_dir: Option<PathBuf> = None;
     // Empty = the new-game start cell resolved from `FalloutNV.esm` after boot.
     let mut cell = String::new();
@@ -456,6 +458,15 @@ fn parse_args() -> Result<CliArgs, String> {
                 print_usage();
                 process::exit(0);
             }
+            "--autoplay" => {
+                if args.next().as_deref() != Some("ch1") { return Err("expected --autoplay ch1".into()); }
+                autoplay.ch1 = true;
+            }
+            "--autoplay-seed" => autoplay.seed = Some(args.next().ok_or("missing seed")?.parse().map_err(|_| "invalid seed")?),
+            "--autoplay-timeout" => autoplay.timeout = Some(args.next().ok_or("missing timeout")?.parse().map_err(|_| "invalid timeout")?),
+            "--autoplay-present" => autoplay.present = args.next().ok_or("missing interval")?.parse().map_err(|_| "invalid interval")?,
+            "--autoplay-report" => autoplay.report = Some(args.next().ok_or("missing report path")?.into()),
+            "--fixed-dt" => autoplay.step = Some(args.next().ok_or("missing step")?.parse().map_err(|_| "invalid step")?),
             "--data" => {
                 let v = args.next().ok_or("--data requires a directory path")?;
                 data_dir = Some(PathBuf::from(v));
@@ -625,6 +636,7 @@ fn parse_args() -> Result<CliArgs, String> {
 
     let data_dir = data_dir.ok_or("missing required --data <DIR>")?;
     Ok(CliArgs {
+        autoplay,
         data_dir,
         cell,
         world,
@@ -6913,15 +6925,21 @@ fn main() {
     };
 
     let t_start = Instant::now();
+    if let Err(e) = autoplay::prepare(&mut args) {
+        eprintln!("error: {e}");
+        process::exit(2);
+    }
+    let automated = args.autoplay.ch1;
     let is_cli_only = args.is_cli_only();
     let is_screenshot = args.screenshot.is_some();
-    let is_interactive_gui = !is_cli_only && !is_screenshot;
+    let is_interactive_gui = !is_cli_only && !is_screenshot && !automated;
     let start_in_title_screen = args.title_screen
         || (!args.quick_start && args.cam_override.is_none() && args.aim_actor.is_none());
 
     let save_dir = resolve_save_dir(args.save_dir.as_deref(), args.save_path.as_deref());
     let save_path = resolve_save_path(args.save_path.as_deref());
     let mut settings = UserSettings::load_from_dir(&save_dir);
+    if automated { settings.look_sensitivity = 1.0; }
     let mut lang = if args.lang_explicit {
         args.lang
     } else if settings.lang != "auto" {
@@ -7687,7 +7705,7 @@ fn main() {
         } else {
             let t_win = Instant::now();
             let mut win_cfg = WindowConfig::new("openbryo", args.width, args.height);
-            win_cfg.hidden = is_screenshot;
+            win_cfg.hidden = is_screenshot || automated;
             let (w, gpu) = match GfxDevice::create_window_and_device(&win_cfg, BackendPreference::Auto) {
                 Ok(pair) => pair,
                 Err(e) => {
@@ -8356,6 +8374,9 @@ fn main() {
     let mut mouse_captured = false;
     let mut saved_capture_before_modal = false;
     let mut input = autoplay::input::InputHub::default();
+    let mut driver = automated.then(autoplay::Driver::default);
+    let mut autoplay_exit = 1;
+    if automated { input.sim_time = Some(0.0); }
     let mut last_time = input.now_seconds(&window);
     let start_time = last_time;
     let mut fps_timer = 0.0f64;
@@ -8497,6 +8518,21 @@ fn main() {
     let mut gib_rng: u32 = 0xD15B_CAFE;
 
     while running {
+        // This boundary follows the entire preceding tick, including every modal
+        // pop and the title-screen `continue`. Only the input adapter is writable.
+        let present = if let Some(driver) = driver.as_mut() {
+            let view = || autoplay::View {
+                world: active_world.as_ref(), overlay: &overlay, esm: &esm, rpg: &rpg,
+                wakeup: wakeup_pov.is_some(), dialogue_camera: dialogue_cam.is_some(),
+            };
+            match driver.advance(&args.autoplay, &mut input, view()) {
+                Ok(present) => present,
+                Err(reason) => {
+                    autoplay_exit = driver.fail(&reason, view());
+                    break;
+                }
+            }
+        } else { true };
         let now = input.now_seconds(&window);
         let dt = ((now - last_time) as f32).clamp(0.0001, 0.05);
         last_time = now;
@@ -9163,6 +9199,7 @@ fn main() {
                     tex_pack,
                 );
                 rpg = RpgState::new_game(&esm);
+                if automated { if let Some(seed) = args.autoplay.seed { rpg.rng_seed = seed; } }
                 rpg.is_hardcore = args.hardcore;
                 rpg.refresh_modifiers(&esm);
                 apply_weapon_override(&mut rpg);
@@ -9482,6 +9519,7 @@ fn main() {
 
             audio.pump(&window);
             if active_world.is_none() {
+                if !present { continue; }
                 let (dw, dh) = window.drawable_size();
                 let active_toast = toast_msg
                     .as_ref()
@@ -18993,7 +19031,7 @@ fn main() {
         audio.pump(&window);
 
         let mut rendered_ingame_video = false;
-        if !return_to_main_menu {
+        if present && !return_to_main_menu {
             if let AppOverlay::IntroVideo(vid) = &mut overlay {
                 let (dw, dh) = window.drawable_size();
                 let active_toast = toast_msg
@@ -19693,6 +19731,7 @@ fn main() {
                 dynamic_props: &dynamic_prop_draws,
             };
 
+            if !present { continue; }
             let fstats = renderer.render(&camera, dw, dh, &params);
             window.swap();
 
@@ -19767,6 +19806,7 @@ fn main() {
     }
 
     audio.shutdown(&window);
+    if automated { process::exit(autoplay_exit); }
 }
 
 /// Apply the active exterior worldspace's `CNAM` climate and `INAM` image space (resolving
