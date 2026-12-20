@@ -112,7 +112,7 @@ fn search(
 /// A refreshed tile graph can start at a seam already behind the player.
 /// Rejoin the nearby forward segment after a detour. Limit the search to
 /// the next few corners to avoid cutting straight across a winding route.
-pub(super) fn rejoin(foot: Vec3, path: &[Vec3]) -> usize {
+pub(super) fn rejoin(foot: Vec3, path: &[Vec3], previous: Option<Vec3>) -> usize {
     let Some(&first) = path.first() else { return 0 };
     let mut best = dist(foot, first);
     let mut index = 0;
@@ -130,7 +130,13 @@ pub(super) fn rejoin(foot: Vec3, path: &[Vec3]) -> usize {
         }
         let projection = a.add(ab.scale(t));
         let side = dist(foot, projection);
-        if side < 160.0 && (foot.z - projection.z).abs() < PLAYER_STAND_HEIGHT && side + 64.0 < best
+        // Hysteresis avoids alternating opposite headings at the edge of
+        // the corridor after a tile or path refresh.
+        let retained = previous.is_some_and(|p| dist(p, b) < SPACING);
+        let corridor = if retained { 384.0 } else { 240.0 };
+        if side < corridor
+            && (foot.z - projection.z).abs() < PLAYER_STAND_HEIGHT
+            && side + 24.0 < best
         {
             best = side;
             index = i + 1;
@@ -143,9 +149,99 @@ pub(super) fn around(scene: &SpatialCollider, start: Vec3, goal: Vec3) -> Vec<Ve
     search(start, goal, |from, x, y| probe(scene, from, x, y))
 }
 
+/// Remember the last few seconds of an exterior approach. When emerging
+/// from the same door, those are known walkable points around its threshold.
+#[derive(Default)]
+pub(super) struct Approach {
+    outside: std::collections::VecDeque<Vec3>,
+    previous: Vec<Vec3>,
+    indoors: bool,
+}
+
+impl Approach {
+    pub(super) fn observe(&mut self, foot: Vec3, indoor: bool) {
+        if indoor && !self.indoors {
+            self.previous = self.outside.drain(..).collect();
+        } else if !indoor && self.outside.back().is_none_or(|&p| dist(foot, p) > 28.0) {
+            if self.outside.len() == 26 {
+                self.outside.pop_front();
+            }
+            self.outside.push_back(foot);
+        }
+        self.indoors = indoor;
+    }
+
+    pub(super) fn reverse(&mut self, foot: Vec3) -> Vec<Vec3> {
+        if self.indoors || self.previous.last().is_none_or(|&p| dist(foot, p) > 480.) {
+            return Vec::new();
+        }
+        let Some((near, _)) = self
+            .previous
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| (foot.z - p.z).abs() < 90.0 && dist(foot, **p) < 130.0)
+            .min_by(|(_, a), (_, b)| dist(foot, **a).total_cmp(&dist(foot, **b)))
+        else {
+            return Vec::new();
+        };
+        self.previous.truncate(near + 1);
+        std::mem::take(&mut self.previous)
+    }
+}
+
+/// Detect cycling around the same small patch even when every frame slides
+/// far enough to keep resetting the normal stationary counter.
+#[derive(Default)]
+pub(super) struct Progress {
+    origin: Option<Vec3>,
+    elapsed: f32,
+}
+impl Progress {
+    pub(super) fn stalled(&mut self, foot: Vec3, dt: f32) -> bool {
+        if self.origin.is_none_or(|p| dist(p, foot) > 180.) {
+            self.origin = Some(foot);
+            self.elapsed = 0.;
+        }
+        self.elapsed += dt;
+        if self.elapsed > 8.0 {
+            self.elapsed = 0.;
+            return true;
+        }
+        false
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reverse_approach_requires_the_same_entrance_and_uses_observed_points() {
+        let mut path = Approach::default();
+        for x in 0..24 {
+            path.observe(Vec3::new(x as f32 * 30., 0., 3.), false);
+        }
+        path.observe(Vec3::ZERO, true);
+        assert!(path.reverse(Vec3::ZERO).is_empty());
+        path.observe(Vec3::new(660., 0., 3.), false);
+        assert!(path.reverse(Vec3::new(650., 0., 300.)).is_empty());
+        let steps = path.reverse(Vec3::new(660., 0., 3.));
+        assert_eq!(steps.len(), 23);
+        assert_eq!(steps.last().unwrap().x, 660.);
+        assert!(path.reverse(Vec3::new(660., 0., 3.)).is_empty());
+    }
+
+    #[test]
+    fn oscillation_is_not_measured_as_forward_progress() {
+        let mut stuck = Progress::default();
+        let mut moving = Progress::default();
+        for i in 0..8 {
+            assert!(!stuck.stalled(Vec3::new((i % 2) as f32 * 120., 0., 0.), 1.));
+            assert!(!moving.stalled(Vec3::new(i as f32 * 120., 0., 0.), 1.));
+        }
+        assert!(stuck.stalled(Vec3::ZERO, 1.));
+        assert!(!moving.stalled(Vec3::new(960., 0., 0.), 1.));
+    }
 
     #[test]
     fn rejoin_keeps_moving_past_an_already_crossed_navmesh_seam() {
@@ -154,10 +250,18 @@ mod tests {
             Vec3::new(80., 0., 0.),
             Vec3::new(80., -3000., 0.),
         ];
-        assert_eq!(rejoin(Vec3::new(-15., -512., -96.), &path), 2);
-        assert_eq!(rejoin(Vec3::new(80., -512., -400.), &path), 0);
-        assert_eq!(rejoin(Vec3::new(-15., 190., 0.), &path), 0);
-        assert_eq!(rejoin(Vec3::ZERO, &[]), 0);
+        assert_eq!(rejoin(Vec3::new(-15., -512., -96.), &path, None), 2);
+        assert_eq!(rejoin(Vec3::new(80., -512., -400.), &path, None), 0);
+        assert_eq!(rejoin(Vec3::new(-15., 190., 0.), &path, None), 0);
+        assert_eq!(rejoin(Vec3::ZERO, &[], None), 0);
+    }
+
+    #[test]
+    fn minor_drift_keeps_forward_heading_but_a_new_goal_replans() {
+        let path = [Vec3::new(0., 0., 0.), Vec3::new(0., -2000., 0.)];
+        let foot = Vec3::new(-260., -510., -50.);
+        assert_eq!(rejoin(foot, &path, Some(path[1])), 1);
+        assert_eq!(rejoin(foot, &path, None), 0);
     }
 
     #[test]

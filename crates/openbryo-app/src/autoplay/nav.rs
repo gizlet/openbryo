@@ -77,6 +77,9 @@ pub(super) struct Nav {
     escape: f32,
     detours: bool,
     bypass: Vec<Vec3>,
+    resume: Option<Vec3>,
+    approach: detour::Approach,
+    progress: detour::Progress,
     pub repaths: u32,
     pub recoveries: u32,
 }
@@ -96,6 +99,9 @@ impl Nav {
         let p = &w.player;
         let s = &w.scene;
         let foot = p.foot_pos;
+        if self.detours {
+            self.approach.observe(foot, s.is_interior);
+        }
         let enemy = if let Goal::Shoot(pos) = goal {
             w.runtimes
                 .iter()
@@ -178,6 +184,7 @@ impl Nav {
                         .and_then(|rt| rt.world_aabb.intersects_ray(eye, dir, length))
                         .unwrap_or((length - 5.0).max(0.0));
                     if clear(dir, center_range) {
+                        self.bypass.clear();
                         self.anchor = None;
                         pad.lt = 1.0;
                         let lined_up = if let Some(rt) = enemy {
@@ -237,11 +244,22 @@ impl Nav {
             self.planned = None;
             self.anchor = None;
         }
+        // Finish a local detour against a fresh path. Retaining the old first
+        // waypoint takes the player straight back into the original obstacle.
+        while self.bypass.last().is_some_and(|&p| dist(foot, p) < 14.0) {
+            self.bypass.pop();
+            if self.bypass.is_empty() {
+                self.planned = None;
+            }
+        }
         self.age += dt;
         if self.age > 1.25 || self.planned.is_none_or(|g| dist(g, target) > 48.0) {
             self.path = self.graph.find_path(foot, target);
             self.index = if self.detours && !s.is_interior && self.recoveries > 0 {
-                detour::rejoin(foot, &self.path)
+                let previous = self
+                    .resume
+                    .filter(|_| self.planned.is_some_and(|g| dist(g, target) < 48.0));
+                detour::rejoin(foot, &self.path, previous)
             } else {
                 0
             };
@@ -259,12 +277,12 @@ impl Nav {
         while self.index < self.path.len() && dist(self.path[self.index], foot) < 35.0 {
             self.index += 1;
         }
-        if self.detours && self.bypass.last().is_some_and(|&p| dist(foot, p) > 120.0) {
+        if (!self.detours && enemy.is_none())
+            || self.bypass.last().is_some_and(|&p| dist(foot, p) > 120.0)
+        {
             self.bypass.clear();
         }
-        while self.bypass.last().is_some_and(|&p| dist(foot, p) < 14.0) {
-            self.bypass.pop();
-        }
+        self.resume = self.path.get(self.index).copied();
         let waypoint = if let Some(&next) = self.bypass.last() {
             next
         } else if distance < reach {
@@ -295,10 +313,13 @@ impl Nav {
                 self.tries = 0;
                 self.last_block = None;
             }
-        } else if pad.ly.abs() > 0.35 || pad.lx.abs() > 0.35 {
+        } else if pad.ly.abs() > 0.35
+            || pad.lx.abs() > 0.35
+            || (self.detours && pad.rx.abs() > 0.35)
+        {
             self.stationary += dt;
         }
-        if self.stationary > 1.5 {
+        if self.stationary > 1.5 || (self.detours && self.progress.stalled(foot, dt)) {
             self.stationary = 0.0;
             self.last_block = Some(foot);
             self.tries += 1;
@@ -310,7 +331,9 @@ impl Nav {
             );
             match self.tries {
                 1 => pad.buttons = 1 << CONTROLLER_BUTTON_Y,
-                2 | 3 if self.detours && p.grounded => {
+                // A blocked shot can be within weapon range but have no clear
+                // sight line. Walk around the obstacle instead of pushing closer.
+                2 | 3 if (self.detours || enemy.is_some()) && p.grounded => {
                     let dest = if self.tries == 2 {
                         target
                     } else {
@@ -321,7 +344,10 @@ impl Nav {
                             .find(|&p| dist(foot, p) > 300.0)
                             .unwrap_or(target)
                     };
-                    self.bypass = detour::around(&s.collider, foot, dest);
+                    self.bypass = self.approach.reverse(foot);
+                    if self.bypass.is_empty() {
+                        self.bypass = detour::around(&s.collider, foot, dest);
+                    }
                     println!(
                         "[nav] collision detour {} steps towards {dest:?}",
                         self.bypass.len()
