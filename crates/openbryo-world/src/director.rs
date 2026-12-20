@@ -708,6 +708,9 @@ fn resolve_ref_world_pos(
 /// Aggregated events emitted by one `ScriptDirector` tick or event dispatch.
 #[derive(Clone, Debug, Default)]
 pub struct DirectorTickOutput {
+    /// Result of the direct OnActivate call only. Nested triggers do not decide
+    /// whether the caller should perform this object's normal interaction.
+    pub activation_consumed: bool,
     pub speech_starts: Vec<SceneSpeechStartEvent>,
     pub reputation_banners: Vec<ReputationBannerEvent>,
     pub queued_messages: Vec<u32>,
@@ -2233,7 +2236,15 @@ impl ScriptDirector {
             activator_id,
             None,
         );
-        let rep = ScriptVm::execute_script_record(sc, esm, rpg, ctx);
+        let mut rep = ScriptVm::execute_script_record(sc, esm, rpg, ctx);
+        // Activate on the current object requests its default behavior. Re-entering
+        // the same block here would duplicate quest effects and recurse.
+        let mut run_default = rep.blocks_entered == 0;
+        rep.activate_requests.retain(|&(target, _)| {
+            run_default |= target == ref_id;
+            target != ref_id
+        });
+        out.activation_consumed = !run_default;
         self.apply_report(rep, scene, esm, rpg, radiant, runtimes, player_pos, hour, &mut out);
         out
     }
@@ -2969,6 +2980,18 @@ impl ScriptDirector {
         if let Some(d) = scene.doors.iter().find(|d| d.form_id == ref_id) {
             return Some(d.pos);
         }
+        if let Some(b) = scene.target_bottles.iter().find(|b| b.form_id == ref_id) {
+            return Some(b.pos);
+        }
+        if let Some(d) = scene.swing_doors.iter().find(|d| d.refr_form_id == ref_id) {
+            return Some(d.pos);
+        }
+        if let Some(c) = scene.containers.iter().find(|c| c.form_id == ref_id) {
+            return Some(c.pos);
+        }
+        if let Some(it) = scene.world_items.iter().find(|it| it.form_id == ref_id) {
+            return Some(it.pos);
+        }
         None
     }
 
@@ -3202,7 +3225,7 @@ impl ScriptDirector {
             // Reconcile every touched ref from `rpg.is_ref_enabled` (and full scene when XESP chains exist)
             // so `Enable` followed by `Disable` in the same report is order-independent.
             if !esm.enable_parents.is_empty() {
-                crate::rpg::sync_actor_list_enable_states(&scene.actors, esm, rpg, runtimes);
+                crate::rpg::sync_actor_enable_states(scene, esm, rpg, runtimes);
             } else {
                 for actor_ref in rep.disabled_refs.into_iter().chain(rep.enabled_refs) {
                     if let Some(idx) = scene.actors.iter().position(|a| a.form_id == actor_ref) {
@@ -4291,7 +4314,7 @@ mod tests {
                 stats: Default::default(),
             },
         );
-        let esm = EsmIndex::from_parts(
+        let mut esm = EsmIndex::from_parts(
             PathBuf::new(),
             HashMap::new(),
             HashMap::new(),
@@ -4390,8 +4413,21 @@ mod tests {
         assert_eq!(rpg.script_locals.get(&(0x0099_0030, 1)), Some(&1.0));
 
         // OnActivate, OnHit, OnDeath
-        let _ = dir.on_activate(0x0099_0020, 0x0099_0010, PLAYER_REF_ID, &scene, &esm, &mut rpg, &mut radiant, &mut runtimes, Vec3::ZERO, 12.0);
+        let activation = dir.on_activate(0x0099_0020, 0x0099_0010, PLAYER_REF_ID, &scene, &esm, &mut rpg, &mut radiant, &mut runtimes, Vec3::ZERO, 12.0);
+        assert!(activation.activation_consumed);
         assert_eq!(rpg.script_locals.get(&(0x0099_0020, 2)), Some(&2.0));
+        // Explicit self-Activate permits the default interaction exactly once.
+        let mut pass = make_block(BLOCK_ON_ACTIVATE, 2, b'2');
+        let body_len = (pass.len() - 10 + 4) as u32;
+        pass[6..10].copy_from_slice(&body_len.to_le_bytes());
+        let at = pass.len() - 4;
+        pass.splice(at..at, [crate::script::FN_ACTIVATE.to_le_bytes(), [0, 0]].concat());
+        let original = std::mem::replace(&mut esm.scripts.get_mut(&0x0099_0001).unwrap().bytecode, pass);
+        let allowed = dir.on_activate(0x0099_0020, 0x0099_0010, PLAYER_REF_ID, &scene, &esm,
+            &mut rpg, &mut radiant, &mut runtimes, Vec3::ZERO, 12.0);
+        assert!(!allowed.activation_consumed);
+        assert_eq!(allowed.blocks_executed, 1);
+        esm.scripts.get_mut(&0x0099_0001).unwrap().bytecode = original;
         let _ = dir.on_hit(0x0099_0020, 0x0099_0010, PLAYER_REF_ID, None, &scene, &esm, &mut rpg, &mut radiant, &mut runtimes, Vec3::ZERO, 12.0);
         assert_eq!(rpg.script_locals.get(&(0x0099_0020, 3)), Some(&3.0));
         let _ = dir.on_death(0x0099_0020, 0x0099_0010, PLAYER_REF_ID, &scene, &esm, &mut rpg, &mut radiant, &mut runtimes, Vec3::ZERO, 12.0);
