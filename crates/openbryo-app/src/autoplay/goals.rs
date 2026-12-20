@@ -67,9 +67,56 @@ pub(super) fn objective(v: &View<'_>) -> Option<Goal> {
         if active(20) {
             return actor(20).map(Goal::Follow);
         }
-        if done(20) && !v.rpg.displayed_objectives.contains(&(q.form_id, 30)) {
-            // The guide asks the player to crouch before approaching the well.
+        if done(20) && v.stage("VCG02") < 40 {
+            // Keep pace until the scripted sneak approach reaches its marker.
             return actor(20).map(Goal::Follow);
+        }
+        if done(20) && !done(30) {
+            // Some quests display the kill objective on the first death. Only
+            // approach actors explicitly referenced by the upcoming objective.
+            let refs = &q.objectives.iter().find(|o| o.index == 30)?.target_refs;
+            let enemy = refs
+                .iter()
+                .filter(|id| !v.rpg.dead_actors.contains(id))
+                .filter_map(|id| {
+                    if let Some((i, a)) =
+                        s.actors.iter().enumerate().find(|(_, a)| a.form_id == *id)
+                    {
+                        let runtime = &w.runtimes[i];
+                        if a.is_creature && runtime.is_alive_active() {
+                            let target = runtime.world_aabb.center();
+                            return Some((dist(p.foot_pos, target), Goal::Shoot(target)));
+                        }
+                        return None;
+                    }
+                    let target = crate::Vec3::from_array(*v.esm.persistent_positions.get(id)?);
+                    Some((dist(p.foot_pos, target), Goal::Reach(target)))
+                })
+                .min_by(|(a, _), (b, _)| a.total_cmp(b));
+            if let Some((_, goal)) = enemy {
+                return Some(goal);
+            }
+        }
+        if active(40) || active(60) {
+            return actor(20).map(Goal::Actor);
+        }
+        if active(50) {
+            if let Some((_, rt)) = s
+                .actors
+                .iter()
+                .zip(&w.runtimes)
+                .filter(|(a, rt)| {
+                    a.is_creature
+                        && rt.hostile
+                        && rt.is_alive_active()
+                        && dist(rt.pos, p.foot_pos) < 950.0
+                })
+                .min_by(|(_, a), (_, b)| {
+                    dist(a.pos, p.foot_pos).total_cmp(&dist(b.pos, p.foot_pos))
+                })
+            {
+                return Some(Goal::Shoot(rt.world_aabb.center()));
+            }
         }
     }
     let wp = v
