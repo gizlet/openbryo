@@ -165,6 +165,7 @@ pub(super) struct Campaign {
     last_hp: Option<f32>,
     last_exchange: Option<(u16, bool, bool, bool)>,
     tops_experience: Option<(u32, u32)>,
+    museum_sample: Option<(Option<u32>, Option<(u32, u8)>)>,
     checks: Vec<String>,
     battle_frame: Option<u64>,
     faction_line: Option<(String, u64, u32)>,
@@ -267,6 +268,36 @@ impl Campaign {
         if let Some(&id) = plan.quests.get(e.index) {
             let q = &view.esm.quests[&id];
             let completed = done(id);
+            if q.edid == "VMS23" && w.current_cell == "NellisMuseum" {
+                // Proximity to a marker alone is not a spoken line. Keep
+                // both observations, including on idle and replay frames.
+                if let Some((i, actor)) = w
+                    .runtimes
+                    .iter()
+                    .enumerate()
+                    .find(|(_, a)| a.form_id == 0x000f_f26c && a.is_alive_active())
+                {
+                    let nearby = w
+                        .scene
+                        .markers
+                        .iter()
+                        .filter(|m| m.is_patrol_point)
+                        .find(|m| super::nav::dist(m.pos, actor.pos) <= 48.)
+                        .map(|m| m.form_id);
+                    let spoken = w
+                        .director
+                        .current_scene_line
+                        .as_ref()
+                        .filter(|l| l.started && l.speaker_ref_id == actor.form_id)
+                        .map(|l| (l.topic_id, l.response_num));
+                    let current = (nearby, spoken);
+                    if self.museum_sample != Some(current) {
+                        let ai = w.radiant.actor_snapshot(i).and_then(|s| s.active_pack_id);
+                        println!("[museum] f={frame} pack={ai:X?} marker={nearby:X?} speech={spoken:X?} actor={:?} state={:?}",actor.pos,actor.state);
+                        self.museum_sample = Some(current);
+                    }
+                }
+            }
             if q.edid == "VMQTops" || q.edid == "VMS23" {
                 let sample = (r.level, r.xp);
                 if self.tops_experience != Some(sample) {
