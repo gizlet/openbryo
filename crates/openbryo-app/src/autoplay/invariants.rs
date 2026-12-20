@@ -8,6 +8,44 @@ use super::{
 use crate::{AppOverlay, Vec3, CONTROLLER_BUTTON_A};
 use std::collections::HashSet;
 
+pub(super) fn available_topic(
+    topic: Option<&openbryo_formats::esm::DialogueTopic>,
+    linked: &[u32],
+    known: &HashSet<u32>,
+) -> bool {
+    topic.is_some_and(|t| {
+        t.is_top_level() || linked.contains(&t.form_id) || known.contains(&t.form_id)
+    })
+}
+
+// Check the pre-input menu in replay as well as generated play. Page turns,
+// continuations, goodbyes and built-in merchant services have no player DIAL.
+pub(super) fn check_answer(
+    view: &View<'_>,
+    previous: InputFrame,
+    next: InputFrame,
+) -> Result<(), String> {
+    let AppOverlay::Dialogue(s) = view.overlay else {
+        return Ok(());
+    };
+    if !next.held(CONTROLLER_BUTTON_A) || previous.held(CONTROLLER_BUTTON_A) || s.has_more_pages() {
+        return Ok(());
+    }
+    if let Some(c) = s.choices.get(s.selected) {
+        if !c.is_goodbye
+            && !c.is_continue_followup
+            && !c.is_barter_shortcut
+            && !view.available_topic(s, c.dial_id)
+        {
+            return Err(format!(
+                "Unlinked, unlearned dialogue topic {:08X} for {}",
+                c.dial_id, s.speaker_edid
+            ));
+        }
+    }
+    Ok(())
+}
+
 #[derive(Default)]
 struct Timer {
     current: f32,
@@ -228,6 +266,24 @@ impl Watch {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn an_eligible_skill_reply_still_requires_access_to_its_topic() {
+        let topic = openbryo_formats::esm::DialogueTopic {
+            form_id: 42,
+            edid: "Question".into(),
+            full_name: String::new(),
+            dialogue_type: 0,
+            flags: 0,
+        };
+        let other = HashSet::from([41]);
+        assert!(!available_topic(None, &[42], &other));
+        assert!(!available_topic(Some(&topic), &[41], &other));
+        assert!(available_topic(Some(&topic), &[42], &other));
+        assert!(available_topic(Some(&topic), &[], &HashSet::from([42])));
+        let top = openbryo_formats::esm::DialogueTopic { flags: 2, ..topic };
+        assert!(available_topic(Some(&top), &[], &other));
+    }
+
     #[test]
     fn watch_rejects_residual_grounded_jump_velocity() {
         assert!(rising_on_ground(true, true, false, false, 9.999998));
