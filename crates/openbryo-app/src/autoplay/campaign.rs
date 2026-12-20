@@ -223,8 +223,8 @@ impl Campaign {
             selected,
             view.world.is_some(),
         )?;
-        let Some(w) = view.world else { return Ok(()) };
         self.pilot.returns.observe(view, frame)?;
+        let Some(w) = view.world else { return Ok(()) };
         let r = view.rpg;
         let done = |id| r.quests.iter().any(|q| q.quest_id == id && q.completed);
         let e = &mut self.evidence;
@@ -457,6 +457,7 @@ impl Campaign {
             }
         }
         if e.done {
+            self.pilot.returns.finish()?;
             println!(
                 "[route] {name} complete f={frame} quests={:?}",
                 route.quests()
@@ -516,7 +517,7 @@ impl Campaign {
             .join(",");
         format!(
             r#"{{"complete":{},"checkpoint":"{}","quests":[{}],"pending":{pending},"battle_objectives":[{battle}],"ending":{ending},"town":{town}}}"#,
-            self.evidence.done,
+            self.evidence.done && self.pilot.returns.finish().is_ok(),
             self.checkpoint(),
             self.checks.join(",")
         )
@@ -524,6 +525,7 @@ impl Campaign {
 
     pub(super) fn complete(&self, name: &str, view: &View<'_>) -> bool {
         self.evidence.done
+            && self.pilot.returns.finish().is_ok()
             && self.plan.as_ref().is_some_and(|p| {
                 Route::parse(name) == Ok(p.route)
                     && (p.route.local() || matches!(view.overlay, AppOverlay::Ending(_)))

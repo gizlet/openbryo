@@ -10,7 +10,7 @@ use std::collections::BTreeSet;
 pub(super) struct Returns {
     visited: BTreeSet<u32>,
     destination: Option<u32>,
-    pending: Option<(u32, f64)>,
+    pending: Option<(u32, f64, u64)>,
 }
 
 // The three Data actions after the quest rows are Radio, Save and Load.
@@ -46,11 +46,23 @@ impl Returns {
         ))
     }
 
+    pub(super) fn finish(&self) -> Result<(), String> {
+        if let Some((id, _, frame)) = self.pending {
+            return Err(format!(
+                "No arrival observed for Data marker {id:08X} on frame {frame}"
+            ));
+        }
+        Ok(())
+    }
+
     pub(super) fn observe(&mut self, v: &View<'_>, frame: u64) -> Result<(), String> {
-        let Some(w) = v.world else { return Ok(()) };
-        if let Some((id, start)) = self.pending.take() {
+        let Some(w) = v.world else {
+            return self.finish();
+        };
+        if let Some((id, start, input)) = self.pending {
             let hours = v.rpg.total_game_hours - start;
-            if !hours.is_finite()
+            if frame != input
+                || !hours.is_finite()
                 || hours < 0.5
                 || Self::distance(v, id).is_none_or(|d| d > PROXIMITY_DISCOVERY_RADIUS)
             {
@@ -59,6 +71,7 @@ impl Returns {
                     w.current_cell, w.player.foot_pos
                 ));
             }
+            self.pending = None;
             println!(
                 "[travel] f={frame} arrived={id:08X} hours={hours:.3} cell={} at {:?}",
                 w.current_cell, w.player.foot_pos
@@ -170,7 +183,7 @@ impl Returns {
                 "[travel] f={frame} A on Data row={} marker={id:08X} discovered=true",
                 pb.data_selected
             );
-            self.pending = Some((id, v.rpg.total_game_hours));
+            self.pending = Some((id, v.rpg.total_game_hours, frame));
         }
         Ok(())
     }
@@ -179,6 +192,15 @@ impl Returns {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn final_input_cannot_leave_a_return_trip_unverified() {
+        let mut trips = Returns::default();
+        assert!(trips.finish().is_ok());
+        trips.pending = Some((0x000c_defa, 8.0, 27));
+        assert!(trips.finish().unwrap_err().contains("000CDEFA"));
+        assert!(trips.finish().is_err());
+    }
+
     #[test]
     fn data_rows_never_accept_save_or_load() {
         for quests in [0, 1, 25, 96] {
