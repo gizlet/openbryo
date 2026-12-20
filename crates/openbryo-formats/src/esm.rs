@@ -18890,13 +18890,9 @@ fn parse_cell_children_buf(
                     if (flags & REC_FLAG_STARTS_DEAD) != 0 {
                         actor.starts_dead = true;
                     }
-                    if init_disabled && (xy_bounds.is_some() || actor.edid.is_empty()) {
-                        if is_overlay {
-                            out.actors.retain(|a| a.form_id != form_id);
-                        }
-                        pos += 24 + size;
-                        continue;
-                    }
+                    // Disabled ACHR/ACRE records can become active via Enable or XESP while
+                    // their tile is loaded. Preserve the instance and its original mesh for
+                    // both raw scenes and packed cells. Visibility is resolved by the RPG.
                     let in_bounds = match xy_bounds {
                         Some((min_x, max_x, min_y, max_y)) => {
                             actor.pos[0] >= min_x
@@ -22644,6 +22640,33 @@ mod tests {
         assert_eq!(persist[0].base_id, 0x300);
 
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn disabled_actors_remain_available_in_their_native_tile() {
+        let mut records = Vec::new();
+        for (id, signature, flags, x) in [
+            (21u32, b"ACRE", REC_FLAG_INITIALLY_DISABLED, -2.0f32),
+            (22, b"ACHR", REC_FLAG_INITIALLY_DISABLED, -3.0),
+            (23, b"ACRE", REC_FLAG_INITIALLY_DISABLED, 20.0),
+            (24, b"ACRE", REC_FLAG_DELETED, -1.0),
+        ] {
+            let mut position = [0u8; 24];
+            position[..4].copy_from_slice(&x.to_le_bytes());
+            let mut body = sub(b"NAME", &5u32.to_le_bytes());
+            body.extend(sub(b"DATA", &position));
+            records.extend_from_slice(signature);
+            records.extend_from_slice(&(body.len() as u32).to_le_bytes());
+            records.extend_from_slice(&flags.to_le_bytes());
+            records.extend_from_slice(&id.to_le_bytes());
+            records.extend_from_slice(&[0; 8]);
+            records.extend(body);
+        }
+        let mut cell = CellContents::default();
+        parse_cell_children_buf(&records, &mut cell, Some((-4096.0, 0.0, -1.0, 1.0)), None).unwrap();
+        assert_eq!(cell.actors.iter().map(|a| a.form_id).collect::<Vec<_>>(), [21, 22]);
+        assert!(cell.actors.iter().all(|a| a.initially_disabled));
+        assert!(cell.actors[0].is_creature && !cell.actors[1].is_creature);
     }
 
     #[test]
