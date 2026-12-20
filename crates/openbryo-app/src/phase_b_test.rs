@@ -45,18 +45,32 @@ pub(crate) fn prepare_raid(
     let mut radiant = openbryo_world::radiant::RadiantAiState::new(gs_scene, esm);
     // This component setup has no prior saloon encounter. Run the authored INFO
     // that enables the actors, then consume all stage script movement requests.
-    let enable_info = esm.dialogue().infos.iter().find(|i| i.form_id == 0x0015_f8b6)
-        .ok_or("missing saloon encounter INFO")?;
     let mut templates = openbryo_world::portal::ActorTemplateCache::new();
     templates.absorb_scene(saloon_scene);
-    for script in enable_info.result_scripts.iter().chain(&enable_info.end_scripts) {
-        let report = openbryo_world::script::ScriptVm::execute_compiled(script, esm, rpg,
-            &openbryo_world::script::ScriptContext {
-                owner_id: enable_info.form_id, self_ref_id: sunny.form_id, self_base_id: sunny.base_id,
-                ..Default::default()
-            });
-        director.ingest_external_report(report, gs_scene, esm, rpg, &mut radiant,
-            gs_runtimes, Vec3::ZERO, 12.0);
+    let trudy = saloon_scene.actors.iter().find(|a|
+        openbryo_world::identity::is_trudy(&a.edid, a.base_id, &a.name)
+    ).ok_or("missing shopkeeper for encounter fixture")?;
+    let quest = esm.find_quest_by_edid("VMS16").ok_or("missing raid quest")?;
+    // The five defender transfers only run for the recruited branch. Reuse
+    // the dialogue result scripts from the controller run to build this fixture.
+    for (id, speaker) in [(0x0015_f8b6, sunny), (0x0010_4e74, sunny), (0x0010_b966, sunny), (0x0015_d4eb, trudy)] {
+        let info = esm.dialogue().infos.iter().find(|i| i.form_id == id)
+            .ok_or_else(|| format!("missing encounter INFO {id:08x}"))?;
+        if speaker.form_id == trudy.form_id && !rpg.displayed_objectives.contains(&(quest.form_id, 20)) {
+            return Err("recruitment objective did not open before the defender offer".into());
+        }
+        for script in info.result_scripts.iter().chain(&info.end_scripts) {
+            let report = openbryo_world::script::ScriptVm::execute_compiled(script, esm, rpg,
+                &openbryo_world::script::ScriptContext {
+                    owner_id: info.form_id, self_ref_id: speaker.form_id, self_base_id: speaker.base_id,
+                    ..Default::default()
+                });
+            director.ingest_external_report(report, gs_scene, esm, rpg, &mut radiant,
+                gs_runtimes, Vec3::ZERO, 12.0);
+        }
+    }
+    if !rpg.completed_objectives.contains(&(quest.form_id, 20)) {
+        return Err("defender offer did not complete the recruitment objective".into());
     }
     let raid = cheats::debug_run_quest_stage(esm, rpg, "VMS16", 70)
         .ok_or("missing VMS16 raid stage")?;
