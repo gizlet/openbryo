@@ -453,6 +453,17 @@ impl WorldLodManager {
     where
         F: FnMut(LodTileKey) -> Option<LodMeshData>,
     {
+        self.update_with_catalog_loader(player_cell, active_cells, |_, key| loader(key))
+    }
+
+    /// Borrow the catalog on a cache miss so VFS loaders can resolve paths
+    /// without making a copy of the whole world's directory each frame.
+    pub fn update_with_catalog_loader(
+        &mut self,
+        player_cell: (i32, i32),
+        active_cells: &HashSet<(i32, i32)>,
+        mut loader: impl FnMut(&WorldLodCatalog, LodTileKey) -> Option<LodMeshData>,
+    ) -> LodUpdateDelta {
         if self.catalog.is_empty() {
             return LodUpdateDelta::default();
         }
@@ -485,7 +496,7 @@ impl WorldLodManager {
                 existing.last_used_tick = self.tick;
                 existing.set_z_offset(z_offset);
                 false
-            } else if let Some(mesh) = loader(key) {
+            } else if let Some(mesh) = loader(&self.catalog, key) {
                 if mesh.is_empty() {
                     continue;
                 }
@@ -753,6 +764,23 @@ mod tests {
             .get_tile(&LodTileKey::new(LodTileKind::Terrain, 4, -20, 0))
             .expect("partial overlap tile present");
         assert!((t.z_offset - LOD_BORDER_Z_OFFSET).abs() < 1e-3);
+    }
+
+    #[test]
+    fn catalog_loader_borrows_the_current_index_only_when_loading() {
+        let mut mgr = WorldLodManager::new(synthetic_catalog());
+        let catalog = std::ptr::from_ref(mgr.catalog());
+        let active = HashSet::new();
+        let delta = mgr.update_with_catalog_loader((-17, 0), &active, |index, key| {
+            assert_eq!(std::ptr::from_ref(index), catalog);
+            assert!(index.tiles.contains_key(&key));
+            Some(dummy_mesh(key, 100))
+        });
+        assert!(!delta.added_keys.is_empty());
+        let stable = mgr.update_with_catalog_loader((-17, 0), &active, |_, _| {
+            panic!("unchanged window requested a tile")
+        });
+        assert!(!stable.changed);
     }
 
     #[test]

@@ -4829,12 +4829,12 @@ impl Renderer {
         compact_tex: bool,
     ) {
         let cur_gen = self.cache_gen;
-        let mut missing: Vec<String> = Vec::new();
+        let mut missing = Vec::new();
         for p in needed {
             if let Some(entry) = self.textures.get_mut(p) {
                 entry.last_used_gen = cur_gen;
             } else {
-                missing.push(p.clone());
+                missing.push(p.as_str());
             }
         }
         if missing.is_empty() {
@@ -4845,43 +4845,15 @@ impl Renderer {
             .map(|n| n.get().clamp(1, 4))
             .unwrap_or(2)
             .min(missing.len());
-
         let supports_etc2 = self.gpu.caps().supports_etc2;
-        let decode_one = |path: &str| -> Option<DecodedTexPayload> {
-            decode_texture_payload(path, vfs, tex_pack, max_tex, compact_tex, supports_etc2)
-        };
-
-        let decoded: Vec<(String, Option<DecodedTexPayload>)> = if workers <= 1 || missing.len() < 4
-        {
-            missing
-                .iter()
-                .map(|p| (p.clone(), decode_one(p)))
-                .collect()
-        } else {
-            let chunk_size = missing.len().div_ceil(workers);
-            std::thread::scope(|s| {
-                let mut handles = Vec::with_capacity(workers);
-                for chunk in missing.chunks(chunk_size) {
-                    handles.push(s.spawn(move || {
-                        chunk
-                            .iter()
-                            .map(|p| (p.clone(), decode_one(p)))
-                            .collect::<Vec<_>>()
-                    }));
-                }
-                let mut merged = Vec::with_capacity(missing.len());
-                for h in handles {
-                    if let Ok(part) = h.join() {
-                        merged.extend(part);
-                    }
-                }
-                merged
-            })
-        };
-
-        for (path, payload) in decoded {
-            self.upload_decoded_texture(path, payload, false);
-        }
+        stream_texture_uploads(
+            &missing,
+            workers,
+            |path| decode_texture_payload(path, vfs, tex_pack, max_tex, compact_tex, supports_etc2),
+            |path, payload| {
+                self.upload_decoded_texture(path.to_owned(), payload, false);
+            },
+        );
     }
 
     fn upload_decoded_texture(
@@ -8090,6 +8062,49 @@ impl Drop for Renderer {
     }
 }
 
+/// Decode independent textures while the render thread uploads completed mip
+/// chains. At most one payload per worker, one per queue slot and the one being
+/// uploaded are live. The cache is fully populated before scene meshes bind it.
+fn stream_texture_uploads<T: Send>(
+    paths: &[&str],
+    workers: usize,
+    decode: impl Fn(&str) -> T + Sync,
+    mut upload: impl FnMut(&str, T),
+) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::mpsc::sync_channel;
+
+    if workers <= 1 || paths.len() < 4 {
+        for &path in paths {
+            upload(path, decode(path));
+        }
+        return;
+    }
+
+    // Claim work dynamically so one group of large textures cannot hold up the
+    // rest. Keep all GPU calls on the caller, including the missing-texture path.
+    let next = AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        let (tx, rx) = sync_channel(workers);
+        for _ in 0..workers {
+            let tx = tx.clone();
+            let next = &next;
+            let decode = &decode;
+            scope.spawn(move || {
+                while let Some(&path) = paths.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    if tx.send((path, decode(path))).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+        drop(tx);
+        for (path, data) in rx {
+            upload(path, data);
+        }
+    });
+}
+
 fn decode_texture_payload(
     path: &str,
     vfs: &Vfs,
@@ -8574,6 +8589,36 @@ fn upload_mesh_usage(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn texture_uploads_stay_bounded_on_render_thread_including_missing_entries() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let render_thread = std::thread::current().id();
+        let names: Vec<_> = (0..256).map(|n| n.to_string()).collect();
+        let paths: Vec<_> = names.iter().map(String::as_str).collect();
+        for workers in [1, 4] {
+            let live = AtomicUsize::new(0);
+            let mut uploads = HashSet::new();
+            let limit = if workers == 1 { 1 } else { 2 * workers + 1 };
+            stream_texture_uploads(
+                &paths,
+                workers,
+                |path| {
+                    assert!(live.fetch_add(1, Ordering::SeqCst) < limit);
+                    (path != "0").then(|| path.to_owned())
+                },
+                |path, payload| {
+                    assert_eq!(std::thread::current().id(), render_thread);
+                    assert_eq!(payload.as_deref(), (path != "0").then_some(path));
+                    assert!(uploads.insert(path.to_owned()));
+                    live.fetch_sub(1, Ordering::SeqCst);
+                },
+            );
+            assert_eq!(uploads.len(), paths.len());
+            assert_eq!(live.load(Ordering::SeqCst), 0);
+        }
+    }
 
     #[test]
     fn mojave_time_of_day_transitions_cleanly() {

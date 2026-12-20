@@ -1068,21 +1068,13 @@ fn load_scene_any_filtered(
         if radius > 0 {
             if let Some((w, gx, gy)) = resolved_ext {
                 if pack.has_individual_tiles(w) {
-                    if let Ok((streamer, mut scene)) = WorldStreamer::open_with_tile_loader(
+                    if let Ok((streamer, mut scene)) = pack.open_exterior_window_filtered(
                         esm,
                         w,
-                        gx,
-                        gy,
+                        (gx, gy),
                         radius,
                         nif_cache,
-                        0,
-                        |tx, ty| {
-                            Ok(pack
-                                .load_exterior_tile_filtered(w, tx, ty, |rid| {
-                                    is_ref_enabled_opt(esm, rpg, rid)
-                                })?
-                                .map(|sc| CellChunk::from_tile_scene((tx, ty), sc)))
-                        },
+                        |rid| is_ref_enabled_opt(esm, rpg, rid),
                     ) {
                         prepare_streamed_scene(&mut scene, &streamer, packed, vfs, esm, rpg);
                         return Ok(scene);
@@ -1124,21 +1116,13 @@ fn load_door_destination_any_filtered(
         if radius > 0 {
             if let DoorCellTarget::Exterior { world_edid, gx, gy } = target {
                 if pack.has_individual_tiles(world_edid) {
-                    if let Ok((streamer, mut scene)) = WorldStreamer::open_with_tile_loader(
+                    if let Ok((streamer, mut scene)) = pack.open_exterior_window_filtered(
                         esm,
                         world_edid,
-                        *gx,
-                        *gy,
+                        (*gx, *gy),
                         radius,
                         nif_cache,
-                        0,
-                        |tx, ty| {
-                            Ok(pack
-                                .load_exterior_tile_filtered(world_edid, tx, ty, |rid| {
-                                    is_ref_enabled_opt(esm, rpg, rid)
-                                })?
-                                .map(|sc| CellChunk::from_tile_scene((tx, ty), sc)))
-                        },
+                        |rid| is_ref_enabled_opt(esm, rpg, rid),
                     ) {
                         prepare_streamed_scene(&mut scene, &streamer, packed, vfs, esm, rpg);
                         return Ok(scene);
@@ -3472,21 +3456,13 @@ fn load_scene_and_streamer_filtered(
     if let Some(ds) = packed {
         if let Some((w, gx, gy)) = resolved_ext {
             if ds.has_individual_tiles(w) {
-                if let Ok((streamer, mut scene)) = WorldStreamer::open_with_tile_loader(
+                if let Ok((streamer, mut scene)) = ds.open_exterior_window_filtered(
                     esm,
                     w,
-                    gx,
-                    gy,
+                    (gx, gy),
                     radius,
                     nif_cache,
-                    0,
-                    |tx, ty| {
-                        Ok(ds
-                            .load_exterior_tile_filtered(w, tx, ty, |rid| {
-                                is_ref_enabled_opt(esm, rpg, rid)
-                            })?
-                            .map(|sc| CellChunk::from_tile_scene((tx, ty), sc)))
-                    },
+                    |rid| is_ref_enabled_opt(esm, rpg, rid),
                 ) {
                     prepare_streamed_scene(&mut scene, &streamer, packed, vfs, esm, rpg);
                     return Ok((scene, Some(streamer)));
@@ -3517,21 +3493,13 @@ fn load_door_and_streamer_filtered(
     if let DoorCellTarget::Exterior { world_edid, gx, gy } = target {
         if let Some(ds) = packed {
             if ds.has_individual_tiles(world_edid) {
-                if let Ok((streamer, mut scene)) = WorldStreamer::open_with_tile_loader(
+                if let Ok((streamer, mut scene)) = ds.open_exterior_window_filtered(
                     esm,
                     world_edid,
-                    *gx,
-                    *gy,
+                    (*gx, *gy),
                     radius,
                     nif_cache,
-                    0,
-                    |tx, ty| {
-                        Ok(ds
-                            .load_exterior_tile_filtered(world_edid, tx, ty, |rid| {
-                                is_ref_enabled_opt(esm, rpg, rid)
-                            })?
-                            .map(|sc| CellChunk::from_tile_scene((tx, ty), sc)))
-                    },
+                    |rid| is_ref_enabled_opt(esm, rpg, rid),
                 ) {
                     prepare_streamed_scene(&mut scene, &streamer, packed, vfs, esm, rpg);
                     return Ok((scene, Some(streamer)));
@@ -19940,8 +19908,7 @@ fn sync_world_lod_for_scene(
             .copied()
             .collect()
     };
-    let catalog_ref = mgr.catalog().clone();
-    let delta = mgr.update_with_loader(player_cell, &active_cells, |key| {
+    let delta = mgr.update_with_catalog_loader(player_cell, &active_cells, |catalog_ref, key| {
         if let Some(lp) = lod_pack {
             lp.read_tile_mesh(&lod_world_lower, key).ok().flatten()
         } else {
