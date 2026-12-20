@@ -84,6 +84,8 @@ pub(super) struct OfficeWalk {
     trail: Walk,
     upstairs: bool,
     landed: bool,
+    approach: Option<Walk>,
+    entered: bool,
 }
 
 impl OfficeWalk {
@@ -96,7 +98,28 @@ impl OfficeWalk {
         self.landed = open && (foot.z - door.z).abs() < 32. && foot.y > door.y + 64.;
     }
 
-    pub(super) fn return_steps(&mut self, v: &View<'_>, goal: Goal) -> Option<Vec<Vec3>> {
+    // After the meeting the nearest NAVM edge heads into the upper rail.
+    // Remember only the accepted climb from Zoara to the office threshold.
+    // End the trail there so neither seating nor combat becomes a waypoint.
+    fn climb(&mut self, foot: Vec3, office: Vec3, open: bool) {
+        if self.entered {
+            return;
+        }
+        if let Some(trail) = self.approach.as_mut() {
+            trail.record(foot);
+            self.entered = open
+                && foot.x >= office.x
+                && (foot.y - office.y).abs() < 96.
+                && (foot.z - office.z).abs() < 32.;
+        }
+    }
+
+    pub(super) fn return_steps(
+        &mut self,
+        v: &View<'_>,
+        q: &QuestRecord,
+        goal: Goal,
+    ) -> Option<Vec<Vec3>> {
         let w = v.world?;
         if w.scene.cell_form_id != Some(MAIN) {
             return None;
@@ -106,14 +129,40 @@ impl OfficeWalk {
             .swing_doors
             .iter()
             .find(|d| d.refr_form_id == ZOARA)?;
+        let foot = w.player.foot_pos;
         if !self.landed && active(v, STORY, 55) && owner(v, goal).is_some() {
-            self.descend(w.player.foot_pos, door.pos, door.is_open);
-        } else if self.landed
-            && door.is_open
-            && active(v, STORY, 66)
-            && matches!(goal, Goal::Reach(_) | Goal::Furniture(_))
+            self.descend(foot, door.pos, door.is_open);
+        }
+        let office = w
+            .scene
+            .swing_doors
+            .iter()
+            .find(|d| d.refr_form_id == NERO)?;
+        if active(v, STORY, 66) {
+            let mut ascent = None;
+            if self.landed && door.is_open && matches!(goal, Goal::Reach(_) | Goal::Furniture(_)) {
+                ascent = self.trail.take_at_landing(foot);
+                if ascent.is_some() {
+                    self.approach = Some(Walk::default());
+                }
+            }
+            self.climb(foot, office.pos, office.is_open);
+            return ascent;
+        }
+        let Goal::Door(i) = goal else { return None };
+        let report = match q.edid.as_str() {
+            "VMQ05" => 35,
+            "VMQHouse4" => 52,
+            _ => return None,
+        };
+        if self.entered
+            && office.is_open
+            && active(v, q.form_id, report)
+            && matches!(w.scene.doors.get(i)?.form_id, 0x11a987 | 0x10ec63)
+            && v.rpg.quest_stage(STORY) == 50
+            && v.rpg.completed_objectives.contains(&(STORY, 66))
         {
-            return self.trail.take_at_landing(w.player.foot_pos);
+            return self.approach.as_mut()?.take_at_landing(foot);
         }
         None
     }
@@ -141,6 +190,31 @@ fn the_office_stairs_end_at_the_first_open_lower_landing() {
         [top, turn, door, lobby]
     );
     assert!(stairs.trail.take_at_landing(lobby).is_none());
+}
+
+#[test]
+fn the_meeting_exit_uses_only_the_walk_to_the_open_threshold() {
+    let mut stairs = OfficeWalk {
+        approach: Some(Walk::default()),
+        ..Default::default()
+    };
+    let door = Vec3::new(1000., 600., 320.);
+    let lower = Vec3::new(1020., 600., 0.);
+    let corner = Vec3::new(800., 580., 320.);
+    let entry = Vec3::new(1010., 620., 320.);
+    stairs.climb(lower, door, true);
+    stairs.climb(corner, door, false);
+    assert!(!stairs.entered);
+    stairs.climb(entry, door, true);
+    assert!(stairs.entered);
+    stairs.climb(Vec3::new(1100., 220., 320.), door, true);
+    let trail = stairs.approach.as_mut().unwrap();
+    assert!(trail.take_at_landing(lower).is_none());
+    assert_eq!(
+        trail.take_at_landing(entry).unwrap(),
+        [lower, corner, entry]
+    );
+    assert!(trail.take_at_landing(entry).is_none());
 }
 
 pub(super) fn lift_door(id: u32) -> bool {
