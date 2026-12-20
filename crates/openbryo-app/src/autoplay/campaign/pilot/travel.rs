@@ -9,6 +9,8 @@ pub(super) const MOTEL: [u32; 2] = [0x0016_50b0, 0x000b_af5e];
 pub(super) const BOULDER: [u32; 3] = [0x0015_5953, 0x000e_7d95, 0x000c_df06];
 pub(super) const FREESIDE: [u32; 2] = [0x000e_7795, 0x000f_4cbd];
 pub(super) const STRIP_GATE: u32 = 0x0011_6425;
+const SUITE_INTERCOM: u32 = 0x0012_9556;
+pub(super) const SWANK: u32 = 0x0011_5f07;
 
 fn caravan(
     v: &View<'_>,
@@ -111,6 +113,7 @@ pub(super) fn objective<'a>(v: &View<'a>, q: &'a QuestRecord) -> Option<&'a Ques
         "VMS16" | "VMQHouse1" => 5,
         "VMS16b" => 20,
         "VMQ01" | "VMS23" => 30,
+        "VMQTops" if v.rpg.quest_stage(q.form_id) == 20 => 20,
         "VMQTops" => 10,
         "VMQ02" => 1,
         "VMQYesMan01" => {
@@ -443,6 +446,61 @@ impl Pilot {
                 let greeter = 0x0011_9793;
                 landmark = target(v, greeter, false, false).map(|(goal, _)| (greeter, goal));
             }
+        }
+        // Swank has two low-level Speech checks before meeting Benny. The
+        // earned experience can fund the higher check on the intercom.
+        if q.edid == "VMQTops"
+            && obj.is_some_and(|o| matches!(o.index, 5 | 10))
+            && v.rpg.skill(crate::Skill::Speech) < 50
+            && w.runtimes
+                .iter()
+                .any(|a| a.form_id == SWANK && a.is_alive_active() && !a.hostile)
+            && !v.rpg.completed_objectives.contains(&(id, 10))
+        {
+            let persuasion = super::super::variable(v.esm, id, "SwankPersuade")?;
+            if v.rpg
+                .script_locals
+                .get(&persuasion)
+                .copied()
+                .unwrap_or_default()
+                < 2.
+            {
+                landmark = target(v, SWANK, false, false).map(|(goal, _)| (SWANK, goal));
+            }
+        }
+        // Entering the presidential suite completes QOBJ 20 immediately.
+        // Benny's call then takes 15 seconds and requires standing within
+        // 250 units of the wall intercom. Let the room's script place it.
+        if q.edid == "VMQTops"
+            && v.rpg.quest_stage(id) == 20
+            && obj.is_some_and(|o| o.index == 20)
+            && v.rpg.completed_objectives.contains(&(id, 20))
+            && w.scene.is_interior
+            && v.esm
+                .find_interior_cell("2ETopsPresidentialSuite")
+                .is_some_and(|c| Some(c.form_id) == w.scene.cell_form_id)
+        {
+            let intercom = w
+                .scene
+                .activators
+                .iter()
+                .find(|a| a.form_id == SUITE_INTERCOM)
+                .map(|a| a.pos)
+                .or_else(|| {
+                    v.esm
+                        .persistent_positions
+                        .get(&SUITE_INTERCOM)
+                        .copied()
+                        .map(Vec3::from_array)
+                })
+                .ok_or("Missing presidential suite intercom")?;
+            let foot = w.player.foot_pos;
+            let point = if intercom.sub(foot).length() < 190. {
+                foot
+            } else {
+                intercom
+            };
+            landmark = Some((SUITE_INTERCOM, Goal::Reach(point)));
         }
         let candidate = landmark
             .or(town_road)
