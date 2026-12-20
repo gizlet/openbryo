@@ -166,6 +166,70 @@ pub struct SpatialCollider {
     terrain: TerrainHeightMap,
 }
 
+/// During window assembly, most triangles touch the same few thousand grid
+/// cells. Append directly to those buckets and move each occupied list into
+/// the ordinary sparse collider once. A triangle crossing the window edge can
+/// contribute to both sets, but each grid coordinate has exactly one list.
+pub(crate) struct WindowCollider {
+    collider: SpatialCollider,
+    origin: (i32, i32),
+    side: usize,
+    buckets: Vec<Vec<u32>>,
+}
+
+impl WindowCollider {
+    pub(crate) fn new(min_x: f32, min_y: f32, width: f32, triangles: usize) -> Self {
+        let mut collider = SpatialCollider::default();
+        collider.reserve_triangles(triangles);
+        let side = (width / GRID_CELL_SIZE) as usize;
+        // Do not create a large table for sparse or empty windows. At radius
+        // one this is at most 96 × 96 temporary Vec headers (216 KiB on ARM64).
+        let side = if side.checked_mul(side).is_some_and(|count| count <= triangles) {
+            side
+        } else {
+            0
+        };
+        Self {
+            collider,
+            origin: ((min_x / GRID_CELL_SIZE).floor() as i32, (min_y / GRID_CELL_SIZE).floor() as i32),
+            side,
+            buckets: vec![Vec::new(); side * side],
+        }
+    }
+
+    pub(crate) fn set_ref_disabled(&mut self, id: u32, disabled: bool) {
+        self.collider.set_ref_disabled(id, disabled);
+    }
+
+    pub(crate) fn add_triangle_tagged(&mut self, v0: Vec3, v1: Vec3, v2: Vec3, mat: u8, id: u32) {
+        let Self { collider, origin, side, buckets } = self;
+        let side = *side;
+        collider.add_indexed(v0, v1, v2, mat, id, |c, x, y, index| {
+            let dx = x.wrapping_sub(origin.0) as usize;
+            let dy = y.wrapping_sub(origin.1) as usize;
+            if dx < side && dy < side {
+                buckets[dy * side + dx].push(index);
+            } else {
+                c.grid.entry((x, y)).or_default().push(index);
+            }
+        });
+    }
+
+    pub(crate) fn finish(mut self, terrain: TerrainHeightMap) -> SpatialCollider {
+        let grid = &mut self.collider.grid;
+        grid.reserve(self.buckets.iter().filter(|list| !list.is_empty()).count());
+        for (i, list) in self.buckets.into_iter().enumerate() {
+            if !list.is_empty() {
+                let x = self.origin.0.wrapping_add((i % self.side) as i32);
+                let y = self.origin.1.wrapping_add((i / self.side) as i32);
+                grid.insert((x, y), list);
+            }
+        }
+        self.collider.set_terrain(terrain);
+        self.collider
+    }
+}
+
 impl SpatialCollider {
     pub fn set_terrain(&mut self, terrain: TerrainHeightMap) {
         self.terrain = terrain;
@@ -332,6 +396,21 @@ impl SpatialCollider {
         havok_material: u8,
         refr_form_id: u32,
     ) {
+        self.add_indexed(v0, v1, v2, havok_material, refr_form_id, |c, x, y, index| {
+            c.grid.entry((x, y)).or_default().push(index);
+        });
+    }
+
+    // Both builders assign the same triangle IDs, normals and grid coverage.
+    fn add_indexed(
+        &mut self,
+        v0: Vec3,
+        v1: Vec3,
+        v2: Vec3,
+        havok_material: u8,
+        refr_form_id: u32,
+        mut insert: impl FnMut(&mut Self, i32, i32, u32),
+    ) {
         let e1 = v1.sub(v0);
         let e2 = v2.sub(v0);
         let cross = e1.cross(e2);
@@ -390,7 +469,7 @@ impl SpatialCollider {
         }
         for gy in gy0..=gy1 {
             for gx in gx0..=gx1 {
-                self.grid.entry((gx, gy)).or_default().push(idx);
+                insert(self, gx, gy, idx);
             }
         }
     }
@@ -2130,6 +2209,57 @@ mod tests {
 
         let miss = raycast_aabbs(Vec3::new(0.0, 0.0, 100.0), Vec3::X, 180.0, &aabbs, 6.0);
         assert!(miss.is_none());
+    }
+
+    #[test]
+    fn window_grid_matches_sparse_ids_normals_and_hits_across_its_edges() {
+        // [-128, 128)² spans four local buckets. Include straddlers, outside
+        // coordinates, an oversized primitive, and inputs that must be skipped.
+        let mut terrain = TerrainHeightMap::default();
+        terrain.insert(-1, -1, vec![-20.0; 33 * 33]);
+        let mut original = SpatialCollider::default();
+        original.set_terrain(terrain.clone());
+        let mut dense = WindowCollider::new(-128.0, -128.0, 256.0, 12);
+        let mut sparse = WindowCollider::new(-128.0, -128.0, 256.0, 1);
+        assert_eq!(dense.buckets.len(), 4);
+        assert!(sparse.buckets.is_empty());
+        for (i, (x, y, span)) in [
+            (-150., -150., 80.), (-128., -128., 256.), (110., -8., 55.),
+            (-130., 0., 2.), (-15., -15., 0.), (0., 0., 1.), (128., 128., 32.),
+            (-9_000., 250., 10_000.), (f32::NAN, 0., 2.), (-128., -128., 256.),
+        ].into_iter().enumerate() {
+            let a = Vec3::new(x, y, 0.);
+            let b = Vec3::new(x + span, y, 3.);
+            let c = Vec3::new(x, y + span, 0.);
+            let (mat, id) = (i as u8, i as u32 + 1);
+            original.add_triangle_tagged(a, b, c, mat, id);
+            dense.add_triangle_tagged(a, b, c, mat, id);
+            sparse.add_triangle_tagged(a, b, c, mat, id);
+        }
+        original.set_ref_disabled(2, true);
+        for mut builder in [dense, sparse] {
+            builder.set_ref_disabled(2, true);
+            let actual = builder.finish(terrain.clone());
+            assert_eq!(actual.raw_grid(), original.raw_grid());
+            assert_eq!(actual.large_tris, original.large_tris);
+            assert_eq!(actual.min_z(), original.min_z());
+            assert_eq!(actual.triangle_count(), original.triangle_count());
+            assert_eq!(actual.terrain().cells(), original.terrain().cells());
+            assert!(actual.is_ref_disabled(2));
+            for (a, b) in actual.raw_triangles().iter().zip(original.raw_triangles()) {
+                assert_eq!((a.v0, a.v1, a.v2, a.havok_material, a.refr_form_id),
+                    (b.v0, b.v1, b.v2, b.havok_material, b.refr_form_id));
+                assert_eq!(a.normal.to_array().map(f32::to_bits), b.normal.to_array().map(f32::to_bits));
+            }
+            for x in [-150., -128., -90., -1., 0., 110., 128., 149.] {
+                let origin = Vec3::new(x, -4., 50.);
+                let down = Vec3::new(0., 0., -1.);
+                assert_eq!(actual.raycast_surface(origin, down, 100.), original.raycast_surface(origin, down, 100.));
+                assert_eq!(actual.ground_height_below_with_mat(x, -4., 50., 100.),
+                    original.ground_height_below_with_mat(x, -4., 50., 100.));
+                assert_eq!(actual.sphere_sweep(origin, down, 100., 6.), original.sphere_sweep(origin, down, 100., 6.));
+            }
+        }
     }
 
     #[test]
