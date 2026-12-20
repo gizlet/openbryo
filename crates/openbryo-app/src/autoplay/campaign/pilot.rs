@@ -31,6 +31,8 @@ pub(super) struct Pilot {
     vats_wait: f32,
     level_menu_attempts: u8,
     bought_supplies: bool,
+    heal_item: Option<u32>,
+    last_meal: f32,
     primm_leg: usize,
     highway_leg: usize,
     novac_leg: usize,
@@ -643,11 +645,23 @@ impl Pilot {
             }
             AppOverlay::Barter { session, .. } => {
                 let stock = session.merchant_stock(v.rpg);
-                if let Some(i) = stock.iter().position(|item| {
-                    openbryo_world::rpg::is_engine_stimpak(v.esm, item.form_id)
-                        && item.count > 0
-                        && session.buy_price(v.esm, v.rpg, item.form_id) <= v.rpg.caps
-                }) {
+                let best = stock
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, item)| {
+                        let food = v.esm.alchs.get(&item.form_id)?;
+                        let price = session.buy_price(v.esm, v.rpg, item.form_id);
+                        (food.heal_hp > 0. && item.count > 0 && price <= v.rpg.caps)
+                            .then_some((i, food.heal_hp / price.max(1) as f32))
+                    })
+                    .max_by(|a, b| a.1.total_cmp(&b.1));
+                if let Some((i, _)) = best {
+                    if session.merchant_selected == i {
+                        println!(
+                            "[route] buy aid {:08X} caps={}",
+                            stock[i].form_id, v.rpg.caps
+                        );
+                    }
                     return Ok(Some(row(session.merchant_selected, i, CONTROLLER_BUTTON_A)));
                 }
                 self.bought_supplies = true;
@@ -664,6 +678,21 @@ impl Pilot {
                 return Ok(Some(InputFrame::press(CONTROLLER_BUTTON_B)));
             }
             AppOverlay::Dialogue(s) => return conversation(v, plan, id, s).map(Some),
+            AppOverlay::PipBoy(pb) if self.heal_item.is_some() => {
+                if pb.tab != crate::PipBoyTab::Items {
+                    return Ok(Some(InputFrame::press(CONTROLLER_BUTTON_RIGHTSHOULDER)));
+                }
+                let items = crate::filtered_inventory_ids(v.esm, v.rpg, pb.item_cat_idx);
+                let index = items
+                    .iter()
+                    .position(|id| Some(*id) == self.heal_item)
+                    .ok_or("Healing item disappeared from the Pip-Boy")?;
+                if pb.item_selected == index {
+                    self.heal_item = None;
+                    self.last_meal = 8.0;
+                }
+                return Ok(Some(row(pb.item_selected, index, CONTROLLER_BUTTON_A)));
+            }
             AppOverlay::PipBoy(pb) if !plan.route.local() && v.rpg.has_pending_level_up() => {
                 let button = if pb.tab == crate::PipBoyTab::Stats {
                     CONTROLLER_BUTTON_A
@@ -886,13 +915,33 @@ impl Pilot {
         let obj = objective(v, q);
         let travelling =
             q.edid == "VMQ01" && !w.scene.is_interior && obj.is_some_and(|o| o.index == 40);
+        self.last_meal -= dt;
+        if travelling
+            && v.rpg.hp < v.rpg.max_hp * 0.75
+            && self.last_meal <= 0.
+            && !w.director.player_controls.pipboy_disabled
+        {
+            if let Some(item) = v
+                .rpg
+                .inventory
+                .iter()
+                .find(|i| v.esm.alchs.get(&i.form_id).is_some_and(|a| a.heal_hp > 0.0))
+            {
+                self.heal_item = Some(item.form_id);
+                println!("[route] use aid {:08X} hp={}", item.form_id, v.rpg.hp);
+                return Ok(Some(InputFrame::press(CONTROLLER_BUTTON_B)));
+            }
+        }
         let threat = w
             .runtimes
             .iter()
             .filter(|a| {
                 a.hostile
                     && a.is_alive_active()
-                    && (!travelling || (visible(a) && dist(a.pos, w.player.foot_pos) < 850.0))
+                    && (!travelling
+                        || (self.highway_leg >= 3
+                            && visible(a)
+                            && dist(a.pos, w.player.foot_pos) < 850.0))
                     && dist(a.pos, w.player.foot_pos) < if sneak { 1500. } else { 1000. }
                     && (!(sneak || return_walk) || visible(a))
             })
