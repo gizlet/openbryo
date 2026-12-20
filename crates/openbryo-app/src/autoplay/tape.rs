@@ -331,3 +331,55 @@ impl Tape {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn decode(s: &str) -> Result<Tape, String> {
+        Tape::decode(s.lines().map(|s| Ok(s.into())))
+    }
+    #[test]
+    fn controller_samples_and_idle_runs_round_trip() {
+        let pad = InputFrame {
+            lx: 0.9475,
+            ry: -0.234,
+            lt: 0.85,
+            rt: 1.0,
+            buttons: 1 << crate::CONTROLLER_BUTTON_DPAD_LEFT,
+            ..InputFrame::default()
+        };
+        let log=format!("[1,299]\n{}\n{{\"frame\":300,\"state_hash\":999}}\n[301,7]\n{{\"frame\":307,\"state_hash\":555,\"exit\":2}}",pad_row(300,pad));
+        let mut tape = decode(&log).unwrap();
+        assert_eq!(tape.take(3), InputFrame::default());
+        assert_eq!(tape.take(300), pad);
+        assert_eq!(tape.take(307), InputFrame::default());
+        assert_eq!(tape.checkpoints[&300], 999);
+        assert_eq!(tape.length, Some(307));
+        assert_eq!(tape.outcome, Some(2));
+    }
+    #[test]
+    fn truncated_gapped_and_impossible_inputs_are_rejected() {
+        for log in [
+            "[1,20]",
+            "[2,3]",
+            "[1,0]",
+            "[1,301]",
+            "[1,NaN,0,0,0,0,0,0]",
+            "[1,0,0,0,0,-1,0,0]",
+            "[1,0,0,0,0,0,0,80]",
+        ] {
+            let log = format!("{log}\n{{\"frame\":1,\"state_hash\":123,\"exit\":0}}");
+            assert!(decode(&log).is_err(), "accepted {log}");
+        }
+        assert!(decode("[1,1]").is_err());
+        assert!(decode("[1,300]\n[301,1]\n{\"frame\":301,\"state_hash\":1,\"exit\":0}").is_err());
+    }
+    #[test]
+    fn json_evidence_escapes_control_chars() {
+        assert_eq!(
+            quote("\"\n\r\t\\\u{4}中文"),
+            "\"\\\"\\n\\r\\t\\\\\\u0004中文\""
+        );
+    }
+}
