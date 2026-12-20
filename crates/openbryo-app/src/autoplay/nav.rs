@@ -328,13 +328,9 @@ impl Nav {
             self.path.get(self.index).copied().unwrap_or(target)
         };
         let yaw = relative_bearing_deg(p.yaw_deg, foot, waypoint);
-        // NAVM paths pass through interactive room doors. Observe the same
-        // prompt as the player, and use A only on a closed door on our path.
-        if self.detours
-            && s.is_interior
-            && yaw.abs() < 22.0
-            && !w.director.player_controls.activate_disabled
-        {
+        // NAVM paths pass through room doors and outdoor gates. Observe the
+        // same prompt as the player and use A only on a closed, usable door.
+        if self.detours && yaw.abs() < 22.0 && !w.director.player_controls.activate_disabled {
             let cam = camera_from_player(p, s, 70.0);
             if let LookHit::SwingDoor(i) =
                 compute_look_hit_filtered(&cam, s, &w.runtimes, &view.rpg.picked_up_refs, |id| {
