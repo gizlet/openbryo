@@ -714,7 +714,13 @@ where
     // disabled ACHR/ACREs. A script can enable one before its tile loads.
     // Use the original placement and ordinary actor builder in that case.
     // An explicit dynamic placement (even in another cell) takes precedence.
-    for &id in &rpg.enabled_refs {
+    // A disabled actor controlled by an XESP parent never appears in
+    // `enabled_refs` itself. Resolve the complete chain, including inversion.
+    let children = esm.enable_parents.keys().filter(|id| {
+        esm.persistent_actors.contains_key(id) && esm.initially_disabled_refs.contains(id)
+            && !rpg.enabled_refs.contains(id) && rpg.is_ref_enabled(esm, **id)
+    });
+    for &id in rpg.enabled_refs.iter().chain(children) {
         if rpg.world_actors.get(id).is_some() || rpg.dead_actors.contains(&id)
             || scene.actors.iter().any(|a| a.form_id == id)
         {
