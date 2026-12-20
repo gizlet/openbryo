@@ -528,16 +528,17 @@ pub(super) fn check(esm: &crate::EsmIndex) {
             .iter()
             .any(|o| o.index == task && o.target_refs.contains(&id)));
     }
-    assert!(!esm.door_bases.contains_key(&LUCKY_ENTRANCE));
+    assert!(!esm
+        .door_portals
+        .iter()
+        .any(|d| d.door_ref_id == LUCKY_ENTRANCE));
     for (from, to) in [(CASINO_PORTAL, CASINO_EXIT), (CASINO_EXIT, CASINO_PORTAL)] {
         assert!(esm
             .door_portals
             .iter()
-            .any(|door| { door.door_ref_id == from && door.dest_door_ref_id == to }));
+            .any(|door| door.door_ref_id == from && door.dest_door_ref_id == to));
     }
-    let entrance = esm
-        .resolve_object_script(esm.door_bases[&CASINO_PORTAL])
-        .unwrap();
+    let entrance = esm.resolve_object_script(0x119fbd).unwrap();
     assert!(super::scda_calls_function(
         &esm.scripts[&entrance].bytecode,
         openbryo_world::script::FN_ACTIVATE
