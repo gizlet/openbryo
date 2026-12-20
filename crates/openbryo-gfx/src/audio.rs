@@ -100,7 +100,7 @@ impl<T: Read + Seek + Send> ReadSeekSend for T {}
 /// Decodes one Vorbis packet at a time (resampling to 44.1 kHz stereo `i16`), avoiding eager
 /// multi-megabyte PCM buffers for `.ogg` music and embedded `.obvid` cutscene audio.
 pub struct OggStreamSource {
-    reader: OggStreamReader<Box<dyn ReadSeekSend>>,
+    reader: Option<OggStreamReader<Box<dyn ReadSeekSend>>>,
     sample_rate: u32,
     channels: usize,
     pending: Vec<i16>,
@@ -122,7 +122,7 @@ impl OggStreamSource {
         let sample_rate = reader.ident_hdr.audio_sample_rate.max(8000);
         let channels = (reader.ident_hdr.audio_channels as usize).max(1);
         Ok(Self {
-            reader,
+            reader: Some(reader),
             sample_rate,
             channels,
             pending: Vec::new(),
@@ -153,8 +153,13 @@ impl OggStreamSource {
     }
 
     fn decode_next_packet(&mut self) -> bool {
+        let mut rewound = false;
         loop {
-            match self.reader.read_dec_packet_itl() {
+            let Some(reader) = self.reader.as_mut() else {
+                self.finished = true;
+                return false;
+            };
+            match reader.read_dec_packet_itl() {
                 Ok(Some(pck)) => {
                     if pck.is_empty() {
                         continue;
@@ -186,39 +191,14 @@ impl OggStreamSource {
                     }
                 }
                 Ok(None) => {
-                    if self.looping && self.reader.seek_absgp_pg(0).is_ok() {
-                        self.emitted_frames = 0;
-                        match self.reader.read_dec_packet_itl() {
-                            Ok(Some(pck)) if !pck.is_empty() => {
-                                let src_stereo = if self.channels == 1 {
-                                    let mut st = Vec::with_capacity(pck.len() * 2);
-                                    for s in pck {
-                                        st.push(s);
-                                        st.push(s);
-                                    }
-                                    st
-                                } else {
-                                    let frames = pck.len() / self.channels;
-                                    let mut st = Vec::with_capacity(frames * 2);
-                                    for f in 0..frames {
-                                        let o = f * self.channels;
-                                        st.push(pck[o]);
-                                        st.push(pck[o + 1]);
-                                    }
-                                    st
-                                };
-                                self.pending = resample_stereo(
-                                    &src_stereo,
-                                    self.sample_rate,
-                                    OUTPUT_SAMPLE_RATE,
-                                );
-                                self.pending_pos = 0;
-                                return !self.pending.is_empty();
-                            }
-                            _ => {
-                                self.finished = true;
-                                return false;
-                            }
+                    // Page zero contains headers, not audio. Reset decoder overlap and
+                    // parse the headers again. Only retry once for a stream with no PCM.
+                    if self.looping && !rewound {
+                        let mut input = self.reader.take().unwrap().into_inner().into_inner();
+                        if input.rewind().is_ok() {
+                            self.reader = OggStreamReader::new(input).ok();
+                            rewound = true;
+                            continue;
                         }
                     }
                     self.finished = true;
@@ -637,6 +617,12 @@ enum DialogueVoice {
     },
 }
 
+struct PendingMusic {
+    receiver: Receiver<Option<MusicSlot>>,
+    path: PathBuf,
+    fade: f32,
+}
+
 struct MusicSlot {
     source: Box<dyn PcmSource + Send>,
     gain: f32,
@@ -705,10 +691,14 @@ pub struct OpenbryoMixer {
     voices: Vec<OneShotVoice>,
     loop_emitters: Vec<LoopEmitterVoice>,
     dialogue_voice: Option<DialogueVoice>,
+    // SDL queues mixed PCM ahead of playback. After the last voice chunk, retain only
+    // its frame count and the number of frames mixed after its final sample.
+    queued_frames: u64,
+    draining_voice: Option<(u64, u64)>,
     ambient_voices: Vec<OneShotVoice>,
     music: Option<MusicSlot>,
     fading_music: Option<(MusicSlot, f32, f32)>,
-    pending_music: Option<Receiver<Option<MusicSlot>>>,
+    pending_music: Option<PendingMusic>,
     active_music_path: Option<PathBuf>,
 }
 
@@ -743,6 +733,8 @@ impl OpenbryoMixer {
             voices: Vec::with_capacity(MAX_SFX_VOICES),
             loop_emitters: Vec::with_capacity(MAX_LOOP_EMITTERS),
             dialogue_voice: None,
+            queued_frames: 0,
+            draining_voice: None,
             ambient_voices: Vec::with_capacity(MAX_AMBIENT_VOICES),
             music: None,
             fading_music: None,
@@ -918,29 +910,27 @@ impl OpenbryoMixer {
     pub fn play_music_file(&mut self, path: &Path, gain: f32, crossfade_secs: f32, looping: bool) {
         let gain = gain.clamp(0.0, 1.0);
         let fade = crossfade_secs.clamp(0.0, 8.0);
-        if self.active_music_path.as_deref() == Some(path)
-            && (self.music.as_ref().is_some_and(|m| !m.is_finished())
-                || self.pending_music.is_some())
-        {
-            if let Some(m) = &mut self.music {
-                m.gain = gain;
-                m.source.set_looping(looping);
-            }
+        if self.pending_music.as_ref().is_some_and(|p| p.path == path) {
             return;
         }
-        self.active_music_path = Some(path.to_path_buf());
-        self.pending_music = None;
-        if let Some(prev) = self.music.take() {
-            if fade > 0.02 && !prev.is_finished() {
-                self.fading_music = Some((prev, 0.0, fade));
+        if self.active_music_path.as_deref() == Some(path) {
+            if let Some(m) = self.music.as_mut().filter(|m| !m.is_finished()) {
+                self.pending_music = None;
+                m.gain = gain;
+                m.source.set_looping(looping);
+                return;
             }
         }
         if self.device.is_none() || !path.is_file() {
             return;
         }
         let owned = path.to_path_buf();
-        let (tx, rx) = mpsc::channel();
-        self.pending_music = Some(rx);
+        let (tx, receiver) = mpsc::channel();
+        self.pending_music = Some(PendingMusic {
+            receiver,
+            path: owned.clone(),
+            fade,
+        });
         let _ = std::thread::Builder::new()
             .name("openbryo-music-open".into())
             .spawn(move || {
@@ -985,7 +975,10 @@ impl OpenbryoMixer {
     }
 
     pub fn current_music_path(&self) -> Option<&Path> {
-        self.active_music_path.as_deref()
+        self.pending_music
+            .as_ref()
+            .map(|p| p.path.as_path())
+            .or(self.active_music_path.as_deref())
     }
 
     pub fn current_music_label(&self) -> Option<String> {
@@ -1019,6 +1012,7 @@ impl OpenbryoMixer {
         if clip.samples.is_empty() {
             return;
         }
+        self.draining_voice = None;
         self.dialogue_voice = Some(DialogueVoice::Clip {
             samples: Arc::from(clip.samples.into_boxed_slice()),
             cursor: 0,
@@ -1045,6 +1039,7 @@ impl OpenbryoMixer {
         gain: f32,
         duration_secs: Option<f32>,
     ) {
+        self.draining_voice = None;
         self.dialogue_voice = Some(DialogueVoice::Stream {
             source,
             emitted_frames: 0,
@@ -1056,24 +1051,37 @@ impl OpenbryoMixer {
 
     pub fn stop_voice(&mut self) {
         self.dialogue_voice = None;
+        self.draining_voice = None;
     }
 
-    pub fn is_voice_playing(&self) -> bool {
-        self.dialogue_voice.is_some()
-    }
-
-    pub fn voice_elapsed_secs(&self) -> Option<f32> {
-        match self.dialogue_voice.as_ref()? {
-            DialogueVoice::Clip { cursor, .. } => {
-                Some((*cursor / OUTPUT_CHANNELS) as f32 / (OUTPUT_SAMPLE_RATE as f32))
-            }
-            DialogueVoice::Stream { emitted_frames, .. } => {
-                Some((*emitted_frames as f32) / (OUTPUT_SAMPLE_RATE as f32))
-            }
+    fn update_queue_depth(&mut self, frames: u64) {
+        self.queued_frames = frames;
+        if self
+            .draining_voice
+            .is_some_and(|(_, after)| after >= frames)
+        {
+            self.draining_voice = None;
         }
     }
 
+    pub fn is_voice_playing(&self) -> bool {
+        self.dialogue_voice.is_some() || self.draining_voice.is_some()
+    }
+
+    pub fn voice_elapsed_secs(&self) -> Option<f32> {
+        let (mixed, after) = match self.dialogue_voice.as_ref() {
+            Some(DialogueVoice::Clip { cursor, .. }) => ((*cursor / OUTPUT_CHANNELS) as u64, 0),
+            Some(DialogueVoice::Stream { emitted_frames, .. }) => (*emitted_frames, 0),
+            None => self.draining_voice?,
+        };
+        let heard = mixed.saturating_sub(self.queued_frames.saturating_sub(after));
+        Some(heard as f32 / OUTPUT_SAMPLE_RATE as f32)
+    }
+
     pub fn voice_duration_secs(&self) -> Option<f32> {
+        if let Some((frames, _)) = self.draining_voice {
+            return Some(frames as f32 / OUTPUT_SAMPLE_RATE as f32);
+        }
         match self.dialogue_voice.as_ref()? {
             DialogueVoice::Clip { samples, .. } => {
                 Some((samples.len() / OUTPUT_CHANNELS) as f32 / (OUTPUT_SAMPLE_RATE as f32))
@@ -1344,18 +1352,27 @@ impl OpenbryoMixer {
     }
 
     pub fn poll_pending_music(&mut self) {
-        if let Some(rx) = &self.pending_music {
-            match rx.try_recv() {
-                Ok(slot) => {
-                    self.music = slot;
-                    self.pending_music = None;
-                }
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    self.pending_music = None;
-                }
-                Err(mpsc::TryRecvError::Empty) => {}
+        // Keep playing the old stream until the new decoder actually opens. An I/O
+        // delay or a bad replacement should not fade a working track into silence.
+        let Some(pending) = &self.pending_music else {
+            return;
+        };
+        let slot = match pending.receiver.try_recv() {
+            Ok(Some(slot)) => slot,
+            Err(mpsc::TryRecvError::Empty) => return,
+            _ => {
+                eprintln!("[music] failed to open {}", pending.path.display());
+                self.pending_music = None;
+                return;
             }
-        }
+        };
+        let pending = self.pending_music.take().unwrap();
+        self.active_music_path = Some(pending.path);
+        self.fading_music = self
+            .music
+            .replace(slot)
+            .filter(|prev| pending.fade > 0.02 && !prev.is_finished())
+            .map(|prev| (prev, 0.0, pending.fade));
     }
 
     pub fn pump(&mut self, window: &SdlWindow) {
@@ -1364,7 +1381,8 @@ impl OpenbryoMixer {
         };
         if self.muted {
             self.voices.clear();
-            self.dialogue_voice = None;
+            self.stop_voice();
+            self.update_queue_depth(0);
             self.ambient_voices.clear();
             return;
         }
@@ -1385,6 +1403,8 @@ impl OpenbryoMixer {
             }
             window.queue_audio(dev, &buf);
         }
+        let bytes_per_frame = (OUTPUT_CHANNELS * std::mem::size_of::<i16>()) as u64;
+        self.update_queue_depth(u64::from(window.queued_audio_bytes(dev)) / bytes_per_frame);
     }
 
     /// Mix `frames` stereo frames (`frames * 2` interleaved `i16` samples) and advance all voices.
@@ -1429,7 +1449,10 @@ impl OpenbryoMixer {
 
         // Primary exclusive dialogue / cutscene voice channel
         let voice_bus = master * self.voice_volume.clamp(0.0, 1.0);
-        let mut clear_voice = false;
+        if let Some((_, after)) = &mut self.draining_voice {
+            *after += frames as u64;
+        }
+        let mut finished_voice = None;
         if let Some(dv) = &mut self.dialogue_voice {
             match dv {
                 DialogueVoice::Clip {
@@ -1447,7 +1470,7 @@ impl OpenbryoMixer {
                     }
                     *cursor += avail;
                     if *cursor >= samples.len() {
-                        clear_voice = true;
+                        finished_voice = Some(((*cursor / OUTPUT_CHANNELS) as u64, avail));
                     }
                 }
                 DialogueVoice::Stream {
@@ -1468,13 +1491,16 @@ impl OpenbryoMixer {
                         *dst += (sample as f32 * g) as i32;
                     }
                     if source.is_finished() || n == 0 {
-                        clear_voice = true;
+                        finished_voice = Some((*emitted_frames, n));
                     }
                 }
             }
         }
-        if clear_voice {
+        if let Some((mixed, written)) = finished_voice {
             self.dialogue_voice = None;
+            if self.device.is_some() {
+                self.draining_voice = Some((mixed, (frames - written / OUTPUT_CHANNELS) as u64));
+            }
         }
 
         // Concurrent ambient barks / radio DJ voices
@@ -1528,6 +1554,7 @@ impl OpenbryoMixer {
 pub struct AudioEngine {
     mixer: OpenbryoMixer,
     active_lip_track: Option<LipTrack>,
+    dialogue_page: Option<(u32, u8)>,
     prefix_cache: HashMap<String, Vec<String>>,
     rng_state: u64,
 }
@@ -1537,6 +1564,7 @@ impl AudioEngine {
         Self {
             mixer: OpenbryoMixer::disabled(),
             active_lip_track: None,
+            dialogue_page: None,
             prefix_cache: HashMap::new(),
             rng_state: 0x9E37_79B9_7F4A_7C15,
         }
@@ -1546,6 +1574,7 @@ impl AudioEngine {
         Self {
             mixer: OpenbryoMixer::try_open(window),
             active_lip_track: None,
+            dialogue_page: None,
             prefix_cache: HashMap::new(),
             rng_state: 0x9E37_79B9_7F4A_7C15,
         }
@@ -1630,6 +1659,9 @@ impl AudioEngine {
     }
     pub fn toggle_mute(&mut self, window: &SdlWindow) {
         self.mixer.toggle_mute(window);
+        if self.is_muted() {
+            self.dialogue_page = None;
+        }
     }
 
     pub fn play_music_track(&mut self, path: &Path, gain: f32, crossfade_secs: f32, looping: bool) {
@@ -1667,6 +1699,8 @@ impl AudioEngine {
     }
 
     pub fn play_voice_clip(&mut self, clip: AudioClip, gain: f32) {
+        self.active_lip_track = None;
+        self.dialogue_page = None;
         self.mixer.play_voice_clip(clip, gain);
     }
     pub fn play_voice_stream(
@@ -1675,6 +1709,8 @@ impl AudioEngine {
         gain: f32,
         duration_secs: Option<f32>,
     ) {
+        self.active_lip_track = None;
+        self.dialogue_page = None;
         self.mixer.play_voice_stream(source, gain, duration_secs);
     }
     pub fn play_ambient_voice_clip(
@@ -1697,8 +1733,34 @@ impl AudioEngine {
     }
     pub fn stop_voice(&mut self) {
         self.mixer.stop_voice();
+        self.dialogue_page = None;
         self.active_lip_track = None;
     }
+    /// Only a naturally completed, audible dialogue page can continue to another
+    /// response. A manual skip, replacement stream or muted line cancels the marker.
+    pub fn play_dialogue_clip(
+        &mut self,
+        clip: AudioClip,
+        lip: Option<LipTrack>,
+        info: u32,
+        number: u8,
+    ) {
+        self.play_voice_clip(clip, 1.0);
+        if self.is_voice_playing() && !self.is_muted() {
+            self.active_lip_track = lip;
+            if self.master_volume() > 0.0 && self.voice_volume() > 0.0 {
+                self.dialogue_page = Some((info, number));
+            }
+        }
+    }
+
+    pub fn take_finished_dialogue(&mut self) -> Option<(u32, u8)> {
+        if self.is_voice_playing() {
+            return None;
+        }
+        self.dialogue_page.take()
+    }
+
     pub fn set_voice_lip_track(&mut self, track: Option<LipTrack>) {
         self.active_lip_track = track;
     }
@@ -1725,6 +1787,10 @@ impl AudioEngine {
     /// Resolve a `SOUN.FNAM` path or directory prefix to a concrete VFS audio path, caching
     /// directory listings and picking a pseudo-random variant when multiple matches exist.
     pub fn resolve_vfs_sound_variant(&mut self, vfs: &Vfs, spec: &str) -> Option<String> {
+        self.sound_variant(vfs, spec, None)
+    }
+
+    fn sound_variant(&mut self, vfs: &Vfs, spec: &str, emitter: Option<u64>) -> Option<String> {
         let norm = openbryo_formats::normalize_vfs_path(spec);
         if norm.is_empty() {
             return None;
@@ -1734,20 +1800,15 @@ impl AudioEngine {
             return Some(norm);
         }
         if !self.prefix_cache.contains_key(&norm) {
-            let mut list = vfs.find_all_with_prefix(&norm, ".wav");
-            if list.is_empty() {
-                list = vfs.find_all_with_prefix(&norm, ".ogg");
-            }
-            if list.is_empty() {
-                list = vfs.find_all_with_prefix(&norm, ".mp3");
-            }
+            let list = vfs.sound_variants(&norm, usize::MAX);
             self.prefix_cache.insert(norm.clone(), list);
         }
         let count = self.prefix_cache.get(&norm)?.len();
         if count == 0 {
             return None;
         }
-        let idx = (self.next_u64() as usize) % count;
+        // A 5 Hz position update must not restart a loop with a new random file.
+        let idx = (emitter.unwrap_or_else(|| self.next_u64()) as usize) % count;
         self.prefix_cache.get(&norm).and_then(|v| v.get(idx).cloned())
     }
 
@@ -1796,7 +1857,7 @@ impl AudioEngine {
         if !self.mixer.is_active() || self.mixer.is_muted() {
             return;
         }
-        let Some(path) = self.resolve_vfs_sound_variant(vfs, spec) else {
+        let Some(path) = self.sound_variant(vfs, spec, Some(emitter_id)) else {
             return;
         };
         self.mixer
@@ -1894,6 +1955,112 @@ mod tests {
         assert_eq!(mixed.len(), 16);
         assert_eq!(mixed[0], i16::MAX);
         assert_eq!(eng.mixer.active_sfx_count(), 0);
+    }
+
+    #[test]
+    fn loop_variant_survives_position_updates_and_other_sounds() {
+        let mut engine = AudioEngine::disabled();
+        let vfs = Vfs::empty();
+        engine
+            .prefix_cache
+            .insert("amb".into(), vec!["a.ogg".into(), "b.ogg".into()]);
+        let initial = engine.sound_variant(&vfs, "amb", Some(1)).unwrap();
+        assert_ne!(initial, engine.sound_variant(&vfs, "amb", Some(2)).unwrap());
+        for _ in 0..8 {
+            let _ = engine.resolve_vfs_sound_variant(&vfs, "amb");
+            assert_eq!(initial, engine.sound_variant(&vfs, "amb", Some(1)).unwrap());
+        }
+    }
+
+    #[test]
+    fn dialogue_continuation_only_follows_natural_completion() {
+        let mut engine = AudioEngine::disabled();
+        let clip = || AudioClip {
+            samples: vec![4; 16],
+        };
+        engine.play_dialogue_clip(clip(), None, 100, 4);
+        assert_eq!(engine.take_finished_dialogue(), None);
+        // Simulate SDL consuming the final frames without opening a device.
+        engine.mixer = OpenbryoMixer::with_device(Some(1));
+        engine.play_dialogue_clip(clip(), None, 100, 4);
+        engine.mix_chunk(8);
+        assert_eq!(engine.take_finished_dialogue(), None);
+        engine.mixer.update_queue_depth(0);
+        assert_eq!(engine.take_finished_dialogue(), Some((100, 4)));
+        assert_eq!(engine.take_finished_dialogue(), None);
+        engine.play_dialogue_clip(clip(), None, 100, 7);
+        engine.stop_voice();
+        assert_eq!(engine.take_finished_dialogue(), None);
+        engine.play_dialogue_clip(clip(), None, 100, 9);
+        engine.play_voice_clip(clip(), 1.0);
+        engine.mix_chunk(8);
+        engine.mixer.update_queue_depth(0);
+        assert_eq!(engine.take_finished_dialogue(), None);
+    }
+
+    #[test]
+    fn delayed_or_failed_music_open_keeps_previous_track_audible() {
+        struct Tone;
+        impl PcmSource for Tone {
+            fn read_stereo_i16(&mut self, out: &mut [i16]) -> usize {
+                out.fill(1000);
+                out.len()
+            }
+            fn is_finished(&self) -> bool {
+                false
+            }
+            fn current_label(&self) -> Option<String> {
+                None
+            }
+            fn set_looping(&mut self, _: bool) {}
+        }
+        let mut mixer = OpenbryoMixer::disabled();
+        mixer.play_music_source(Box::new(Tone), 1.0, 0.0, Some("old".into()));
+        for success in [false, true] {
+            let (tx, receiver) = mpsc::channel();
+            mixer.pending_music = Some(PendingMusic {
+                receiver,
+                path: "new".into(),
+                fade: 0.5,
+            });
+            mixer.poll_pending_music();
+            assert!(mixer.mix_chunk(512).iter().any(|&s| s != 0));
+            let next = success.then(|| MusicSlot::new(Box::new(Tone), 1.0, 0.5));
+            assert!(tx.send(next).is_ok());
+            mixer.poll_pending_music();
+            assert_eq!(mixer.fading_music.is_some(), success);
+            assert_eq!(
+                mixer.current_music_path(),
+                Some(Path::new(if success { "new" } else { "old" }))
+            );
+            assert!(mixer.mix_chunk(512).iter().all(|&s| s > 0));
+        }
+    }
+
+    #[test]
+    fn audible_clock_includes_short_voice_queued_between_other_audio() {
+        // No SDL calls. Simulate a pump with 200 old frames and a 100-frame line.
+        let mut mixer = OpenbryoMixer::with_device(Some(1));
+        mixer.push_voice_clip_unchecked(
+            AudioClip {
+                samples: vec![1000; 200],
+            },
+            1.0,
+        );
+        mixer.mix_chunk(64);
+        mixer.update_queue_depth(264);
+        assert_eq!(mixer.voice_elapsed_secs(), Some(0.0));
+        mixer.mix_chunk(64);
+        mixer.mix_chunk(64);
+        mixer.update_queue_depth(142); // 50 remaining voice frames + 92 trailing frames
+        assert!(mixer.is_voice_playing());
+        assert_eq!(
+            mixer.voice_elapsed_secs(),
+            Some(50.0 / OUTPUT_SAMPLE_RATE as f32)
+        );
+        mixer.update_queue_depth(92);
+        assert!(!mixer.is_voice_playing());
+        assert_eq!(mixer.voice_elapsed_secs(), None);
     }
 
     #[test]

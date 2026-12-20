@@ -576,12 +576,12 @@ fn print_pack_usage() {
            --include-lod <MODE>   Bake exterior world LOD into world_lod.oblod: none, standard (default, ~4-10 MiB), or high\n\
            --max-lod-blocks <N>   Override per-world level4 LOD block tile cap\n\
            --pack-sfx             Pack standalone SFX into .openbryo/sfx.obvox (default for mojave-all/all-worlds)\n\
-           --loose-sfx            Extract standalone SFX as loose WAV files (default for goodsprings/mojave-route)\n\
-           --max-archive-mb <N>   Optional max MiB per voices*.obvox/.oblip shard before rotating\n\
+           --loose-sfx            Extract standalone SFX as loose audio files (default for goodsprings/mojave-route)\n\
+           --max-archive-mb <N>   Max MiB per voice, lip, SFX or texture shard\n\
            --continue-on-cell-error  Log & skip failing cells instead of aborting\n\
-           --intro-video <FILE>   Optional intro video (e.g. FNVIntro.bik) to transcode into intro.obvid\n\
-           --include-videos <M>   Transcode Data/Video/: none, intro (default if present), or all\n\
-           --voice-budget-mb <N>  Voice pack budget in MiB (0 = unlimited up to 1.5 GiB guard)\n\
+           --intro-video <FILE>   Optional intro source to transcode, or an existing OBVID\n\
+           --include-videos <M>   Pack Data/Video/ BIK, BK2, OBVID and SRT: none, intro (default), all\n\
+           --voice-budget-mb <N>  Voice MiB (0 = all loaded voice types, up to 1.5 GiB)\n\
            --radio-mode <MODE>    Radio tracks: compact (default, 3 tracks) or all (_mono.mp3)\n\
            --pbr-maps <MODE>      Auxiliary PBR maps: none, glow (default), or all (+ normal/env masks)\n\
            --esm <FILE.esm>       Override master ESM path while reading BSAs/Sound/Music from --input\n\

@@ -5652,10 +5652,7 @@ fn resolve_weapon_fire_wav(vfs: &Vfs, esm: &EsmIndex, rpg: &RpgState) -> String 
         if let Some(weap) = esm.weapons.get(&wid) {
             if let Some(sid) = weap.fire_sound_id {
                 if let Some(soun) = esm.sounds.get(&sid) {
-                    if soun.filename.ends_with(".wav") && vfs.exists(&soun.filename) {
-                        return soun.filename.clone();
-                    }
-                    if let Some(found) = vfs.find_first_with_prefix(&soun.filename, ".wav") {
+                    if let Some(found) = vfs.sound_variants(&soun.filename, 1).pop() {
                         return found;
                     }
                 }
@@ -5675,23 +5672,13 @@ fn resolve_weapon_impact_wav(
 ) -> Option<String> {
     let wid = rpg.equipped_weapon?;
     let path = esm.resolve_weapon_impact_sound(wid, material_idx)?;
-    if path.ends_with(".wav") && vfs.exists(path) {
-        Some(path.to_string())
-    } else {
-        vfs.find_first_with_prefix(path, ".wav")
-    }
+    vfs.sound_variants(path, 1).pop()
 }
 
 fn resolve_sfx_fallback(vfs: &Vfs, candidates: &[&str]) -> Option<String> {
-    for &c in candidates {
-        if c.ends_with(".wav") && vfs.exists(c) {
-            return Some(c.to_string());
-        }
-        if let Some(found) = vfs.find_first_with_prefix(c, ".wav") {
-            return Some(found);
-        }
-    }
-    None
+    candidates
+        .iter()
+        .find_map(|c| vfs.sound_variants(c, 1).pop())
 }
 
 fn run_headless_stats(
@@ -6163,8 +6150,7 @@ fn play_dialogue_voice_line(
                     vfs,
                     Some(&clip.samples),
                 );
-                audio.play_voice_clip(clip, 1.0);
-                audio.set_voice_lip_track(lip);
+                audio.play_dialogue_clip(clip, lip, info_id, resp_num);
                 return true;
             }
         }
@@ -6298,9 +6284,8 @@ fn dispatch_scene_speech(
 ) {
     let mut dur = sp.duration_secs;
     if let Some(clip_dur) = play_scene_speech_voice(&sp, esm, packed, vfs, audio) {
-        dur = director
-            .extend_current_speech_duration(sp.info_form_id, sp.response_num, clip_dur + 0.15)
-            .max(dur);
+        dur = clip_dur + 0.15;
+        director.sync_speech_audio(sp.info_form_id, sp.response_num, dur);
     }
     *ambient_subtitle = Some((sp.speaker_name, sp.text, now + dur as f64));
 }
@@ -8917,13 +8902,12 @@ fn main() {
                                 if args.no_intro {
                                     start_new_game_now = true;
                                 } else {
-                                    let vid_path = packed
-                                        .as_ref()
-                                        .and_then(|p| p.video_path("FNVIntro.bik"))
-                                        .or_else(|| {
-                                            let p = args.data_dir.join(".openbryo/intro.obvid");
-                                            p.is_file().then_some(p)
-                                        });
+                                    let vid_path = resolve_cutscene_video_path(
+                                        "FNVIntro.bik",
+                                        packed.as_ref(),
+                                        &args.data_dir,
+                                        &mut logged_missing_binks,
+                                    );
                                     if let Some(mut vid) = vid_path
                                         .as_deref()
                                         .and_then(|p| IntroVideoState::try_open_with_lang(p, lang.is_zh()))
@@ -10064,6 +10048,14 @@ fn main() {
                         .clamp(-45.0, 45.0);
                         let focus_boost = (rt.lip_pose.jaw_open * 0.65).clamp(0.0, 0.8);
                         aim_fov += ((tgt.cam_fov_deg - focus_boost) - aim_fov) * (dt * 7.5).min(1.0);
+                    }
+                }
+                if let Some(finished) = audio.take_finished_dialogue() {
+                    let current = sess.current_voice_line().map(|(_, _, id, n)| (id, n));
+                    if !nav_accept && !nav_back && dialogue_text_page == 0 && !nav_page_down
+                        && current == Some(finished) && sess.advance_page()
+                    {
+                        play_dialogue_voice_line(sess, &esm, packed.as_ref(), &vfs, &mut audio);
                     }
                 }
                 let cur_dlg_key = (sess.current_info_id, sess.current_page);
@@ -18750,8 +18742,13 @@ fn main() {
                 &mut rt.speaking_phase,
             );
             if is_speaking {
-                let mut pose = audio.sample_voice_lip_pose(rt.speaking_phase);
-                if !pose.active {
+                let primary = dialogue_speaking_idx.map_or(
+                    director_speaker_ref == Some(actor.form_id), |speaker| speaker == i,
+                );
+                let mut pose = LipPose::default();
+                if primary && audio.active_lip_track().is_some() {
+                    pose = audio.sample_voice_lip_pose(rt.speaking_phase);
+                } else {
                     let p = rt.speaking_phase;
                     pose.jaw_open = ((p * 8.2).sin().abs() * 0.62 * rt.speaking_level).clamp(0.0, 1.0);
                     pose.lip_round = ((p * 4.7).cos().abs() * 0.30 * rt.speaking_level).clamp(0.0, 1.0);
@@ -18759,15 +18756,16 @@ fn main() {
                     pose.active = rt.speaking_level > 0.05;
                 }
                 pose.blink = pose.blink.max(periodic_eye_blink(anim_clock, actor.phase));
-                rt.lip_pose = pose;
+                rt.lip_pose = rt.lip_pose.approach(pose, dt);
             } else if rt.is_alive_active() && !actor.is_creature {
                 // Gate non-speaking eye blinks to nearby NPCs (< 520u) so distant NPCs stay 100% on GPU skinning!
                 let dist_sq = rt.pos.sub(player.eye_pos()).length_sq();
                 if dist_sq < 520.0 * 520.0 {
-                    rt.lip_pose = LipPose {
+                    let rest = LipPose {
                         blink: periodic_eye_blink(anim_clock, actor.phase),
                         ..LipPose::default()
                     };
+                    rt.lip_pose = rt.lip_pose.approach(rest, dt);
                     // Subtle organic idle micro-gaze drift (±3.5° yaw, ±1.5° pitch) when not tracking the player.
                     if matches!(
                         rt.state,

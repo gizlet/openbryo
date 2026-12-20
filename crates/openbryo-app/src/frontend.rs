@@ -562,12 +562,16 @@ impl IntroVideoState {
         if self.finished {
             return true;
         }
-        if let Some(ae) = audio_elapsed {
-            if ae.is_finite() && ae >= 0.0 {
-                self.elapsed = self.elapsed.max(ae);
-            } else {
-                self.elapsed += dt.max(0.0);
-            }
+        // The exclusive voice channel may still be playing dialogue when a silent
+        // movie starts. Only an embedded soundtrack owns that channel's clock.
+        let embedded = matches!(
+            self.audio_kind(),
+            ObvidAudioKind::EmbeddedOgg | ObvidAudioKind::EmbeddedWav
+        );
+        if let Some(ae) =
+            audio_elapsed.filter(|t| embedded && !self.mute_audio && t.is_finite() && *t >= 0.0)
+        {
+            self.elapsed = self.elapsed.max(ae);
         } else {
             self.elapsed += dt.max(0.0);
         }
