@@ -607,6 +607,7 @@ impl Pilot {
                     && dist(a.pos, w.player.foot_pos) < 430.
             });
         let sneak = crawl
+            || republic::stealth_assignment(v, q)
             || (q.edid == "VMQ01"
                 && active(v, id, 34)
                 && w.scene.is_interior
