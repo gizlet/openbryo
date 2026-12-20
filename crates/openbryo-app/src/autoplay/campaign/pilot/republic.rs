@@ -16,9 +16,11 @@ const CANYON: u32 = 0x000c_df53;
 const KHANS: u32 = 0x0013_d90d;
 const REGIS: u32 = 0x0014_0e73;
 const PAPA: u32 = 0x0014_0e54;
-const MOORE: u32 = 0x0012_06fe;
+const JACK: u32 = 0x0014_0e6c;
+const MELISSA: u32 = 0x000e_5e51;
+pub(super) const LOCKER: u32 = 0x0013_e65c;
+pub(super) const JOURNAL: u32 = 0x0014_4eb6;
 const CABIN_EXIT: u32 = 0x0013_e603;
-const ELEVATOR: u32 = 0x0013_151c;
 
 // Offsets from the map markers for Boulder City, Ranger Station Delta
 // and Hoover Dam. Steer along the road, including on the narrow bridge.
@@ -104,7 +106,8 @@ fn landmark(esm: &crate::EsmIndex, id: u32) -> Result<Vec3, String> {
 pub(super) struct Road {
     dam: Option<usize>,
     west: Option<usize>,
-    assignment: Option<(i32, i32)>,
+    assignment: Option<i32>,
+    discussion: Option<(i32, i32, u32, i32)>,
     room: Option<(u32, bool)>,
     dose: Option<u32>,
 }
@@ -154,56 +157,25 @@ impl Road {
         let eligible = v.rpg.eligible_quest_targets(v.esm, o, w.scene.cell_form_id);
         let approach = |id| target(v, id, false, false).map(|(g, _)| (id, g));
         let khans = o.index == 20 && eligible.contains(&KHANS);
-        let assignment = if khans {
-            let side = v
-                .esm
-                .find_quest_by_edid("VMS45")
-                .ok_or("Missing Red Rock assignment")?;
-            [90, 70, 80]
-                .into_iter()
-                .find(|&index| active(v, side.form_id, index))
-                .unwrap_or_default()
-        } else {
-            0
-        };
-        if self.assignment != Some((o.index, assignment)) {
-            self.assignment = Some((o.index, assignment));
+        if self.assignment != Some(o.index) {
+            self.assignment = Some(o.index);
             self.dam = None;
             self.west = None;
             println!(
-                "[route] VMQ05 objective={} Great Khans={assignment} health={} ammo={:?}",
+                "[route] VMQ05 objective={} health={} ammo={:?}",
                 o.index,
                 v.rpg.hp,
                 v.rpg.equipped_weapon_ammo_status(v.esm)
             );
         }
-        let side_target = || {
-            let id = if assignment == 70 { PAPA } else { REGIS };
-            target(v, id, assignment == 70, false).map(|(g, _)| (id, g))
-        };
-        if assignment == 70 {
-            let task = v
-                .esm
-                .find_quest_by_edid("VMS45")
-                .and_then(|s| s.objectives.iter().find(|o| o.index == 70))
-                .ok_or("Missing Red Rock target")?;
-            if !v
-                .rpg
-                .eligible_quest_targets(v.esm, task, w.scene.cell_form_id)
-                .contains(&PAPA)
-            {
-                return Err("No eligible Red Rock objective 70 target".into());
-            }
-        }
-        let westbound = khans && assignment != 80;
-        let eastbound = assignment == 80
-            || matches!(
-                o.index,
-                10 | 25 | 26 | 35 | 36 | 45 | 55 | 56 | 65 | 66 | 70
-            );
+        let westbound = khans;
+        let eastbound = matches!(
+            o.index,
+            10 | 25 | 26 | 35 | 36 | 45 | 55 | 56 | 65 | 66 | 70
+        );
         if westbound {
             // Retrace the elevator and observation deck from the upstairs
-            // offices before heading west to ask the second-in-command.
+            // offices before heading west to discuss the Legion alliance.
             for id in [0x0013_3175, 0x0013_0de1, 0x0013_151a] {
                 if w.scene.doors.iter().any(|d| d.form_id == id) {
                     return Ok(approach(id));
@@ -213,45 +185,19 @@ impl Road {
         if eastbound && w.scene.doors.iter().any(|d| d.form_id == CABIN_EXIT) {
             return Ok(approach(CABIN_EXIT));
         }
-        if assignment == 80 && w.scene.doors.iter().any(|d| d.form_id == ELEVATOR) {
-            return Ok(approach(ELEVATOR));
-        }
         if w.scene.is_interior || w.world_edid != "WastelandNV" {
-            return Ok(if westbound {
-                side_target()
-            } else if assignment == 80 {
-                approach(MOORE)
-            } else {
-                None
-            });
+            return if khans { self.persuasion(v) } else { Ok(None) };
         }
-        let (route, state, start, label) = if assignment == 70 {
-            // Red Rock was discovered on the first visit. Rejoin the same
-            // walking path above the tents after using the Data menu.
-            let ascent = WEST_ROAD
-                .iter()
-                .position(|&(id, dx, _)| id == CANYON && dx < 2000.)
-                .ok_or("Missing Red Rock ascent")?;
-            (&WEST_ROAD[ascent..], &mut self.west, CANYON, "canyon")
-        } else if westbound {
+        let (route, state, start, label) = if westbound {
             (WEST_ROAD, &mut self.west, CAMP, "Red Rock")
-        } else if eastbound && (eligible.contains(&DECK) || assignment == 80) {
+        } else if eastbound && eligible.contains(&DECK) {
             (DAM_ROAD, &mut self.dam, CITY, "dam")
         } else {
             return Ok(None);
         };
         let foot = w.player.foot_pos;
-        let next = || {
-            if westbound {
-                side_target()
-            } else if assignment == 80 {
-                approach(DECK)
-            } else {
-                None
-            }
-        };
         if state.is_none() && dist(foot, landmark(v.esm, start)?) > 2200. {
-            return Ok(next());
+            return Ok(if khans { approach(PAPA) } else { None });
         }
         let leg = state.get_or_insert(0);
         while let Some(&(id, dx, dy)) = route.get(*leg) {
@@ -266,22 +212,93 @@ impl Road {
             );
             *leg += 1;
         }
-        Ok(next())
+        if khans {
+            self.persuasion(v)
+        } else {
+            Ok(None)
+        }
+    }
+
+    // The cabin's front exit starts Regis's offer only after Papa explains
+    // the alliance. Listen to the offer, then gather three distinct votes.
+    fn persuasion(&mut self, v: &View<'_>) -> Result<Option<(u32, Goal)>, String> {
+        use openbryo_world::script::get_quest_var;
+        let w = v.world.ok_or("Missing Red Rock world")?;
+        let side = v
+            .esm
+            .find_quest_by_edid("VMS45")
+            .ok_or("Missing Oh My Papa")?;
+        let id = side.form_id;
+        if v.rpg.failed_quests.contains(&id) || v.rpg.dead_actors.contains(&PAPA) {
+            return Err("Red Rock persuasion no longer available".into());
+        }
+        let approach = |who| target(v, who, false, false).map(|(g, _)| (who, g));
+        let var =
+            |s| get_quest_var(v.esm, v.rpg, id, s).ok_or_else(|| format!("Missing VMS45.{s}"));
+        let talk = var("RegisCaesarTalk")? as i32;
+        let votes = var("NumObjectivesComplete")? as i32;
+        let journal = v.rpg.item_count(JOURNAL);
+        let step = [55, 65, 60, 30, 40, 35]
+            .into_iter()
+            .find(|&o| active(v, id, o))
+            .unwrap_or_default();
+        if self.discussion != Some((step, talk, journal, votes)) {
+            self.discussion = Some((step, talk, journal, votes));
+            println!("[route] VMS45 stage={} task={step} offer={talk} votes={votes} journal={journal} speech={}",v.rpg.quest_stage(id),v.rpg.skill(crate::Skill::Speech));
+        }
+        let inside = w.scene.doors.iter().any(|d| d.form_id == CABIN_EXIT);
+        if step == 0 {
+            return match talk {
+                0 => Ok(approach(PAPA)),
+                1 if inside => Ok(approach(CABIN_EXIT)),
+                1 | 2 => Ok(Some((REGIS, Goal::Reach(w.player.foot_pos)))),
+                _ => Err(format!("No available Regis offer, talk={talk}")),
+            };
+        }
+        let who = match step {
+            55 | 65 => PAPA,
+            60 | 35 if journal == 0 => LOCKER,
+            30 => JACK,
+            40 => MELISSA,
+            _ => {
+                return Err(format!(
+                    "VMS45 missing next task after journal, step={step}"
+                ))
+            }
+        };
+        let o = side
+            .objectives
+            .iter()
+            .find(|o| o.index == step)
+            .ok_or("Missing VMS45 objective")?;
+        if !v
+            .rpg
+            .eligible_quest_targets(v.esm, o, w.scene.cell_form_id)
+            .contains(&who)
+        {
+            return Err(format!(
+                "VMS45 task {step} no eligible marker for {who:08X}"
+            ));
+        }
+        if inside && matches!(who, JACK | MELISSA) {
+            return Ok(approach(CABIN_EXIT));
+        }
+        if who == LOCKER && !inside {
+            return Ok(approach(0x0013_e64b));
+        }
+        Ok(approach(who))
     }
 }
 
-pub(super) fn stealth_assignment(v: &View<'_>, q: &QuestRecord) -> bool {
-    if q.edid != "VMQ05" || !active(v, q.form_id, 20) {
-        return false;
-    }
-    let Some(w) = v.world else { return false };
-    w.scene.doors.iter().any(|d| d.form_id == CABIN_EXIT)
+pub(super) fn looking_for_journal(v: &View<'_>, q: &QuestRecord) -> bool {
+    q.edid == "VMQ05"
+        && active(v, q.form_id, 20)
+        && v.rpg.item_count(JOURNAL) == 0
         && v.esm
             .find_quest_by_edid("VMS45")
-            .is_some_and(|s| active(v, s.form_id, 70))
-        && w.runtimes
-            .iter()
-            .any(|rt| rt.form_id == PAPA && rt.is_alive_active())
+            .is_some_and(|s| active(v, s.form_id, 60))
+        && v.world
+            .is_some_and(|w| w.scene.containers.iter().any(|c| c.form_id == LOCKER))
 }
 
 pub(super) fn return_marker(v: &View<'_>, id: u32, goal: Goal) -> Option<u32> {
@@ -291,8 +308,8 @@ pub(super) fn return_marker(v: &View<'_>, id: u32, goal: Goal) -> Option<u32> {
     }
     match (id, goal) {
         (DECK, Goal::Reach(pos)) if dist(w.player.foot_pos, pos) > 22000. => Some(CITY),
-        (PAPA, Goal::Reach(_)) if w.player.foot_pos.x > 0. => Some(CANYON),
-        (REGIS, Goal::Reach(_)) if w.player.foot_pos.x > 0. => Some(CAMP),
+        (PAPA, Goal::Reach(_)) if w.player.foot_pos.x > 0. => Some(CAMP),
+        (PAPA, Goal::Reach(_)) if w.player.foot_pos.y < 50000. => Some(CANYON),
         _ => None,
     }
 }
@@ -302,12 +319,23 @@ pub(super) fn priority(topic: &str) -> u8 {
         "VFreeformHooverDamVHDColonelMooreTopic002"
         | "VFreeformHooverDamVHDColonelMooreTopic004"
         | "VFreeformHooverDamVHDColonelMooreTopic009"
-        | "VFreeformHooverDamVHDColonelMooreTopic070"
-        | "VFreeformHooverDamVHDColonelMooreTopic067"
-        | "VMS45VHDColonelMooreTopic003"
-        | "VMS45VHDColonelMooreTopic004"
-        | "RegisNCR"
-        | "VMS45VRRCKarlTopic005" => 15,
+        | "VFreeformHooverDamVHDColonelMooreTopic062"
+        | "VFreeformHooverDamVHDColonelMooreTopic012"
+        | "VFreeformHooverDamVHDColonelMooreTopic011"
+        | "PapaKhanCaesar"
+        | "VMS45VRRCPapaKhanTopic000"
+        | "VMS45VRRCRegisTopic001"
+        | "VMS45VRRCRegisTopic003"
+        | "VMS45VRRCRegisTopic008"
+        | "VMS45VRRCRegisTopic012"
+        | "PapaKhanKarlDisgrace"
+        | "JackCaesar"
+        | "VMS45VRRCJackTopic000"
+        | "MelissaCaesar"
+        | "VMS45QJMelissaTopic000"
+        | "VMS45QJMelissaTopic001"
+        | "VMS45VRRCPapaKhanTopic003"
+        | "VMS45VRRCPapaKhanTopic004" => 15,
         _ => 0,
     }
 }
@@ -326,7 +354,8 @@ pub(super) fn check(esm: &crate::EsmIndex) {
     }
     let db = esm.dialogue();
     for id in [
-        0x136dc7, 0x136dd0, 0x136db6, 0x144eb1, 0x144ea9, 0x15c411, 0x15a7a7, 0x15a7ae, 0x15a7ab,
+        0x136dc7, 0x136dd0, 0x136db6, 0x144666, 0x144653, 0x14465e, 0x14465f, 0x144668, 0x144661,
+        0x144ea0, 0x14466b, 0x14466f, 0x14464d, 0x14464f, 0x144662, 0x144ea7, 0x14464c,
     ] {
         let reply = db.infos.iter().find(|i| i.form_id == id).unwrap();
         let topic = &db.topics[&reply.dial_id];
@@ -334,7 +363,15 @@ pub(super) fn check(esm: &crate::EsmIndex) {
     }
     assert!(esm.persistent_actors.contains_key(&REGIS));
     let side = esm.find_quest_by_edid("VMS45").unwrap();
-    for (step, id) in [(80, MOORE), (70, PAPA), (90, REGIS)] {
+    for (step, id) in [
+        (10, PAPA),
+        (20, REGIS),
+        (60, LOCKER),
+        (65, PAPA),
+        (30, JACK),
+        (40, MELISSA),
+        (55, PAPA),
+    ] {
         assert!(side
             .objectives
             .iter()

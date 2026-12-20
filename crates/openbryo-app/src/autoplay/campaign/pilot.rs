@@ -411,6 +411,24 @@ impl Pilot {
                         (id, v.rpg.container_contents.get(&id))
                     }
                 };
+                if rid == republic::LOCKER && v.esm.quests[&id].edid == "VMQ05" {
+                    if !self.goal.is_some_and(|(_, _, target)| target == rid)
+                        || loot.active_pane != 0
+                        || v.rpg.item_count(republic::JOURNAL) != 0
+                    {
+                        return Ok(Some(InputFrame::press(CONTROLLER_BUTTON_B)));
+                    }
+                    let journal = items
+                        .and_then(|list| {
+                            list.iter()
+                                .position(|i| i.form_id == republic::JOURNAL && i.count > 0)
+                        })
+                        .ok_or("Karl's journal is missing from the footlocker")?;
+                    if loot.selected == journal {
+                        println!("[route] take journal from {rid:08X} row={journal}");
+                    }
+                    return Ok(Some(row(loot.selected, journal, CONTROLLER_BUTTON_A)));
+                }
                 let take = self.goal.is_some_and(|(_, _, target)| target == rid)
                     && loot.active_pane == 0
                     && items.is_some_and(|list| !list.is_empty());
@@ -605,7 +623,7 @@ impl Pilot {
                     && dist(a.pos, w.player.foot_pos) < 430.
             });
         let sneak = crawl
-            || republic::stealth_assignment(v, q)
+            || republic::looking_for_journal(v, q)
             || (q.edid == "VMQ01"
                 && active(v, id, 34)
                 && w.scene.is_interior
