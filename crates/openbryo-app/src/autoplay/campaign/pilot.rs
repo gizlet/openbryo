@@ -211,6 +211,9 @@ impl Pilot {
                 return Ok(Some(InputFrame::press(CONTROLLER_BUTTON_B)));
             }
             AppOverlay::Dialogue(s) => return conversation(v, plan, id, s).map(Some),
+            AppOverlay::MessageBox(m) if v.esm.quests[&id].edid == "VMS23" => {
+                return Ok(self.goal.and_then(|(_, _, rid)| nellis::prompt(v, rid, m)));
+            }
             AppOverlay::PipBoy(pb) if self.heal_item.is_some() || self.equip_item.is_some() => {
                 if pb.tab != crate::PipBoyTab::Items {
                     return Ok(Some(InputFrame::press(CONTROLLER_BUTTON_RIGHTSHOULDER)));
