@@ -24,7 +24,31 @@ const COVE_ROAD: [u32; 7] = [
     0x12b3c7,
 ];
 
-pub(super) fn to_cove(v: &View<'_>, q: &QuestRecord) -> bool {
+pub(super) const FERRYMAN: u32 = 0x12fcb4;
+const FORT_REGION: u32 = 0x1375e1;
+
+fn gate_slot(esm: &crate::EsmIndex) -> Option<u16> {
+    let script = esm.resolve_object_script(esm.persistent_actors.get(&FERRYMAN)?.base_id)?;
+    esm.scripts.get(&script)?.find_var_index("iGate")
+}
+
+// The dock at the Fort and the dock at Cottonwood share a worldspace. Two
+// routes keep the same objective until the player actually obtains the chip.
+fn arrived_at_fort(v: &View<'_>) -> bool {
+    if gate_slot(v.esm).and_then(|slot| v.rpg.script_locals.get(&(FERRYMAN, slot))) == Some(&1.0) {
+        return true;
+    }
+    let Some(w) = v.world else { return false };
+    openbryo_formats::esm::player_in_region(
+        v.esm,
+        FORT_REGION,
+        w.scene.is_interior,
+        v.esm.find_world(&w.world_edid).map(|world| world.form_id),
+        w.player.foot_pos.to_array(),
+    ) == Some(true)
+}
+
+pub(super) fn seeking_fort(v: &View<'_>, q: &QuestRecord) -> bool {
     let objective = match q.edid.as_str() {
         "VMQ02" => 1,
         "VMQYesMan01" => 15,
@@ -32,6 +56,10 @@ pub(super) fn to_cove(v: &View<'_>, q: &QuestRecord) -> bool {
         _ => return false,
     };
     active(v, q.form_id, objective)
+}
+
+pub(super) fn to_cove(v: &View<'_>, q: &QuestRecord) -> bool {
+    seeking_fort(v, q) && !arrived_at_fort(v)
 }
 
 fn caravan(
@@ -329,8 +357,8 @@ impl Pilot {
                 }
                 // On the first trip the ferryman starts the crossing quest.
                 // The boat itself need not be enabled until the boatman accepts.
-                if let Some((goal, _)) = target(v, 0x12fcb4, false, false) {
-                    return Ok(Some((0x12fcb4, goal)));
+                if let Some((goal, _)) = target(v, FERRYMAN, false, false) {
+                    return Ok(Some((FERRYMAN, goal)));
                 }
             } else if let Some(legion) = v.esm.find_quest_by_edid("VMQ02") {
                 // Marker 1 contains the three gate placements for leaving the
@@ -352,7 +380,16 @@ impl Pilot {
         // The Legion invitation happens on leaving the Tops. The distant barge
         // has no reachable quest marker inside Benny's suite. Take the regular
         // Strip exit, then speak to the emissary the exit script enabled.
-        if q.edid == "VMQ02" && v.rpg.quest_stage(id) == 0 && v.quest_done("VMQTops") {
+        let needs_invitation = match q.edid.as_str() {
+            "VMQ02" => v.rpg.quest_stage(id) == 0 && !active(v, id, 1),
+            "VMQYesMan01" if to_cove(v, q) => {
+                v.esm.find_quest_by_edid("VMQ02").is_some_and(|legion| {
+                    v.rpg.quest_stage(legion.form_id) == 0 && !active(v, legion.form_id, 1)
+                })
+            }
+            _ => false,
+        };
+        if needs_invitation && v.quest_done("VMQTops") {
             if w.scene.is_interior {
                 let exit = v
                     .esm
@@ -731,7 +768,13 @@ pub(super) fn check_strip_gates(esm: &crate::EsmIndex) {
             "missing road marker {marker:08x}"
         );
     }
-    let ferryman = &esm.persistent_actors[&0x12fcb4];
+    let ferryman = &esm.persistent_actors[&FERRYMAN];
+    assert!(gate_slot(esm).is_some());
+    let world = Some(esm.find_world("WastelandNV").unwrap().form_id);
+    let in_fort =
+        |pos| openbryo_formats::esm::player_in_region(esm, FORT_REGION, false, world, pos);
+    assert_eq!(in_fort(ferryman.home_pos), Some(false));
+    assert_eq!(in_fort(esm.persistent_positions[&0x129539]), Some(true));
     let crossing = esm.find_quest_by_edid("vCCmovetothefort").unwrap();
     let db = esm.dialogue();
     for reply in [0x133030, 0x13a675] {

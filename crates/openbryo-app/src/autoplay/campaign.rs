@@ -554,12 +554,19 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires a user-supplied FalloutNV.esm via OPENBRYO_DATA"]
+    #[ignore = "requires raw or standalone OPENBRYO_DATA with current campaign metadata"]
     fn route_metadata_resolves_in_the_user_data() {
         let path =
             std::path::PathBuf::from(std::env::var_os("OPENBRYO_DATA").expect("set OPENBRYO_DATA"));
+        if let Some(dataset) = openbryo_pack::runtime::PackedDataset::try_open(&path).unwrap() {
+            let esm = dataset.load_esm_index().unwrap();
+            verify_source_tables(&esm);
+            verify_routes(&esm);
+            return;
+        }
         let plugin = path.join("FalloutNV.esm");
         let esm = EsmIndex::open(&plugin).unwrap();
+        verify_source_tables(&esm);
         verify_routes(&esm);
         // Exercise paths, INFO conditions, scripts and quest records in the
         // packed representation too. This is a metadata check only.
@@ -567,6 +574,24 @@ mod tests {
         drop(esm);
         let decoded = openbryo_pack::obidx::decode_esm_index(&bytes, plugin).unwrap();
         verify_routes(&decoded);
+    }
+
+    // Standalone v35 stores these in separate files. An OBIDX round trip
+    // alone cannot prove that a particular installation contains them.
+    fn verify_source_tables(esm: &EsmIndex) {
+        assert_eq!(esm.door_bases.len(), esm.door_portals.len());
+        assert_eq!(esm.door_bases.get(&0x12858d), Some(&0x1287e7));
+        assert_eq!(esm.patrol.repeatable.get(&0x107db9), Some(&false));
+        for (marker, topic) in [
+            (0x107daf, 0x107470),
+            (0x107db0, 0x10746f),
+            (0x107db3, 0x10746c),
+            (0x107db6, 0x107469),
+        ] {
+            let script = esm.patrol.actions[&marker].script.as_ref().unwrap();
+            assert!(!script.bytecode.is_empty());
+            assert_eq!(script.refs, [0xff26c, 0x14, topic]);
+        }
     }
 
     fn verify_routes(esm: &EsmIndex) {
