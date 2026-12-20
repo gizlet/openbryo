@@ -55,6 +55,26 @@ fn capture(
 }
 
 impl Driver {
+    pub(crate) fn on_quit(
+        &mut self,
+        config: &Options,
+        v: View<'_>,
+        renderer: &mut Renderer,
+        hour: f32,
+    ) -> i32 {
+        let err = if self.recording_live() {
+            None
+        } else if self.tape.human
+            && self.tape.length == Some(self.frame)
+            && self.tape.outcome == Some(0)
+        {
+            self.tape.verify(self.frame, &v).err()
+        } else {
+            Some("Interrupted before completion".to_owned())
+        };
+        self.finish(config, err.as_deref(), v, renderer, hour)
+    }
+
     pub(crate) fn finish(
         &mut self,
         config: &Options,
@@ -116,15 +136,18 @@ impl Driver {
         let input_path = input.map_or_else(|| "null".into(), |p| quote(&p.to_string_lossy()));
         let mode = if config.replay.is_some() {
             "replay"
+        } else if self.tape.human {
+            "record"
         } else {
             "autoplay"
         };
+        let route = if self.tape.human { "live" } else { "ch1" };
         let report=format!(concat!(
-            "{{\"version\":1,\"route\":\"ch1\",\"mode\":\"{}\",\"pass\":{},\"result\":\"{}\",",
+            "{{\"version\":1,\"route\":\"{}\",\"mode\":\"{}\",\"pass\":{},\"result\":\"{}\",",
             "\"frame\":{},\"sim_t\":{},\"seed\":{},\"fixed_dt\":{},\"reason\":{},\"state_hash\":\"{:016x}\",",
             "{},\"quests\":{{{}}},\"maxima\":{},\"nav\":{{\"distance\":{},\"repaths\":{},\"recoveries\":{}}},",
             "\"input_path\":{},\"input_hash\":{},\"snapshot\":{},\"last_300_inputs\":[{}],\"ppm\":{}}}\n"
-        ),mode,code==0,result,frame,seconds,config.seed.unwrap(),dt,reason.map_or_else(||"null".into(),quote),hash,self.progress.evidence(),quests(&v),self.watch.maxima(),self.progress.distance,self.nav.repaths,self.nav.recoveries,input_path,input_hash,quote(&snapshot),recent,ppm);
+        ),route,mode,code==0,result,frame,seconds,config.seed.unwrap(),dt,reason.map_or_else(||"null".into(),quote),hash,self.progress.evidence(),quests(&v),self.watch.maxima(),self.progress.distance,self.nav.repaths,self.nav.recoveries,input_path,input_hash,quote(&snapshot),recent,ppm);
         if let Some(path) = &config.report {
             if let Err(e) = std::fs::write(path, report) {
                 eprintln!("Cannot write {}: {e}", path.display());

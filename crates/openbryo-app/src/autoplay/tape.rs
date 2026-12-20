@@ -1,7 +1,7 @@
 //! Versioned newline-delimited JSON. `[first,count]` denotes a run of idle
 //! samples. Pad rows are `[frame,lx,ly,rx,ry,lt,rt,buttons]`. Checkpoints refer
 //! to the state AFTER that frame. The final trailer also covers short sessions.
-use super::{InputFrame, View};
+use super::{live::Live, InputFrame, View};
 use crate::{CliArgs, RuntimeDiagTracker};
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -61,6 +61,24 @@ pub(super) fn state_hash(v: &View<'_>) -> u64 {
     dead.sort_unstable();
     let mut destroyed: Vec<_> = r.destroyed_refs.iter().copied().collect();
     destroyed.sort_unstable();
+    let mut failed: Vec<_> = r.failed_quests.iter().copied().collect();
+    failed.sort_unstable();
+    let mut stages: Vec<_> = r.completed_stages.iter().copied().collect();
+    stages.sort_unstable();
+    let mut globals: Vec<_> = r.globals.iter().map(|(&k, &v)| (k, v.to_bits())).collect();
+    globals.sort_unstable();
+    let mut inventory: Vec<_> = r
+        .inventory
+        .iter()
+        .map(|it| (it.form_id, it.count))
+        .collect();
+    inventory.sort_unstable();
+    let mut clips: Vec<_> = r.ammo_in_clip.iter().collect();
+    clips.sort_unstable();
+    let line = v
+        .world
+        .and_then(|w| w.director.current_scene_line.as_ref())
+        .map(|l| (l.topic_id, l.info_form_id, l.response_num));
     let location = v.world.map(|w| {
         let f = w.player.foot_pos;
         (
@@ -89,7 +107,8 @@ pub(super) fn state_hash(v: &View<'_>) -> u64 {
     mix(
         OFFSET,
         format!(
-            "{quests:?}{shown:?}{done:?}{location:?}{overlay}{detail}{dead:?}{destroyed:?}{:?}{}",
+            "{quests:?}{shown:?}{done:?}{location:?}{overlay}{detail}{dead:?}{destroyed:?}{failed:?}{stages:?}{globals:?}{line:?}{inventory:?}{clips:?}{:?}{:?}{:?}{}",
+            r.special,r.tag_skills,
             r.equipped_weapon,
             r.hp.round()
         )
@@ -151,6 +170,8 @@ pub(super) struct Tape {
     writer: Option<BufWriter<File>>,
     idle: u64,
     frames: BTreeMap<u64, InputFrame>,
+    human_frames: BTreeMap<u64, Live>,
+    pub human: bool,
     checkpoints: BTreeMap<u64, u64>,
     pub length: Option<u64>,
     pub outcome: Option<i32>,
@@ -201,10 +222,15 @@ impl Tape {
             }
             opts.step = Some(step);
             opts.seed = Some(seed);
-            return Self::decode(lines);
+            let human = number(&head, "human").unwrap_or("false") == "true";
+            if human && opts.ch1 {
+                return Err("A human recording cannot certify a gamepad route".into());
+            }
+            return Self::decode(lines, human);
         }
         let mut tape = Self::default();
         if let Some(path) = &opts.record {
+            tape.human = !opts.ch1;
             let mut writer = BufWriter::new(File::create(path).map_err(|e| e.to_string())?);
             let ver = option_env!("GIT_SHA").unwrap_or("unknown");
             let argv = std::env::args()
@@ -212,14 +238,20 @@ impl Tape {
                 .map(|s| quote(&s))
                 .collect::<Vec<_>>()
                 .join(",");
-            writeln!(writer,r#"{{"version":1,"git_sha":{},"pack_manifest_hash":{pack_hash},"esm_hash":{data_hash},"seed":{},"fixed_dt":{},"args":[{argv}]}}"#,quote(ver),opts.seed.unwrap(),opts.step.unwrap()).map_err(|e|e.to_string())?;
+            writeln!(writer,r#"{{"version":1,"git_sha":{},"pack_manifest_hash":{pack_hash},"esm_hash":{data_hash},"seed":{},"fixed_dt":{},"human":{},"args":[{argv}]}}"#,quote(ver),opts.seed.unwrap(),opts.step.unwrap(),tape.human).map_err(|e|e.to_string())?;
             tape.writer = Some(writer);
         }
         Ok(tape)
     }
 
-    fn decode(lines: impl Iterator<Item = std::io::Result<String>>) -> Result<Self, String> {
-        let mut tape = Self::default();
+    fn decode(
+        lines: impl Iterator<Item = std::io::Result<String>>,
+        human: bool,
+    ) -> Result<Self, String> {
+        let mut tape = Self {
+            human,
+            ..Self::default()
+        };
         let mut count = 0u64;
         for line in lines {
             let row = line.map_err(|e| e.to_string())?;
@@ -263,7 +295,13 @@ impl Tape {
                 }
                 count = count.checked_add(idle).ok_or("Replay length overflow")?;
             } else {
-                tape.frames.insert(n, parse_frame(&v)?);
+                if v.len() > 8 && human {
+                    let events = Live::decode(&v[8..]).ok_or("Malformed SDL input")?;
+                    tape.human_frames.insert(n, events);
+                    tape.frames.insert(n, parse_frame(&v[..8])?);
+                } else {
+                    tape.frames.insert(n, parse_frame(&v)?);
+                }
                 count = n;
             }
         }
@@ -280,16 +318,32 @@ impl Tape {
     pub(super) fn take(&mut self, n: u64) -> InputFrame {
         self.frames.remove(&n).unwrap_or_default()
     }
-    pub(super) fn record(&mut self, n: u64, pad: InputFrame) -> Result<(), String> {
+    pub(super) fn take_human(&mut self, n: u64) -> Live {
+        self.human_frames.remove(&n).unwrap_or_default()
+    }
+    pub(super) fn record(
+        &mut self,
+        n: u64,
+        pad: InputFrame,
+        events: Option<&Live>,
+    ) -> Result<(), String> {
         if self.writer.is_none() {
             return Ok(());
         }
-        if pad == InputFrame::default() {
+        let extra = events.filter(|e| !e.events.is_empty() || !e.keys.is_empty());
+        if pad == InputFrame::default() && extra.is_none() {
             self.idle += 1;
             return Ok(());
         }
         self.flush_idle(n - 1)?;
-        writeln!(self.writer.as_mut().unwrap(), "{}", pad_row(n, pad)).map_err(|e| e.to_string())
+        let mut row = pad_row(n, pad);
+        if let Some(extra) = extra {
+            row.pop();
+            row.push(',');
+            row.push_str(&extra.encode());
+            row.push(']');
+        }
+        writeln!(self.writer.as_mut().unwrap(), "{row}").map_err(|e| e.to_string())
     }
     fn flush_idle(&mut self, n: u64) -> Result<(), String> {
         if let Some(out) = &mut self.writer {
@@ -337,7 +391,7 @@ mod tests {
     use super::*;
 
     fn decode(s: &str) -> Result<Tape, String> {
-        Tape::decode(s.lines().map(|s| Ok(s.into())))
+        Tape::decode(s.lines().map(|s| Ok(s.into())), false)
     }
     #[test]
     fn controller_samples_and_idle_runs_round_trip() {

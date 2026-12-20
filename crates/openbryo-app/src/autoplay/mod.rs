@@ -4,6 +4,7 @@ mod combat;
 mod goals;
 pub mod input;
 mod invariants;
+mod live;
 mod nav;
 mod progress;
 mod report;
@@ -27,9 +28,8 @@ pub(crate) struct Options {
 
 pub(crate) fn prepare(args: &mut CliArgs) -> Result<Option<Driver>, String> {
     let opts = &args.autoplay;
-    if !opts.ch1 && opts.replay.is_none() {
-        if opts.record.is_some()
-            || opts.seed.is_some()
+    if !opts.ch1 && opts.replay.is_none() && opts.record.is_none() {
+        if opts.seed.is_some()
             || opts.timeout.is_some()
             || opts.report.is_some()
             || opts.step.is_some()
@@ -75,7 +75,9 @@ pub(crate) fn prepare(args: &mut CliArgs) -> Result<Option<Driver>, String> {
         return Err("Invalid replay step".into());
     }
     args.title_screen = true;
-    args.enable_audio = false;
+    if !tape.human || args.autoplay.replay.is_some() {
+        args.enable_audio = false;
+    }
     let root = args.save_dir.take().unwrap_or_else(std::env::temp_dir);
     let dir = root.join(format!(
         "openbryo-{}-{}",
@@ -130,6 +132,7 @@ impl View<'_> {
 #[derive(Default)]
 pub(crate) struct Driver {
     frame: u64,
+    sampled: Option<std::time::Instant>,
     tape: tape::Tape,
     history: std::collections::VecDeque<(u64, InputFrame)>,
     ui: ui::Menus,
@@ -144,10 +147,15 @@ pub(crate) struct Driver {
 }
 
 impl Driver {
+    pub(crate) fn recording_live(&self) -> bool {
+        self.tape.human && self.tape.length.is_none()
+    }
+
     pub(crate) fn advance(
         &mut self,
         config: &Options,
         input: &mut InputHub,
+        window: &crate::SdlWindow,
         view: View<'_>,
     ) -> Result<Option<bool>, String> {
         let dt = config.step.unwrap_or(1.0 / 30.0);
@@ -158,6 +166,54 @@ impl Driver {
             println!("[play] f={} t={elapsed:.2} {}", self.frame, view.snapshot());
         }
         self.tape.verify(self.frame, &view)?;
+        if self.tape.human {
+            if self.tape.length == Some(self.frame) {
+                return if self.tape.outcome == Some(0) {
+                    Ok(None)
+                } else {
+                    Err("Unsuccessful recorded session".into())
+                };
+            }
+            if config.timeout.is_some_and(|limit| elapsed >= limit) {
+                return Err("Timeout".into());
+            }
+            let live = self.recording_live();
+            let n = self.frame + 1;
+            let (pad, mut events) = if live {
+                if let Some(sampled) = self.sampled {
+                    let remaining =
+                        std::time::Duration::from_secs_f64(dt).saturating_sub(sampled.elapsed());
+                    window.delay_ms(remaining.as_millis() as u32);
+                }
+                self.sampled = Some(std::time::Instant::now());
+                live::Live::capture(window)
+            } else {
+                (self.tape.take(n), self.tape.take_human(n))
+            };
+            if pad.held(crate::CONTROLLER_BUTTON_BACK) && pad.held(crate::CONTROLLER_BUTTON_START)
+                || events.events.contains(&crate::SdlEvent::Quit)
+            {
+                return if live {
+                    Ok(None)
+                } else {
+                    Err("Premature quit in recording".into())
+                };
+            }
+            if !live {
+                events.events.retain(|e| {
+                    !matches!(
+                        e,
+                        crate::SdlEvent::ControllerAdded { .. }
+                            | crate::SdlEvent::ControllerRemoved { .. }
+                    )
+                });
+            }
+            self.tape.record(n, pad, Some(&events))?;
+            input.set_human(pad, events, live);
+            self.frame = n;
+            input.sim_time = Some(n as f64 * dt);
+            return Ok(Some(live || config.present > 0 && n % config.present == 0));
+        }
         self.watch.check(&view, self.previous, dt as f32)?;
         let chapter_done = self
             .progress
@@ -186,7 +242,7 @@ impl Driver {
         } else {
             self.decide(&view, dt as f32)?
         };
-        self.tape.record(self.frame + 1, next)?;
+        self.tape.record(self.frame + 1, next, None)?;
         self.frame += 1;
         self.previous = next;
         if self.history.len() == 300 {

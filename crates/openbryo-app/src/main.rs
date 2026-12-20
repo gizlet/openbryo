@@ -870,7 +870,7 @@ fn print_usage() {
            --autoplay-timeout <S>  Hard limit in simulation seconds (default 2400)\n\
            --autoplay-present <N>  Present every N frames (default 0)\n\
            --autoplay-report <P>   Write JSON results, including evidence on failure\n\
-           --record <P>            Record gamepad input and 300-frame checkpoints\n\
+           --record <P>            Record gameplay (standalone) or autoplay input\n\
            --replay <P>            Replay recorded input with checkpoint verification\n\
            --quick-start           Skip Main Title Screen and launch straight into --cell\n\
            --cheats                Enable optional F1 / L1+R1+Select / Pause Cheats & Trainer overlay\n\
@@ -2279,6 +2279,7 @@ fn build_frontend_hud_state(
 
 #[allow(clippy::too_many_arguments)]
 fn show_loading_art(
+    present: bool,
     window: &SdlWindow,
     renderer: &mut Renderer,
     picker: &mut LoadingScreenPicker,
@@ -2288,6 +2289,9 @@ fn show_loading_art(
     vfs: &Vfs,
     tex_pack: Option<&openbryo_pack::obtex::TexturePack>,
 ) {
+    if !present {
+        return;
+    }
     let (dw, dh) = window.drawable_size();
     let (tex_path, loading_ui) = picker.next_screen(esm, lang, dest_name, vfs, tex_pack);
     renderer.render_loading_screen_art(dw, dh, lang, &tex_path, vfs, tex_pack, loading_ui);
@@ -6940,9 +6944,10 @@ fn main() {
         process::exit(2);
     });
     let automated = driver.is_some();
+    let hidden_run = driver.as_ref().is_some_and(|d| !d.recording_live());
     let is_cli_only = args.is_cli_only();
     let is_screenshot = args.screenshot.is_some();
-    let is_interactive_gui = !is_cli_only && !is_screenshot && !automated;
+    let is_interactive_gui = !is_cli_only && !is_screenshot && !hidden_run;
     let start_in_title_screen = args.title_screen
         || (!args.quick_start && args.cam_override.is_none() && args.aim_actor.is_none());
 
@@ -7715,7 +7720,7 @@ fn main() {
         } else {
             let t_win = Instant::now();
             let mut win_cfg = WindowConfig::new("openbryo", args.width, args.height);
-            win_cfg.hidden = is_screenshot || automated;
+            win_cfg.hidden = is_screenshot || hidden_run;
             let (w, gpu) = match GfxDevice::create_window_and_device(&win_cfg, BackendPreference::Auto) {
                 Ok(pair) => pair,
                 Err(e) => {
@@ -8098,6 +8103,7 @@ fn main() {
         AppOverlay::MainMenu(MainMenuState::open(&save_dir))
     } else {
         show_loading_art(
+            true,
             &window,
             &mut renderer,
             &mut loading_picker,
@@ -8384,7 +8390,7 @@ fn main() {
     let mut mouse_captured = false;
     let mut saved_capture_before_modal = false;
     let mut input = autoplay::input::InputHub::default();
-    let mut autoplay_exit = 1;
+    let mut autoplay_exit = None;
     if automated { input.sim_time = Some(0.0); }
     let mut last_time = input.now_seconds(&window);
     let start_time = last_time;
@@ -8534,10 +8540,10 @@ fn main() {
                 world: active_world.as_ref(), overlay: &overlay, esm: &esm, rpg: &rpg,
                 wakeup: wakeup_pov.is_some(), dialogue_camera: dialogue_cam.is_some(),
             };
-            match driver.advance(&args.autoplay, &mut input, view()) {
+            match driver.advance(&args.autoplay, &mut input, &window, view()) {
                 Ok(Some(present)) => present,
                 end => {
-                    autoplay_exit = driver.finish(&args.autoplay, end.err().as_deref(), view(), &mut renderer, hour);
+                    autoplay_exit = Some(driver.finish(&args.autoplay, end.err().as_deref(), view(), &mut renderer, hour));
                     break;
                 }
             }
@@ -9198,6 +9204,7 @@ fn main() {
                 overlay = AppOverlay::MainMenu(MainMenuState::open(&save_dir));
             } else if let Some((ng_cell, ng_world)) = new_game_target {
                 show_loading_art(
+                    present,
                     &window,
                     &mut renderer,
                     &mut loading_picker,
@@ -9208,7 +9215,9 @@ fn main() {
                     tex_pack,
                 );
                 rpg = RpgState::new_game(&esm);
-                if automated { if let Some(seed) = args.autoplay.seed { rpg.rng_seed = seed; } }
+                if let Some(seed) = args.autoplay.seed {
+                    rpg.rng_seed = seed;
+                }
                 rpg.is_hardcore = args.hardcore;
                 rpg.refresh_modifiers(&esm);
                 apply_weapon_override(&mut rpg);
@@ -9343,6 +9352,7 @@ fn main() {
                             sd.cell_spec.as_str()
                         };
                         show_loading_art(
+                            present,
                             &window,
                             &mut renderer,
                             &mut loading_picker,
@@ -14409,6 +14419,7 @@ fn main() {
                 sd.cell_spec.as_str()
             };
             show_loading_art(
+                present,
                 &window,
                 &mut renderer,
                 &mut loading_picker,
@@ -14575,6 +14586,7 @@ fn main() {
                         "Mojave Wasteland"
                     };
                     show_loading_art(
+                        present,
                         &window,
                         &mut renderer,
                         &mut loading_picker,
@@ -14712,6 +14724,7 @@ fn main() {
         // Execute World Map Fast Travel from Pip-Boy Tab 4 (advancing game clock & transferring companions!)
         if let Some(ft_dest) = pending_world_fast_travel {
             show_loading_art(
+                present,
                 &window,
                 &mut renderer,
                 &mut loading_picker,
@@ -14867,6 +14880,7 @@ fn main() {
         // Execute Fast Travel from Pip-Boy DATA tab (with authentic Fallout loading screen!)
         if let Some((dest_cell, dest_world, dest_label)) = pending_fast_travel {
             show_loading_art(
+                present,
                 &window,
                 &mut renderer,
                 &mut loading_picker,
@@ -16290,6 +16304,7 @@ fn main() {
                                     "Mojave Wasteland"
                                 };
                                 show_loading_art(
+                                    present,
                                     &window,
                                     &mut renderer,
                                     &mut loading_picker,
@@ -19817,8 +19832,15 @@ fn main() {
         }
     }
 
+    if let Some(driver) = driver.as_mut().filter(|_| autoplay_exit.is_none()) {
+        let view = autoplay::View {
+            world: active_world.as_ref(), overlay: &overlay, esm: &esm, rpg: &rpg,
+            wakeup: wakeup_pov.is_some(), dialogue_camera: dialogue_cam.is_some(),
+        };
+        autoplay_exit = Some(driver.on_quit(&args.autoplay, view, &mut renderer, hour));
+    }
     audio.shutdown(&window);
-    if automated { process::exit(autoplay_exit); }
+    if let Some(code) = autoplay_exit { process::exit(code); }
 }
 
 /// Apply the active exterior worldspace's `CNAM` climate and `INAM` image space (resolving
