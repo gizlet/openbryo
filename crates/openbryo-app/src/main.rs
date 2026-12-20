@@ -10045,6 +10045,7 @@ fn main() {
                 hour,
                 &rpg,
             )
+            .with_live_actors(scene, runtimes, &esm)
             .with_metadata(
                 SaveSlotId::Quicksave.label_en(),
                 scene.display_name.clone(),
@@ -11522,6 +11523,7 @@ fn main() {
                                             hour,
                                             &rpg,
                                         )
+                                        .with_live_actors(scene, runtimes, &esm)
                                         .with_metadata(
                                             SaveSlotId::Quicksave.label_en(),
                                             scene.display_name.clone(),
@@ -13053,6 +13055,7 @@ fn main() {
                                     hour,
                                     &rpg,
                                 )
+                                .with_live_actors(scene, runtimes, &esm)
                                 .with_metadata(
                                     SaveSlotId::Quicksave.label_en(),
                                     scene.display_name.clone(),
@@ -13447,6 +13450,7 @@ fn main() {
                                             hour,
                                             &rpg,
                                         )
+                                        .with_live_actors(scene, runtimes, &esm)
                                         .with_metadata(
                                             sel.slot.label_en(),
                                             scene.display_name.clone(),
@@ -18635,7 +18639,7 @@ fn main() {
         decal_ring.enforce_cap(max_decals);
         decal_ring.step(dt_sim);
 
-        // Fast non-blocking Autosave (< 5 ms JSON write) after door transitions, Fast Travel & quest progress
+        // Commit the autosave and previous valid generation after door transitions, Fast Travel & quest progress
         if trigger_autosave && !return_to_main_menu && rpg.hp > 0.0 {
             let (qtitle, _) = rpg.active_quest_objective_text(&esm);
             let sd = SaveData::from_runtime(
@@ -18648,6 +18652,7 @@ fn main() {
                 hour,
                 &rpg,
             )
+            .with_live_actors(scene, runtimes, &esm)
             .with_metadata(
                 SaveSlotId::Autosave.label_en(),
                 scene.display_name.clone(),

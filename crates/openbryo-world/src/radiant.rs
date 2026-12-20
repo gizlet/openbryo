@@ -2375,6 +2375,39 @@ mod tests {
     }
 
     #[test]
+    fn save_during_travel_captures_partial_moves_without_changing_the_live_registry() {
+        use crate::save::SaveData;
+        use openbryo_formats::esm::{DoorOwner, PersistentActorMeta};
+        let mut esm = crate::portal::make_two_interior_esm();
+        for (owner, cell, x) in [
+            (DoorOwner::Interior { cell_idx: 0 }, esm.interior_cells[0].form_id, 100.0),
+            (DoorOwner::World { world_idx: 0 }, esm.worlds[0].cells[0].form_id, -72000.0),
+        ] {
+            let pos = Vec3::new(x, 20.0, 0.0);
+            let actor = make_test_actor(221, 222, "Walker", "Walker", pos);
+            esm.persistent_actors.insert(221, PersistentActorMeta {
+                ref_id: 221, base_id: 222, is_creature: false, edid: actor.edid.clone(),
+                home_owner: owner, home_pos: pos.to_array(), home_rot_z: 0.0,
+            });
+            let mut scene = make_test_scene("local", vec![actor], vec![]);
+            scene.cell_form_id = Some(cell);
+            scene.is_interior = matches!(owner, DoorOwner::Interior { .. });
+            let rpg = RpgState::default();
+            let mut live = ActorRuntime::from_scene_actors(&scene.actors, &rpg);
+            live[0].pos.y += 37.5;
+            live[0].yaw_rad = 0.75;
+            live[0].hp = 68.0;
+            let saved = SaveData::from_runtime("local", "", [0.0; 3], 0.0, 0.0, true, 9.0, &rpg)
+                .with_live_actors(&scene, &live, &esm);
+            assert!(rpg.world_actors.is_empty());
+            let loaded = SaveData::from_json(&saved.to_json()).unwrap().into_rpg_state(&esm);
+            let snapshot = loaded.world_actors.get(221).unwrap();
+            assert_eq!(snapshot.pos, live[0].pos.to_array());
+            assert_eq!((snapshot.yaw_rad, snapshot.hp, snapshot.cell_id), (0.75, 68.0, cell));
+        }
+    }
+
+    #[test]
     fn script_moves_unloaded_actor_and_waits_for_enable_before_adding_live_slot() {
         use crate::director::ScriptDirector;
         use crate::portal::{materialize_script_arrivals, ActorTemplateCache};
