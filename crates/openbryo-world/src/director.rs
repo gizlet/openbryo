@@ -4588,6 +4588,28 @@ impl ScriptDirector {
         for (ref_id, enabled) in rep.path_link_toggles {
             radiant.navmesh.set_path_link_enabled(ref_id, enabled);
         }
+        // Dialogue results can run while combat is paused. Apply health to the
+        // live actor and keep a finite order on the shooter until the world ticks.
+        for (id, health) in rep.actor_health_sets {
+            if !health.is_finite() || health <= 0. || !rpg.is_ref_enabled(esm, id)
+                || rpg.dead_actors.contains(&id) || rpg.destroyed_refs.contains(&id) { continue; }
+            if let Some(rt) = runtimes.iter_mut().find(|rt| rt.form_id == id && rt.is_alive_active()) {
+                rt.hp = health.min(rt.max_hp);
+                rpg.script_locals.remove(&(id, 0x8000 | 16));
+                if let Some(p) = rpg.world_actors.placements.get_mut(&id) { p.hp = rt.hp; }
+                if let Some(c) = rpg.companions.get_mut(id) { c.hp = rt.hp; }
+            }
+        }
+        for order in rep.actor_weapon_orders {
+            let Some(target) = order.target_ref_id else { continue };
+            let live = |id| runtimes.iter().position(|rt| rt.form_id == id && rt.is_alive_active()
+                && rt.unconscious_timer <= 0. && rpg.is_ref_enabled(esm, id)
+                && !rpg.dead_actors.contains(&id) && !rpg.destroyed_refs.contains(&id));
+            let Some(i) = live(order.shooter_ref_id) else { continue };
+            if target != order.shooter_ref_id && live(target).is_some() {
+                runtimes[i].weapon_order = Some(order);
+            }
+        }
         out.weapon_fires.extend(rep.weapon_fires);
         out.detonate_explosives
             .extend(rep.detonate_placed_explosives);

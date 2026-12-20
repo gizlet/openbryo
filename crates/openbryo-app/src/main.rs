@@ -18032,7 +18032,7 @@ fn main() {
                     .unwrap_or_else(|| shooter_pos.add(Vec3::new(0.0, 420.0, 0.0)));
                 live_tracers.push((shooter_pos, target_pos, [1.0, 0.85, 0.35], 0.14, 0.14));
                 if now - last_npc_gun_sfx > 0.12 {
-                    let sfx = resolve_weapon_fire_wav(&vfs, &esm, rpg.equipped_weapon);
+                    let sfx = resolve_weapon_fire_wav(&vfs, &esm, Some(wf.weapon_id));
                     play_soun_or_path(
                         &mut audio,
                         &vfs,
@@ -18380,7 +18380,13 @@ fn main() {
                     live_impacts.push((tr.end, imp_dir, ImpactKind::Spark, 0.20, 0.20));
                 }
                 if now - last_npc_gun_sfx > 0.12 {
-                    if let Some(sfx) = npc_gunfire_wav.as_deref() {
+                    if let Some((weapon, pos)) = ai_events.tracers.iter()
+                        .find_map(|t| t.ordered_weapon.map(|w| (w, t.start)))
+                    {
+                        let sfx = resolve_weapon_fire_wav(&vfs, &esm, Some(weapon));
+                        play_soun_or_path(&mut audio, &vfs, &esm, None, Some(&sfx),
+                            Some(pos.to_array()), true, 0.68, AudioBus::Sfx, make_audio_listener(player, hour));
+                    } else if let Some(sfx) = npc_gunfire_wav.as_deref() {
                         audio.play_vfs_wav(&vfs, sfx, 0.52);
                     }
                     last_npc_gun_sfx = now;
