@@ -10,6 +10,8 @@ const ROOM: u32 = 0x0010_f972;
 const KEY: u32 = 0x0011_c54a;
 const ELEVATOR: u32 = 0x0010_d6ac;
 const PRICE: u32 = 300;
+const FEE: u32 = 50;
+const ACCEPT_PAYMENT: u32 = 0x0014_ed4c;
 pub(in super::super) const DESK: u32 = 0x0011_122c;
 pub(in super::super) const LEDGER: u32 = 0x000f_a299;
 const VMS21: u32 = 0x0011_0a63;
@@ -40,7 +42,7 @@ pub(in super::super) fn offer(v: &View<'_>, speaker: u32, info: u32) -> u8 {
             0x146f05 if !learned => 23, // Ask for work.
             0x146f0c if learned => 23,  // Offer to teach Jack.
             0x146f0d | 0x146f18 if learned && !v.rpg.said_infos.contains(&info) => 23,
-            0x14ed4c if learned => 23, // Accept the offered caps.
+            ACCEPT_PAYMENT if learned => 23,
             _ => 0,
         };
     }
@@ -75,6 +77,7 @@ pub(in super::super) fn counteroffer(
 pub(in super::super) struct Investigation {
     lessons: u8,
     caps: u32,
+    pub(super) fee_due: Option<u32>,
     task: Option<i32>,
     stage: u16,
     contract: [u8; 4],
@@ -84,6 +87,26 @@ pub(in super::super) struct Investigation {
     ledger: u32,
     note: bool,
     dialogue: Option<u32>,
+}
+
+// The timer re-enables movement just before Jack approaches with the fee.
+// A fresh A press in that gap opens normal conversation and overlaps jobs.
+fn lesson_fee(previous: Option<u32>, taught: bool, caps: u32, info: Option<u32>) -> Option<u32> {
+    match previous {
+        Some(expected) if info == Some(ACCEPT_PAYMENT) && caps == expected => None,
+        None if taught => Some(caps.saturating_add(FEE)),
+        _ => previous,
+    }
+}
+
+#[test]
+fn a_second_lesson_waits_for_the_actual_fee() {
+    let due = lesson_fee(None, true, 200, None);
+    assert_eq!(due, Some(250));
+    assert_eq!(lesson_fee(due, false, 200, Some(0x146f16)), due);
+    assert_eq!(lesson_fee(due, false, 250, None), due);
+    assert_eq!(lesson_fee(due, false, 250, Some(ACCEPT_PAYMENT)), None);
+    assert_eq!(lesson_fee(None, true, 250, None), Some(PRICE));
 }
 
 pub(in super::super) fn observe(
@@ -97,9 +120,33 @@ pub(in super::super) fn observe(
         .quests
         .get(&VMS21)
         .ok_or("Missing How Little We Know")?;
+    let lessons = openbryo_world::script::get_quest_var(v.esm, v.rpg, VMS46, "NumRecipesTaught")
+        .ok_or("Missing VMS46 lesson count")? as u8;
+    let dialogue = match v.overlay {
+        crate::AppOverlay::Dialogue(d)
+            if matches!(
+                d.speaker_ref_id,
+                super::JACK
+                    | 0x117e7a
+                    | 0x127956
+                    | RECEPTION
+                    | CACHINO
+                    | contract::TROIKE
+                    | contract::SAL
+            ) =>
+        {
+            d.current_info_id
+        }
+        _ => None,
+    };
     let sample = Investigation {
-        lessons: openbryo_world::script::get_quest_var(v.esm, v.rpg, VMS46, "NumRecipesTaught")
-            .ok_or("Missing VMS46 lesson count")? as u8,
+        lessons,
+        fee_due: lesson_fee(
+            last.as_ref().and_then(|old| old.fee_due),
+            last.as_ref().is_some_and(|old| lessons > old.lessons),
+            v.rpg.caps,
+            dialogue,
+        ),
         caps: v.rpg.caps,
         task: contract::TASKS
             .iter()
@@ -122,26 +169,10 @@ pub(in super::super) fn observe(
             .map(|d| d.is_open),
         ledger: v.rpg.item_count(LEDGER),
         note: has_ledger(v),
-        dialogue: match v.overlay {
-            crate::AppOverlay::Dialogue(d)
-                if matches!(
-                    d.speaker_ref_id,
-                    super::JACK
-                        | 0x117e7a
-                        | 0x127956
-                        | RECEPTION
-                        | CACHINO
-                        | contract::TROIKE
-                        | contract::SAL
-                ) =>
-            {
-                d.current_info_id
-            }
-            _ => None,
-        },
+        dialogue,
     };
     if last.as_ref() != Some(&sample) {
-        println!("[omertas] f={frame} cell={} lessons={} caps={} stage={} task={:?} key={} open={:?} ledger={} note={} info={:X?} contract/help,placements,ready,sitting={:?} stored={}", w.current_cell, sample.lessons, sample.caps, sample.stage, sample.task, sample.key, sample.open, sample.ledger, sample.note, sample.dialogue, sample.contract, sample.stored);
+        println!("[omertas] f={frame} cell={} lessons={} caps={} stage={} task={:?} key={} open={:?} ledger={} note={} info={:X?} contract/help,placements,ready,sitting={:?} stored={} fee_due={:?}", w.current_cell, sample.lessons, sample.caps, sample.stage, sample.task, sample.key, sample.open, sample.ledger, sample.note, sample.dialogue, sample.contract, sample.stored, sample.fee_due);
         *last = Some(sample);
     }
     Ok(())
