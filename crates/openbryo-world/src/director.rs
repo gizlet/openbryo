@@ -7703,7 +7703,10 @@ mod tests {
             dir.ingest_external_report(report, &scene, &esm, &mut rpg, &mut ai, &mut [], Vec3::ZERO, 12.0);
             assert_eq!(dir.pending_talking_activator, expected);
         }
+        assert!(rpg.talked_to_npcs.is_empty());
         let (mut session, report) = dir.take_talking_activator_dialogue(&scene, &esm, &mut rpg, 12.0).unwrap();
+        assert!(rpg.talked_to_npcs.contains(&SPEAKER));
+        assert!(!rpg.talked_to_npcs.contains(&DEVICE));
         assert_eq!(report.unlocked_refs, [SPEAKER]);
         assert_eq!(session.current_voice_line(), Some((0, 700, 710, 3)));
         assert_eq!(session.speaker_ref_id, SPEAKER);

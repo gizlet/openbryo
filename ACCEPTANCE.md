@@ -142,6 +142,8 @@ OPENBRYO_SOURCE_DATA="$DATA" OPENBRYO_LOCALIZED_ESM="$TRANSLATED_MASTER" OPENBRY
 
 For the next Legion assignment, use a save earned after reporting Pearl’s pledge and before talking to either Ultra-Luxe leader. Run `OPENBRYO_DATA="$DATA" OPENBRYO_WHITE_GLOVE_SAVE="$STRIP_SAVE" cargo test --locked -p openbryo-app --test control_room_reports white_glove -- --ignored --nocapture` on the raw game and again with the translated installation. This checks the refusal through both leaders, the return conversation, and the key from Caesar’s follow-up.
 
+Use the Independent save from the first entry to Gomorrah with Side Bets objective 60 active, before the entrance guard greets the player. Run `OPENBRYO_DATA="$DATA" OPENBRYO_SIDE_BETS_SAVE="$GOMORRAH_ENTRY" cargo test --locked -p openbryo-app --test side_bets_contact -- --ignored --nocapture` against raw data and the translated installation. This isolates the greeting, save round trip and original quest script. Talking to the receptionist alone must leave 60 open. Talking to the guard must make the report available after the next quest update.
+
 For the Independent meeting check, use an earlier penthouse save with no meeting objective and the casino arrival save after Yes Man accepted the meeting. The fixture checks the elevator, two actor greetings, the player walking into the basement trigger, all 15 recorded lines and the scripted return to the penthouse. Repeat with `OPENBRYO_DATA` pointing to the translated full pack. The controls, voices and timing are exercised within the component. The journey from New Game is verified separately.
 
 ```sh

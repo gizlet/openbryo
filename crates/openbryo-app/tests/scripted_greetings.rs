@@ -186,6 +186,7 @@ fn replay_regis(esm: &EsmIndex, vfs: Option<&Vfs>, pack: Option<&PackedDataset>,
                 opened += 1;
                 assert_eq!(opened, 1, "scripted greeting restarted at crossing {crossing}");
                 assert_eq!(session.current_info_id, Some(0x144665));
+                assert!(rpg.talked_to_npcs.contains(&ID));
                 assert_eq!(
                     session.choices.iter().map(|c| c.dial_id).collect::<Vec<_>>(),
                     [0x144634, 0x144633]
@@ -283,6 +284,7 @@ fn victor_accepts_a_fresh_elevator_request_after_a_prior_scripted_greeting() {
             }
             let menu = menu.expect("Victor's GREETING package did not open");
             assert_eq!(menu.current_dial_id, 0xc8);
+            assert!(rpg.talked_to_npcs.contains(&ID));
             assert!(!rpg.script_locals.contains_key(&(ID, 0xff10)));
             let closed = choose(esm, &mut rpg, menu, &[], hour);
             dir.ingest_external_report(closed, &scene, esm, &mut rpg, &mut ai, &mut live, point, hour);
