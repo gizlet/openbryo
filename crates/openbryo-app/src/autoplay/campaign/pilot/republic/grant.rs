@@ -23,6 +23,37 @@ const OUTCOME: u32 = 0x0012_4b1e;
 #[cfg(test)]
 const GRANT_PACKAGE: u32 = 0x0013_9a7a;
 
+// The aircraft search needs Repair or Explosives 50. Spend spare points
+// after the clinic, Gomorrah and the Hidden Valley terminal. Side Bets can
+// display 100 before the Nellis assignment and its return have finished.
+pub(in super::super) fn train(name: &str, live: impl Fn(i32) -> bool) -> bool {
+    match name {
+        "VMQ05" => true,
+        "VMQHouse5" => live(60) || live(62) || live(64),
+        "VMQHouse6" => live(70) && !live(71) && !live(72) && !live(74),
+        "VMQYesMan02" => !live(20) && !live(22) && (live(100) || live(102)),
+        "VMQYesMan03" => live(75),
+        _ => false,
+    }
+}
+
+#[test]
+fn repair_training_preserves_the_earlier_assignments() {
+    let plan = |q: &str, steps: &[i32]| train(q, |i| steps.contains(&i));
+    assert!(plan("VMQ05", &[30]));
+    assert!(!plan("VMQHouse4", &[50]));
+    assert!(plan("VMQHouse5", &[60]));
+    assert!(plan("VMQHouse5", &[64]));
+    assert!(plan("VMQHouse6", &[70]));
+    assert!(!plan("VMQHouse6", &[70, 71]));
+    assert!(!plan("VMQYesMan02", &[20, 100]));
+    assert!(!plan("VMQYesMan02", &[22, 100]));
+    assert!(plan("VMQYesMan02", &[102]));
+    assert!(plan("VMQYesMan03", &[75, 80]));
+    assert!(!plan("VMQYesMan03", &[80]));
+    assert!(!plan("VMQ02", &[70]));
+}
+
 pub(in super::super) fn duty(v: &View<'_>, q: &QuestRecord) -> bool {
     if !matches!(q.edid.as_str(), "VMQ05" | "VMQHouse6" | "VMQYesMan03")
         || !matches!(v.rpg.quest_stage(PROTECTION), 10 | 20)
@@ -63,7 +94,7 @@ fn task(v: &View<'_>) -> Option<i32> {
         .find(|&o| active(v, PROTECTION, o))
 }
 
-#[derive(PartialEq, Debug)]
+#[derive(PartialEq)]
 pub(super) struct Checkpoint {
     stage: u16,
     completed: bool,
@@ -157,8 +188,27 @@ pub(super) fn observe(
     };
     if last.as_ref() != Some(&sample) {
         println!(
-            "[protection] f={frame} room={} {sample:X?} repair={} hp={:.0}/{:.0}",
+            "[protection] f={frame} room={} stage={stage} completed={} stopped={} failed={} outcome={} reports={:?} objective={:?} event={} location={} assignment={} roof={} flight={} speech={} explosives={} reported={} fleeing={} security={:?} loss={:?} info={:X?} line={:X?} repair={} hp={:.0}/{:.0}",
             w.current_cell,
+            sample.completed,
+            sample.stopped,
+            sample.failed,
+            sample.outcome,
+            sample.reports,
+            sample.objective,
+            sample.event,
+            sample.location,
+            sample.assignment,
+            sample.roof,
+            sample.flight,
+            sample.speech,
+            sample.explosives,
+            sample.reported,
+            sample.fleeing,
+            sample.security,
+            sample.loss,
+            sample.dialogue,
+            sample.line,
             v.rpg.skill(crate::Skill::Repair),
             v.rpg.hp,
             v.rpg.max_hp

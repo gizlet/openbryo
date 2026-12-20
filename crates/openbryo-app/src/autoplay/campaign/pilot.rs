@@ -354,6 +354,7 @@ impl Pilot {
                     q.edid == "VMQ05" || takeover::prepare(v, q),
                     recruiting(v, q),
                 );
+                let inspection = republic::grant::train(&q.edid, |i| active(v, id, i));
                 for (skill, needed) in [
                     (Skill::Speech, speech),
                     (Skill::Science, science),
@@ -362,7 +363,7 @@ impl Pilot {
                     // the very hard Hidden Valley terminal before maxing Speech.
                     (
                         Skill::Speech,
-                        if q.edid == "VMQ05"
+                        if inspection
                             || valley::train(&q.edid, recruiting(v, q), |i| active(v, id, i))
                         {
                             republic::MEETING_SPEECH
@@ -371,7 +372,7 @@ impl Pilot {
                         },
                     ),
                     (Skill::Science, 100),
-                    (Skill::Repair, if q.edid == "VMQ05" { 50 } else { 0 }),
+                    (Skill::Repair, if inspection { 50 } else { 0 }),
                     (Skill::Speech, 100),
                     (Skill::Guns, 100),
                 ] {
