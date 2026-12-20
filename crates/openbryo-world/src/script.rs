@@ -170,6 +170,7 @@ pub const FN_EQUIP_ITEM: u16 = 0x10EE;
 pub const FN_UNEQUIP_ITEM: u16 = 0x10EF;
 pub const FN_SET_UNCONSCIOUS: u16 = 0x10F1;
 pub const FN_GET_UNCONSCIOUS: u16 = 0x10F2;
+pub(crate) const RESTRAINED_SLOT: u16 = 0xFF16;
 pub const FN_SET_RESTRAINED: u16 = 0x10F3;
 pub const FN_GET_RESTRAINED: u16 = 0x10F4;
 pub const FN_FORCE_ACTOR_VALUE: u16 = 0x110E;
@@ -2921,10 +2922,10 @@ fn exec_builtin_call(
         FN_GET_UNCONSCIOUS => *rpg.script_locals.get(&(effective_target, 0xFF15)).unwrap_or(&0.0) as f64,
         FN_SET_RESTRAINED => {
             let v = args.first().map(|a| a.as_i32()).unwrap_or(0);
-            rpg.script_locals.insert((effective_target, 0xFF16), v as f32);
+            rpg.script_locals.insert((effective_target, RESTRAINED_SLOT), v as f32);
             0.0
         }
-        FN_GET_RESTRAINED => *rpg.script_locals.get(&(effective_target, 0xFF16)).unwrap_or(&0.0) as f64,
+        FN_GET_RESTRAINED => *rpg.script_locals.get(&(effective_target, RESTRAINED_SLOT)).unwrap_or(&0.0) as f64,
         FN_SET_PLAYER_TEAMMATE => {
             let v = args.first().map(|a| a.as_i32()).unwrap_or(0);
             rpg.script_locals.insert((effective_target, 0xFF17), v as f32);
@@ -6209,6 +6210,9 @@ fn visit_scda(esm: &EsmIndex, mut visit: impl FnMut(&[u8])) {
     for item in esm.terminals.values().flat_map(|term| &term.items) {
         visit(&item.result_script);
     }
+    for sc in esm.patrol.actions.values().filter_map(|a| a.script.as_ref()) {
+        visit(&sc.bytecode);
+    }
     for pk in esm.packages.values() {
         for sc in [
             pk.on_begin_script.as_ref(),
@@ -6224,7 +6228,7 @@ fn visit_scda(esm: &EsmIndex, mut visit: impl FnMut(&[u8])) {
 }
 
 /// Scan ALL compiled `SCDA` blobs across `SCPT`, `QUST` stage result scripts, `INFO` Begin/End
-/// result scripts, `TERM` menu entries, and `PACK` `POBA`/`POEA`/`POCA` scripts. These counts describe static
+/// result scripts, `TERM` menu entries, `XPPA` patrol points and `PACK` lifecycle scripts. These counts describe static
 /// dispatch, independent of runtime data availability or the branches actually executed.
 pub fn audit_esm_scda_coverage(esm: &EsmIndex) -> ScdaCoverageAudit {
     let mut total_blobs = 0usize;
