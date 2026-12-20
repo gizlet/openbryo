@@ -892,6 +892,7 @@ pub(crate) struct BatchKey {
 }
 
 pub(crate) struct BatchBuilder {
+    first: usize,
     pub vertices: Vec<Vertex>,
     pub indices: Vec<u32>,
     pub aabb: Aabb,
@@ -899,8 +900,9 @@ pub(crate) struct BatchBuilder {
 }
 
 impl BatchBuilder {
-    pub fn new(material: MaterialProps) -> Self {
+    fn new(material: MaterialProps, first: usize) -> Self {
         Self {
+            first,
             vertices: Vec::new(),
             indices: Vec::new(),
             aabb: Aabb::EMPTY,
@@ -988,7 +990,7 @@ pub fn build_local_nif_batches(
         material_key: MaterialKey,
     }
 
-    let mut grouped: HashMap<LocalKey, (usize, BatchBuilder)> = HashMap::new();
+    let mut grouped: HashMap<LocalKey, BatchBuilder> = HashMap::new();
     let mut union_aabb = Aabb::EMPTY;
 
     for (mesh_idx, mesh) in nif.meshes.iter().enumerate() {
@@ -1018,7 +1020,7 @@ pub fn build_local_nif_batches(
             unlit: mesh.unlit,
             material_key: material.key(),
         };
-        let (_, b) = grouped.entry(key).or_insert_with(|| (mesh_idx, BatchBuilder::new(material)));
+        let b = grouped.entry(key).or_insert_with(|| BatchBuilder::new(material, mesh_idx));
         let base_vert = b.vertices.len() as u32;
         b.vertices.reserve(mesh.positions.len());
         for i in 0..mesh.positions.len() {
@@ -1042,7 +1044,7 @@ pub fn build_local_nif_batches(
     // Two materials can share a diffuse map and the same draw flags. Preserve
     // the first NIF occurrence for ties, including transparent surfaces.
     let mut groups: Vec<_> = grouped.into_iter().collect();
-    groups.sort_unstable_by(|(a, (first_a, _)), (b, (first_b, _))| {
+    groups.sort_unstable_by(|(a, lhs), (b, rhs)| {
         let rank = |m: AlphaMode| match m {
             AlphaMode::Opaque => 0u8,
             AlphaMode::TerrainSplat => 1,
@@ -1056,11 +1058,11 @@ pub fn build_local_nif_batches(
             .then_with(|| a.unlit.cmp(&b.unlit))
             .then_with(|| a.texture.cmp(&b.texture))
             .then_with(|| a.material_key.texture_target.cmp(&b.material_key.texture_target))
-            .then_with(|| first_a.cmp(first_b))
+            .then_with(|| lhs.first.cmp(&rhs.first))
     });
     let out = groups
         .into_iter()
-        .map(|(k, (_, b))| MeshBatch {
+        .map(|(k, b)| MeshBatch {
             vertices: b.vertices,
             indices: b.indices,
             texture_path: k.texture,
@@ -2988,9 +2990,10 @@ pub(crate) fn emit_refr(
                     };
                     let mesh_collidable =
                         use_visual_collider && matches!(mesh.alpha_mode, NifAlphaMode::Opaque);
+                    let first = builders.len();
                     let builder = builders
                         .entry(key)
-                        .or_insert_with(|| BatchBuilder::new(material));
+                        .or_insert_with(|| BatchBuilder::new(material, first));
                     let base_vert = builder.vertices.len() as u32;
                     builder.vertices.reserve(mesh.positions.len());
                     let mut transformed_pts = if mesh_collidable {
@@ -3411,7 +3414,8 @@ pub(crate) fn emit_refr(
                 }
             }
         } else {
-            let builder = builders.entry(key).or_insert_with(|| BatchBuilder::new(material));
+            let first = builders.len();
+            let builder = builders.entry(key).or_insert_with(|| BatchBuilder::new(material, first));
             let base_vert = builder.vertices.len() as u32;
             builder.vertices.reserve(mesh.positions.len());
 
@@ -3553,6 +3557,10 @@ pub(crate) fn finalize_batches(
 ) -> Vec<MeshBatch> {
     let mut batches = Vec::with_capacity(builders.len() + terrain_batches.len());
     batches.append(&mut terrain_batches);
+    // The subsequent stable draw sort can tie across placement buckets. The
+    // packer may merge them, so even their internal vertex order matters.
+    let mut builders: Vec<_> = builders.into_iter().collect();
+    builders.sort_unstable_by_key(|(_, b)| b.first);
     for (key, b) in builders {
         if b.indices.is_empty() {
             continue;
@@ -3800,6 +3808,27 @@ mod tests {
             radio_radius: None,
             radio_range: None,
             encounter_zone_id: None,
+        }
+    }
+
+    #[test]
+    fn distinct_chunks_with_equal_draw_keys_keep_the_first_placement_order() {
+        for _ in 0..12 {
+            let mut builders = HashMap::new();
+            for (first, chunk_x) in [4, -5, 1, 3].into_iter().enumerate() {
+                let key = BatchKey {
+                    chunk_x, chunk_y: 0, lod_tier: 0, texture: Some("same".into()),
+                    alpha_mode: AlphaMode::AlphaTest(70), double_sided: false, unlit: false,
+                    material_key: MaterialKey::default(),
+                };
+                let mut builder = BatchBuilder::new(MaterialProps::default(), first);
+                builder.indices = vec![0, 0, 0];
+                builder.vertices.push(Vertex { pos: [chunk_x as f32, 0., 0.], normal: [0., 0., 1.],
+                    uv: [0.; 2], color: [255; 4] });
+                builders.insert(key, builder);
+            }
+            let batches = finalize_batches(builders, vec![]);
+            assert_eq!(batches.iter().map(|b| b.vertices[0].pos[0]).collect::<Vec<_>>(), [4., -5., 1., 3.]);
         }
     }
 

@@ -42,7 +42,7 @@ use openbryo_world::{AlphaMode, MaterialProps, MeshBatch, Vertex};
 
 use crate::binio::{BinReader, BinWriter};
 use crate::obstm::{StaticMeshInstance, StaticMeshPack, WorldItemMeshRef};
-use crate::optimize::{compute_rebatch_bucket, sort_rebatched, RebatchKey, UNIFIED_PROP_DRAW_DIST};
+use crate::optimize::{compute_rebatch_bucket, RebatchGroups, RebatchKey, UNIFIED_PROP_DRAW_DIST};
 use crate::{is_supported_pack_schema_version, PACK_SCHEMA_VERSION};
 
 const OBCELL_MAGIC: &[u8; 8] = b"OBCEL01\0";
@@ -1635,8 +1635,7 @@ fn decode_cell(
                 }
             }
 
-            let mut batch_map: HashMap<RebatchKey, MeshBatch> =
-                HashMap::with_capacity(unique_batches.len() + 64);
+            let mut groups = RebatchGroups::new(unique_batches.len() + 64);
             for mut b in unique_batches {
                 if b.indices.is_empty() || b.vertices.is_empty() {
                     continue;
@@ -1663,20 +1662,7 @@ fn decode_cell(
                     layer: b.layer,
                     material_key: b.material.key(),
                 };
-                match batch_map.get_mut(&key) {
-                    Some(dst) => {
-                        let base = dst.vertices.len() as u32;
-                        dst.vertices.extend_from_slice(&b.vertices);
-                        dst.indices.reserve(b.indices.len());
-                        for &idx in &b.indices {
-                            dst.indices.push(base + idx);
-                        }
-                        dst.aabb.merge(b.aabb);
-                    }
-                    None => {
-                        batch_map.insert(key, b);
-                    }
-                }
+                groups.merge(key, b);
             }
 
             for inst in &static_instances {
@@ -1716,7 +1702,7 @@ fn decode_cell(
                     }
                 }
 
-                // Exclude swinging door instances from static batch_map (both v26 where animated
+                // Exclude swinging door instances from static groups (both v26 where animated
                 // parts live in `swing_doors[i].parts`, and legacy v22..v25 where we synthesize
                 // an edge-hinged SwingDoorPart directly from `statics.obstm`).
                 if let Some(&sd_idx) = swing_door_by_ref.get(&inst.refr_form_id) {
@@ -1859,7 +1845,7 @@ fn decode_cell(
                         layer: sb.layer,
                         material_key,
                     };
-                    let dst = batch_map.entry(key).or_insert_with(|| MeshBatch {
+                    let dst = groups.get_or_insert_with(key, || MeshBatch {
                         vertices: Vec::with_capacity(sb.vertices.len()),
                         indices: Vec::with_capacity(sb.indices.len()),
                         texture_path: sb.texture_path.clone(),
@@ -1936,9 +1922,7 @@ fn decode_cell(
                     }
                 }
             }
-            let mut out: Vec<MeshBatch> = batch_map.into_values().collect();
-            sort_rebatched(&mut out);
-            out
+            groups.finish()
         };
         if matches!(mode, CellRead::Chunk(_)) {
             chunk_collision = Some((terrain, collider_tris));
