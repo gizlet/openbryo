@@ -7122,6 +7122,78 @@ mod tests {
     }
 
     #[test]
+    fn code_only_actor_staging_requires_real_operands_and_runs_once_per_loaded_owner() {
+        use crate::script::{FN_GET_SELF, FN_MOVE_TO};
+        use openbryo_formats::esm::{BaseObject, FurnitureKind, SCRV_REF_TAG};
+        let (mut esm, mut scene) = empty_test_world();
+        let cmd = [vec![0x1c, 0, 1, 0], statement(FN_MOVE_TO, &[1, 0, b'r', 2, 0])].concat();
+        let load = event_block(BLOCK_ON_LOAD, &[], &[cmd.clone(), assign_call(b's', 1, FN_GET_SELF, &[])].concat());
+        let game = event_block(BLOCK_GAME_MODE, &[], &assign_call(b's', 2, FN_GET_SELF, &[]));
+        let script = ScriptRecord {
+            form_id: 21, edid: String::new(), script_type: 0, ref_count: 2,
+            compiled_size: (load.len() + game.len()) as u32, var_count: 2,
+            bytecode: [load.clone(), game.clone()].concat(), vars: vec![], refs: vec![201, 401],
+        };
+        assert!(script.stages_actor_on_load(|a,d| (a,d) == (201,401)));
+        for refs in [vec![SCRV_REF_TAG | 1, 401], vec![201, SCRV_REF_TAG | 2], vec![201], vec![0,401]] {
+            let bad = ScriptRecord { refs, ..script.clone() };
+            assert!(!bad.stages_actor_on_load(|_,_| true));
+        }
+        for bytecode in [
+            load.clone(), event_block(BLOCK_GAME_MODE, &[], &cmd),
+            [load, game.clone(), event_block(BLOCK_ON_TRIGGER_ENTER, &[], &[])].concat(),
+            [event_block(BLOCK_ON_LOAD, &[], &statement(0x15, &cmd)), game].concat(),
+        ] {
+            let bad = ScriptRecord { bytecode, ..script.clone() };
+            assert!(!bad.stages_actor_on_load(|_,_| true));
+        }
+        esm.scripts.insert(21, script);
+        esm.base_objects.insert(11, BaseObject {
+            form_id: 11, sig: *b"ACTI", edid: String::new(), full_name: String::new(),
+            desc: String::new(), model: None, alt_textures: vec![], open_sound_id: None,
+            close_sound_id: None, script_id: Some(21), furn_marker_flags: 0,
+        });
+        scene.actors.push(make_actor(201, 301, "Speaker", Vec3::ZERO));
+        let marker = crate::scene::SceneMarker {
+            form_id: 401, edid: String::new(), pos: Vec3::X, rot_z: 0., is_furniture: false,
+            furniture_kind: FurnitureKind::Other, linked_ref_id: None, patrol_idle_secs: None,
+            is_patrol_point: false,
+        };
+        let tv = TriggerVolume {
+            form_id: 101, base_id: 11, edid: String::new(), base_edid: String::new(),
+            script_id: 21, pos: Vec3::ZERO, rot: [0.; 3], half_extents: [1.; 3], prim_type: 1,
+        };
+        scene.triggers.push(tv.clone());
+        let outside = Vec3::X.scale(500.);
+        let mut state = RpgState::default();
+        let mut ai = RadiantAiState::default();
+        let mut actors = ActorRuntime::from_scene_actors(&scene.actors, &state);
+        let mut dir = ScriptDirector::new();
+        let mut step = |dir: &mut ScriptDirector, scene: &Scene, state: &mut RpgState, entry: bool| {
+            if entry {
+                dir.on_enter_cell(scene, &esm, state, &mut ai, &mut actors, outside, 12.)
+            } else {
+                dir.step(0.01, 12., outside, scene, &esm, state, &mut ai, &mut actors)
+            }.blocks_executed
+        };
+        assert_eq!(step(&mut dir, &scene, &mut state, true), 0, "missing destination");
+        scene.markers.push(marker);
+        state.disabled_refs.insert(101);
+        assert_eq!(step(&mut dir, &scene, &mut state, true), 0, "disabled owner");
+        state.disabled_refs.remove(&101);
+        assert_eq!(step(&mut dir, &scene, &mut state, false), 1, "first enabled tick");
+        assert_eq!(state.script_locals[&(101,1)], 101.);
+        assert_eq!(step(&mut dir, &scene, &mut state, false), 0);
+        scene.triggers.clear();
+        assert_eq!(step(&mut dir, &scene, &mut state, false), 0);
+        assert!(!dir.loaded_script_triggers.contains(&101));
+        scene.triggers.push(tv);
+        assert_eq!(step(&mut dir, &scene, &mut state, false), 1, "streamed back");
+        assert_eq!(step(&mut dir, &scene, &mut state, false), 0);
+        assert_eq!(step(&mut dir, &scene, &mut state, true), 1, "fresh scene entry");
+    }
+
+    #[test]
     fn activation_gate_runs_before_entry_and_only_once_per_loaded_window() {
         use crate::scene::ActivatorInstance;
         use crate::script::{FN_SET_DESTROYED, FN_UNLOCK};
