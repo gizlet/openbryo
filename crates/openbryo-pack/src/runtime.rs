@@ -1445,6 +1445,80 @@ mod tests {
     }
 
     #[test]
+    fn omitted_container_notes_restore_once_in_tiles_and_respect_saved_loot_and_reset_flags() {
+        use openbryo_formats::{esm::{ContRecord, NoteRecord, CONT_FLAG_RESPAWN}, math::Vec3};
+        use openbryo_world::{rpg::{evaluate_scene_cell_respawn, RpgState}, save::SaveData, scene::ContainerInstance};
+
+        let mut esm = empty_index();
+        for form_id in [71, 72, 73, 74] {
+            esm.notes.insert(form_id, NoteRecord { form_id, ..Default::default() });
+        }
+        let mut tile = crate::obcell::tests::fixture_scene();
+        tile.is_interior = false;
+        for (base_id, flags) in [(51, 0), (52, CONT_FLAG_RESPAWN), (53, CONT_FLAG_RESPAWN)] {
+            esm.containers.insert(base_id, ContRecord {
+                form_id: base_id, edid: String::new(), full_name: String::new(), model: None,
+                items: vec![(71, 1), (71, 2), (72, 0), (73, -1), (74, 2), (75, 1)],
+                open_sound_id: None, flags,
+            });
+            // Simulate an old baked cell missing a NOTE, retaining another existing
+            // stack, and a non-NOTE item that must never be synthesized.
+            tile.containers.push(ContainerInstance {
+                form_id: base_id + 10, base_id, name: "Box".into(), pos: Vec3::ZERO,
+                aabb: tile.batches[0].aabb, open_sound_path: None, lock: None, owner_id: None,
+                initial_items: vec![(15, 7), (74, 1)],
+            });
+        }
+        let tmp = std::env::temp_dir().join(format!(
+            "openbryo-runtime-notes-{}", SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let root = tmp.join(PACK_DIR_NAME);
+        fs::create_dir_all(root.join("cells")).unwrap();
+        fs::write(root.join("pack.json"), format!(
+            r#"{{"version":{},"cells":[{{"key":"tile","world_edid":"Test","grid":[0,0],"radius":0}}]}}"#,
+            PACK_SCHEMA_VERSION,
+        )).unwrap();
+        write_esm_index_file(&esm, root.join("index.obidx")).unwrap();
+        fs::write(root.join("cells/tile.obcell"), crate::obcell::encode_scene(&tile)).unwrap();
+        let ds = PackedDataset::try_open(&tmp).unwrap().unwrap();
+        let esm = ds.load_esm_index().unwrap();
+        fs::remove_file(root.join("index.obidx")).unwrap(); // No per-cell index reads.
+        let first = ds.load_exterior_tile("Test", 0, 0).unwrap().unwrap();
+        let mut rpg = RpgState::default();
+        assert_eq!(first.containers.len(), 3);
+        for c in &first.containers {
+            assert_eq!(c.initial_items, [(15, 7), (74, 1), (71, 3)]);
+            rpg.record_container_looted(c.form_id, first.cell_form_id.unwrap(), c.base_id);
+            let loot = rpg.ensure_container_initialized(c);
+            let note = loot.remove(2);
+            rpg.add_item(&esm, note.form_id, note.count);
+        }
+        rpg.disabled_refs.insert(63);
+        let save = SaveData::from_runtime("Test", "Test", [0.; 3], 0., 0., false, 12., &rpg);
+        let mut rpg = SaveData::from_json(&save.to_json()).unwrap().into_rpg_state(&esm);
+        let chunk = ds.load_exterior_chunk_filtered("Test", 0, 0, |_| true).unwrap().unwrap();
+        let reentered = ds.load_exterior_tile_filtered("Test", 0, 0, |_| true).unwrap().unwrap();
+        for loaded in [&chunk.containers, &reentered.containers] {
+            assert_eq!(loaded.len(), 3);
+            for c in loaded {
+                assert_eq!(c.initial_items, [(15, 7), (74, 1), (71, 3)]);
+                assert!(!rpg.ensure_container_initialized(c).iter().any(|item| item.form_id == 71));
+            }
+        }
+        let rules = rpg.gmst;
+        evaluate_scene_cell_respawn(&reentered, &esm, &rules, &mut rpg, 0.);
+        let report = evaluate_scene_cell_respawn(&reentered, &esm, &rules, &mut rpg, 10000.);
+        assert_eq!(report.containers_reset, [62]);
+        for c in &chunk.containers {
+            let restored = rpg.ensure_container_initialized(c).iter().find(|item| item.form_id == 71);
+            assert_eq!(restored.map(|item| item.count), (c.form_id == 62).then_some(3));
+        }
+        assert_eq!(rpg.item_count(71), 9);
+        assert!(rpg.has_note(&esm, 71) && !rpg.notes.contains(&71));
+        fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[test]
     fn destruction_sidecar_requires_matching_bases_and_rejects_corruption_atomically() {
         use openbryo_formats::esm::{BaseObject, DestructionPlacement, DestructionProfile, DestructionStage, DoorOwner};
         let mut esm = empty_index();
