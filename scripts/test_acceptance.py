@@ -8,7 +8,7 @@ import zlib
 from unittest.mock import Mock, patch
 
 from acceptance import autosave_state, parse_sample, validate_replay, validate_report, validate_tape
-from verify_cells import read_global_index, validate_cell
+from verify_cells import archive_headers, read_global_index, validate_cell
 
 
 class AcceptanceTests(unittest.TestCase):
@@ -25,6 +25,22 @@ class AcceptanceTests(unittest.TestCase):
             'quests': {'VCG01': {'completed': True}, 'VCG02': {'completed': True,
                        'completed_objectives': [10, 20, 30]}}, 'bottles': 3, 'geckos': 2,
         }
+
+    def test_manifest_requires_consistent_archive_generations_and_counts(self):
+        def archive(name, version, count):
+            path = Mock()
+            path.name = name
+            path.open.return_value = io.BytesIO(struct.pack('<8sII', b'OBVOX01\0', version, count))
+            path.stat.return_value.st_size = 16
+            return path
+        def check(version, count, size):
+            root = Mock()
+            root.glob.side_effect = lambda pattern: [archive('voices.obvox', version, count)] if pattern == 'voices*.obvox' else []
+            return archive_headers(root, dict(version=34, voices_bytes=size, voice_count=2))
+        self.assertEqual(check(34, 2, 16)['voices.obvox'], 2)
+        for invalid in [(33, 2, 16), (34, 3, 16), (34, 2, 17)]:
+            with self.assertRaises(ValueError):
+                check(*invalid)
 
     def test_cell_index_checks_independent_actor_stream_and_identity(self):
         record = struct.pack('<II', 17, 19) + b'geometry'
