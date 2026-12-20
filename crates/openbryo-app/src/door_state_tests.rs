@@ -1,15 +1,19 @@
-//! Exercise the actual swing-door geometry through both production loaders.
-//! Only reads the supplied save, earned after using the station console and
-//! taking the elevator back from the vault. No script state is injected.
+//! Load actual door geometry and scripts from earned saves. These checks
+//! open supplied save files read-only and never inject quest state.
 use super::*;
 
-#[test]
-#[ignore = "requires OPENBRYO_DATA and OPENBRYO_STATION_SAVE from a completed vault visit"]
-fn saved_hatch_restores_its_leaf_and_real_collision_on_load_and_reentry() {
-    const HATCH: u32 = 0x125214;
-    const CONSOLE: u32 = 0x125217;
+fn load_fixture(
+    env: &str,
+) -> (
+    PathBuf,
+    Vec<u8>,
+    SaveData,
+    Option<PackedDataset>,
+    EsmIndex,
+    Vfs,
+) {
     let root = PathBuf::from(std::env::var_os("OPENBRYO_DATA").unwrap());
-    let file = PathBuf::from(std::env::var_os("OPENBRYO_STATION_SAVE").unwrap());
+    let file = PathBuf::from(std::env::var_os(env).unwrap());
     let before = std::fs::read(&file).unwrap();
     let save = SaveData::from_json(std::str::from_utf8(&before).unwrap()).unwrap();
     let pack = PackedDataset::try_open(&root).unwrap();
@@ -20,6 +24,15 @@ fn saved_hatch_restores_its_leaf_and_real_collision_on_load_and_reentry() {
             Vfs::open(&root).unwrap(),
         ),
     };
+    (file, before, save, pack, esm, vfs)
+}
+
+#[test]
+#[ignore = "requires OPENBRYO_DATA and OPENBRYO_STATION_SAVE from a completed vault visit"]
+fn saved_hatch_restores_its_leaf_and_real_collision_on_load_and_reentry() {
+    const HATCH: u32 = 0x125214;
+    const CONSOLE: u32 = 0x125217;
+    let (file, before, save, pack, esm, vfs) = load_fixture("OPENBRYO_STATION_SAVE");
     let state = save.into_rpg_state(&esm);
     assert!(state.destroyed_refs.contains(&CONSOLE));
     assert_eq!(state.script_locals.get(&(HATCH, 0xff01)), Some(&1.));
@@ -117,4 +130,121 @@ fn saved_hatch_restores_its_leaf_and_real_collision_on_load_and_reentry() {
     assert_eq!(probe(&fresh, origin, dir), Some(HATCH));
     assert_eq!(std::fs::read(file).unwrap(), before);
     println!("Authored hatch blocked the ray before use. Save load, door return and repeated collision sync kept it open.");
+}
+
+/// Component check. Both scenes and the first quest state come from real data.
+/// Only the first destination is supplied. The scripts must request each move.
+#[test]
+#[ignore = "requires OPENBRYO_DATA and OPENBRYO_LIFT_SAVE in the casino after Victor retires"]
+fn offered_lift_choices_move_from_portal_to_leaf_and_back() {
+    let (file, before, save, pack, esm, vfs) = load_fixture("OPENBRYO_LIFT_SAVE");
+    assert_eq!(save.cell_spec, "Lucky38CasinoFloor01");
+    let mut state = save.into_rpg_state(&esm);
+    assert!(!state.is_ref_enabled(&esm, 0x15725f));
+    let casino = DoorCellTarget::Interior {
+        edid: save.cell_spec.clone(),
+    };
+    let penthouse = DoorCellTarget::Exterior {
+        world_edid: "Lucky38World".into(),
+        gx: -1,
+        gy: 1,
+    };
+    let mut target = casino.clone();
+    let mut pos = Vec3::from_array(save.pos);
+    let mut cache = NifCache::new();
+    let mut dir = ScriptDirector::new();
+    let lang = if pack.is_some() {
+        UiLang::Zh
+    } else {
+        UiLang::En
+    };
+    for (door, button, marker, destination) in [
+        (0x116a5b, 1, 0x116a55, penthouse),
+        (0x116a56, 4, 0x11206b, casino),
+    ] {
+        let (scene, _) = load_door_and_streamer_filtered(
+            pack.as_ref(),
+            &vfs,
+            &esm,
+            &target,
+            1,
+            &mut cache,
+            Some(&state),
+        )
+        .unwrap();
+        let mut actors = ActorRuntime::from_scene_actors_with_esm(&scene.actors, &esm, &state);
+        let mut ai = RadiantAiState::new(&scene, &esm);
+        dir.on_enter_cell(
+            &scene,
+            &esm,
+            &mut state,
+            &mut ai,
+            &mut actors,
+            pos,
+            save.hour,
+        );
+        let hit = if scene.is_interior {
+            LookHit::Door(scene.doors.iter().position(|d| d.form_id == door).unwrap())
+        } else {
+            LookHit::SwingDoor(
+                scene
+                    .swing_doors
+                    .iter()
+                    .position(|d| d.refr_form_id == door)
+                    .unwrap(),
+            )
+        };
+        let (id, base) = hit.activation_target(&scene, &esm).unwrap();
+        assert_eq!((id, base), (door, 0x112069));
+        let event = dir.on_activate(
+            id,
+            base,
+            PLAYER_REF_ID,
+            &scene,
+            &esm,
+            &mut state,
+            &mut ai,
+            &mut actors,
+            pos,
+            save.hour,
+        );
+        assert!(event.activation_consumed && event.player_teleport.is_none());
+        let message = dir.pop_pending_mesg().unwrap();
+        assert_eq!(message, 0x116a54);
+        let menu = build_mesg_from_esm(&esm, message, lang, &state, scene.cell_form_id);
+        let row = menu
+            .button_indices
+            .iter()
+            .position(|&i| i == button)
+            .expect("floor was hidden");
+        assert_eq!(
+            menu.buttons[row],
+            esm.messages[&message].buttons[button as usize]
+        );
+        dir.notify_mesg_button(menu.button_indices[row]);
+        let tick = dir.step(
+            1. / 30.,
+            save.hour,
+            pos,
+            &scene,
+            &esm,
+            &mut state,
+            &mut ai,
+            &mut actors,
+        );
+        assert!(!dir.has_unconsumed_button_press());
+        assert_eq!(tick.player_move_target, Some(marker));
+        let (next, arrival, ..) = tick
+            .player_teleport
+            .expect("door GameMode must issue MoveTo");
+        assert_eq!(next, destination);
+        assert_eq!(arrival.to_array(), esm.persistent_positions[&marker]);
+        println!(
+            "{:08X} offered {} at row {row}, reached marker {marker:08X} in {next:?}",
+            id, menu.buttons[row]
+        );
+        target = next;
+        pos = arrival;
+    }
+    assert_eq!(std::fs::read(file).unwrap(), before);
 }
