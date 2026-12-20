@@ -188,6 +188,15 @@ fn caravan(
 /// conversation. These are pointers into QOBJ, never coordinates or stage writes.
 pub(super) fn objective<'a>(v: &View<'a>, q: &'a QuestRecord) -> Option<&'a QuestObjective> {
     let visible = |o: &&QuestObjective| active(v, q.form_id, o.index) && !o.target_refs.is_empty();
+    // Prefer the live invitation over a parallel optional hostile objective
+    // or an unrelated faction marker in Side Bets.
+    if let Some(index) = super::nellis::recruitment_step(v, q) {
+        return q
+            .objectives
+            .iter()
+            .filter(visible)
+            .find(|o| o.index == index);
+    }
     let order: &[i32] = match q.edid.as_str() {
         "VMS16" => &[70, 65, 10, 20, 30, 40, 45, 50, 60, 5],
         "VMS16b" => &[70, 10, 15, 20, 60],
@@ -199,6 +208,8 @@ pub(super) fn objective<'a>(v: &View<'a>, q: &'a QuestRecord) -> Option<&'a Ques
         "VMQYesMan01" => &[15, 10, 36, 50, 60, 70],
         "VMQHouse1" => &[12, 20, 25, 26, 27],
         "VMQHouse3" => &[45, 47, 40, 42],
+        "VMQ02" => &[25],
+        "VMQYesMan02" => &[22],
         "VHDLegionBattle" => &[41, 40, 30, 20, 10],
         "vHDBattleController" => &[45, 10],
         "VMQYesMan03" => &[100, 90, 80, 77],

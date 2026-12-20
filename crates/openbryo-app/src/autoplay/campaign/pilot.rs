@@ -24,7 +24,7 @@ mod travel;
 mod warning;
 mod weather;
 use dialogue::conversation;
-pub(super) use nellis::recruitment_objective;
+pub(super) use nellis::recruiting;
 use travel::objective;
 pub(super) use travel::target;
 
@@ -309,24 +309,13 @@ impl Pilot {
                 } else {
                     40
                 };
+                let q = &v.esm.quests[&id];
+                let (science, medicine) =
+                    nellis::skill_targets(&q.edid, takeover::prepare(v, q), recruiting(v, q));
                 for (skill, needed) in [
                     (Skill::Speech, speech),
-                    (
-                        Skill::Science,
-                        if takeover::prepare(v, &v.esm.quests[&id]) {
-                            85
-                        } else {
-                            80
-                        },
-                    ),
-                    (
-                        Skill::Medicine,
-                        if recruitment_objective(&v.esm.quests[&id].edid).is_some() {
-                            60
-                        } else {
-                            0
-                        },
-                    ),
+                    (Skill::Science, science),
+                    (Skill::Medicine, medicine),
                     (Skill::Speech, 100),
                     (Skill::Science, 100),
                     (Skill::Guns, 100),
@@ -728,10 +717,8 @@ impl Pilot {
         if ((q.edid == "VMQ01" && w.scene.is_interior)
             || fort_bound
             || (takeover::prepare(v, q) && w.world_edid == "TheStripWorldNew")
-            || matches!(
-                q.edid.as_str(),
-                "VMQTops" | "VMS23" | "VMQHouse3" | "VMS29" | "VMQ05"
-            ))
+            || recruiting
+            || matches!(q.edid.as_str(), "VMQTops" | "VMS23" | "VMS29" | "VMQ05"))
             && threat.is_none()
             && v.rpg.has_pending_level_up()
             && !w.director.player_controls.pipboy_disabled

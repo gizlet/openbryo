@@ -297,7 +297,7 @@ impl Campaign {
         if let Some(&id) = plan.quests.get(e.index) {
             let q = &view.esm.quests[&id];
             let completed = done(id);
-            let boomer_mission = pilot::recruitment_objective(&q.edid).is_some();
+            let boomer_mission = q.edid == "VMS23" || pilot::recruiting(view, q);
             if boomer_mission {
                 self.pilot.observe_lake(view, frame, previous)?;
             } else if q.edid == "VMS29" {

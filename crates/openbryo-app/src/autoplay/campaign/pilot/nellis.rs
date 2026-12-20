@@ -1,4 +1,4 @@
-//! Both the embassy and House point to Pearl behind a locked gate. Follow the
+//! Each faction can ask for support from Pearl behind a locked gate. Follow the
 //! normal entrance and its conversations before asking her for support.
 use super::{active, dist, target, Goal, Vec3, View};
 use openbryo_formats::esm::QuestRecord;
@@ -7,8 +7,9 @@ const SHACK: u32 = 0x0015_78f1;
 const ENTRANCE: u32 = 0x000f_f57a;
 const GUARD: u32 = 0x000f_f57c;
 const RAQUEL: u32 = 0x000f_f269;
-#[cfg(test)]
 const PEARL: u32 = 0x000f_f26b;
+const LOYAL: u32 = 0x000f_f26a;
+const VOLARE: u32 = 0x000f_f5df;
 const DOCTOR: u32 = 0x000f_f267;
 const PETE: u32 = 0x000f_f26c;
 // (actor, successful prompt, minimum Medicine). Low-skill attempts use
@@ -19,18 +20,123 @@ const PATIENTS: [(u32, u32, u8); 3] = [
     (0x0010_09f4, 0x0010_09ff, 60),
 ];
 
-// The same offered pledge completes a different objective depending on
-// who sent the player. House also displays an optional hostile alternative.
-pub(in super::super) fn recruitment_objective(edid: &str) -> Option<i32> {
+// The same pledge has four separate result branches. In particular Legion
+// objective 22 targets Pearl too, but asks for the opposite outcome.
+fn assignment(edid: &str) -> Option<(i32, i32)> {
     match edid {
-        "VMS23" => Some(10),
-        "VMQHouse3" => Some(40),
+        "VMS23" => Some((10, 30)),
+        "VMQHouse3" => Some((40, 45)),
+        "VMQ02" => Some((20, 25)),
+        "VMQYesMan02" => Some((20, 22)),
         _ => None,
     }
 }
 
-pub(super) fn recruiting(v: &View<'_>, q: &QuestRecord) -> bool {
-    recruitment_objective(&q.edid).is_some_and(|index| active(v, q.form_id, index))
+fn request(
+    edid: &str,
+    running: bool,
+    live: impl Fn(i32) -> bool,
+    done: impl Fn(i32) -> bool,
+    volare: u16,
+) -> Option<i32> {
+    let (outbound, report) = assignment(edid)?;
+    if !running || live(report) || done(report) || volare > 110 {
+        return None;
+    }
+    if edid == "VMQYesMan02" && (live(24) || live(26)) {
+        return None;
+    }
+    if live(outbound) {
+        return Some(outbound);
+    }
+    // First contact (INFO 1050FD) starts Volare, completes 20 and displays
+    // optional 28. The pledge (14392C) still accepts that live objective.
+    // Continue the work at Nellis before reporting to Yes Man.
+    (edid == "VMQYesMan02" && done(20) && live(28) && volare >= 20).then_some(28)
+}
+
+pub(super) fn recruitment_step(v: &View<'_>, q: &QuestRecord) -> Option<i32> {
+    let (outbound, _) = assignment(&q.edid)?;
+    let id = q.form_id;
+    if !active(v, id, outbound) && !(q.edid == "VMQYesMan02" && active(v, id, 28)) {
+        return None;
+    }
+    if v.rpg.dead_actors.contains(&PEARL) || v.rpg.dead_actors.contains(&LOYAL) {
+        return None;
+    }
+    // Pearl checks GetQuestRunning for Side Bets. A displayed objective
+    // alone can survive a stop or failure.
+    let tracked = v.rpg.quests.iter().find(|p| p.quest_id == id);
+    let running = !v.rpg.stopped_quests.contains(&id)
+        && !v.rpg.failed_quests.contains(&id)
+        && !v.rpg.failed_quests.contains(&VOLARE)
+        && tracked.map_or(q.flags & 1 != 0, |p| !p.completed);
+    request(
+        &q.edid,
+        running,
+        |i| active(v, id, i),
+        |i| v.rpg.completed_objectives.contains(&(id, i)),
+        v.rpg.quest_stage(VOLARE),
+    )
+}
+
+pub(in super::super) fn recruiting(v: &View<'_>, q: &QuestRecord) -> bool {
+    recruitment_step(v, q).is_some()
+}
+
+// Preserve the control room's Science priority. The remaining earned points
+// can prepare the clinic skills before Caesar or Yes Man asks about Nellis.
+pub(super) fn skill_targets(edid: &str, control_room: bool, recruiting: bool) -> (u8, u8) {
+    let medicine =
+        edid == "VMS23" || recruiting || (control_room && matches!(edid, "VMQ02" | "VMQYesMan01"));
+    (
+        if control_room { 85 } else { 80 },
+        if medicine { 60 } else { 0 },
+    )
+}
+
+#[test]
+fn clinic_points_follow_science_without_changing_early_allocations() {
+    for q in ["VMQ02", "VMQYesMan01"] {
+        assert_eq!(skill_targets(q, false, false), (80, 0));
+        assert_eq!(skill_targets(q, true, false), (85, 60));
+    }
+    for q in ["VMQ02", "VMQYesMan02", "VMQHouse3", "VMS23"] {
+        assert_eq!(skill_targets(q, false, true), (80, 60));
+    }
+    assert_eq!(skill_targets("VMQ05", true, false), (85, 0));
+    assert_eq!(skill_targets("VMQHouse1", false, false), (80, 0));
+}
+
+#[test]
+fn only_live_alliance_tasks_authorize_recruitment() {
+    let step = |q: &str, running: bool, live: &[i32], done: &[i32], stage| {
+        request(
+            q,
+            running,
+            |i| live.contains(&i),
+            |i| done.contains(&i),
+            stage,
+        )
+    };
+    assert_eq!(step("VMQ02", true, &[20, 22], &[], 0), Some(20));
+    assert_eq!(step("VMQ02", true, &[22], &[], 0), None);
+    assert_eq!(step("VMQ02", true, &[10, 15], &[], 0), None);
+    assert_eq!(step("VMQ02", true, &[25, 22], &[20], 110), None);
+    assert_eq!(step("VMQHouse3", true, &[42], &[], 0), None);
+    assert_eq!(step("VMQYesMan01", true, &[20], &[], 0), None);
+    let yes = "VMQYesMan02";
+    assert_eq!(step(yes, true, &[20, 40, 60, 100], &[], 0), Some(20));
+    assert_eq!(step(yes, false, &[20], &[], 0), None);
+    assert_eq!(step(yes, true, &[28], &[], 20), None);
+    assert_eq!(step(yes, true, &[28], &[20], 0), None);
+    assert_eq!(step(yes, true, &[28], &[20], 20), Some(28));
+    assert_eq!(step(yes, true, &[28], &[20], 110), Some(28));
+    assert_eq!(step(yes, true, &[28], &[20], 112), None);
+    for unrelated in [22, 24, 26] {
+        assert_eq!(step(yes, true, &[unrelated, 28], &[20], 110), None);
+    }
+    assert_eq!(step(yes, true, &[28], &[20, 22], 110), None);
 }
 
 fn local(v: &View<'_>, actor: u32, name: &str) -> Option<f32> {
@@ -216,6 +322,11 @@ impl Nellis {
             }
             return Ok(None);
         }
+        // After Volare's final conversation, reopen Pearl's dialogue for
+        // the pledge. Side Bets now points at Yes Man's optional ignore reply.
+        if stage == 110 && mission.edid == "VMQYesMan02" && active(v, mission.form_id, 28) {
+            return Ok(approach(PEARL));
+        }
         let Some(task) = story
             .objectives
             .iter()
@@ -305,10 +416,11 @@ pub(super) fn dialogue_priority(topic: &str) -> u8 {
 pub(super) fn check(esm: &crate::EsmIndex) {
     assert!(esm.find_map_marker_by_id(SHACK).is_some());
     assert!(esm.persistent_positions.contains_key(&ENTRANCE));
-    for actor in [GUARD, RAQUEL, PEARL, DOCTOR, PETE] {
+    for actor in [GUARD, RAQUEL, PEARL, LOYAL, DOCTOR, PETE] {
         assert!(esm.persistent_actors.contains_key(&actor));
     }
     let quest = esm.find_quest_by_edid("VMS15").unwrap();
+    assert_eq!(quest.form_id, VOLARE);
     assert!(quest
         .objectives
         .iter()
@@ -328,9 +440,42 @@ pub(super) fn check(esm: &crate::EsmIndex) {
     assert!(perk.entries.iter().any(|e| matches!(e.kind, openbryo_formats::esm::PerkEntryKind::EntryPoint{entry_point: 10, function: 2, value} if value == 2.)));
     let db = esm.dialogue();
     let pledge = db.infos.iter().find(|i| i.form_id == 0x14392c).unwrap();
-    for (edid, outbound, report) in [("VMS23", 10, 30), ("VMQHouse3", 40, 45)] {
-        assert_eq!(recruitment_objective(edid), Some(outbound));
+    let offered = |qid, index| {
+        pledge.conditions.iter().any(|c| {
+            c.func_id == openbryo_formats::esm::CTDA_GET_OBJECTIVE_DISPLAYED
+                && c.param1 == qid
+                && c.param2 == index
+                && c.comp_val == 1.
+        })
+    };
+    for (edid, outbound, report, excluded) in [
+        ("VMS23", 10, 30, 35),
+        ("VMQHouse3", 40, 45, 42),
+        ("VMQ02", 20, 25, 22),
+        ("VMQYesMan02", 20, 22, 26),
+    ] {
+        assert_eq!(assignment(edid), Some((outbound, report)));
         let mission = esm.find_quest_by_edid(edid).unwrap();
+        assert!(offered(mission.form_id, outbound as u32));
+        assert!(!offered(mission.form_id, report as u32));
+        assert!(!offered(mission.form_id, excluded));
+        if edid == "VMQYesMan02" {
+            assert!(offered(mission.form_id, 28));
+            let contact = db.infos.iter().find(|i| i.form_id == 0x1050fd).unwrap();
+            let mut effects = vec![];
+            for script in contact.result_scripts.iter().chain(&contact.end_scripts) {
+                super::dialogue::effects(script, |op, quest, index| {
+                    effects.push((op, quest, index))
+                });
+            }
+            use openbryo_world::script::{
+                FN_SET_OBJECTIVE_COMPLETED, FN_SET_OBJECTIVE_DISPLAYED, FN_SET_STAGE,
+            };
+            assert!(effects.contains(&(FN_SET_STAGE, VOLARE, Some(20))));
+            assert!(effects.contains(&(FN_SET_OBJECTIVE_COMPLETED, mission.form_id, Some(20))));
+            assert!(effects.contains(&(FN_SET_OBJECTIVE_DISPLAYED, mission.form_id, Some(28))));
+            assert!(!effects.contains(&(FN_SET_OBJECTIVE_DISPLAYED, mission.form_id, Some(22))));
+        }
         assert!(mission
             .objectives
             .iter()
