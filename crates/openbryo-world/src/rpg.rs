@@ -1468,6 +1468,25 @@ impl RpgState {
             .unwrap_or(false)
     }
 
+    /// The binding lives on the placed device and survives the conversation. Old
+    /// saves used a numeric slot. New saves keep the full, remappable FormID.
+    pub fn talking_activator_actor(&self, device: u32) -> Option<u32> {
+        let key = (device, 0xFF2A);
+        self.script_ref_locals.get(&key).copied()
+            .or_else(|| self.script_locals.get(&key).map(|&value| value as u32))
+            .filter(|&id| id != 0)
+    }
+
+    pub(crate) fn set_talking_activator_actor(&mut self, device: u32, actor: u32) {
+        let key = (device, 0xFF2A);
+        self.script_locals.remove(&key);
+        if actor == 0 {
+            self.script_ref_locals.remove(&key);
+        } else {
+            self.script_ref_locals.insert(key, actor);
+        }
+    }
+
     pub fn actor_display_name<'a>(&'a self, actor: &'a ActorInstance) -> &'a str {
         self.actor_full_names
             .get(&actor.form_id)
@@ -3577,6 +3596,8 @@ impl RpgState {
             ctx.speaker_is_female = n.is_female;
             ctx.speaker_voice_type_id = n.voice_type_id;
             ctx.speaker_factions = n.factions.iter().map(|&(fid, _)| fid).collect();
+        } else if let Some(tact) = esm.talking_activators.get(&speaker_base_id) {
+            ctx.speaker_voice_type_id = tact.voice_type_id;
         }
         ctx.dead_base_counts = self.compute_dead_base_counts(esm);
         if let Some(cid) = current_cell_id {
@@ -3644,6 +3665,9 @@ pub struct DialogueSession {
     pub speaker_name: String,
     /// Language-agnostic base record `EDID` resolved from `EsmIndex` (`npcs` / `creatures`).
     pub speaker_edid: String,
+    /// Physical device for a remote conversation. The speaker stays the real
+    /// actor reference for conditions, voice files and INFO result scripts.
+    pub talking_activator_ref: Option<u32>,
     pub speaker_ref_id: u32,
     pub speaker_base_id: u32,
     pub speaker_race_id: Option<u32>,
@@ -3680,7 +3704,7 @@ impl DialogueSession {
         cell_form_id: Option<u32>,
         current_hour: f32,
     ) -> (Self, ScriptExecReport) {
-        let mut session = Self::start_inner(
+        let session = Self::start_inner(
             esm,
             rpg,
             speaker_ref_id,
@@ -3689,9 +3713,47 @@ impl DialogueSession {
             speaker_race_id,
             speaker_is_creature,
             cell_form_id,
+            None,
         );
+        session.begin_greeting(esm, rpg, current_hour)
+    }
+
+    /// Resolve the current device binding without requiring the remote actor to
+    /// be rendered in the player's cell. No greeting means there is no call.
+    pub(crate) fn through_activator(
+        device: u32, scene: &Scene, esm: &EsmIndex, rpg: &RpgState,
+    ) -> Option<Self> {
+        let actor = rpg.talking_activator_actor(device);
+        let speaker = actor.unwrap_or(device);
+        let (base, race, creature, name) = if let Some(actor) = actor {
+            if let Some(a) = scene.actors.iter().find(|a| a.form_id == actor) {
+                (a.base_id, a.race_id, a.is_creature, a.name.as_str())
+            } else {
+                let (base, creature) = rpg.world_actors.get(actor).map(|a| (a.base_id, a.is_creature))
+                    .or_else(|| esm.persistent_actors.get(&actor).map(|a| (a.base_id, a.is_creature)))?;
+                if creature {
+                    let c = esm.creatures.get(&base)?;
+                    (base, None, true, c.full_name.as_str())
+                } else {
+                    let n = esm.npcs.get(&base)?;
+                    (base, n.race_id, false, n.full_name.as_str())
+                }
+            }
+        } else {
+            let device = scene.activators.iter().find(|a| a.form_id == device)?;
+            (device.base_id, None, false, device.name.as_str())
+        };
+        let name = rpg.actor_full_names.get(&speaker).map(String::as_str).unwrap_or(name);
+        let session = Self::start_inner(esm, rpg, speaker, base, name, race, creature,
+            scene.cell_form_id, Some(device));
+        session.current_info_id.map(|_| session)
+    }
+
+    pub(crate) fn begin_greeting(
+        mut self, esm: &EsmIndex, rpg: &mut RpgState, current_hour: f32,
+    ) -> (Self, ScriptExecReport) {
         let mut report = ScriptExecReport::default();
-        if let Some(info_id) = session.current_info_id {
+        if let Some(info_id) = self.current_info_id {
             let db = esm.dialogue();
             if let Some(info) = db.infos.iter().find(|i| i.form_id == info_id) {
                 if info.is_say_once() {
@@ -3702,9 +3764,9 @@ impl DialogueSession {
                 }
                 let ctx = ScriptContext {
                     owner_id: info.form_id,
-                    self_ref_id: session.speaker_ref_id,
-                    self_base_id: session.speaker_base_id,
-                    current_cell_id: session.cell_form_id,
+                    self_ref_id: self.speaker_ref_id,
+                    self_base_id: self.speaker_base_id,
+                    current_cell_id: self.cell_form_id,
                     current_hour,
                     block_filter: None,
                     rng_seed: info.form_id ^ 0x51A7_1234,
@@ -3720,8 +3782,8 @@ impl DialogueSession {
                 }
             }
         }
-        session.rebuild_choices(esm, rpg);
-        (session, report)
+        self.rebuild_choices(esm, rpg);
+        (self, report)
     }
 
     /// Read-only preview constructor (evaluates `GREETING` without mutating `rpg`).
@@ -3743,6 +3805,7 @@ impl DialogueSession {
             speaker_race_id,
             speaker_is_creature,
             cell_form_id,
+            None,
         );
         s.rebuild_choices(esm, rpg);
         s
@@ -3758,6 +3821,7 @@ impl DialogueSession {
         speaker_race_id: Option<u32>,
         speaker_is_creature: bool,
         cell_form_id: Option<u32>,
+        talking_activator_ref: Option<u32>,
     ) -> Self {
         let db = esm.dialogue();
         let mut ctx = rpg.build_condition_context_for_actor(
@@ -3768,12 +3832,14 @@ impl DialogueSession {
             cell_form_id,
         );
         ctx.speaker_ref_id = speaker_ref_id;
+        ctx.talking_refs.proxy_speech = talking_activator_ref.map(|id| (id, speaker_ref_id));
 
         let speaker_edid = esm
             .npcs
             .get(&speaker_base_id)
             .map(|n| n.edid.clone())
             .or_else(|| esm.creatures.get(&speaker_base_id).map(|c| c.edid.clone()))
+            .or_else(|| esm.talking_activators.get(&speaker_base_id).map(|t| t.edid.clone()))
             .unwrap_or_default();
 
         let mut greeting_pages = Vec::new();
@@ -3871,6 +3937,7 @@ impl DialogueSession {
         Self {
             speaker_name: speaker_name.to_string(),
             speaker_edid,
+            talking_activator_ref,
             speaker_ref_id,
             speaker_base_id,
             speaker_race_id,
@@ -3891,6 +3958,14 @@ impl DialogueSession {
             selected: 0,
             visited_dials: HashSet::new(),
         }
+    }
+
+    fn condition_context(&self, esm: &EsmIndex, rpg: &RpgState) -> ConditionContext {
+        let mut ctx = rpg.build_condition_context_for_actor(esm, self.speaker_base_id,
+            self.speaker_race_id, self.speaker_is_creature, self.cell_form_id);
+        ctx.speaker_ref_id = self.speaker_ref_id;
+        ctx.talking_refs.proxy_speech = self.talking_activator_ref.map(|id| (id, self.speaker_ref_id));
+        ctx
     }
 
     pub fn with_speaker_ref(mut self, ref_id: u32) -> Self {
@@ -4099,14 +4174,7 @@ impl DialogueSession {
             let mut combined = self.flush_end_scripts(esm, rpg, current_hour);
             let follow_ups = std::mem::take(&mut self.current_follow_ups);
             let db = esm.dialogue();
-            let mut cond_ctx = rpg.build_condition_context_for_actor(
-                esm,
-                self.speaker_base_id,
-                self.speaker_race_id,
-                self.speaker_is_creature,
-                self.cell_form_id,
-            );
-            cond_ctx.speaker_ref_id = self.speaker_ref_id;
+            let cond_ctx = self.condition_context(esm, rpg);
 
             let next_info = follow_ups.iter().find_map(|&fid| {
                 let info = db.infos.iter().find(|i| i.form_id == fid)?;
@@ -4159,9 +4227,7 @@ impl DialogueSession {
             if let Some(info_ref) = db.infos.get(idx) {
                 // A script can update a quest or inventory while a choice is on
                 // screen. Do not execute a stale option or award its skill XP.
-                let mut ctx = rpg.build_condition_context_for_actor(esm, self.speaker_base_id,
-                    self.speaker_race_id, self.speaker_is_creature, self.cell_form_id);
-                ctx.speaker_ref_id = self.speaker_ref_id;
+                let ctx = self.condition_context(esm, rpg);
                 if choice.info_form_id != Some(info_ref.form_id)
                     || (info_ref.is_say_once() && rpg.said_infos.contains(&info_ref.form_id))
                     || !eval_conditions_with_esm(&info_ref.conditions, &ctx, esm)
@@ -4245,14 +4311,7 @@ impl DialogueSession {
         }
 
         let db = esm.dialogue();
-        let mut ctx = rpg.build_condition_context_for_actor(
-            esm,
-            self.speaker_base_id,
-            self.speaker_race_id,
-            self.speaker_is_creature,
-            self.cell_form_id,
-        );
-        ctx.speaker_ref_id = self.speaker_ref_id;
+        let ctx = self.condition_context(esm, rpg);
 
         let mut choices = Vec::new();
         let mut seen_prompts: HashSet<String> = HashSet::new();
@@ -4522,7 +4581,7 @@ impl DialogueSession {
         }
 
         // Generic `[Barter]` shortcut for `AIDT` merchant NPCs when no explicit barter topic surfaced
-        if self.speaker_is_merchant {
+        if self.speaker_is_merchant && self.talking_activator_ref.is_none() {
             let show_barter_bytes = crate::script::FN_SHOW_BARTER_MENU.to_le_bytes();
             let has_barter = choices.iter().any(|c| {
                 if let Some(info_i) = c.info_idx {
