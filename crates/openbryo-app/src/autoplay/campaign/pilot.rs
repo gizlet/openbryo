@@ -428,6 +428,33 @@ impl Pilot {
         dt: f32,
     ) -> Result<Option<InputFrame>, String> {
         if !proof.chapter {
+            // After all three wells, the authored alternative to starting the
+            // campfire tutorial sends the player back to Trudy. Her greeting
+            // completes the same VCG02 quest and opens the actual town scene.
+            if plan.route.local() {
+                if let Some(q) = v.esm.find_quest_by_edid("VCG02") {
+                    if v.rpg.completed_objectives.contains(&(q.form_id, 60))
+                        && !v.quest_done("VCG02")
+                    {
+                        if let AppOverlay::Dialogue(s) = v.overlay {
+                            if !s.has_more_pages() {
+                                if let Some(i) = s.choices.iter().position(|c| {
+                                    v.esm
+                                        .dialogue()
+                                        .topics
+                                        .get(&c.dial_id)
+                                        .is_some_and(|t| t.edid == "VCG02GSSunnySmilesTopic007")
+                                }) {
+                                    return Ok(Some(row(s.selected, i, CONTROLLER_BUTTON_A)));
+                                }
+                            }
+                        }
+                        if active(v, q.form_id, 70) && matches!(v.overlay, AppOverlay::None) {
+                            return self.world_input(v, q, dt);
+                        }
+                    }
+                }
+            }
             if let AppOverlay::CharGen(cg) = v.overlay {
                 if plan.route == Route::Goodsprings
                     && matches!(cg.hook_mode, Some(CharGenHookRequest::TagSkills { .. }))
@@ -503,6 +530,19 @@ impl Pilot {
             AppOverlay::None => {}
             _ => return Ok(None),
         }
+        self.world_input(v, &v.esm.quests[&id], dt)
+    }
+
+    fn world_input(
+        &mut self,
+        v: &View<'_>,
+        q: &QuestRecord,
+        dt: f32,
+    ) -> Result<Option<InputFrame>, String> {
+        let Some(w) = v.world else {
+            return Ok(None);
+        };
+        let id = q.form_id;
         self.delay -= dt;
         if self.delay > 0.0 || v.dialogue_camera || w.director.player_controls.movement_disabled {
             return Ok(Some(InputFrame::default()));
@@ -512,7 +552,6 @@ impl Pilot {
         if w.player.crouching && !w.director.player_controls.sneaking_disabled {
             return Ok(Some(InputFrame::press(CONTROLLER_BUTTON_LEFTSTICK)));
         }
-        let q = &v.esm.quests[&id];
         let obj = objective(v, q);
         let threat = w
             .runtimes
@@ -525,8 +564,8 @@ impl Pilot {
         let candidate = threat.or_else(|| {
             let o = obj?;
             let attack = matches!(
-                (plan.route, o.index),
-                (Route::Powder, 10 | 70) | (Route::Goodsprings, 70)
+                (q.edid.as_str(), o.index),
+                ("VMS16b", 10 | 70) | ("VMS16", 70)
             );
             let ctx = o
                 .target_conditions
