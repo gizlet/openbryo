@@ -8,6 +8,7 @@ use openbryo_world::{portal::PortalNode, rpg::ActorAiState};
 pub(super) const MOTEL: [u32; 2] = [0x0016_50b0, 0x000b_af5e];
 pub(super) const BOULDER: [u32; 3] = [0x0015_5953, 0x000e_7d95, 0x000c_df06];
 pub(super) const FREESIDE: [u32; 2] = [0x000e_7795, 0x000f_4cbd];
+pub(super) const STRIP_GATE: u32 = 0x0011_6425;
 
 fn caravan(
     v: &View<'_>,
@@ -425,7 +426,7 @@ impl Pilot {
             // The Strip entrance has a greeter. Speak to him before trying
             // the locked gate or walking into the armed exclusion area.
             if w.scene.doors.iter().any(|d| {
-                d.form_id == 0x0011_6425 && v.rpg.effective_lock(d.form_id, d.lock).is_some()
+                d.form_id == STRIP_GATE && v.rpg.effective_lock(d.form_id, d.lock).is_some()
             }) {
                 let greeter = 0x0011_9793;
                 landmark = target(v, greeter, false, false).map(|(goal, _)| (greeter, goal));

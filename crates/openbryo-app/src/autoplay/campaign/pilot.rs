@@ -16,6 +16,9 @@ use dialogue::conversation;
 use travel::objective;
 pub(super) use travel::target;
 
+const MAIN_BUILD: [u8; 7] = [4, 3, 7, 7, 10, 6, 3];
+const GREETER_TOPIC: &str = "VFreeformFreesideVFSSecuritronGreeterTopic003";
+
 #[derive(Default)]
 pub(super) struct Pilot {
     nav: Nav,
@@ -98,7 +101,7 @@ impl Pilot {
                 if !plan.route.local()
                     && matches!(cg.hook_mode, Some(CharGenHookRequest::Special { .. }))
                 {
-                    let build = [4, 3, 7, 7, 10, 6, 3];
+                    let build = MAIN_BUILD;
                     let pad = if let Some(i) = (0..7).find(|&i| cg.special[i] > build[i]) {
                         row(cg.special_selected, i, CONTROLLER_BUTTON_DPAD_LEFT)
                     } else if let Some(i) = (0..7).find(|&i| cg.special[i] < build[i]) {
@@ -686,6 +689,32 @@ pub(super) fn check_route_metadata(esm: &crate::EsmIndex) {
         }),
         "Missing Novac perk-gated follow-up to Boulder City"
     );
+
+    // The Strip entrance remains locked until the game runs an eligible
+    // response. Check that the offered skill threshold is attainable at
+    // level four from the same SPECIAL and tag choices used in the menus.
+    let rules = openbryo_world::layer3::GmstRules::from_esm(esm);
+    assert_eq!(MAIN_BUILD.iter().sum::<u8>(), 40);
+    let tagged =
+        |skill| openbryo_world::rpg::compute_base_skill(MAIN_BUILD, skill) + rules.tag_skill_bonus;
+    let cost =
+        40u8.saturating_sub(tagged(Skill::Speech)) + 80u8.saturating_sub(tagged(Skill::Science));
+    assert!(u32::from(cost) <= 3 * (rules.level_up_skill_base + u32::from(MAIN_BUILD[4]) / 2));
+    assert!(dialogue.infos.iter().any(|i| {
+        dialogue
+            .topics
+            .get(&i.dial_id)
+            .is_some_and(|t| t.edid == GREETER_TOPIC)
+            && i.conditions.iter().any(|c| {
+                c.func_id == openbryo_formats::esm::CTDA_GET_ACTOR_VALUE
+                    && c.param1 == Skill::Science.av_index()
+                    && c.comp_val == 80.0
+            })
+            && i.result_scripts.iter().chain(&i.end_scripts).any(|script| {
+                script.refs.contains(&travel::STRIP_GATE)
+                    && scda_calls_function(&script.bytecode, openbryo_world::script::FN_UNLOCK)
+            })
+    }));
 
     // Static reachability only. Walking those hops, locks and all, is checked
     // separately in the continuous integration tests.
