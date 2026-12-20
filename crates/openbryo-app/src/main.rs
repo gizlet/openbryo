@@ -2265,6 +2265,8 @@ struct ActiveWorld {
     runtimes: Vec<ActorRuntime>,
     radiant: RadiantAiState,
     director: ScriptDirector,
+    /// Entry and modal effects awaiting a live world frame.
+    pending_world_events: Option<Box<DirectorTickOutput>>,
     player: PlayerController,
     current_cell: String,
     world_edid: String,
@@ -6551,10 +6553,11 @@ fn fast_forward_static_blackout(
             &mut aw.radiant,
             &mut aw.runtimes,
         );
-        if let Some(mp) = step_out.player_moved_to.or(rad_out.player_moved_to) {
+        let movement = if step_out.player_moved_to.is_some() { &step_out } else { &rad_out };
+        if let Some(mp) = movement.player_moved_to {
             aw.player = PlayerController::spawn_grounded(
                 mp,
-                aw.player.yaw_deg,
+                movement.marker_yaw_deg(&aw.scene).unwrap_or(aw.player.yaw_deg),
                 aw.player.pitch_deg,
                 true,
                 aw.player.walk_mode,
@@ -7843,8 +7846,8 @@ fn main() {
             sync_actor_enable_states(&scene, &esm, rpg_st, &mut runtimes);
         }
         let mut director = ScriptDirector::new();
-        if !is_screenshot_mode {
-            let _ = director.on_enter_cell(
+        let pending_world_events = (!is_screenshot_mode).then(|| {
+            Box::new(director.on_enter_cell(
                 &scene,
                 &esm,
                 rpg_st,
@@ -7852,8 +7855,8 @@ fn main() {
                 &mut runtimes,
                 player.foot_pos,
                 args.hour,
-            );
-        }
+            ))
+        });
         let resolved_world_edid = if !scene.is_interior {
             world_streamer
                 .as_ref()
@@ -7885,6 +7888,7 @@ fn main() {
             runtimes,
             radiant,
             director,
+            pending_world_events,
             player,
             third_person: false,
             third_person_dist: 175.0,
@@ -8047,7 +8051,7 @@ fn main() {
                     if let Some(mp) = start_out.player_moved_to {
                         aw.player = PlayerController::spawn_grounded(
                             mp,
-                            aw.player.yaw_deg,
+                            start_out.marker_yaw_deg(&aw.scene).unwrap_or(aw.player.yaw_deg),
                             aw.player.pitch_deg,
                             true,
                             aw.player.walk_mode,
@@ -8442,7 +8446,6 @@ fn main() {
     let mut facegen_tris = FaceGenTriLibrary::new();
     let mut decal_seed: u32 = 0x10B5_A319;
     let mut gib_rng: u32 = 0xD15B_CAFE;
-    let mut terminal_effects = None;
 
     // Own both paths here so every save operation waits for pending disk writes.
     let mut saves = autosave::SessionSaves::new(save_dir, save_path);
@@ -9187,7 +9190,7 @@ fn main() {
                         if let Some(mp) = start_out.player_moved_to {
                             aw.player = PlayerController::spawn_grounded(
                                 mp,
-                                aw.player.yaw_deg,
+                                start_out.marker_yaw_deg(&aw.scene).unwrap_or(aw.player.yaw_deg),
                                 aw.player.pitch_deg,
                                 true,
                                 aw.player.walk_mode,
@@ -9399,24 +9402,13 @@ fn main() {
                                     player.foot_pos,
                                     hour,
                                 );
-                                for sp in dir_init.speech_starts {
-                                    dispatch_scene_speech(
-                                        sp,
-                                        &esm,
-                                        &mut director,
-                                        packed.as_ref(),
-                                        &vfs,
-                                        &mut audio,
-                                        &mut ambient_subtitle,
-                                        now,
-                                    );
-                                }
                                 active_world = Some(ActiveWorld {
                                     scene: next_scene,
                                     world_streamer: next_streamer,
                                     runtimes,
                                     radiant,
                                     director,
+                                    pending_world_events: Some(Box::new(dir_init)),
                                     player,
                                     current_cell: sd.cell_spec,
                                     world_edid: loaded_world,
@@ -9555,6 +9547,7 @@ fn main() {
                 runtimes,
                 radiant,
                 director,
+                pending_world_events,
                 player,
                 current_cell,
                 world_edid,
@@ -12827,7 +12820,7 @@ fn main() {
                                     || !out.detonate_explosives.is_empty();
                                 if close_overlay {
                                     // Hand world-only effects to the normal tick on resume.
-                                    terminal_effects = Some(out);
+                                    pending_world_events.get_or_insert_with(Default::default).merge(out);
                                 } else {
                                     deferred_dir_out.merge(out);
                                 }
@@ -14156,6 +14149,7 @@ fn main() {
                 }
             }
         }
+        let deferred_move_yaw = deferred_dir_out.marker_yaw_deg(scene);
         // Apply side effects emitted by dialogue, terminal and character creation scripts.
         for &(door_ref, open) in &deferred_dir_out.open_state_changes {
             if let Some(door) = scene.swing_doors.iter_mut().find(|d| d.refr_form_id == door_ref) {
@@ -14262,10 +14256,15 @@ fn main() {
             );
             next_overlay_override = Some(AppOverlay::CharGen(cg));
         }
-        if let Some(mp) = deferred_dir_out.player_moved_to {
+        if let Some(teleport) = deferred_dir_out.player_teleport.take() {
+            let events = pending_world_events.get_or_insert_with(Default::default);
+            events.player_teleport = Some(teleport);
+            events.player_move_target = deferred_dir_out.player_move_target;
+            events.player_moved_to = None;
+        } else if let Some(mp) = deferred_dir_out.player_moved_to {
             *player = PlayerController::spawn_grounded(
                 mp,
-                player.yaw_deg,
+                deferred_move_yaw.unwrap_or(player.yaw_deg),
                 player.pitch_deg,
                 true,
                 player.walk_mode,
@@ -14514,18 +14513,7 @@ fn main() {
                     placed_explosives = seed_scene_placed_explosives(scene, &rpg);
                     active_projectiles.clear();
                     active_explosions.clear();
-                    for sp in dir_load.speech_starts {
-                        dispatch_scene_speech(
-                            sp,
-                            &esm,
-                            director,
-                            packed.as_ref(),
-                            &vfs,
-                            &mut audio,
-                            &mut ambient_subtitle,
-                            now,
-                        );
-                    }
+                    *pending_world_events = Some(Box::new(dir_load));
                     crouch_toggled = false;
                     intro_banner_timer = 0.0;
                     scene_fade_timer = 0.35;
@@ -14672,18 +14660,7 @@ fn main() {
                             player.foot_pos,
                             hour,
                         );
-                        for sp in dir_unlock.speech_starts {
-                            dispatch_scene_speech(
-                                sp,
-                                &esm,
-                                director,
-                                packed.as_ref(),
-                                &vfs,
-                                &mut audio,
-                                &mut ambient_subtitle,
-                                now,
-                            );
-                        }
+                        *pending_world_events = Some(Box::new(dir_unlock));
                         trigger_autosave = true;
                         scene_fade_timer = 0.35;
                         scene_fade_duration = 0.35;
@@ -14814,7 +14791,7 @@ fn main() {
                     *current_cell = ft_dest.cell_spec;
                     *world_edid = ft_dest.world_edid;
                     apply_world_environment(&esm, scene, world_edid, &mut weather_engine, director, true);
-                    let _ = director.on_enter_cell(
+                    let entry = director.on_enter_cell(
                         scene,
                         &esm,
                         &mut rpg,
@@ -14823,6 +14800,7 @@ fn main() {
                         player.foot_pos,
                         hour,
                     );
+                    *pending_world_events = Some(Box::new(entry));
                     apply_kf_animations(
                         scene,
                         runtimes,
@@ -14968,15 +14946,6 @@ fn main() {
                     *world_edid = dest_world;
                     let _ = renderer.evict_unreferenced_textures(true);
                     apply_world_environment(&esm, scene, world_edid, &mut weather_engine, director, true);
-                    let _ = director.on_enter_cell(
-                        scene,
-                        &esm,
-                        &mut rpg,
-                        radiant,
-                        runtimes,
-                        player.foot_pos,
-                        hour,
-                    );
                     apply_kf_animations(
                         scene,
                         runtimes,
@@ -14998,18 +14967,7 @@ fn main() {
                         hour,
                     );
                     world_ambience.reset_for_cell(&mut audio);
-                    for sp in dir_ft.speech_starts {
-                        dispatch_scene_speech(
-                            sp,
-                            &esm,
-                            director,
-                            packed.as_ref(),
-                            &vfs,
-                            &mut audio,
-                            &mut ambient_subtitle,
-                            now,
-                        );
-                    }
+                    *pending_world_events = Some(Box::new(dir_ft));
                     if let Some(qt) = rpg.on_entered_scene(&scene.name, &scene.display_name) {
                         toast_msg = Some((qt, now + 3.0));
                     } else {
@@ -15054,7 +15012,7 @@ fn main() {
 
         // World gameplay update (only when no modal overlay is open)
         if matches!(overlay, AppOverlay::None) {
-            let mut interaction_events = DirectorTickOutput::default();
+            let mut interaction_events = pending_world_events.take().map(|events| *events).unwrap_or_default();
             if toggle_third_person {
                 *third_person = !*third_person;
                 director.first_person = Some(!*third_person);
@@ -16383,18 +16341,7 @@ fn main() {
                                             hour,
                                         );
                                         world_ambience.reset_for_cell(&mut audio);
-                                        for sp in dir_door.speech_starts {
-                                            dispatch_scene_speech(
-                                                sp,
-                                                &esm,
-                                                director,
-                                                packed.as_ref(),
-                                                &vfs,
-                                                &mut audio,
-                                                &mut ambient_subtitle,
-                                                now,
-                                            );
-                                        }
+                                        interaction_events.merge(dir_door);
                                         let door_ms = t_door.elapsed().as_secs_f64() * 1000.0;
                                         let discovered_before = rpg.discovered_locations.clone();
                                         if let Some(qt) = rpg.on_entered_scene(&scene.name, &scene.display_name) {
@@ -17592,9 +17539,6 @@ fn main() {
             );
             dir_out.merge(rad_dir_out);
             dir_out.merge(interaction_events);
-            if let Some(out) = terminal_effects.take() {
-                dir_out.merge(out);
-            }
             // Scripted and physical TACT activations use the same dialogue menu.
             // A remote speaker has no local face to move the camera toward. Dispatch
             // the greeting before draining effects so its scripts run exactly once.
@@ -17706,7 +17650,7 @@ fn main() {
                     args.compact_tex,
                 );
             }
-            if let Some((tp_target, tp_pos, tp_yaw_deg, with_fade)) = dir_out.player_teleport {
+            if let Some((tp_target, tp_pos, tp_yaw_deg, with_fade)) = dir_out.player_teleport.take() {
                 if let Ok((mut next_scene, mut next_streamer)) = load_door_and_streamer_filtered(
                     packed.as_ref(),
                     &vfs,
@@ -17716,7 +17660,8 @@ fn main() {
                     &mut nif_cache,
                     Some(&rpg),
                 ) {
-                    let yaw_deg = tp_yaw_deg.unwrap_or(player.yaw_deg);
+                    let yaw_deg = tp_yaw_deg.or_else(|| dir_out.marker_yaw_deg(&next_scene))
+                        .unwrap_or(player.yaw_deg);
                     let _ = transfer_followers_through_portal(
                         scene,
                         runtimes,
@@ -17781,7 +17726,8 @@ fn main() {
                     );
                     *current_cell = scene.name.clone();
                     apply_world_environment(&esm, scene, world_edid, &mut weather_engine, director, true);
-                    let _ = director.on_enter_cell(
+                    world_ambience.reset_for_cell(&mut audio);
+                    let entry = director.on_enter_cell(
                         scene,
                         &esm,
                         &mut rpg,
@@ -17790,6 +17736,7 @@ fn main() {
                         player.foot_pos,
                         hour,
                     );
+                    *pending_world_events = dir_out.merge_cell_entry(entry);
                     if with_fade {
                         scene_fade_timer = 0.35;
                         scene_fade_duration = 0.35;
@@ -17800,7 +17747,7 @@ fn main() {
                 let keep_walk = player.walk_mode;
                 *player = PlayerController::spawn_grounded(
                     mpos,
-                    player.yaw_deg,
+                    dir_out.marker_yaw_deg(scene).unwrap_or(player.yaw_deg),
                     0.0,
                     true,
                     keep_walk,

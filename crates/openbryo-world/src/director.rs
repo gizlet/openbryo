@@ -748,6 +748,9 @@ pub struct DirectorTickOutput {
     pub swap_textures: Vec<SwapTextureEvent>,
     pub play_idles: Vec<(u32, String, Option<String>)>,
     pub player_moved_to: Option<Vec3>,
+    /// A MoveTo destination's heading is in the destination scene, not the
+    /// global position index. Retain its identity across a cell load.
+    pub player_move_target: Option<u32>,
     /// Cross-cell or cross-worldspace player teleport issued by `MoveTo` / `MoveToMarkerWithFade`
     /// / `PositionCell` / `PositionWorld`.
     pub player_teleport: Option<(DoorCellTarget, Vec3, Option<f32>, bool)>,
@@ -781,6 +784,32 @@ pub struct DirectorTickOutput {
 }
 
 impl DirectorTickOutput {
+    pub fn marker_yaw_deg(&self, destination: &Scene) -> Option<f32> {
+        let id = self.player_move_target?;
+        let marker = destination.markers.iter().find(|m| m.form_id == id)?;
+        let yaw = marker.rot_z.to_degrees();
+        yaw.is_finite().then(|| yaw.rem_euclid(360.0))
+    }
+
+    /// A MoveTo can trigger more movement or spawns on arrival. Defer those
+    /// operations until the next world frame, but deliver speech and music now
+    /// so the first decoded response can determine the SayToDone timer.
+    pub fn merge_cell_entry(&mut self, mut entry: Self) -> Option<Box<Self>> {
+        let pending = (entry.player_teleport.is_some() || entry.player_moved_to.is_some()
+            || !entry.spawn_requests.is_empty() || !entry.open_state_changes.is_empty()).then(|| {
+            Box::new(Self {
+                player_move_target: entry.player_move_target.take(),
+                player_teleport: entry.player_teleport.take(),
+                player_moved_to: entry.player_moved_to.take(),
+                spawn_requests: std::mem::take(&mut entry.spawn_requests),
+                open_state_changes: std::mem::take(&mut entry.open_state_changes),
+                ..Default::default()
+            })
+        });
+        self.merge(entry);
+        pending
+    }
+
     pub fn merge(&mut self, other: DirectorTickOutput) {
         self.speech_starts.extend(other.speech_starts);
         self.reputation_banners.extend(other.reputation_banners);
@@ -793,11 +822,10 @@ impl DirectorTickOutput {
         self.force_greet_refs.extend(other.force_greet_refs);
         self.swap_textures.extend(other.swap_textures);
         self.play_idles.extend(other.play_idles);
-        if other.player_moved_to.is_some() {
+        if other.player_moved_to.is_some() || other.player_teleport.is_some() {
             self.player_moved_to = other.player_moved_to;
-        }
-        if other.player_teleport.is_some() {
             self.player_teleport = other.player_teleport;
+            self.player_move_target = other.player_move_target;
         }
         self.portal_transitions.extend(other.portal_transitions);
         if other.open_teammate_container.is_some() {
@@ -3897,6 +3925,8 @@ impl ScriptDirector {
             if actor_ref != PLAYER_REF_ID {
                 self.move_actor(actor_ref, (cid, cname, wedid), p, None, scene, esm, rpg, runtimes, radiant);
             } else if local.is_some() && PortalNode::from_cell_id(esm, cid) == cur_node {
+                out.player_move_target = Some(dest_ref);
+                out.player_teleport = None;
                 out.player_moved_to = Some(Vec3::from_array(p));
             } else if cid != 0 {
                 let target = if wedid.is_empty() {
@@ -3905,6 +3935,8 @@ impl ScriptDirector {
                     let (gx, gy) = crate::streaming::world_pos_to_grid(p[0], p[1]);
                     DoorCellTarget::Exterior { world_edid: wedid, gx, gy }
                 };
+                out.player_move_target = Some(dest_ref);
+                out.player_moved_to = None;
                 out.player_teleport = Some((target, Vec3::from_array(p), None, with_fade));
             }
         }
@@ -3942,6 +3974,8 @@ impl ScriptDirector {
                         gy,
                     }
                 };
+                out.player_move_target = None;
+                out.player_moved_to = None;
                 out.player_teleport = Some((target, Vec3::from_array(pos), Some(rot_z_deg), true));
             } else if actor_ref != PLAYER_REF_ID && dest_node.is_some() {
                 self.move_actor(actor_ref, (dest_cid, dest_cname, dest_wedid), pos,
@@ -4854,6 +4888,9 @@ mod tests {
             Vec3::new(-225.0, -255.0, 3456.0),
             14.0,
         );
+        let mut delivered = DirectorTickOutput::default();
+        assert!(delivered.merge_cell_entry(enter_out).is_none());
+        let enter_out = delivered;
         assert_eq!(enter_out.triggers_fired, 1);
         assert_eq!(enter_out.speech_starts.len(), 1);
         assert_eq!(enter_out.speech_starts[0].speaker_name, "Joe Cobb");
@@ -6109,6 +6146,55 @@ mod tests {
             director.step(0.25, 12.0, Vec3::ZERO, &dest, &esm, &mut rpg, &mut dest_ai, &mut []);
             assert_eq!(selected(&rpg, &scene), 602);
         }
+    }
+
+    #[test]
+    fn moveto_keeps_the_target_heading_and_the_first_cell_entry_events() {
+        use openbryo_formats::esm::{CellMeta, DoorOwner, FurnitureKind};
+        let (mut esm, scene) = empty_test_world();
+        let (_, mut destination) = empty_test_world();
+        let marker = 701;
+        let pos = Vec3::new(10.0, 20.0, 30.0);
+        destination.cell_form_id = Some(900);
+        esm.interior_cells.push(CellMeta {
+            form_id: 900, edid: "Destination".into(), full_name: "Destination".into(),
+            is_interior: true, flags: 1, water_height: None, grid: None, lighting: None,
+            world_form_id: None, child_grup: None, overlay_child_grups: vec![], owner_id: None,
+            owner_rank: None, music_type_id: None, lighting_template_id: None, inherit_flags: 0,
+            water_id: None, region_ids: vec![], image_space_id: None, encounter_zone_id: None,
+            acoustic_space_id: None, ref_count: 0,
+        });
+        esm.door_owners.insert(marker, DoorOwner::Interior { cell_idx: 0 });
+        esm.persistent_positions.insert(marker, pos.to_array());
+        for (form_id, angle) in [(702, 1.0), (marker, -90.0f32)] {
+            destination.markers.push(crate::scene::SceneMarker {
+                form_id, edid: String::new(), pos, rot_z: angle.to_radians(),
+                is_furniture: false, furniture_kind: FurnitureKind::Other, linked_ref_id: None,
+                patrol_idle_secs: None, is_patrol_point: false,
+            });
+        }
+        let mut dir = ScriptDirector::new();
+        let mut rpg = RpgState::default();
+        let mut ai = RadiantAiState::default();
+        let mut report = ScriptExecReport::default();
+        report.moved_refs.push((PLAYER_REF_ID, marker));
+        let mut output = DirectorTickOutput::default();
+        output.merge(dir.ingest_external_report(report, &scene, &esm, &mut rpg, &mut ai,
+            &mut [], Vec3::ZERO, 12.0));
+        assert_eq!(output.marker_yaw_deg(&scene), None);
+        assert_eq!(output.player_teleport.take().unwrap().1, pos);
+        assert_eq!(output.marker_yaw_deg(&destination), Some(270.0));
+        let entry = DirectorTickOutput {
+            music_changes: vec!["intro.mp3".into()],
+            player_moved_to: Some(Vec3::ZERO), player_move_target: Some(702),
+            open_state_changes: vec![(300, true)], ..Default::default()
+        };
+        let pending = output.merge_cell_entry(entry).unwrap();
+        assert_eq!(output.music_changes, ["intro.mp3"]);
+        assert!(output.player_moved_to.is_none() && output.open_state_changes.is_empty());
+        assert_eq!(pending.player_move_target, Some(702));
+        assert_eq!(pending.open_state_changes, [(300, true)]);
+        assert!(pending.music_changes.is_empty());
     }
 
     #[test]
