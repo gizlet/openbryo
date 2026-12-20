@@ -196,13 +196,19 @@ impl Pilot {
             }
             AppOverlay::Barter { session, .. } => {
                 let stock = session.merchant_stock(v.rpg);
+                // Keep the King's school admission fee in reserve on the NCR run.
+                let budget = if plan.route == Route::Ncr {
+                    v.rpg.caps.saturating_sub(kings::ADMISSION)
+                } else {
+                    v.rpg.caps
+                };
                 let best = stock
                     .iter()
                     .enumerate()
                     .filter_map(|(i, item)| {
                         let food = v.esm.alchs.get(&item.form_id)?;
                         let price = session.buy_price(v.esm, v.rpg, item.form_id);
-                        (food.heal_hp > 0. && item.count > 0 && price <= v.rpg.caps)
+                        (food.heal_hp > 0. && item.count > 0 && price <= budget)
                             .then_some((i, food.heal_hp / price.max(1) as f32))
                     })
                     .max_by(|a, b| a.1.total_cmp(&b.1));
@@ -716,13 +722,17 @@ impl Pilot {
                 return Ok(Some(pad));
             }
         }
-        if q.edid == "VMS23" && threat.is_none() && lake_input.is_none() {
-            let marker = match (obj.map(|o| o.index), rid) {
-                (Some(10), lake::REST_STOP) => Some(rid),
-                (Some(10), lake::FRONT_ROAD) if v.stage("VMS15") >= 40 => Some(rid),
+        if threat.is_none() && lake_input.is_none() {
+            let marker = match (q.edid.as_str(), obj.map(|o| o.index), rid) {
+                ("VMS23", Some(10), lake::REST_STOP) => Some(rid),
+                ("VMS23", Some(10), lake::FRONT_ROAD) if v.stage("VMS15") >= 40 => Some(rid),
                 // The Strip's north gate marker is in Freeside. Walk the
                 // actual gate and the southbound Strip doors from there.
-                (Some(30), _) if w.world_edid == "WastelandNV" => Some(0x0015_ec3f),
+                ("VMS23", Some(30), _) | ("VMS29", Some(70), _)
+                    if !w.scene.is_interior && w.world_edid == "WastelandNV" =>
+                {
+                    Some(0x0015_ec3f)
+                }
                 _ => None,
             };
             if let Some(pad) = marker.and_then(|m| self.returns.request(v, m)) {

@@ -1,9 +1,29 @@
-//! Ask about a diplomatic solution before approaching the King. The initial
-//! objective also marks Pacer, who offers no way to request a ceasefire.
+//! Pacer controls admission to the stage. Ask him to open the door, then
+//! approach the King about a diplomatic solution.
 use super::{active, target, Goal, View};
 use openbryo_formats::esm::{QuestObjective, QuestRecord};
 
 const KING: u32 = 0x0010_d8e0;
+const PACER: u32 = 0x0010_e0ce;
+const STAGE_DOOR: u32 = 0x0011_14bc;
+const HSU: u32 = 0x000e_ea78;
+const CAMP_GATE: u32 = 0x0012_87f5;
+const CAMP_EXIT: u32 = 0x0012_87f8;
+const TERMINAL: u32 = 0x0012_7eb8;
+const TERMINAL_EXIT: u32 = 0x000f_e977;
+pub(super) const ADMISSION: u32 = 50;
+
+fn needs_admission(v: &View<'_>) -> bool {
+    v.world.is_some_and(|w| {
+        w.scene.swing_doors.iter().any(|door| {
+            door.refr_form_id == STAGE_DOOR
+                && !door.is_open
+                && v.rpg
+                    .effective_lock(STAGE_DOOR, door.lock)
+                    .is_some_and(|lock| lock.key_form_id.is_none_or(|id| v.rpg.item_count(id) == 0))
+        })
+    })
+}
 
 pub(super) fn goal(
     v: &View<'_>,
@@ -11,14 +31,37 @@ pub(super) fn goal(
     o: Option<&QuestObjective>,
 ) -> Option<(u32, Goal)> {
     let o = o?;
-    if q.edid != "VMS29" || o.index != 10 || !active(v, q.form_id, 10) {
+    if q.edid != "VMS29" || !active(v, q.form_id, o.index) {
         return None;
     }
-    let candidates = v
-        .rpg
-        .eligible_quest_targets(v.esm, o, v.world?.scene.cell_form_id);
+    let w = v.world?;
+    let candidates = v.rpg.eligible_quest_targets(v.esm, o, w.scene.cell_form_id);
+    let approach = |id| target(v, id, false, false).map(|(g, _)| (id, g));
+    // The direct portal between the wasteland and the terminal is on the
+    // elevated monorail platform. Enter through the courtyard at street level.
+    if o.index == 51 && candidates.contains(&HSU) && !w.scene.is_interior {
+        return match w.world_edid.as_str() {
+            "WastelandNV" => approach(CAMP_GATE),
+            "WastelandNVmini" => approach(TERMINAL),
+            _ => None,
+        };
+    }
+    if o.index == 70 && candidates.contains(&KING) {
+        if w.scene.doors.iter().any(|d| d.form_id == TERMINAL_EXIT) {
+            return approach(TERMINAL_EXIT);
+        }
+        if !w.scene.is_interior && w.world_edid == "WastelandNVmini" {
+            return approach(CAMP_EXIT);
+        }
+    }
+    if o.index != 10 {
+        return None;
+    }
+    if needs_admission(v) && candidates.contains(&PACER) {
+        return approach(PACER);
+    }
     if candidates.contains(&KING) {
-        return target(v, KING, false, false).map(|(g, _)| (KING, g));
+        return approach(KING);
     }
     None
 }
@@ -27,6 +70,9 @@ pub(super) fn priority(topic: &str) -> u8 {
     // Prefer asking the King for peace, then seeking Hsu's offer of supplies
     // if he declines. The linked answers include an ultimatum and a threat.
     match topic {
+        "VFreeformFreesideFSPacerTopic001" => 16,
+        "VFreeformFreesideVFSPacerTopic006" => 18,
+        "VFreeformFreesideFSPacerTopic015" => 17,
         "VMS29VStreetDennisCrockerTopic000" => 12,
         "VMS29VStreetDennisCrockerTopic002"
         | "VMS29VStreetDennisCrockerTopic005"
@@ -52,8 +98,9 @@ pub(super) fn check(esm: &crate::EsmIndex) {
     let quest = esm.find_quest_by_edid("VMS29").unwrap();
     for (index, actor) in [
         (10, KING),
+        (10, PACER),
         (41, 0x116840),
-        (51, 0xeea78),
+        (51, HSU),
         (70, KING),
         (90, 0x116840),
     ] {
@@ -62,8 +109,19 @@ pub(super) fn check(esm: &crate::EsmIndex) {
             .iter()
             .any(|o| o.index == index && o.target_refs.contains(&actor)));
     }
+    for (entry, exit) in [(CAMP_GATE, CAMP_EXIT), (TERMINAL, TERMINAL_EXIT)] {
+        for (from, to) in [(entry, exit), (exit, entry)] {
+            assert!(esm
+                .door_portals
+                .iter()
+                .any(|p| p.door_ref_id == from && p.dest_door_ref_id == to));
+        }
+    }
     let info = |id| db.infos.iter().find(|i| i.form_id == id).unwrap();
     for (opening, choice) in [
+        (0x10ea70, 0x11147d),
+        (0x11147d, 0x111471),
+        (0x10ea71, 0x11d8b3),
         (0x1205af, 0x12058b),
         (0x12058b, 0x1205ab),
         (0x1205ab, 0x12058d),
@@ -79,6 +137,23 @@ pub(super) fn check(esm: &crate::EsmIndex) {
         let id = info(choice).dial_id;
         assert!(info(opening).linked_topics.contains(&id));
         assert!(priority(&db.topics[&id].edid) > 0);
+    }
+    let payment = info(0x111471);
+    assert!(payment.conditions.iter().any(|c| c.func_id
+        == openbryo_formats::esm::CTDA_GET_ITEM_COUNT
+        && c.param1 == 0xf
+        && c.cmp_op() == 3
+        && c.comp_val == ADMISSION as f32));
+    for reply in [payment, info(0x11d8b3)] {
+        assert!(reply
+            .result_scripts
+            .iter()
+            .chain(&reply.end_scripts)
+            .any(|script| script.refs.contains(&STAGE_DOOR)
+                && super::scda_calls_function(
+                    &script.bytecode,
+                    openbryo_world::script::FN_UNLOCK
+                )));
     }
     assert!(info(0x1563f5).follow_up_infos.contains(&0x1563f6));
     assert!(info(0x12059a).follow_up_infos.contains(&0x1374a3));
