@@ -257,6 +257,20 @@ pub struct Vfs {
     fx_paths: OnceLock<Vec<String>>,
 }
 
+fn radio_mono_companion(norm: &str) -> Option<String> {
+    let (dir, filename) = norm.rsplit_once('\\')?;
+    if !dir.starts_with("sound\\songs\\") {
+        return None;
+    }
+    let (stem, ext) = [".mp3", ".ogg"].iter().find_map(|ext| {
+        filename.strip_suffix(ext).map(|stem| (stem, *ext))
+    })?;
+    if stem.is_empty() || stem.ends_with("_mono") {
+        return None;
+    }
+    Some(format!("{dir}\\{stem}_mono{ext}"))
+}
+
 impl Vfs {
     /// Create an empty virtual filesystem (used for pre-index boot splash when loading only from a `TexturePack`).
     pub fn empty() -> Self {
@@ -633,12 +647,17 @@ impl Vfs {
             if self.exists(&norm) {
                 return vec![norm];
             }
-            return EXTENSIONS
+            if let Some(path) = EXTENSIONS
                 .iter()
                 .map(|ext| format!("{stem}{ext}"))
                 .find(|path| self.exists(path))
-                .into_iter()
-                .collect();
+            {
+                return vec![path];
+            }
+            if let Some(path) = radio_mono_companion(&norm).filter(|path| self.exists(path)) {
+                return vec![path];
+            }
+            return Vec::new();
         }
         let other;
         let paths = if norm.starts_with("sound\\fx\\") {
@@ -1175,6 +1194,59 @@ mod tests {
         );
         assert!(vfs.sound_variants("sound/fx/an.wav", 1).is_empty());
         assert!(vfs.sound_variants("", 1).is_empty());
+    }
+
+    #[test]
+    fn sound_lookup_uses_only_a_named_radio_mono_companion() {
+        let mut vfs = Vfs::empty();
+        let mono = "sound\\songs\\radionv\\track_mono.mp3";
+        vfs.loose_files.insert(mono.into(), PathBuf::new());
+        assert_eq!(
+            vfs.sound_variants("Sound/Songs/RadioNv/Track.MP3", 1),
+            [mono]
+        );
+
+        let exact = "sound\\songs\\radionv\\track.mp3";
+        vfs.loose_files.insert(exact.into(), PathBuf::new());
+        assert_eq!(vfs.sound_variants(exact, 1), [exact]);
+
+        let alt = "sound\\songs\\radionv\\alternate.ogg";
+        let alt_mono = "sound\\songs\\radionv\\alternate_mono.mp3";
+        vfs.loose_files.insert(alt.into(), PathBuf::new());
+        vfs.loose_files.insert(alt_mono.into(), PathBuf::new());
+        assert_eq!(
+            vfs.sound_variants("sound\\songs\\radionv\\alternate.mp3", 1),
+            [alt]
+        );
+
+        vfs.loose_files.insert(
+            "sound\\songs\\radionv\\already_mono_mono.mp3".into(),
+            PathBuf::new(),
+        );
+        assert!(vfs
+            .sound_variants("sound\\songs\\radionv\\already_mono.mp3", 1)
+            .is_empty());
+        vfs.loose_files.insert(
+            "sound\\songs\\radionv\\sibling_mono.mp3".into(),
+            PathBuf::new(),
+        );
+        assert!(vfs
+            .sound_variants("sound\\songs\\radionv\\missing.mp3", 1)
+            .is_empty());
+        vfs.loose_files.insert(
+            "sound\\fx\\missing_mono.mp3".into(),
+            PathBuf::new(),
+        );
+        assert!(vfs
+            .sound_variants("sound\\fx\\missing.mp3", 1)
+            .is_empty());
+        vfs.loose_files.insert(
+            "sound\\songs\\radionv\\wav_mono.wav".into(),
+            PathBuf::new(),
+        );
+        assert!(vfs
+            .sound_variants("sound\\songs\\radionv\\wav.wav", 1)
+            .is_empty());
     }
 
     #[test]

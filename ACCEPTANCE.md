@@ -192,6 +192,9 @@ python3 -B scripts/acceptance.py --binary "$BIN" --data "$RUNS/packed" \
   --group components --out "$RUNS/components"
 OPENBRYO_DATA="$RUNS/packed" cargo test --locked --release -p openbryo-app \
   --test packed_audio -- --include-ignored --nocapture
+OPENBRYO_SOURCE_DATA="$DATA" OPENBRYO_DATA="$RUNS/packed" cargo test \
+  --locked --release -p openbryo-app --bin openbryo \
+  unrecorded_responses_keep_their_original_sound_fallbacks -- --ignored --nocapture
 python3 -B scripts/acceptance.py --binary "$BIN" --data "$RUNS/packed" \
   --group frames --tier handheld --frames 3600 --out "$RUNS/frames-handheld"
 python3 -B scripts/acceptance.py --binary "$BIN" --data "$RUNS/packed" \
@@ -199,6 +202,7 @@ python3 -B scripts/acceptance.py --binary "$BIN" --data "$RUNS/packed" \
 ```
 
 - The full audio test expects a pack with speech, effects and lip tracks. It decodes each archived clip, checks voice keys against the dialogue database and reads every associated lip track. Review the reported unrecorded responses and voices without lip data separately. This test does not exercise speaker output.
+- `unrecorded_responses_keep_their_original_sound_fallbacks` compares every source and packed response pair that is absent from the voice pack through the runtime resolver. Existing stereo radio paths retain priority, and a missing stereo path can use only its named `_mono` companion under `Sound/songs`. Unavailable source sounds remain reported as unavailable. These SOUN fallbacks produce effects without a lip track.
 - A gameplay autosave captures the current frame and writes it in the background. A second autosave, save access, return to the menu or normal shutdown waits for that write. The game confirms the save after the commit. An abrupt power loss can leave the previous generation as the latest valid save.
 - The disk test compares a continuously running control with repeated save and reload, load-order remapping and ten truncated primary generations. Verify v14 migration, v15 recovery, profile isolation and the newest usable slot on removable storage too.
 - The full-world check validates compressed cells and every new seek entry against the global placement directory. The index batch and the slowest sampled exact actor read must each finish in under 50 ms. Check large cells explicitly. The streaming budget accounts for a subset of memory. Record process peak RSS separately.
