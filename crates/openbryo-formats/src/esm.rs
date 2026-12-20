@@ -10,6 +10,9 @@ use flate2::read::ZlibDecoder;
 
 use crate::{normalize_vfs_path, FormatError, Result};
 
+mod activation;
+pub use activation::ActivationData;
+
 mod destruction;
 pub use destruction::{DestructionPlacement, DestructionProfile, DestructionStage, DestructionStatic};
 
@@ -3031,6 +3034,7 @@ pub const CTDA_GET_ARMOR_RATING: u16 = 81;
 pub const CTDA_GET_IS_USED_ITEM: u16 = 246;
 pub const CTDA_GET_IS_USED_ITEM_TYPE: u16 = 247;
 pub const CTDA_GET_USED_ITEM_ACTIVATE: u16 = 259;
+pub const CTDA_IS_WATER_OBJECT: u16 = 304;
 pub const CTDA_GET_IS_OBJECT_TYPE: u16 = 433;
 pub const CTDA_IS_SWIMMING: u16 = 185;
 pub const CTDA_IS_RUNNING: u16 = 287;
@@ -3693,6 +3697,9 @@ fn eval_condition_inner(
             }
         }
         CTDA_GET_USED_ITEM_ACTIVATE => flag(frame?.item_uses.get(&subj_ref)?.activated),
+        CTDA_IS_WATER_OBJECT => flag(esm?.is_water_object(
+            frame?.item_uses.get(&subj_ref)?, &ctx.enabled_refs, &ctx.disabled_refs, &ctx.destroyed_refs,
+        )?),
         CTDA_GET_IS_USED_ITEM_TYPE | CTDA_GET_IS_OBJECT_TYPE => {
             if !matches!(cond.param1, 0x15..=0x1c | 0x1e | 0x1f | 0x27..=0x2b | 0x2e | 0x2f | 0x31) {
                 return None;
@@ -6068,6 +6075,7 @@ pub struct EsmIndex {
     pub imads: HashMap<u32, ImadRecord>,
     pub imgs: HashMap<u32, ImgsRecord>,
     pub idles: HashMap<u32, IdleRecord>,
+    pub activation: ActivationData,
     pub musics: HashMap<u32, MuscRecord>,
     pub magic_effects: HashMap<u32, MagicEffectRecord>,
     pub spells: HashMap<u32, SpellRecord>,
@@ -6419,6 +6427,7 @@ impl EsmIndex {
         let mut imads = HashMap::new();
         let mut imgs = HashMap::new();
         let mut idles = HashMap::new();
+        let mut activation = ActivationData::default();
         let mut musics = HashMap::new();
         let mut magic_effects = HashMap::new();
         let mut spells = HashMap::new();
@@ -6505,7 +6514,7 @@ impl EsmIndex {
 
                 if BASE_OBJECT_TYPES.contains(&label) {
                     let data = reader.read_span(pos + 24, group_size - 24)?;
-                    parse_base_objects_buf(&data, &mut base_objects)?;
+                    parse_base_objects_buf(&data, &mut base_objects, &mut activation)?;
                     destruction::index_profiles(&data, None, &mut destruction)?;
                     // MSTT precedes CELL/WRLD in a master. Retain only its small
                     // set of IDs during the existing temporary-reference scan.
@@ -6616,7 +6625,7 @@ impl EsmIndex {
                     parse_imgs_buf(&data, &mut imgs)?;
                 } else if &label == b"IDLE" {
                     let data = reader.read_span(pos + 24, group_size - 24)?;
-                    parse_idles_buf(&data, &mut idles)?;
+                    parse_idles_buf(&data, &mut idles, &mut activation, None)?;
                 } else if &label == b"MUSC" {
                     let data = reader.read_span(pos + 24, group_size - 24)?;
                     parse_muscs_buf(&data, &mut musics)?;
@@ -6975,6 +6984,7 @@ impl EsmIndex {
             imads,
             imgs,
             idles,
+            activation,
             musics,
             magic_effects,
             spells,
@@ -7264,6 +7274,7 @@ impl EsmIndex {
             imads: HashMap::new(),
             imgs: HashMap::new(),
             idles: HashMap::new(),
+            activation: ActivationData::default(),
             musics: HashMap::new(),
             magic_effects: HashMap::new(),
             spells: HashMap::new(),
@@ -7473,6 +7484,7 @@ impl EsmIndex {
 
     pub fn with_idles(mut self, idles: HashMap<u32, IdleRecord>) -> Self {
         self.idles = idles;
+        self.activation.invalidate_branch();
         self
     }
 
@@ -9821,7 +9833,7 @@ impl EsmIndex {
                 } else if &label == b"IMGS" {
                     apply_imgs_plugin(data, &remapper, &mut self.imgs, &mut report)?;
                 } else if &label == b"IDLE" {
-                    apply_idles_plugin(data, &remapper, &mut self.idles, &mut report)?;
+                    parse_idles_buf(data, &mut self.idles, &mut self.activation, Some((&remapper, &mut report)))?;
                 } else if &label == b"MUSC" {
                     apply_muscs_plugin(data, &remapper, &mut self.musics, &mut report)?;
                 } else if &label == b"GMST" {
@@ -10141,6 +10153,7 @@ fn apply_base_objects_plugin(
         let form_id = remapper.remap(raw_id);
         if (flags & REC_FLAG_DELETED) != 0 {
             esm.base_objects.remove(&form_id);
+            esm.activation.activators.remove(&form_id);
             esm.lights.remove(&form_id);
             esm.armors.remove(&form_id);
             esm.weapons.remove(&form_id);
@@ -10169,6 +10182,9 @@ fn apply_base_objects_plugin(
         let mut close_sound_id = None;
         let mut script_id = None;
         let mut furn_marker_flags = None;
+        if &sig == b"ACTI" {
+            esm.activation.read_activator(form_id, &body, Some(remapper));
+        }
 
         for (sub_sig, sub_data) in SubrecordIter::new(&body) {
             match &sub_sig {
@@ -15171,7 +15187,7 @@ fn parse_cell_meta(form_id: u32, world_form_id: Option<u32>, body: &[u8]) -> Cel
     }
 }
 
-fn parse_base_objects_buf(buf: &[u8], out: &mut HashMap<u32, BaseObject>) -> Result<()> {
+fn parse_base_objects_buf(buf: &[u8], out: &mut HashMap<u32, BaseObject>, activation: &mut ActivationData) -> Result<()> {
     let mut pos = 0usize;
     while pos + 24 <= buf.len() {
         let sig: [u8; 4] = buf[pos..pos + 4].try_into().unwrap();
@@ -15180,7 +15196,7 @@ fn parse_base_objects_buf(buf: &[u8], out: &mut HashMap<u32, BaseObject>) -> Res
             if size < 24 || pos + size > buf.len() {
                 break;
             }
-            parse_base_objects_buf(&buf[pos + 24..pos + size], out)?;
+            parse_base_objects_buf(&buf[pos + 24..pos + size], out, activation)?;
             pos += size;
             continue;
         }
@@ -15201,6 +15217,9 @@ fn parse_base_objects_buf(buf: &[u8], out: &mut HashMap<u32, BaseObject>) -> Res
             let mut close_sound_id = None;
             let mut script_id = None;
             let mut furn_marker_flags = 0u32;
+            if &sig == b"ACTI" {
+                activation.read_activator(form_id, &body, None);
+            }
             for (sub_sig, sub_data) in SubrecordIter::new(&body) {
                 match &sub_sig {
                     b"EDID" => edid = read_cstr(sub_data),
@@ -19003,12 +19022,25 @@ fn parse_imgs_buf(buf: &[u8], out: &mut HashMap<u32, ImgsRecord>) -> Result<()> 
     })
 }
 
-fn parse_idles_buf(buf: &[u8], out: &mut HashMap<u32, IdleRecord>) -> Result<()> {
-    walk_records(buf, |sig, flags, form_id, raw| {
-        if &sig != b"IDLE" || (flags & REC_FLAG_DELETED) != 0 {
+fn parse_idles_buf(
+    buf: &[u8], out: &mut HashMap<u32, IdleRecord>, activation: &mut ActivationData,
+    mut plugin: Option<(&FormIdRemapper, &mut PluginApplyReport)>,
+) -> Result<()> {
+    activation.invalidate_branch();
+    let remap = plugin.as_ref().map(|(rm, _)| *rm);
+    let map = |id| remap.map_or(id, |rm| rm.remap(id));
+    walk_records(buf, |sig, flags, raw_id, raw| {
+        if &sig != b"IDLE" { return Ok(()); }
+        let form_id = map(raw_id);
+        if (flags & REC_FLAG_DELETED) != 0 {
+            out.remove(&form_id);
+            activation.idle_conditions.remove(&form_id);
+            if let Some((_, report)) = &mut plugin { report.records_deleted += 1; }
             return Ok(());
         }
         let body = maybe_decompress(flags, raw)?;
+        let mut rows = Vec::new();
+        let mut valid = true;
         let mut edid = String::new();
         let mut kf_path = None;
         let mut anim_flags = 0u8;
@@ -19016,8 +19048,18 @@ fn parse_idles_buf(buf: &[u8], out: &mut HashMap<u32, IdleRecord>) -> Result<()>
         let mut loop_max = 0u8;
         let mut parent_id = None;
         let mut prev_sibling_id = None;
-        for (sub_sig, sub_data) in SubrecordIter::new(&body) {
+        let mut end = 0;
+        let mut subs = SubrecordIter::new(&body);
+        while let Some((sub_sig, sub_data)) = subs.next() {
+            end = subs.pos;
             match &sub_sig {
+                b"CTDA" => {
+                    if let Some(c) = parse_ctda_subrecord(sub_data).filter(|_| matches!(sub_data.len(), 20 | 24 | 28)) {
+                        rows.push(remap.map_or(c, |rm| rm.remap_condition(c)));
+                    } else {
+                        valid = false;
+                    }
+                }
                 b"EDID" => edid = read_cstr(sub_data),
                 b"MODL" if kf_path.is_none() => {
                     let s = read_cstr(sub_data);
@@ -19038,14 +19080,20 @@ fn parse_idles_buf(buf: &[u8], out: &mut HashMap<u32, IdleRecord>) -> Result<()>
                     let p = u32_le(&sub_data[0..4]);
                     let s = u32_le(&sub_data[4..8]);
                     if p != 0 {
-                        parent_id = Some(p);
+                        parent_id = Some(map(p));
                     }
                     if s != 0 {
-                        prev_sibling_id = Some(s);
+                        prev_sibling_id = Some(map(s));
                     }
                 }
                 _ => {}
             }
+        }
+        if let Some((_, report)) = &mut plugin { report.records_applied += 1; }
+        if valid && end == body.len() {
+            activation.idle_conditions.insert(form_id, rows);
+        } else {
+            activation.idle_conditions.remove(&form_id);
         }
         out.insert(
             form_id,
@@ -22604,26 +22652,6 @@ fn apply_imgs_plugin(
     apply_via_base_parser(buf, *b"IMGS", remapper, out, report, parse_imgs_buf, |_, _| {})
 }
 
-fn apply_idles_plugin(
-    buf: &[u8],
-    remapper: &FormIdRemapper,
-    out: &mut HashMap<u32, IdleRecord>,
-    report: &mut PluginApplyReport,
-) -> Result<()> {
-    apply_via_base_parser(
-        buf,
-        *b"IDLE",
-        remapper,
-        out,
-        report,
-        parse_idles_buf,
-        |rec, rm| {
-            rec.parent_id = rec.parent_id.map(|id| rm.remap(id));
-            rec.prev_sibling_id = rec.prev_sibling_id.map(|id| rm.remap(id));
-        },
-    )
-}
-
 fn apply_muscs_plugin(
     buf: &[u8],
     remapper: &FormIdRemapper,
@@ -23754,6 +23782,80 @@ mod tests {
 
     fn condition(func_id: u16, param1: u32, comp_val: f32) -> Condition {
         Condition { operator: 0, comp_val, func_id, param1, param2: 0, run_on: 0, reference: 0 }
+    }
+
+    #[test]
+    fn activator_water_and_idle_links_follow_overlays_and_preserve_unknowns() {
+        use crate::factions::ItemUse;
+        let temp = std::env::temp_dir().join(format!("openbryo-water-{}.esm", std::process::id()));
+        let water = |id: u32| sub(b"WNAM", &id.to_le_bytes());
+        let device = |id, fields: &[u8]| rec(b"ACTI", REC_FLAG_COMPRESSED, id, fields);
+        let fixture = [sub(b"MODL", b"tap.nif\0"), water(0x800)].concat();
+        let master = [rec(b"TES4", 0, 0, &[]),
+            grup(b"ACTI", 0, &[device(101, &fixture), device(102, &fixture), device(103, &fixture),
+                device(104, &fixture), device(105, &fixture), device(106, &fixture),
+                device(107, &fixture), device(108, &fixture), device(109, &fixture),
+                device(110, &sub(b"MODL", b"switch.nif\0")), device(111, &fixture)].concat()),
+            grup(b"WATR", 0, &rec(b"WATR", 0, 0x800, &sub(b"EDID", b"Reservoir\0")))].concat();
+        std::fs::write(&temp, master).unwrap();
+        let mut esm = EsmIndex::open(&temp).unwrap();
+        std::fs::remove_file(temp).unwrap();
+        let check = |esm: &EsmIndex, base| {
+            let mut ctx = ConditionContext::default();
+            let f = std::sync::Arc::make_mut(&mut ctx.world).condition_frame_mut();
+            f.item_uses.insert(0x14, ItemUse { base, activated: true, activation_ref: Some(201), added_lists: vec![] });
+            let query = condition(CTDA_IS_WATER_OBJECT, 0, 0.0);
+            eval_condition_with_esm(&query, &ctx, esm)
+        };
+        assert_eq!(check(&esm, 101), Some(false));
+        assert_eq!(check(&esm, 110), Some(true));
+        assert_eq!(check(&esm, 999), None);
+        let header = rec(b"TES4", 0, 0, &sub(b"MAST", format!("{}\0", esm.loaded_plugins[0]).as_bytes()));
+        esm.merge_plugin_bytes("text.esp", &[header.clone(), grup(b"ACTI", 0,
+            &device(101, &sub(b"FULL", b"New name\0")))].concat()).unwrap();
+        assert_eq!(check(&esm, 101), Some(false));
+        let idle = |id, parent: u32, prev: u32, func: u16, target: u32| {
+            let mut ctda = vec![0; 24];
+            ctda[4..8].copy_from_slice(&1f32.to_le_bytes());
+            ctda[8..10].copy_from_slice(&func.to_le_bytes());
+            ctda[12..16].copy_from_slice(&target.to_le_bytes());
+            let links = [parent.to_le_bytes(), prev.to_le_bytes()].concat();
+            rec(b"IDLE", REC_FLAG_COMPRESSED, id, &[sub(b"ANAM", &links), sub(b"CTDA", &ctda)].concat())
+        };
+        let plugin = [header.clone(), grup(b"ACTI", 0, &[
+            device(102, &water(0x0100_1001)), device(103, &water(0)), device(104, &sub(b"MODL", b"dry.nif\0")),
+            device(105, &sub(b"WNAM", &[1, 2, 3])), device(106, &water(0xdead)),
+            rec(b"ACTI", REC_FLAG_DELETED, 107, &[]), device(108, &[water(1), water(2)].concat()),
+            device(109, &water(0x800)[..6]), device(111, &sub(b"OBND", &[0; 12])),
+        ].concat()), grup(b"WATR", 0, &rec(b"WATR", 0, 0x0100_1001, &sub(b"EDID", b"Pond\0"))),
+            grup(b"IDLE", 0, &[
+                idle(0x0100_1011, 0, 0, CTDA_GET_USED_ITEM_ACTIVATE, 0),
+                idle(0x0100_1012, 0x0100_1011, 0, CTDA_GET_IS_USED_ITEM, 0x0100_1001),
+                idle(0x0100_1013, 0x0100_1011, 0x0100_1012, CTDA_IS_WATER_OBJECT, 0),
+                idle(0x0100_1014, 0x0100_1013, 0, CTDA_IS_PC_1ST_PERSON, 0),
+            ].concat())].concat();
+        assert!(esm.activation.water_idle_ids(&esm.idles).is_empty());
+        esm.merge_plugin_bytes("devices.esp", &plugin).unwrap();
+        assert_eq!(esm.activation.activators[&102], Some(0x0200_1001));
+        assert_eq!(check(&esm, 102), Some(false));
+        for id in [103, 104, 110, 111] { assert_eq!(check(&esm, id), Some(true)); }
+        for id in [105, 106, 107, 108, 109] { assert_eq!(check(&esm, id), None); }
+        assert!(!esm.base_objects.contains_key(&107));
+        assert_eq!(esm.activation.idle_conditions[&0x0200_1012][0].param1, 0x0200_1001);
+        assert_eq!(esm.idles[&0x0200_1013].prev_sibling_id, Some(0x0200_1012));
+        assert_eq!(esm.activation.water_idle_ids(&esm.idles).len(), 4);
+        let deletion = [header, grup(b"WATR", 0, &rec(b"WATR", REC_FLAG_DELETED, 0x800, &[]))].concat();
+        esm.merge_plugin_bytes("delete.esp", &deletion).unwrap();
+        assert_eq!(check(&esm, 101), None);
+        let mut report = PluginApplyReport::default();
+        let mapper = FormIdRemapper { master_map: vec![0], plugin_slot: 2 };
+        for invalid in [idle(0x0100_1012, 0x0100_1011, 0x0100_1013, CTDA_GET_IS_USED_ITEM, 1),
+            rec(b"IDLE", 0, 0x0100_1012, &sub(b"CTDA", &[0; 18])),
+            rec(b"IDLE", REC_FLAG_DELETED, 0x0100_1012, &[])] {
+            parse_idles_buf(&invalid, &mut esm.idles, &mut esm.activation, Some((&mapper, &mut report))).unwrap();
+            assert!(esm.activation.water_idle_ids(&esm.idles).is_empty());
+        }
+        assert!(!esm.activation.idle_conditions.contains_key(&0x0200_1012));
     }
 
     #[test]
