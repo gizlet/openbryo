@@ -60,6 +60,7 @@ pub(super) fn prompt(
 #[derive(Default)]
 pub(super) struct Nellis {
     passed_shack: bool,
+    pub(super) lake: super::lake::Lake,
     last: Option<(u16, i32, u32)>,
     lecture_idle: f32,
     lecture_line: Option<(u32, u8)>,
@@ -247,14 +248,8 @@ impl Nellis {
                     ));
                 }
             }
-            30 | 35 | 42 | 43 | 50 | 55 => return Ok(offered.into_iter().find_map(approach)),
-            40 => {
-                let landing = v
-                    .esm
-                    .find_map_marker_by_id(0x0013_6a0e)
-                    .ok_or("Missing Callville Bay marker")?;
-                return Ok(approach(landing.form_id));
-            }
+            30 | 35 | 42 | 43 | 55 => return Ok(offered.into_iter().find_map(approach)),
+            40 | 45 | 50 => return self.lake.goal(v, story.form_id, objective, &offered),
             _ => return Ok(None),
         };
         Ok(approach(rid))

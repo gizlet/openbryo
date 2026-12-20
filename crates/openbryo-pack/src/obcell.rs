@@ -36,6 +36,7 @@ use openbryo_world::scene::{
     SwingDoorInstance, SwingDoorPart, TargetBottleInstance, TerminalInstance, TriggerVolume,
     WaterPlane, WorldItemInstance,
 };
+use openbryo_world::streaming::CellChunk;
 use openbryo_world::terrain::{GrassInstance, GrassPatch, TerrainHeightMap};
 use openbryo_world::{AlphaMode, MaterialProps, MeshBatch, Vertex};
 
@@ -796,9 +797,32 @@ fn read_actor(r: &mut BinReader<'_>, is_v17: bool) -> Result<ActorInstance> {
 
 // Actor metadata lives after the collider in v23+. Share the exact same decoder up
 // to that point, but never pull in static assets or bake collision for a lookup.
+enum CellRead {
+    Scene,
+    Actors,
+    Chunk((i32, i32)),
+}
+
 enum DecodedCell {
     Full(Box<Scene>),
     Actors(Vec<ActorInstance>),
+    Chunk(Box<CellChunk>),
+}
+
+/// A streamer rebuilds the collision grid once for the whole active window.
+/// Keep the chunk decoder private so a caller expecting a playable scene can
+/// never receive one without its spatial index.
+pub(crate) fn decode_chunk(
+    bytes: &[u8],
+    statics: Option<&StaticMeshPack>,
+    is_enabled: &dyn Fn(u32) -> bool,
+    grid: (i32, i32),
+) -> Result<CellChunk> {
+    let raw = inflate_obc9_if_needed(bytes)?;
+    match decode_cell(&raw, statics, Some(is_enabled), CellRead::Chunk(grid))? {
+        DecodedCell::Chunk(chunk) => Ok(*chunk),
+        _ => unreachable!("streaming chunk requested"),
+    }
 }
 
 fn decode_scene_raw(
@@ -806,9 +830,9 @@ fn decode_scene_raw(
     statics: Option<&StaticMeshPack>,
     is_enabled: Option<&dyn Fn(u32) -> bool>,
 ) -> Result<Scene> {
-    match decode_cell(bytes, statics, is_enabled, false)? {
+    match decode_cell(bytes, statics, is_enabled, CellRead::Scene)? {
         DecodedCell::Full(scene) => Ok(*scene),
-        DecodedCell::Actors(_) => unreachable!("full scene requested"),
+        _ => unreachable!("full scene requested"),
     }
 }
 
@@ -828,9 +852,9 @@ pub(crate) fn read_cell_actor(path: &Path, id: u32, by_base: bool) -> Result<Opt
 
 pub(crate) fn decode_scene_actors(bytes: &[u8]) -> Result<Vec<ActorInstance>> {
     let raw = inflate_obc9_if_needed(bytes)?;
-    match decode_cell(&raw, None, None, true)? {
+    match decode_cell(&raw, None, None, CellRead::Actors)? {
         DecodedCell::Actors(actors) => Ok(actors),
-        DecodedCell::Full(_) => unreachable!("only actors requested"),
+        _ => unreachable!("only actors requested"),
     }
 }
 
@@ -838,8 +862,9 @@ fn decode_cell(
     bytes: &[u8],
     statics: Option<&StaticMeshPack>,
     is_enabled: Option<&dyn Fn(u32) -> bool>,
-    only_actors: bool,
+    mode: CellRead,
 ) -> Result<DecodedCell> {
+    let only_actors = matches!(mode, CellRead::Actors);
     let mut r = BinReader::new(bytes);
     let magic = r.read_array::<8>()?;
     if &magic != OBCELL_MAGIC {
@@ -1569,6 +1594,7 @@ fn decode_cell(
         // Transitional v23 files may not contain the optional metadata tail.
         return Ok(DecodedCell::Actors(actors));
     }
+    let mut chunk_collision = None;
     let (batches, collider) = if let Some((terrain, mut collider_tris)) = collider_v17_raw {
         let batches = if static_instances.is_empty() {
             unique_batches
@@ -1912,18 +1938,23 @@ fn decode_cell(
             sort_rebatched(&mut out);
             out
         };
-        let mut collider = SpatialCollider::from_triangles_and_terrain(collider_tris, terrain);
-        for batch in &batches {
-            let id = batch.material.visibility_ref;
-            if id != 0 && !is_enabled.is_some_and(|pred| pred(id)) {
-                collider.set_ref_disabled(id, true);
+        if matches!(mode, CellRead::Chunk(_)) {
+            chunk_collision = Some((terrain, collider_tris));
+            (batches, SpatialCollider::default())
+        } else {
+            let mut collider = SpatialCollider::from_triangles_and_terrain(collider_tris, terrain);
+            for batch in &batches {
+                let id = batch.material.visibility_ref;
+                if id != 0 && !is_enabled.is_some_and(|pred| pred(id)) {
+                    collider.set_ref_disabled(id, true);
+                }
             }
+            (batches, collider)
         }
-        (batches, collider)
     } else {
         (unique_batches, legacy_collider.unwrap_or_default())
     };
-    if is_v17 && !static_instances.is_empty() {
+    if is_v17 && !static_instances.is_empty() && matches!(mode, CellRead::Scene) {
         let mut unique_tex: HashSet<&str> = HashSet::new();
         let mut total_verts = 0usize;
         let mut total_tris = 0usize;
@@ -1966,7 +1997,7 @@ fn decode_cell(
         stats.collider_triangles = collider.triangle_count();
     }
 
-    Ok(DecodedCell::Full(Box::new(Scene {
+    let scene = Scene {
         name,
         display_name,
         cell_form_id,
@@ -2006,7 +2037,15 @@ fn decode_cell(
         collider,
         default_camera,
         stats,
-    })))
+    };
+    if let CellRead::Chunk(grid) = mode {
+        let chunk = match chunk_collision {
+            Some((terrain, tris)) => CellChunk::from_tile_parts(grid, scene, &terrain, &tris),
+            None => CellChunk::from_tile_scene(grid, scene),
+        };
+        return Ok(DecodedCell::Chunk(Box::new(chunk)));
+    }
+    Ok(DecodedCell::Full(Box::new(scene)))
 }
 
 pub fn read_scene_file<P: AsRef<Path>>(path: P) -> Result<Scene> {
@@ -3510,6 +3549,47 @@ mod tests {
     }
 
     #[test]
+    fn streaming_matches_scene_conversion_for_legacy_and_current_collision_data() {
+        let mut scene = fixture_scene();
+        let grid = (-18, 0);
+        scene.is_interior = false;
+        scene
+            .collider
+            .set_terrain(TerrainHeightMap::from_cells(HashMap::from([(
+                grid,
+                vec![14.0; 33 * 33],
+            )])));
+        // The legacy fixture writer deliberately emits no doors or markers.
+        for (bytes, objects) in [
+            (encode_scene_legacy(&scene, 16), 0),
+            (encode_scene(&scene), 1),
+        ] {
+            let old = CellChunk::from_tile_scene(grid, decode_scene(&bytes).unwrap());
+            let new = decode_chunk(&bytes, None, &|_| true, grid).unwrap();
+            assert_eq!(old.collider_tris.len(), 1);
+            assert_eq!(new.collider_tris, old.collider_tris);
+            assert_eq!(new.terrain_heights, old.terrain_heights);
+            assert_eq!(new.terrain_heights.as_deref().unwrap()[0], 14.0);
+            assert_eq!((new.doors.len(), new.markers.len()), (objects, objects));
+            assert!(new
+                .doors
+                .iter()
+                .map(|d| d.form_id)
+                .eq(old.doors.iter().map(|d| d.form_id)));
+            let markers = |chunk: &CellChunk| {
+                chunk
+                    .markers
+                    .iter()
+                    .map(|m| (m.form_id, m.linked_ref_id))
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(markers(&new), markers(&old));
+            assert_eq!(new.batches[0].indices, old.batches[0].indices);
+            assert!(decode_chunk(&bytes[..bytes.len() / 2], None, &|_| true, grid).is_err());
+        }
+    }
+
+    #[test]
     fn obcell_scene_roundtrip_preserves_geometry_collider_and_doors() {
         let scene = fixture_scene();
         let bytes = encode_scene(&scene);
@@ -4089,6 +4169,21 @@ mod tests {
         assert!(off.collider.is_ref_disabled(device) && off.collider.is_ref_disabled(linked));
         let on = decode_scene_with_statics_filtered(&bytes, Some(&pack), |id| id == linked).unwrap();
         assert!(on.collider.is_ref_disabled(device) && !on.collider.is_ref_disabled(linked));
+    for enabled in [0, device, linked] {
+        let visible = |id| id == enabled;
+        let full = decode_scene_with_statics_filtered(&bytes, Some(&pack), visible).unwrap();
+        let expected = CellChunk::from_tile_scene((0, 0), full);
+        let chunk = decode_chunk(&bytes, Some(&pack), &visible, (0, 0)).unwrap();
+        assert_eq!(chunk.collider_tris, expected.collider_tris);
+        assert_eq!(chunk.markers[0].linked_ref_id, Some(linked));
+        let refs = |c: &CellChunk| {
+            c.batches
+                .iter()
+                .map(|b| (b.material.visibility_ref, b.indices.len(), b.vertices.len()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(refs(&chunk), refs(&expected));
+    }
 
         let _ = fs::remove_file(&obstm_path);
     }

@@ -52,7 +52,12 @@ fn stick(error: f32, speed: f32, dt: f32) -> f32 {
     }
 }
 
-fn aim(frame: &mut InputFrame, w: &crate::ActiveWorld, target: Vec3, dt: f32) -> (f32, f32) {
+pub(super) fn aim(
+    frame: &mut InputFrame,
+    w: &crate::ActiveWorld,
+    target: Vec3,
+    dt: f32,
+) -> (f32, f32) {
     let p = &w.player;
     let eye = p.eye_pos();
     let yaw = relative_bearing_deg(p.yaw_deg, eye, target);

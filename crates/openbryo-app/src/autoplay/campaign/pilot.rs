@@ -11,6 +11,7 @@ use openbryo_gfx::sdl::*;
 use openbryo_world::script::{scda_calls_function, FN_SHOW_BARTER_MENU};
 
 mod dialogue;
+mod lake;
 mod lucky38;
 mod nellis;
 mod travel;
@@ -28,6 +29,7 @@ pub(super) struct Pilot {
     nav: Nav,
     combat: Combat,
     nellis: nellis::Nellis,
+    pub(super) returns: super::returns::Returns,
     delay: f32,
     waiting: f32,
     attempts: usize,
@@ -153,6 +155,11 @@ impl Pilot {
         let Some(w) = v.world else {
             return Err("No world after chapter".into());
         };
+        if let AppOverlay::PipBoy(pb) = v.overlay {
+            if let Some(pad) = self.returns.menu(v, pb) {
+                return Ok(Some(pad));
+            }
+        }
         match v.overlay {
             AppOverlay::Dialogue(s)
                 if !self.bought_supplies
@@ -220,7 +227,9 @@ impl Pilot {
                 return Ok(None);
             }
             AppOverlay::MessageBox(m) if v.esm.quests[&id].edid == "VMS23" => {
-                return Ok(self.goal.and_then(|(_, _, rid)| nellis::prompt(v, rid, m)));
+                return Ok(self.goal.and_then(|(_, _, rid)| {
+                    nellis::prompt(v, rid, m).or_else(|| lake::prompt(v, rid, m))
+                }));
             }
             AppOverlay::PipBoy(pb) if self.heal_item.is_some() || self.equip_item.is_some() => {
                 if pb.tab != crate::PipBoyTab::Items {
@@ -657,7 +666,42 @@ impl Pilot {
             );
             self.nav.retrace(std::mem::take(&mut self.rescue_walk));
         }
-        let mut pad = self.nav.approach(v, goal, dt)?;
+        let lake_input = if q.edid == "VMS23" && threat.is_none() {
+            self.nellis
+                .lake
+                .controls(v, rid, goal, dt, &mut self.equip_item)?
+        } else {
+            None
+        };
+        if fort_bound
+            && travelling
+            && threat.is_none()
+            && self.cove_leg == 0
+            && rid == travel::HIGHWAYMAN
+        {
+            // A previous visit on the Novac road is required by both the
+            // controller and replay. Walk if the Data action is unavailable.
+            if let Some(pad) = self.returns.request(v, rid) {
+                return Ok(Some(pad));
+            }
+        }
+        if q.edid == "VMS23" && threat.is_none() && lake_input.is_none() {
+            let marker = match (obj.map(|o| o.index), rid) {
+                (Some(10), lake::REST_STOP) => Some(rid),
+                (Some(10), lake::FRONT_ROAD) if v.stage("VMS15") >= 40 => Some(rid),
+                // The Strip's north gate marker is in Freeside. Walk the
+                // actual gate and the southbound Strip doors from there.
+                (Some(30), _) if w.world_edid == "WastelandNV" => Some(0x0015_ec3f),
+                _ => None,
+            };
+            if let Some(pad) = marker.and_then(|m| self.returns.request(v, m)) {
+                return Ok(Some(pad));
+            }
+        }
+        let mut pad = match lake_input {
+            Some(pad) => pad,
+            None => self.nav.approach(v, goal, dt)?,
+        };
         if matches!(goal, Goal::Shoot(_)) {
             // Town raids and street ambushes can exhaust the player in a few
             // seconds. Spend earned AP only for an offered, viable shot.
@@ -834,6 +878,7 @@ pub(super) fn check_route_metadata(esm: &crate::EsmIndex) {
     dialogue::check_persuasion(esm);
     lucky38::check(esm);
     nellis::check(esm);
+    lake::check(esm);
     travel::check_strip_gates(esm);
     let graph = CellPortalGraph::from_esm(esm);
     let mut from = PortalNode::Worldspace(esm.default_world().unwrap().form_id);
