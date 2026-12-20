@@ -10,21 +10,37 @@ const PENTHOUSE_LANDING: u32 = 0x0011_6a55;
 const VICTOR_MENU: u32 = 0x0015_7263;
 const CHIP: u32 = 0x0011_64fb;
 
-pub(super) fn goal(v: &View<'_>, objective: i32) -> Result<Option<(u32, Goal)>, String> {
-    let Some(w) = v.world else { return Ok(None) };
-    let has_chip = v.rpg.item_count(CHIP) > 0;
-    let actor = if w.scene.cell_form_id == Some(CASINO)
-        && (objective == 5 || (matches!(objective, 10 | 20) && has_chip))
-    {
-        CASINO_VICTOR
-    } else if !w.scene.is_interior
-        && w.world_edid == "Lucky38World"
-        && matches!(objective, 10 | 12)
-        && !has_chip
-    {
-        PENTHOUSE_VICTOR
-    } else {
+// These are original button indices in Victor's message, before filtering.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Floor {
+    Casino = 2,
+    Penthouse = 5,
+}
+
+fn house_destination(objective: i32, has_chip: bool) -> Option<Floor> {
+    match objective {
+        5 => Some(Floor::Penthouse),
+        10 | 20 if has_chip => Some(Floor::Penthouse),
+        10 | 12 if !has_chip => Some(Floor::Casino),
+        _ => None,
+    }
+}
+
+pub(super) fn house_goal(v: &View<'_>, objective: i32) -> Result<Option<(u32, Goal)>, String> {
+    let Some(floor) = house_destination(objective, v.rpg.item_count(CHIP) > 0) else {
         return Ok(None);
+    };
+    elevator(v, floor)
+}
+
+/// Only take over from the regular route while standing on the opposite
+/// floor. This leaves entry, exit and quest-specific tasks with the caller.
+pub(super) fn elevator(v: &View<'_>, floor: Floor) -> Result<Option<(u32, Goal)>, String> {
+    let Some(w) = v.world else { return Ok(None) };
+    let actor = match floor {
+        Floor::Penthouse if w.scene.cell_form_id == Some(CASINO) => CASINO_VICTOR,
+        Floor::Casino if !w.scene.is_interior && w.world_edid == "Lucky38World" => PENTHOUSE_VICTOR,
+        _ => return Ok(None),
     };
     let Some((goal @ Goal::Actor(index), _)) = target(v, actor, false, false) else {
         return Err(format!(
@@ -72,8 +88,8 @@ pub(super) fn prompt(
     m: &crate::MessageBoxState,
 ) -> Result<Option<InputFrame>, String> {
     let floor = match operator {
-        CASINO_VICTOR => 5,    // Penthouse
-        PENTHOUSE_VICTOR => 2, // Casino
+        CASINO_VICTOR => Floor::Penthouse as usize,
+        PENTHOUSE_VICTOR => Floor::Casino as usize,
         _ => return Ok(None),
     };
     let record = v
@@ -116,9 +132,20 @@ pub(super) fn check(esm: &crate::EsmIndex) {
         assert!(delay_slot(esm, actor).is_some());
     }
     let record = &esm.messages[&VICTOR_MENU];
-    for floor in [2, 5] {
-        assert!(!record.buttons[floor].trim().is_empty());
+    for floor in [Floor::Casino, Floor::Penthouse] {
+        assert!(!record.buttons[floor as usize].trim().is_empty());
     }
+}
+
+#[test]
+fn the_house_meeting_precedes_chip_recovery_and_return() {
+    assert_eq!(house_destination(5, false), Some(Floor::Penthouse));
+    assert_eq!(house_destination(10, false), Some(Floor::Casino));
+    assert_eq!(house_destination(12, false), Some(Floor::Casino));
+    assert_eq!(house_destination(12, true), None);
+    assert_eq!(house_destination(10, true), Some(Floor::Penthouse));
+    assert_eq!(house_destination(20, true), Some(Floor::Penthouse));
+    assert_eq!(house_destination(25, false), None);
 }
 
 #[test]

@@ -315,7 +315,7 @@ impl Pilot {
         let Some(w) = v.world else { return Ok(None) };
         let id = q.form_id;
         if q.edid == "VMQHouse1" {
-            if let Some(waypoint) = super::lucky38::goal(v, obj.map_or(-1, |o| o.index))? {
+            if let Some(waypoint) = super::lucky38::house_goal(v, obj.map_or(-1, |o| o.index))? {
                 return Ok(Some(waypoint));
             }
         }
