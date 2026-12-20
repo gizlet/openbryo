@@ -26,7 +26,7 @@ fn assignment(name: &str, live: impl Fn(i32) -> bool) -> Option<(i32, i32)> {
     }
 }
 
-fn guard_running(v: &View<'_>) -> bool {
+pub(super) fn guard_running(v: &View<'_>) -> bool {
     let enabled = v.esm.quests.get(&GUARD).is_some_and(|q| q.flags & 1 != 0);
     !v.rpg.stopped_quests.contains(&GUARD)
         && !v.rpg.failed_quests.contains(&GUARD)

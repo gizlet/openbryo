@@ -99,6 +99,14 @@ fn stored(v: &View<'_>) -> bool {
         .is_some_and(|items| items.iter().any(|i| i.count > 0))
 }
 
+pub(super) fn free_to_report(v: &View<'_>) -> bool {
+    v.rpg.quest_stage(SIDE) >= 15
+        && v.rpg.completed_objectives.contains(&(SIDE, 9))
+        && !stored(v)
+        && v.rpg.fast_travel_enabled
+        && get_quest_var(v.esm, v.rpg, DIALOGUE, "MetWithBrotherhood") == Some(1.)
+}
+
 pub(super) fn travelling(v: &View<'_>, q: &QuestRecord, index: i32) -> bool {
     matches!(mission(v, q, index), Some(Task::Resolve | Task::Contact)) && index != 102
 }

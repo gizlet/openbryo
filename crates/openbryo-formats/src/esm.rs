@@ -510,6 +510,30 @@ impl ScriptRecord {
         })
     }
 
+    /// Some XPRM owners are scene scripts. They place an actor on load and
+    /// continue in GameMode, independently of the player entering their bounds.
+    /// Leave their quest conditions to the VM and inspect only literal operands.
+    pub fn stages_actor_on_load(&self, placed: impl Fn(u32, u32) -> bool) -> bool {
+        let mut game_mode = false;
+        for (op, _, args) in scda_statements(&self.bytecode) {
+            if op != 0x10 { continue; }
+            if args.len() < 6 { return false; }
+            match u16::from_le_bytes([args[0], args[1]]) {
+                0 => game_mode = true,
+                0x15 => (),
+                _ => return false,
+            }
+        }
+        game_mode && self.directed_commands().any(|(event, actor, op, args)| {
+            if event != Some(0x15) || op != 0x109e || args.len() != 5
+                || !args.starts_with(&[1, 0, b'r']) { return false; }
+            let slot = u16::from_le_bytes([args[3], args[4]]);
+            slot.checked_sub(1).and_then(|n| self.refs.get(n as usize)).is_some_and(|&dest| {
+                dest != 0 && dest & 0xffff_0000 != SCRV_REF_TAG && placed(actor, dest)
+            })
+        })
+    }
+
     /// A script which both enables and selects a group on a persistent object
     /// needs that object's geometry even if its pivot is outside this tile.
     fn controls_model(&self, reference: u32) -> bool {

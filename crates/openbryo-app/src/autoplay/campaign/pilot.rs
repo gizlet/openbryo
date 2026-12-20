@@ -20,6 +20,7 @@ mod lucky38;
 mod nellis;
 mod regulators;
 mod republic;
+mod side_bets;
 mod substation;
 mod takeover;
 mod travel;
@@ -289,6 +290,9 @@ impl Pilot {
                             return Ok(Some(pad));
                         }
                     }
+                    if let Some(pad) = republic::grant::prompt(v, q, rid, m)? {
+                        return Ok(Some(pad));
+                    }
                     if let Some(pad) = gomorrah::prompt(v, q, rid, m)? {
                         return Ok(Some(pad));
                     }
@@ -351,6 +355,7 @@ impl Pilot {
                     q.edid == "VMQ05" || takeover::prepare(v, q),
                     recruiting(v, q),
                 );
+                let inspection = republic::grant::train(&q.edid, |i| active(v, id, i));
                 for (skill, needed) in [
                     (Skill::Speech, speech),
                     (Skill::Science, science),
@@ -359,7 +364,7 @@ impl Pilot {
                     // the very hard Hidden Valley terminal before maxing Speech.
                     (
                         Skill::Speech,
-                        if q.edid == "VMQ05"
+                        if inspection
                             || valley::train(&q.edid, recruiting(v, q), |i| active(v, id, i))
                         {
                             republic::MEETING_SPEECH
@@ -368,6 +373,7 @@ impl Pilot {
                         },
                     ),
                     (Skill::Science, 100),
+                    (Skill::Repair, if inspection { 50 } else { 0 }),
                     (Skill::Speech, 100),
                     (Skill::Guns, 100),
                 ] {
@@ -576,7 +582,10 @@ impl Pilot {
                 return Ok(Some(InputFrame::press(CONTROLLER_BUTTON_B)));
             }
         }
-        if q.edid == "VMQHouse1" && self.demo.watching(v, id, dt)? {
+        if (q.edid == "VMQHouse1" && self.demo.watching(v, id, dt)?)
+            || (matches!(q.edid.as_str(), "VMQYesMan01" | "VMQYesMan02")
+                && self.demo.independent(v, dt)?)
+        {
             return Ok(Some(InputFrame::default()));
         }
         let recruiting = nellis::recruiting(v, q);
@@ -719,7 +728,7 @@ impl Pilot {
                 || recruiting
                 || matches!(
                     (q.edid.as_str(), obj.map(|o| o.index)),
-                    ("VMQ01", Some(40 | 50)) | ("VMQTops", Some(10))
+                    ("VMQ01", Some(40 | 50)) | ("VMQTops", Some(10)) | ("VMQYesMan02", Some(40))
                 ));
         self.last_meal -= dt;
         if (travelling || q.edid == "VMQTops")
@@ -789,6 +798,11 @@ impl Pilot {
                 v.rpg.skill(Skill::Science)
             );
             return Ok(Some(InputFrame::press(CONTROLLER_BUTTON_B)));
+        }
+        // A tap reloads first if necessary, then holsters on release.
+        if threat.is_none() && republic::grant::holster(v, q) {
+            self.delay = 0.65;
+            return Ok(Some(InputFrame::press(CONTROLLER_BUTTON_X)));
         }
         let candidate = threat.or(self.travel(v, q, obj)?);
         let Some((rid, goal)) = candidate else {
@@ -896,6 +910,14 @@ impl Pilot {
                 {
                     Some(0x13a66a)
                 }
+                ("VMQYesMan02", Some(102), _)
+                    if !w.scene.is_interior
+                        && w.world_edid == "WastelandNV"
+                        && valley::free_to_report(v) =>
+                {
+                    Some(debrief::STRIP_GATE)
+                }
+                _ if republic::grant::outbound(v, q) => republic::return_marker(v, rid, goal),
                 ("VMQ05", _, _) => republic::return_marker(v, rid, goal),
                 (_, _, lake::REST_STOP) if recruiting => Some(rid),
                 (_, _, lake::FRONT_ROAD) if recruiting && v.stage("VMS15") >= 40 => Some(rid),
@@ -907,7 +929,8 @@ impl Pilot {
                 | ("VMQHouse6", Some(71 | 72), _)
                 | ("VMQHouse7", Some(78), _)
                 | ("VMS29", Some(70), _)
-                | ("VMQYesMan02", Some(22), _)
+                | ("VMQYesMan02", Some(22 | 42 | 62 | 84), _)
+                | ("VMQYesMan03", Some(90), _)
                     if !w.scene.is_interior && w.world_edid == "WastelandNV" =>
                 {
                     Some(0x0015_ec3f)
@@ -1191,6 +1214,7 @@ pub(super) fn check_route_metadata(esm: &crate::EsmIndex) {
     weather::check(esm);
     valley::check(esm);
     substation::check(esm);
+    side_bets::check(esm);
     let graph = CellPortalGraph::from_esm(esm);
     let mut from = PortalNode::Worldspace(esm.default_world().unwrap().form_id);
     for (name, indices) in [
