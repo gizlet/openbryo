@@ -611,7 +611,6 @@ impl Pilot {
         match v.overlay {
             AppOverlay::Dialogue(s)
                 if !self.bought_supplies
-                    && s.speaker_is_merchant
                     && v.esm.quests[&id].edid == "VMQ01"
                     && active(v, id, 34)
                     && !s.has_more_pages() =>
@@ -801,11 +800,34 @@ impl Pilot {
         }
         // Approach hostile rooms from stealth. Return to a standing posture
         // for the deputy's dialogue once immediate threats are gone.
+        let eye = w.player.eye_pos();
+        let visible = |a: &openbryo_world::rpg::ActorRuntime| {
+            let aabb = a.world_aabb;
+            let mut aim = aabb.center();
+            aim.z += (aabb.max.z - aabb.min.z) * 0.12;
+            let ray = aim.sub(eye);
+            let direction = ray.normalize_or_z();
+            let reach = aabb
+                .intersects_ray(eye, direction, ray.length())
+                .unwrap_or(ray.length());
+            w.scene
+                .collider
+                .raycast_distance(eye, direction, reach)
+                .is_none()
+        };
         let sneak = q.edid == "VMQ01"
             && active(v, id, 34)
             && w.scene.is_interior
             && w.runtimes.iter().any(|a| {
-                a.hostile && a.is_alive_active() && dist(a.pos, w.player.foot_pos) < 1500.0
+                a.hostile
+                    && a.is_alive_active()
+                    && dist(a.pos, w.player.foot_pos) < 1500.0
+                    && (visible(a)
+                        || !w.runtimes.iter().any(|rt| {
+                            rt.is_alive_active()
+                                && !rt.hostile
+                                && dist(rt.pos, w.player.foot_pos) < crate::ACTOR_INTERACT_REACH
+                        }))
             });
         // A crouched interaction with a friendly NPC opens their pockets.
         // Leave the tutorial's sneak stance before approaching townspeople.
@@ -821,6 +843,7 @@ impl Pilot {
                 a.hostile
                     && a.is_alive_active()
                     && dist(a.pos, w.player.foot_pos) < if sneak { 1500. } else { 1000. }
+                    && (!sneak || visible(a))
             })
             .min_by(|a, b| {
                 dist(a.pos, w.player.foot_pos).total_cmp(&dist(b.pos, w.player.foot_pos))
