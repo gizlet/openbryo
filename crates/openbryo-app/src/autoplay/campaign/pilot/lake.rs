@@ -42,7 +42,7 @@ pub(super) fn prompt(v: &View<'_>, rid: u32, m: &crate::MessageBoxState) -> Opti
 }
 
 // The two sockets are on opposite sides of a solid fuselage. Swim forward
-// and above the wing before crossing. Approach the other socket from outside.
+// and above the first wing, then descend behind the other trailing edge.
 fn wing_approach(esm: &crate::EsmIndex, next: u32) -> Result<[Vec3; 3], String> {
     let wing = |id| {
         esm.persistent_positions
@@ -61,13 +61,12 @@ fn wing_approach(esm: &crate::EsmIndex, next: u32) -> Result<[Vec3; 3], String> 
         (right, left)
     };
     let out = to.sub(from).normalize_or_zero();
-    let above = forward.scale(650.).add(Vec3::Z.scale(830.));
+    let high = Vec3::Z.scale(830.);
+    let behind = to.sub(forward.scale(220.));
     Ok([
-        from.sub(out.scale(320.)).add(above),
-        to.add(out.scale(530.)).add(above),
-        to.add(out.scale(510.))
-            .add(forward.scale(300.))
-            .add(Vec3::Z.scale(120.)),
+        from.sub(out.scale(320.)).add(forward.scale(650.)).add(high),
+        behind.add(high),
+        behind.add(Vec3::Z.scale(87.)),
     ])
 }
 
@@ -257,10 +256,17 @@ impl Lake {
                 0
             };
             if self.next_swim < count {
-                let points = wing_approach(v.esm, next)?;
+                let points = if rid == SHORE {
+                    // Rise through the same opening used for the descent.
+                    let above = wing_approach(v.esm, last)?[1];
+                    [above; 3]
+                } else {
+                    wing_approach(v.esm, next)?
+                };
                 while self.next_swim < count {
                     let waypoint = points[self.next_swim];
-                    if waypoint.sub(eye).length() > 95. {
+                    let radius = if self.next_swim == 0 { 95. } else { 38. };
+                    if waypoint.sub(eye).length() > radius {
                         target = waypoint;
                         break;
                     }
