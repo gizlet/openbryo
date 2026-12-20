@@ -345,6 +345,12 @@ pub(super) fn conversation(
                     info.form_id,
                 ));
             }
+            rank = rank.max(super::fort::priority(
+                view,
+                &view.esm.quests[&id],
+                s.speaker_ref_id,
+                info.form_id,
+            ));
             rank = rank.max(super::weather::priority(
                 view,
                 &view.esm.quests[&id],
@@ -364,9 +370,7 @@ pub(super) fn conversation(
                     rank = rank.max(24);
                 }
             }
-            if s.speaker_ref_id == 0x139b6a
-                && super::travel::seeking_fort(view, &view.esm.quests[&id])
-            {
+            if s.speaker_ref_id == 0x139b6a && super::fort::meeting(view, &view.esm.quests[&id]) {
                 match info.form_id {
                     // Accept the gate check and let the quest handle storage.
                     0x139b57 | 0x13a6f6 => rank = rank.max(24),

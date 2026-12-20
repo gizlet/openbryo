@@ -395,6 +395,9 @@ impl Pilot {
     ) -> Result<Option<(u32, Goal)>, String> {
         let Some(w) = v.world else { return Ok(None) };
         let id = q.form_id;
+        if let Some(waypoint) = self.visit.goal(v, q)? {
+            return Ok(Some(waypoint));
+        }
         if let Some(waypoint) = super::weather::goal(v, q)? {
             return Ok(Some(waypoint));
         }
