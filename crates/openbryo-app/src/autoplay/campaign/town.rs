@@ -29,6 +29,7 @@ pub(super) struct Town {
 #[derive(Default, Clone, Copy)]
 struct Inventory {
     speaker: Option<u32>,
+    offered: [bool; RECRUITS.len()],
     settlers: [u32; 4],
     dynamite: u32,
     stimpak: u32,
@@ -108,6 +109,7 @@ impl Town {
                 AppOverlay::Dialogue(s) => Some(s.speaker_ref_id),
                 _ => None,
             },
+            offered: RECRUITS.map(|(index, _)| active(view, self.quest, index)),
             dynamite: view.rpg.item_count(self.dynamite),
             stimpak: view.rpg.item_count(self.stimpak),
             ..Default::default()
@@ -160,9 +162,14 @@ impl Town {
                         .speaker
                         .is_some_and(|id| targets(index).contains(&id))
             };
-            for (index, _) in RECRUITS {
+            for (slot, (index, _)) in RECRUITS.into_iter().enumerate() {
                 if self.recruits.contains_key(&index) || !done(index) {
                     continue;
+                }
+                if !before.offered[slot] {
+                    return Err(format!(
+                        "VMS16 objective {index} completed before it was offered"
+                    ));
                 }
                 if !accepted(index) {
                     return Err(format!("VMS16 objective {index} completed without its QSTA speaker and controller accept"));
