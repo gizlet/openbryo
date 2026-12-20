@@ -53,7 +53,16 @@ pub(crate) fn prepare_raid(
     let quest = esm.find_quest_by_edid("VMS16").ok_or("missing raid quest")?;
     // The five defender transfers only run for the recruited branch. Reuse
     // the dialogue result scripts from the controller run to build this fixture.
-    for (id, speaker) in [(0x0015_f8b6, sunny), (0x0010_4e74, sunny), (0x0010_b966, sunny), (0x0015_d4eb, trudy)] {
+    for (id, speaker) in [
+        (0x0015_f8b6, sunny), (0x0010_4e74, sunny), (0x0010_b966, sunny),
+        (0x0015_d4eb, trudy), (0x0010_5cc5, sunny),
+    ] {
+        if id == 0x0010_5cc5 {
+            let before_battle = cheats::debug_run_quest_stage(esm, rpg, "VMS16", 65)
+                .ok_or("missing pre-battle stage")?;
+            director.ingest_external_report(before_battle, gs_scene, esm, rpg, &mut radiant,
+                gs_runtimes, Vec3::ZERO, 12.0);
+        }
         let info = esm.dialogue().infos.iter().find(|i| i.form_id == id)
             .ok_or_else(|| format!("missing encounter INFO {id:08x}"))?;
         if speaker.form_id == trudy.form_id && !rpg.displayed_objectives.contains(&(quest.form_id, 20)) {
