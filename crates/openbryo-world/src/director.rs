@@ -1743,6 +1743,35 @@ impl ScriptDirector {
         added
     }
 
+    /// Dispatch both hit events for a shattered prop, keeping its own reference
+    /// as script owner even if several props share a single script definition.
+    #[allow(clippy::too_many_arguments)]
+    pub fn on_target_shattered(
+        &mut self,
+        ref_id: u32,
+        attacker_id: u32,
+        weapon: Option<u32>,
+        scene: &Scene,
+        esm: &EsmIndex,
+        rpg: &mut RpgState,
+        radiant: &mut RadiantAiState,
+        runtimes: &mut [ActorRuntime],
+        player_pos: Vec3,
+        hour: f32,
+    ) -> DirectorTickOutput {
+        let base = scene.target_bottles.iter().find(|t| t.form_id == ref_id)
+            .and_then(|t| t.script_base(esm));
+        let Some(base_id) = base else {
+            eprintln!("unresolved hit target {ref_id:08X}, rebuild the legacy data pack");
+            return DirectorTickOutput::default();
+        };
+        let mut out = self.on_hit(ref_id, base_id, attacker_id, weapon, scene, esm,
+            rpg, radiant, runtimes, player_pos, hour);
+        out.merge(self.on_destruction_damage(ref_id, base_id, 100.0, scene, esm,
+            rpg, radiant, runtimes, player_pos, hour));
+        out
+    }
+
     /// Apply hit damage to a destructible prop/activator/bottle and dispatch
     /// `Begin OnDestructionStageChange` (`0x0023`) whenever the destruction stage advances!
     #[allow(clippy::too_many_arguments)]
@@ -2956,6 +2985,9 @@ impl ScriptDirector {
     fn find_ref_pos(&self, ref_id: u32, scene: &Scene, runtimes: &[ActorRuntime]) -> Option<Vec3> {
         if let Some(idx) = scene.actors.iter().position(|a| a.form_id == ref_id) {
             return Some(runtimes[idx].pos);
+        }
+        if let Some(target) = scene.target_bottles.iter().find(|t| t.form_id == ref_id) {
+            return Some(target.pos);
         }
         if let Some(m) = scene.markers.iter().find(|m| m.form_id == ref_id) {
             return Some(m.pos);

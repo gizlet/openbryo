@@ -15916,10 +15916,10 @@ fn main() {
                                 hit_point,
                                 toast,
                             } => {
-                                let _ = director.on_destruction_damage(
+                                let event = director.on_target_shattered(
                                     bottle_ref_id,
-                                    bottle_ref_id,
-                                    100.0,
+                                    openbryo_world::script::PLAYER_REF_ID,
+                                    rpg.equipped_weapon,
                                     scene,
                                     &esm,
                                     &mut rpg,
@@ -15928,6 +15928,9 @@ fn main() {
                                     player.foot_pos,
                                     hour,
                                 );
+                                for rb in event.reputation_banners {
+                                    reputation_banner = Some((rb, now + 4.5));
+                                }
                                 if !is_melee {
                                     live_tracers.push((
                                         muzzle_start,

@@ -317,6 +317,7 @@ pub fn encode_scene_raw_v17(
     w.write_u32(scene.target_bottles.len() as u32);
     for tb in &scene.target_bottles {
         w.write_u32(tb.form_id);
+        w.write_u32(tb.base_id);
         w.write_str(&tb.name);
         w.write_vec3(tb.pos);
         w.write_aabb(&tb.aabb);
@@ -1067,6 +1068,7 @@ fn decode_scene_raw(
     for _ in 0..tb_len {
         target_bottles.push(TargetBottleInstance {
             form_id: r.read_u32()?,
+            base_id: if version >= 33 { r.read_u32()? } else { 0 },
             name: r.read_str()?,
             pos: r.read_vec3()?,
             aabb: r.read_aabb()?,
