@@ -154,16 +154,17 @@ impl Pilot {
             {
                 if let Some(i) = s.choices.iter().position(|c| {
                     c.is_barter_shortcut
-                        || c.info_idx
-                            .and_then(|index| v.esm.dialogue().infos.get(index))
-                            .is_some_and(|info| {
-                                info.result_scripts
-                                    .iter()
-                                    .chain(&info.end_scripts)
-                                    .any(|rs| {
-                                        scda_calls_function(&rs.bytecode, FN_SHOW_BARTER_MENU)
-                                    })
-                            })
+                        || v.available_topic(s, c.dial_id)
+                            && c.info_idx
+                                .and_then(|index| v.esm.dialogue().infos.get(index))
+                                .is_some_and(|info| {
+                                    info.result_scripts
+                                        .iter()
+                                        .chain(&info.end_scripts)
+                                        .any(|rs| {
+                                            scda_calls_function(&rs.bytecode, FN_SHOW_BARTER_MENU)
+                                        })
+                                })
                 }) {
                     return Ok(Some(row(s.selected, i, CONTROLLER_BUTTON_A)));
                 }

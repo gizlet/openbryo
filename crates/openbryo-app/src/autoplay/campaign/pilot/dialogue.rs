@@ -244,7 +244,10 @@ pub(super) fn conversation(
                     },
                 ));
             }
-            if c.is_barter_shortcut || c.skill_check.is_some_and(|k| !k.passed) {
+            if c.is_barter_shortcut
+                || c.skill_check.is_some_and(|k| !k.passed)
+                || !view.available_topic(s, c.dial_id)
+            {
                 return None;
             }
             let topic = dialogue.topics.get(&c.dial_id);
