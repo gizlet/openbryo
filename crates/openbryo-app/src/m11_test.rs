@@ -1346,7 +1346,7 @@ fn drive_quest_zero_glue(esm: &EsmIndex, edid: &str) -> Result<(u32, usize, usiz
         let cctx = rpg.build_condition_context(0, None, false, None);
         let mut passing_infos = 0usize;
         for info in &dlg.infos {
-            if info.quest_id == qid && eval_conditions_with_esm(&info.conditions, &cctx, true, esm) {
+            if info.quest_id == qid && eval_conditions_with_esm(&info.conditions, &cctx, esm) {
                 passing_infos += 1;
             }
         }
@@ -1551,7 +1551,7 @@ fn verify_pillar_4_quests_companions_endings(esm: &EsmIndex) -> Result<(), Strin
                 for &idx in idxs {
                     let info = &dlg.infos[idx];
                     if info.quest_id == ending_q.form_id
-                        && eval_conditions_with_esm(&info.conditions, &cctx, true, esm)
+                        && eval_conditions_with_esm(&info.conditions, &cctx, esm)
                     {
                         passing_slides.insert(info.form_id);
                     }

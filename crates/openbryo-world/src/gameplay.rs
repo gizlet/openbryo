@@ -1997,7 +1997,7 @@ impl CampfireCraftSession {
                         return false;
                     }
                 }
-                r.conditions.is_empty() || eval_conditions_with_esm(&r.conditions, &ctx, true, esm)
+                r.conditions.is_empty() || eval_conditions_with_esm(&r.conditions, &ctx, esm)
             })
             .map(DynamicCraftRecipe::from_esm_record)
             .collect();

@@ -3575,7 +3575,7 @@ fn resolve_scene_line(
                     return false;
                 }
             }
-            eval_conditions_with_esm(&i.conditions, &cond_ctx, true, esm)
+            eval_conditions_with_esm(&i.conditions, &cond_ctx, esm)
         })
         .or_else(|| {
             topic_infos
@@ -4064,6 +4064,7 @@ mod tests {
                 script_id: Some(0x0099_0001),
                 combat_style_id: None, class_id: None, starts_dead: false, repair_skill: 0,
                 fggs: None, fgga: None, fgts: None,
+                stats: Default::default(),
             },
         );
         let esm = EsmIndex::from_parts(

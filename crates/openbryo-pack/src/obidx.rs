@@ -8,7 +8,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use openbryo_formats::esm::{
-    AddnRecord, AlchRecord, AlocRecord, AltTexture, AmmoEffectRecord, AmmoRecord, AnioRecord,
+    ActorBaseStats, AddnRecord, AlchRecord, AlocRecord, AltTexture, AmmoEffectRecord, AmmoRecord, AnioRecord,
     ArmorRecord, AspcRecord, AvifRecord, BaseObject, BodyPartEntry, BptdRecord, ByteSpan,
     CamsRecord, CcrdRecord, CdckRecord, CellLighting, CellMeta, ChalRecord, ChipRecord, ClasRecord,
     ClmtRecord, CmnyRecord, CompiledScript, Condition, ContRecord, CpthRecord, CreaRecord,
@@ -26,7 +26,7 @@ use openbryo_formats::esm::{
     QuestStage, RaceGenderParts, RaceRecord, RadioTransmitter, RcctRecord, RcpeRecord, RegionArea,
     RegionSoundEntry, RegionWeatherEntry, RegnRecord, ReputationRecord, RgdlRecord, ScriptRecord,
     ScriptVar, SoundRecord, SpellEffectEntry, SpellRecord, TactRecord, TerminalMenuItem,
-    TerminalRecord, TextureSet, WatrRecord, WeaponRecord, WorldMeta, WthrColorSlots, WthrRecord,
+    TerminalRecord, TextureSet, WatrRecord, WeaponCombatData, WeaponRecord, WorldMeta, WthrColorSlots, WthrRecord,
     CELL_REF_COUNT_UNKNOWN,
 };
 use openbryo_formats::{FormatError, Result};
@@ -1841,7 +1841,210 @@ pub fn encode_esm_index(esm: &EsmIndex) -> Vec<u8> {
         }
     }
 
+    // 99. Milestone M12 (Pack v32): actor base stats, `WEAP` combat data, `LVLI` counts/flags,
+    //     `ACHR::XMRC` merchant chests.
+    write_m12_extension(&mut w, esm);
+
     w.into_bytes()
+}
+
+fn write_actor_stats(w: &mut BinWriter, s: &ActorBaseStats) {
+    w.write_bytes(&s.special);
+    w.write_bytes(&s.skills);
+    w.write_u16(s.fatigue);
+    w.write_u16(s.barter_gold);
+    w.write_u16(s.calc_min_level);
+    w.write_u16(s.calc_max_level);
+    w.write_u16(s.speed_mult);
+    w.write_f32(s.karma);
+    w.write_i16(s.disposition_base);
+    w.write_u16(s.template_flags);
+    w.write_bytes(&[
+        s.confidence,
+        s.energy,
+        s.responsibility,
+        s.mood,
+        s.assistance,
+        s.aggro_radius_behavior,
+    ]);
+    w.write_i32(s.aggro_radius);
+    w.write_bytes(&[s.creature_type, s.combat_skill, s.magic_skill, s.stealth_skill]);
+}
+
+fn read_actor_stats(r: &mut BinReader<'_>) -> Result<ActorBaseStats> {
+    let special = r.read_array::<7>()?;
+    let skills = r.read_array::<14>()?;
+    let fatigue = r.read_u16()?;
+    let barter_gold = r.read_u16()?;
+    let calc_min_level = r.read_u16()?;
+    let calc_max_level = r.read_u16()?;
+    let speed_mult = r.read_u16()?;
+    let karma = r.read_f32()?;
+    let disposition_base = r.read_i16()?;
+    let template_flags = r.read_u16()?;
+    let ai = r.read_array::<6>()?;
+    let aggro_radius = r.read_i32()?;
+    let ct = r.read_array::<4>()?;
+    Ok(ActorBaseStats {
+        parsed: true,
+        special,
+        skills,
+        fatigue,
+        barter_gold,
+        calc_min_level,
+        calc_max_level,
+        speed_mult,
+        karma,
+        disposition_base,
+        template_flags,
+        confidence: ai[0],
+        energy: ai[1],
+        responsibility: ai[2],
+        mood: ai[3],
+        assistance: ai[4],
+        aggro_radius_behavior: ai[5],
+        aggro_radius,
+        creature_type: ct[0],
+        combat_skill: ct[1],
+        magic_skill: ct[2],
+        stealth_skill: ct[3],
+    })
+}
+
+fn write_m12_extension(w: &mut BinWriter, esm: &EsmIndex) {
+    let npc_keys: Vec<u32> = sorted_keys(&esm.npcs)
+        .into_iter()
+        .filter(|k| esm.npcs[k].stats.parsed)
+        .collect();
+    w.write_u32(npc_keys.len() as u32);
+    for k in npc_keys {
+        w.write_u32(k);
+        write_actor_stats(w, &esm.npcs[&k].stats);
+    }
+    let crea_keys: Vec<u32> = sorted_keys(&esm.creatures)
+        .into_iter()
+        .filter(|k| esm.creatures[k].stats.parsed)
+        .collect();
+    w.write_u32(crea_keys.len() as u32);
+    for k in crea_keys {
+        w.write_u32(k);
+        write_actor_stats(w, &esm.creatures[&k].stats);
+    }
+    let weap_keys: Vec<u32> = sorted_keys(&esm.weapons)
+        .into_iter()
+        .filter(|k| esm.weapons[k].combat.parsed)
+        .collect();
+    w.write_u32(weap_keys.len() as u32);
+    for k in weap_keys {
+        let c = &esm.weapons[&k].combat;
+        w.write_u32(k);
+        w.write_bytes(&[c.flags1, c.ammo_use, c.vats_to_hit, c.projectile_count]);
+        w.write_f32(c.min_range);
+        w.write_f32(c.max_range);
+        w.write_u32(c.flags2);
+        w.write_f32(c.anim_attack_mult);
+        w.write_f32(c.auto_fire_rate);
+        w.write_f32(c.ap_override);
+        w.write_f32(c.anim_reload_time);
+        w.write_i32(c.skill_av);
+        w.write_f32(c.limb_damage_mult);
+        w.write_i32(c.resist_av);
+        w.write_f32(c.semi_auto_delay_min);
+        w.write_f32(c.semi_auto_delay_max);
+        w.write_u32(c.strength_req);
+        w.write_u32(c.skill_req);
+    }
+    let lvli_keys = sorted_keys(&esm.leveled_items);
+    w.write_u32(lvli_keys.len() as u32);
+    for k in lvli_keys {
+        let l = &esm.leveled_items[&k];
+        w.write_u32(k);
+        w.write_u8(l.flags);
+        w.write_u8(l.chance_none);
+        w.write_u32(l.entry_counts.len() as u32);
+        for &c in &l.entry_counts {
+            w.write_u16(c);
+        }
+    }
+    let mut mc: Vec<(u32, (u32, u32))> = esm.merchant_containers.iter().map(|(&a, &b)| (a, b)).collect();
+    mc.sort_unstable();
+    w.write_u32(mc.len() as u32);
+    for (actor, (chest, base)) in mc {
+        w.write_u32(actor);
+        w.write_u32(chest);
+        w.write_u32(base);
+    }
+}
+
+/// Decoded Pack v32 M12 extension block.
+#[derive(Default)]
+struct M12Extension {
+    npc_stats: Vec<(u32, ActorBaseStats)>,
+    crea_stats: Vec<(u32, ActorBaseStats)>,
+    weapon_combat: Vec<(u32, WeaponCombatData)>,
+    lvli_extra: Vec<(u32, u8, u8, Vec<u16>)>,
+    merchant_containers: HashMap<u32, (u32, u32)>,
+}
+
+fn read_m12_extension(r: &mut BinReader<'_>) -> Result<M12Extension> {
+    let mut ext = M12Extension::default();
+    let n = r.read_u32()? as usize;
+    for _ in 0..n {
+        let k = r.read_u32()?;
+        ext.npc_stats.push((k, read_actor_stats(r)?));
+    }
+    let n = r.read_u32()? as usize;
+    for _ in 0..n {
+        let k = r.read_u32()?;
+        ext.crea_stats.push((k, read_actor_stats(r)?));
+    }
+    let n = r.read_u32()? as usize;
+    for _ in 0..n {
+        let k = r.read_u32()?;
+        let b = r.read_array::<4>()?;
+        let c = WeaponCombatData {
+            parsed: true,
+            flags1: b[0],
+            ammo_use: b[1],
+            vats_to_hit: b[2],
+            projectile_count: b[3],
+            min_range: r.read_f32()?,
+            max_range: r.read_f32()?,
+            flags2: r.read_u32()?,
+            anim_attack_mult: r.read_f32()?,
+            auto_fire_rate: r.read_f32()?,
+            ap_override: r.read_f32()?,
+            anim_reload_time: r.read_f32()?,
+            skill_av: r.read_i32()?,
+            limb_damage_mult: r.read_f32()?,
+            resist_av: r.read_i32()?,
+            semi_auto_delay_min: r.read_f32()?,
+            semi_auto_delay_max: r.read_f32()?,
+            strength_req: r.read_u32()?,
+            skill_req: r.read_u32()?,
+        };
+        ext.weapon_combat.push((k, c));
+    }
+    let n = r.read_u32()? as usize;
+    for _ in 0..n {
+        let k = r.read_u32()?;
+        let flags = r.read_u8()?;
+        let chance_none = r.read_u8()?;
+        let cn = r.read_u32()? as usize;
+        let mut counts = Vec::with_capacity(cn.min(4096));
+        for _ in 0..cn {
+            counts.push(r.read_u16()?);
+        }
+        ext.lvli_extra.push((k, flags, chance_none, counts));
+    }
+    let n = r.read_u32()? as usize;
+    for _ in 0..n {
+        let a = r.read_u32()?;
+        let c = r.read_u32()?;
+        let b = r.read_u32()?;
+        ext.merchant_containers.insert(a, (c, b));
+    }
+    Ok(ext)
 }
 
 /// Write `index.obidx` to disk.
@@ -2064,6 +2267,7 @@ pub fn decode_esm_index(bytes: &[u8], fallback_esm_path: PathBuf) -> Result<EsmI
                 fggs,
                 fgga,
                 fgts,
+                stats: Default::default(),
             },
         );
     }
@@ -2138,6 +2342,7 @@ pub fn decode_esm_index(bytes: &[u8], fallback_esm_path: PathBuf) -> Result<EsmI
                 kffz,
                 cscr,
                 starts_dead,
+                stats: Default::default(),
             },
         );
     }
@@ -2303,6 +2508,7 @@ pub fn decode_esm_index(bytes: &[u8], fallback_esm_path: PathBuf) -> Result<EsmI
                 attack_anim,
                 fire_rate,
                 embedded_ammo,
+                combat: Default::default(),
             },
         );
     }
@@ -2520,6 +2726,9 @@ pub fn decode_esm_index(bytes: &[u8], fallback_esm_path: PathBuf) -> Result<EsmI
                 form_id,
                 entries,
                 entry_levels,
+                entry_counts: Vec::new(),
+                flags: 0,
+                chance_none: 0,
             },
         );
     }
@@ -4933,6 +5142,38 @@ pub fn decode_esm_index(bytes: &[u8], fallback_esm_path: PathBuf) -> Result<EsmI
         }
     }
 
+    // Milestone M12 (Pack v32): actor stats, `WEAP` combat data, `LVLI` counts, `XMRC` chests.
+    // Older packs (v13..=v31) keep `parsed == false` defaults and empty merchant links.
+    let mut merchant_containers = HashMap::new();
+    if version >= 32 && r.remaining() >= 4 {
+        let ext = read_m12_extension(&mut r)?;
+        for (k, st) in ext.npc_stats {
+            if let Some(n) = npcs.get_mut(&k) {
+                n.stats = st;
+            }
+        }
+        for (k, st) in ext.crea_stats {
+            if let Some(c) = creatures.get_mut(&k) {
+                c.stats = st;
+            }
+        }
+        for (k, c) in ext.weapon_combat {
+            if let Some(wr) = weapons.get_mut(&k) {
+                wr.combat = c;
+            }
+        }
+        for (k, flags, chance_none, counts) in ext.lvli_extra {
+            if let Some(l) = leveled_items.get_mut(&k) {
+                l.flags = flags;
+                l.chance_none = chance_none;
+                if counts.len() == l.entries.len() {
+                    l.entry_counts = counts;
+                }
+            }
+        }
+        merchant_containers = ext.merchant_containers;
+    }
+
     Ok(EsmIndex::from_parts(
         fallback_esm_path,
         base_objects,
@@ -5038,7 +5279,8 @@ pub fn decode_esm_index(bytes: &[u8], fallback_esm_path: PathBuf) -> Result<EsmI
     .with_media_location_controllers(media_location_controllers)
     .with_acoustic_spaces(acoustic_spaces)
     .with_anim_objects(anim_objects)
-    .with_ingredients(ingredients))
+    .with_ingredients(ingredients)
+    .with_merchant_containers(merchant_containers))
 }
 
 const FACEGEN_QUANT_SCALE: f32 = 1024.0;
@@ -5705,6 +5947,7 @@ mod tests {
                 crit_mult: 1.0,
                 mod_ids: [Some(0x6001), None, None],
                 mod_effects: [(2, 7.0), (0, 0.0), (0, 0.0)], impact_data_set_id: None, first_person_model_id: None, reload_anim: 0, attack_anim: 255, fire_rate: 0.0, embedded_ammo: None,
+                combat: Default::default(),
             },
         );
         let mut door_owners = HashMap::new();
@@ -5786,6 +6029,7 @@ mod tests {
                 combat_style_id: Some(0x0000_003d),
                 class_id: None, starts_dead: false, repair_skill: 0,
                 fggs: None, fgga: None, fgts: None,
+                stats: Default::default(),
             },
         );
         let mut globals = HashMap::new();
@@ -6436,6 +6680,7 @@ mod tests {
                 crit_mult: 1.0,
                 mod_ids: [Some(0x7101), Some(0x7102), Some(0x7103)],
                 mod_effects: [(2, 3.0), (14, 15.0), (11, 0.0)], impact_data_set_id: None, first_person_model_id: None, reload_anim: 0, attack_anim: 255, fire_rate: 0.0, embedded_ammo: None,
+                combat: Default::default(),
             },
         );
         let mut ammos = HashMap::new();
@@ -6830,6 +7075,7 @@ mod tests {
                 script_id: None,
                 combat_style_id: None, class_id: None, starts_dead: false, repair_skill: 0,
                 fggs: None, fgga: None, fgts: None,
+                stats: Default::default(),
             },
         );
         esm.creatures.insert(
@@ -6854,6 +7100,7 @@ mod tests {
                 script_id: None,
                 combat_style_id: None,
                 body_part_data_id: None, kffz: Vec::new(), cscr: None, starts_dead: false,
+                stats: Default::default(),
             },
         );
         esm.containers.insert(
@@ -7016,6 +7263,7 @@ mod tests {
                 fggs: None,
                 fgga: None,
                 fgts: None,
+                stats: Default::default(),
             },
         );
         esm.terminals.insert(

@@ -19,7 +19,7 @@ pub mod optimize;
 pub mod packer;
 pub mod runtime;
 
-pub const PACK_SCHEMA_VERSION: u32 = 31;
+pub const PACK_SCHEMA_VERSION: u32 = 32;
 /// Minimum backward-compatible packed schema version still decoded cleanly by runtime loaders.
 pub const MIN_COMPAT_PACK_SCHEMA_VERSION: u32 = 13;
 pub const PACK_DIR_NAME: &str = ".openbryo";

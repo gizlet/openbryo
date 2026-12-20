@@ -2861,7 +2861,7 @@ impl RpgState {
         let mut candidates: Vec<u32> = Vec::new();
         if !obj.target_conditions.is_empty() {
             for (ref_id, conds) in &obj.target_conditions {
-                if *ref_id != 0 && (conds.is_empty() || eval_conditions_with_esm(conds, &ctx, true, esm)) {
+                if *ref_id != 0 && (conds.is_empty() || eval_conditions_with_esm(conds, &ctx, esm)) {
                     candidates.push(*ref_id);
                 }
             }
@@ -3829,11 +3829,11 @@ impl DialogueSession {
 
             let chosen = candidates
                 .iter()
-                .find(|(running, _, _, info)| *running && eval_conditions_with_esm(&info.conditions, &ctx, true, esm))
+                .find(|(running, _, _, info)| *running && eval_conditions_with_esm(&info.conditions, &ctx, esm))
                 .or_else(|| {
                     candidates
                         .iter()
-                        .find(|(_, _, _, info)| eval_conditions_with_esm(&info.conditions, &ctx, true, esm))
+                        .find(|(_, _, _, info)| eval_conditions_with_esm(&info.conditions, &ctx, esm))
                 })
                 .or_else(|| candidates.first())
                 .map(|(_, _, _, info)| *info);
@@ -4116,7 +4116,7 @@ impl DialogueSession {
                 .iter()
                 .find_map(|&fid| {
                     let info = db.infos.iter().find(|i| i.form_id == fid)?;
-                    if eval_conditions_with_esm(&info.conditions, &cond_ctx, true, esm) {
+                    if eval_conditions_with_esm(&info.conditions, &cond_ctx, esm) {
                         Some(info)
                     } else {
                         None
@@ -4298,7 +4298,7 @@ impl DialogueSession {
                     } else if !strict_ctda {
                         continue;
                     }
-                    let ok = eval_conditions_with_esm(&info.conditions, &ctx, true, esm);
+                    let ok = eval_conditions_with_esm(&info.conditions, &ctx, esm);
                     if strict_ctda && !ok {
                         continue;
                     }
@@ -6876,6 +6876,7 @@ mod tests {
                 crit_mult: 1.0,
                 mod_ids: [None; 3],
                 mod_effects: [(0, 0.0); 3], impact_data_set_id: None, first_person_model_id: None, reload_anim: 0, attack_anim: 255, fire_rate: 0.0, embedded_ammo: None,
+                combat: Default::default(),
             },
         );
         weapons.insert(
@@ -6906,6 +6907,7 @@ mod tests {
                 crit_mult: 1.0,
                 mod_ids: [None; 3],
                 mod_effects: [(0, 0.0); 3], impact_data_set_id: None, first_person_model_id: None, reload_anim: 0, attack_anim: 255, fire_rate: 0.0, embedded_ammo: None,
+                combat: Default::default(),
             },
         );
         let mut alchs = HashMap::new();
@@ -7479,6 +7481,7 @@ mod tests {
                 script_id: None,
                 combat_style_id: None, class_id: None, starts_dead: false, repair_skill: 0,
                 fggs: None, fgga: None, fgts: None,
+                stats: Default::default(),
             },
         );
         npcs.insert(
@@ -7508,6 +7511,7 @@ mod tests {
                 script_id: None,
                 combat_style_id: None, class_id: None, starts_dead: false, repair_skill: 0,
                 fggs: None, fgga: None, fgts: None,
+                stats: Default::default(),
             },
         );
         let mut creatures = HashMap::new();
@@ -7533,6 +7537,7 @@ mod tests {
                 script_id: None,
                 combat_style_id: None,
                 body_part_data_id: None, kffz: Vec::new(), cscr: None, starts_dead: false,
+                stats: Default::default(),
             },
         );
         let mut containers = HashMap::new();

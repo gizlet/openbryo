@@ -1097,7 +1097,7 @@ pub fn simulate_scheduled_portal_transitions(
                     if !pack.schedule.is_active_at_hour(game_hour) {
                         return None;
                     }
-                    if !eval_conditions_with_esm(&pack.conditions, &cond_ctx, true, esm) {
+                    if !eval_conditions_with_esm(&pack.conditions, &cond_ctx, esm) {
                         return None;
                     }
                     Some(pack)

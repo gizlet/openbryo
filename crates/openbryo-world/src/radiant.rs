@@ -1130,7 +1130,7 @@ impl RadiantAiState {
             }
 
             // Evaluate authentic `PACK` `CTDA` conditions (with full AND/OR chain semantics!).
-            if !eval_conditions_with_esm(&pack.conditions, &cond_ctx, true, esm) {
+            if !eval_conditions_with_esm(&pack.conditions, &cond_ctx, esm) {
                 continue;
             }
 
@@ -2201,6 +2201,7 @@ mod tests {
                 script_id: None,
                 combat_style_id: None, class_id: None, starts_dead: false, repair_skill: 0,
                 fggs: None, fgga: None, fgts: None,
+                stats: Default::default(),
             },
         );
 

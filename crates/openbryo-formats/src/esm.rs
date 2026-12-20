@@ -15,6 +15,8 @@ pub const REC_FLAG_DELETED: u32 = 0x0000_0020;
 pub const REC_FLAG_INITIALLY_DISABLED: u32 = 0x0000_0800;
 const REC_FLAG_COMPRESSED: u32 = 0x0004_0000;
 const REC_FLAG_STARTS_DEAD: u32 = 0x0008_0000;
+/// Record header flag `0x0400` (`Persistent` reference).
+const REC_FLAG_PERSISTENT: u32 = 0x0000_0400;
 
 /// `NPC_` / `CREA` `ACBS[0..4]` bitflags (Fallout 3 / Fallout: New Vegas).
 pub const ACBS_FLAG_FEMALE: u32 = 0x0000_0001;
@@ -536,9 +538,220 @@ pub struct NpcRecord {
     pub fgga: Option<[f32; 30]>,
     /// FaceGen symmetric texture tint weights (`FGTS`, 50 `f32` = 200 B; `None` if absent/all-zero).
     pub fgts: Option<[f32; 50]>,
+    /// Milestone M12 (Pack v32): `ACBS`/`AIDT`/`DATA`/`DNAM` base stats (SPECIAL, skills, AI traits).
+    pub stats: ActorBaseStats,
+}
+
+/// `ACBS[0..4]` flag `0x80`: `ACBS.level` is a PC level multiplier scaled by `1000`.
+pub const ACBS_FLAG_PC_LEVEL_MULT: u32 = 0x0000_0080;
+/// `ACBS[22..24]` template flags (`TPLT` "Use ..." toggles).
+pub const TPLT_USE_TRAITS: u16 = 0x0001;
+pub const TPLT_USE_STATS: u16 = 0x0002;
+pub const TPLT_USE_FACTIONS: u16 = 0x0004;
+pub const TPLT_USE_ACTOR_EFFECTS: u16 = 0x0008;
+pub const TPLT_USE_AI_DATA: u16 = 0x0010;
+pub const TPLT_USE_AI_PACKAGES: u16 = 0x0020;
+pub const TPLT_USE_MODEL_ANIM: u16 = 0x0040;
+pub const TPLT_USE_BASE_DATA: u16 = 0x0080;
+pub const TPLT_USE_INVENTORY: u16 = 0x0100;
+pub const TPLT_USE_SCRIPT: u16 = 0x0200;
+
+/// `AIDT[0]` aggression levels.
+pub const AGGRESSION_UNAGGRESSIVE: u8 = 0;
+pub const AGGRESSION_AGGRESSIVE: u8 = 1;
+pub const AGGRESSION_VERY_AGGRESSIVE: u8 = 2;
+pub const AGGRESSION_FRENZIED: u8 = 3;
+
+/// Order of the 14 FNV skill actor values (`AV 32..=45`) as stored in `NPC_::DNAM`.
+pub const FNV_SKILL_AV_BASE: u32 = 32;
+/// Actor value index of `Guns` (`DNAM` skill slot 9).
+pub const AV_GUNS: u32 = 41;
+pub const AV_ENERGY_WEAPONS: u32 = 34;
+pub const AV_MELEE_WEAPONS: u32 = 38;
+pub const AV_UNARMED: u32 = 45;
+pub const AV_EXPLOSIVES: u32 = 35;
+pub const AV_BIG_GUNS: u32 = 33;
+
+/// Milestone M12: base actor statistics parsed from `NPC_`/`CREA` `ACBS`, `AIDT`, `DATA`, `DNAM`.
+///
+/// Layouts were confirmed against `FalloutNV.esm`:
+/// - `ACBS` (24 B): flags u32, fatigue u16, barter gold u16, level i16, calc min u16, calc max u16,
+///   speed mult u16, karma f32, disposition base i16, template flags u16.
+/// - `AIDT` (20 B): aggression, confidence, energy, responsibility, mood, 3 unused, services u32,
+///   teaches i8, max training u8, assistance u8, aggro radius behavior u8, aggro radius i32.
+/// - `NPC_::DATA` (11 B): base health i32 + 7 SPECIAL bytes.
+/// - `NPC_::DNAM` (28 B): 14 skill values + 14 skill offsets (AV 32..=45 order).
+/// - `CREA::DATA` (17 B): type, combat skill, magic skill, stealth skill, health u16, 2 unused,
+///   damage i16, 7 SPECIAL bytes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ActorBaseStats {
+    /// `false` for records decoded from Pack v13..=v31 (stats absent) or synthetic tests.
+    pub parsed: bool,
+    pub special: [u8; 7],
+    /// Effective skills (base + offset) in `AV 32..=45` order; all zero for creatures.
+    pub skills: [u8; 14],
+    pub fatigue: u16,
+    pub barter_gold: u16,
+    pub calc_min_level: u16,
+    pub calc_max_level: u16,
+    pub speed_mult: u16,
+    pub karma: f32,
+    pub disposition_base: i16,
+    pub template_flags: u16,
+    pub confidence: u8,
+    pub energy: u8,
+    pub responsibility: u8,
+    pub mood: u8,
+    pub assistance: u8,
+    pub aggro_radius_behavior: u8,
+    pub aggro_radius: i32,
+    /// `CREA::DATA[0]` creature type (`0=Animal .. 7=Giant`).
+    pub creature_type: u8,
+    pub combat_skill: u8,
+    pub magic_skill: u8,
+    pub stealth_skill: u8,
+}
+
+impl Default for ActorBaseStats {
+    fn default() -> Self {
+        Self {
+            parsed: false,
+            special: [5; 7],
+            skills: [0; 14],
+            fatigue: 0,
+            barter_gold: 0,
+            calc_min_level: 0,
+            calc_max_level: 0,
+            speed_mult: 100,
+            karma: 0.0,
+            disposition_base: 35,
+            template_flags: 0,
+            confidence: 2,
+            energy: 50,
+            responsibility: 50,
+            mood: 0,
+            assistance: 0,
+            aggro_radius_behavior: 0,
+            aggro_radius: 0,
+            creature_type: 0,
+            combat_skill: 0,
+            magic_skill: 0,
+            stealth_skill: 0,
+        }
+    }
+}
+
+impl ActorBaseStats {
+    /// Effective skill value for actor value `av` (`32..=45`), or `None` outside the skill range.
+    pub fn skill_av(&self, av: u32) -> Option<u8> {
+        if (FNV_SKILL_AV_BASE..FNV_SKILL_AV_BASE + 14).contains(&av) {
+            Some(self.skills[(av - FNV_SKILL_AV_BASE) as usize])
+        } else {
+            None
+        }
+    }
+
+    fn apply_acbs(&mut self, d: &[u8]) {
+        if d.len() < 24 {
+            return;
+        }
+        self.parsed = true;
+        self.fatigue = u16::from_le_bytes([d[4], d[5]]);
+        self.barter_gold = u16::from_le_bytes([d[6], d[7]]);
+        self.calc_min_level = u16::from_le_bytes([d[10], d[11]]);
+        self.calc_max_level = u16::from_le_bytes([d[12], d[13]]);
+        self.speed_mult = u16::from_le_bytes([d[14], d[15]]);
+        let k = f32_le(&d[16..20]);
+        self.karma = if k.is_finite() { k } else { 0.0 };
+        self.disposition_base = i16::from_le_bytes([d[20], d[21]]);
+        self.template_flags = u16::from_le_bytes([d[22], d[23]]);
+    }
+
+    fn apply_aidt(&mut self, d: &[u8]) {
+        if d.len() < 5 {
+            return;
+        }
+        self.parsed = true;
+        self.confidence = d[1];
+        self.energy = d[2];
+        self.responsibility = d[3];
+        self.mood = d[4];
+        if d.len() >= 20 {
+            self.assistance = d[14];
+            self.aggro_radius_behavior = d[15];
+            self.aggro_radius = i32_le(&d[16..20]);
+        }
+    }
+
+    /// Parse `ACBS`/`AIDT`/`DATA`/`DNAM` of an `NPC_` record body.
+    pub fn parse_npc(body: &[u8]) -> Self {
+        let mut s = Self::default();
+        for (sig, d) in SubrecordIter::new(body) {
+            match &sig {
+                b"ACBS" => s.apply_acbs(d),
+                b"AIDT" => s.apply_aidt(d),
+                b"DATA" if d.len() >= 11 => {
+                    s.parsed = true;
+                    s.special.copy_from_slice(&d[4..11]);
+                }
+                b"DNAM" if d.len() >= 28 => {
+                    s.parsed = true;
+                    for i in 0..14 {
+                        let v = d[i] as i32 + (d[14 + i] as i8) as i32;
+                        s.skills[i] = v.clamp(0, 100) as u8;
+                    }
+                }
+                _ => {}
+            }
+        }
+        s
+    }
+
+    /// Parse `ACBS`/`AIDT`/`DATA` of a `CREA` record body.
+    pub fn parse_crea(body: &[u8]) -> Self {
+        let mut s = Self::default();
+        for (sig, d) in SubrecordIter::new(body) {
+            match &sig {
+                b"ACBS" => s.apply_acbs(d),
+                b"AIDT" => s.apply_aidt(d),
+                b"DATA" if d.len() >= 17 => {
+                    s.parsed = true;
+                    s.creature_type = d[0];
+                    s.combat_skill = d[1];
+                    s.magic_skill = d[2];
+                    s.stealth_skill = d[3];
+                    s.special.copy_from_slice(&d[10..17]);
+                }
+                _ => {}
+            }
+        }
+        s
+    }
+}
+
+/// Effective actor level honoring `ACBS` PC-level-mult (`level/1000 × pc_level`, clamped to calc min/max).
+pub fn effective_actor_level(acbs_flags: u32, level: i16, stats: &ActorBaseStats, pc_level: u32) -> u32 {
+    if (acbs_flags & ACBS_FLAG_PC_LEVEL_MULT) != 0 {
+        let mult = (level.max(0) as f32) / 1000.0;
+        let mut lv = (mult * pc_level.max(1) as f32).round().max(1.0) as u32;
+        if stats.calc_min_level > 0 {
+            lv = lv.max(stats.calc_min_level as u32);
+        }
+        if stats.calc_max_level > 0 {
+            lv = lv.min(stats.calc_max_level as u32);
+        }
+        lv.max(1)
+    } else {
+        level.max(1) as u32
+    }
 }
 
 impl NpcRecord {
+    /// Effective level honoring the `ACBS` PC-level-mult flag.
+    pub fn effective_level(&self, pc_level: u32) -> u32 {
+        effective_actor_level(self.acbs_flags, self.level, &self.stats, pc_level)
+    }
+
     pub fn is_merchant(&self) -> bool {
         (self.services & AIDT_SERVICE_BARTER_MASK) != 0
     }
@@ -591,9 +804,16 @@ pub struct CreaRecord {
     pub cscr: Option<u32>,
     /// True when the `CREA` record header carries `0x0008_0000` (`StartsDead`).
     pub starts_dead: bool,
+    /// Milestone M12 (Pack v32): `ACBS`/`AIDT`/`DATA` base stats (SPECIAL, combat skill, AI traits).
+    pub stats: ActorBaseStats,
 }
 
 impl CreaRecord {
+    /// Effective level honoring the `ACBS` PC-level-mult flag.
+    pub fn effective_level(&self, pc_level: u32) -> u32 {
+        effective_actor_level(self.acbs_flags, self.level, &self.stats, pc_level)
+    }
+
     /// True when `ACBS` bit `0x08` (`Respawn`) is set.
     pub fn respawns(&self) -> bool {
         (self.acbs_flags & ACBS_FLAG_RESPAWN) != 0
@@ -718,9 +938,147 @@ pub struct WeaponRecord {
     pub fire_rate: f32,
     /// `EAMT` optional embedded weapon ammo/actor value.
     pub embedded_ammo: Option<u16>,
+    /// Milestone M12 (Pack v32): remaining `DNAM` combat fields.
+    pub combat: WeaponCombatData,
+}
+
+/// `WEAP::DNAM[12]` flag `0x02`: automatic weapon (uses `DNAM[64]` fire rate).
+pub const WEAP_FLAG1_AUTOMATIC: u8 = 0x02;
+
+/// Milestone M12: `WEAP::DNAM` combat fields beyond the legacy subset.
+///
+/// Offsets confirmed on `FalloutNV.esm` (`WeapNV9mmPistol`, `WeapNVCaravanShotgun` (7 projectiles),
+/// `WeapNV9mmSubmachineGun` (automatic, 11 shots/s), `WeapNVVarmintRifle`, `WeapNVMachete`):
+/// `12` flags1 u8, `14` ammo use u8, `40` base VATS to-hit u8, `42` projectile count u8,
+/// `44`/`48` min/max range f32, `56` flags2 u32, `60` anim attack mult f32, `64` fire rate f32,
+/// `68` AP override f32, `92` anim reload time f32, `104` skill AV i32, `116` limb damage mult f32,
+/// `120` resist AV i32, `128`/`132` semi-auto fire delay min/max f32, `168` strength req u32,
+/// `200` skill req u32.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WeaponCombatData {
+    /// `false` when the `DNAM` extension is absent (Pack v13..=v31 or synthetic weapons).
+    pub parsed: bool,
+    pub flags1: u8,
+    pub ammo_use: u8,
+    pub vats_to_hit: u8,
+    pub projectile_count: u8,
+    pub min_range: f32,
+    pub max_range: f32,
+    pub flags2: u32,
+    pub anim_attack_mult: f32,
+    /// Shots per second for automatic weapons.
+    pub auto_fire_rate: f32,
+    pub ap_override: f32,
+    pub anim_reload_time: f32,
+    /// Governing skill actor value (`-1`/`0` when unset).
+    pub skill_av: i32,
+    pub limb_damage_mult: f32,
+    pub resist_av: i32,
+    pub semi_auto_delay_min: f32,
+    pub semi_auto_delay_max: f32,
+    pub strength_req: u32,
+    pub skill_req: u32,
+}
+
+impl Default for WeaponCombatData {
+    fn default() -> Self {
+        Self {
+            parsed: false,
+            flags1: 0,
+            ammo_use: 1,
+            vats_to_hit: 0,
+            projectile_count: 1,
+            min_range: 0.0,
+            max_range: 0.0,
+            flags2: 0,
+            anim_attack_mult: 1.0,
+            auto_fire_rate: 0.0,
+            ap_override: 0.0,
+            anim_reload_time: 0.0,
+            skill_av: -1,
+            limb_damage_mult: 1.0,
+            resist_av: -1,
+            semi_auto_delay_min: 0.0,
+            semi_auto_delay_max: 0.0,
+            strength_req: 0,
+            skill_req: 0,
+        }
+    }
+}
+
+impl WeaponCombatData {
+    /// Parse the extended combat fields from a full-length (`>= 204` B) FNV `WEAP::DNAM`.
+    pub fn parse_dnam(d: &[u8]) -> Self {
+        let mut c = Self::default();
+        if d.len() < 136 {
+            return c;
+        }
+        let fin = |v: f32, dflt: f32| if v.is_finite() { v } else { dflt };
+        c.parsed = true;
+        c.flags1 = d[12];
+        c.ammo_use = d[14];
+        c.vats_to_hit = d[40];
+        c.projectile_count = d[42].max(1);
+        c.min_range = fin(f32_le(&d[44..48]), 0.0).max(0.0);
+        c.max_range = fin(f32_le(&d[48..52]), 0.0).max(0.0);
+        c.flags2 = u32_le(&d[56..60]);
+        c.anim_attack_mult = fin(f32_le(&d[60..64]), 1.0);
+        c.auto_fire_rate = fin(f32_le(&d[64..68]), 0.0).max(0.0);
+        c.ap_override = fin(f32_le(&d[68..72]), 0.0);
+        c.anim_reload_time = fin(f32_le(&d[92..96]), 0.0).max(0.0);
+        c.skill_av = i32_le(&d[104..108]);
+        c.limb_damage_mult = fin(f32_le(&d[116..120]), 1.0);
+        c.resist_av = i32_le(&d[120..124]);
+        c.semi_auto_delay_min = fin(f32_le(&d[128..132]), 0.0).max(0.0);
+        c.semi_auto_delay_max = fin(f32_le(&d[132..136]), 0.0).max(0.0);
+        if d.len() >= 172 {
+            c.strength_req = u32_le(&d[168..172]);
+        }
+        if d.len() >= 204 {
+            c.skill_req = u32_le(&d[200..204]);
+        }
+        c
+    }
+
+    pub fn is_automatic(&self) -> bool {
+        (self.flags1 & WEAP_FLAG1_AUTOMATIC) != 0
+    }
 }
 
 impl WeaponRecord {
+    /// Governing skill actor value: `DNAM[104]` when parsed, else derived from the animation type.
+    pub fn governing_skill_av(&self) -> u32 {
+        if self.combat.parsed && self.combat.skill_av >= FNV_SKILL_AV_BASE as i32 && self.combat.skill_av < 46 {
+            return self.combat.skill_av as u32;
+        }
+        match self.anim_type {
+            0 => AV_UNARMED,
+            1 | 2 => AV_MELEE_WEAPONS,
+            10..=13 => AV_EXPLOSIVES,
+            _ => AV_GUNS,
+        }
+    }
+
+    /// Seconds between consecutive shots of an NPC firing this weapon.
+    ///
+    /// Automatic weapons use `DNAM[64]` fire rate; semi-automatic weapons use the animation
+    /// shots-per-second (`DNAM[88]`) plus the mean semi-auto fire delay (`DNAM[128..136]`).
+    /// Returns `None` when neither rate is authored (legacy pack data).
+    pub fn refire_interval_secs(&self) -> Option<f32> {
+        if self.combat.parsed && self.combat.is_automatic() && self.combat.auto_fire_rate > 0.0 {
+            return Some(1.0 / self.combat.auto_fire_rate);
+        }
+        if self.fire_rate > 0.0 {
+            let delay = if self.combat.parsed {
+                0.5 * (self.combat.semi_auto_delay_min + self.combat.semi_auto_delay_max)
+            } else {
+                0.0
+            };
+            return Some(1.0 / self.fire_rate + delay);
+        }
+        None
+    }
+
     pub fn anim_prefix(&self) -> &'static str {
         match self.anim_type {
             0 => "h2h",
@@ -2164,6 +2522,106 @@ pub struct ConditionContext {
     pub dismembered_actors: HashMap<u32, u8>,
     /// Milestone M11: global gore-disabled flag for `IsGoreDisabled`.
     pub gore_disabled: bool,
+    /// Milestone M12: live actor / lock / door snapshot of the loaded scene.
+    pub world: std::sync::Arc<WorldSnapshot>,
+    /// Milestone M12: runtime faction memberships & reaction overrides.
+    pub faction_runtime: crate::factions::FactionRuntime,
+}
+
+/// Milestone M12: per-actor live state exported to `CTDA` evaluation and script opcodes.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ActorConditionState {
+    pub base_id: u32,
+    pub is_creature: bool,
+    pub creature_type: u8,
+    pub pos: [f32; 3],
+    pub health: f32,
+    pub max_health: f32,
+    pub level: u32,
+    pub dead: bool,
+    pub unconscious: bool,
+    pub essential: bool,
+    pub in_combat: bool,
+    /// Current combat target reference (`0` = none).
+    pub combat_target: u32,
+    /// Observer currently detects the player (collider LOS + per-observer stealth).
+    pub detects_player: bool,
+    /// Collider line-of-sight from this actor's eyes to the player's eyes.
+    pub los_to_player: bool,
+    /// Other loaded actor refs this actor has line of sight to.
+    pub los_refs: Vec<u32>,
+    pub sleeping: bool,
+    /// `GetSitting` value (`0` = not sitting, `3` = sitting).
+    pub sitting: u8,
+    /// `PACK` FormID currently selected by Radiant AI (`0` = none).
+    pub current_package: u32,
+    /// `PKDT` type of `current_package` (`-1` = none).
+    pub current_package_type: i32,
+    pub knocked_state: u8,
+    pub weapon_out: bool,
+    pub alerted: bool,
+    pub sneaking: bool,
+    /// Equipped weapon `DNAM` animation type (`-1` = unarmed / none).
+    pub weapon_anim_type: i32,
+    pub aggression: u8,
+    pub confidence: u8,
+    pub energy: u8,
+    pub responsibility: u8,
+    pub mood: u8,
+    pub assistance: u8,
+    pub special: [u8; 7],
+    pub skills: [u8; 14],
+    pub speed_mult: f32,
+    pub karma: f32,
+    /// Limb conditions `[Head, Torso, LeftArm, RightArm, LeftLeg, RightLeg]` (`0..=100`).
+    pub limb_conditions: [f32; 6],
+    pub items: Vec<(u32, u32)>,
+    pub equipped: Vec<u32>,
+    /// Effective faction memberships (base `SNAM` + runtime edits).
+    pub factions: Vec<(u32, i8)>,
+}
+
+impl ActorConditionState {
+    /// Base actor value (no damage applied) for FNV AV index `av`.
+    pub fn base_actor_value(&self, av: u32) -> Option<f32> {
+        Some(match av {
+            0 => self.aggression as f32,
+            1 => self.confidence as f32,
+            2 => self.energy as f32,
+            3 => self.responsibility as f32,
+            4 => self.mood as f32,
+            5..=11 => self.special[(av - 5) as usize] as f32,
+            16 => self.max_health,
+            21 => self.speed_mult,
+            23 => self.karma,
+            25..=30 => 100.0,
+            32..=45 => self.skills[(av - 32) as usize] as f32,
+            57 => self.assistance as f32,
+            _ => return None,
+        })
+    }
+
+    /// Current actor value (health / limb damage applied) for FNV AV index `av`.
+    pub fn actor_value(&self, av: u32) -> Option<f32> {
+        match av {
+            16 => Some(self.health),
+            25..=30 => Some(self.limb_conditions[(av - 25) as usize]),
+            _ => self.base_actor_value(av),
+        }
+    }
+}
+
+/// Milestone M12: snapshot of the loaded world consumed by `CTDA` and script opcodes.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct WorldSnapshot {
+    pub actors: HashMap<u32, ActorConditionState>,
+    /// Loaded doors/containers: `ref -> (lock level, currently locked)` from `REFR::XLOC` + runtime state.
+    pub locks: HashMap<u32, (u8, bool)>,
+    /// Loaded doors: `ref -> GetOpenState` (`1 = open, 2 = opening, 3 = closed, 4 = closing`).
+    pub open_states: HashMap<u32, u8>,
+    pub player_pos: [f32; 3],
+    pub player_sneaking: bool,
+    pub player_in_combat: bool,
 }
 
 /// Key FNV CTDA function IDs.
@@ -2231,6 +2689,37 @@ pub const CTDA_GET_REPUTATION: u16 = 573;
 pub const CTDA_GET_REPUTATION_THRESHOLD: u16 = 575;
 pub const CTDA_IS_HARDCORE: u16 = 586;
 pub const CTDA_IS_DLC_INSTALLED: u16 = 623;
+// Milestone M12: IDs below were confirmed against `FalloutNV.esm` by correlating `SCTX` source
+// names with compiled `SCDA` opcodes (`0x1000 + id`).
+pub const CTDA_GET_LOS: u16 = 27;
+pub const CTDA_GET_DETECTED: u16 = 45;
+pub const CTDA_GET_SLEEPING: u16 = 49;
+pub const CTDA_GET_LOCK_LEVEL: u16 = 65;
+pub const CTDA_GET_SHOULD_ATTACK: u16 = 66;
+pub const CTDA_GET_IS_ALERTED: u16 = 91;
+pub const CTDA_GET_KNOCKED_STATE: u16 = 107;
+pub const CTDA_GET_CURRENT_AI_PACKAGE: u16 = 110;
+pub const CTDA_GET_OPEN_STATE: u16 = 157;
+pub const CTDA_GET_IS_CURRENT_PACKAGE: u16 = 161;
+pub const CTDA_IS_SNEAKING: u16 = 286;
+pub const CTDA_GET_IS_CREATURE_TYPE: u16 = 438;
+pub const CTDA_GET_FACTION_RELATION: u16 = 450;
+
+static UNIMPLEMENTED_CTDA_LOGGED: [std::sync::atomic::AtomicU64; 64] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 64];
+
+/// Log an unimplemented `CTDA` function once per process (returns `true` the first time).
+pub fn note_unimplemented_ctda(func_id: u16) -> bool {
+    let idx = (func_id as usize) & 0x0FFF;
+    let bit = 1u64 << (idx % 64);
+    let prev = UNIMPLEMENTED_CTDA_LOGGED[idx / 64].fetch_or(bit, std::sync::atomic::Ordering::Relaxed);
+    if prev & bit == 0 {
+        eprintln!("[ctda] unimplemented condition function {func_id}: evaluating as 0");
+        true
+    } else {
+        false
+    }
+}
 
 /// Extracted dialogue skill or S.P.E.C.I.A.L. check metadata from an `INFO`'s `CTDA` list.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2441,12 +2930,57 @@ fn eval_condition_inner(
             .unwrap_or(0.0)
     };
 
+    // Milestone M12: live per-actor snapshot of the subject (when loaded).
+    let subj_state = if subj_is_player { None } else { ctx.world.actors.get(&subj_ref) };
+    let subj_profile = || {
+        if subj_is_player {
+            None
+        } else {
+            esm.and_then(|e| e.actor_base_profile(subj_base))
+        }
+    };
+    let subj_factions = || -> Vec<(u32, i8)> {
+        if subj_is_player {
+            return ctx.faction_runtime.player_factions(PLAYER_REF);
+        }
+        if let Some(st) = subj_state {
+            return st.factions.clone();
+        }
+        let base = esm.map(|e| e.actor_base_factions(subj_base)).unwrap_or_default();
+        ctx.faction_runtime.effective_factions(subj_ref, &base)
+    };
+    let ref_factions = |r: u32| -> Vec<(u32, i8)> {
+        if r == 0 || r == PLAYER_REF {
+            return ctx.faction_runtime.player_factions(PLAYER_REF);
+        }
+        if let Some(st) = ctx.world.actors.get(&r) {
+            return st.factions.clone();
+        }
+        let b = esm
+            .and_then(|e| e.persistent_actors.get(&r).map(|m| m.base_id))
+            .unwrap_or(r);
+        let base = esm.map(|e| e.actor_base_factions(b)).unwrap_or_default();
+        ctx.faction_runtime.effective_factions(r, &base)
+    };
+
     let val = match cond.func_id {
         CTDA_GET_DISTANCE => {
             if cond.param1 == 0 || cond.param1 == PLAYER_REF || eff_run_on == 1 {
                 ctx.distance_to_player.unwrap_or(1_000_000.0)
             } else {
-                return None;
+                let a = if subj_is_player {
+                    Some(ctx.world.player_pos)
+                } else {
+                    subj_state.map(|s| s.pos)
+                };
+                let b = ctx.world.actors.get(&cond.param1).map(|s| s.pos);
+                match (a, b) {
+                    (Some(a), Some(b)) => {
+                        let d = [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+                        (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt()
+                    }
+                    _ => return None,
+                }
             }
         }
         CTDA_GET_LOCKED => {
@@ -2467,9 +3001,124 @@ fn eval_condition_inner(
                 >= 1.0
             {
                 1.0
+            } else if ctx.world.locks.get(&r).map(|&(_, locked)| locked).unwrap_or(false) {
+                1.0
             } else {
                 0.0
             }
+        }
+        CTDA_GET_LOCK_LEVEL => {
+            let r = if cond.run_on == 2 && cond.reference != 0 { cond.reference } else { subj_ref };
+            ctx.world.locks.get(&r).map(|&(lvl, _)| lvl as f32).unwrap_or(0.0)
+        }
+        CTDA_GET_OPEN_STATE => {
+            let r = if cond.run_on == 2 && cond.reference != 0 { cond.reference } else { subj_ref };
+            ctx.world.open_states.get(&r).map(|&s| s as f32).unwrap_or(0.0)
+        }
+        CTDA_GET_FACTION_RELATION => {
+            let a = subj_factions();
+            let b = ref_factions(cond.param1);
+            if cond.param1 == 0 || cond.param1 == PLAYER_REF {
+                let mut pc_enemy = false;
+                for (f, _) in &a {
+                    if ctx.pc_enemy_factions.contains(f) {
+                        pc_enemy = true;
+                    }
+                }
+                if pc_enemy {
+                    crate::factions::REACTION_ENEMY as f32
+                } else {
+                    ctx.faction_runtime.reaction_between(esm, &a, &b) as f32
+                }
+            } else {
+                ctx.faction_runtime.reaction_between(esm, &a, &b) as f32
+            }
+        }
+        CTDA_GET_FACTION_COMBAT_REACTION => {
+            ctx.faction_runtime.reaction(esm, cond.param1, cond.param2) as f32
+        }
+        CTDA_GET_FACTION_RANK_DIFFERENCE => {
+            let a = subj_factions();
+            let other = if cond.param2 != 0 { cond.param2 } else { target_ref };
+            let b = ref_factions(other);
+            let ra = a.iter().find(|(f, _)| *f == cond.param1).map(|&(_, r)| r as f32).unwrap_or(-1.0);
+            let rb = b.iter().find(|(f, _)| *f == cond.param1).map(|&(_, r)| r as f32).unwrap_or(-1.0);
+            ra - rb
+        }
+        CTDA_GET_SHOULD_ATTACK => {
+            let a = subj_factions();
+            let other = if cond.param1 != 0 { cond.param1 } else { PLAYER_REF };
+            let b = ref_factions(other);
+            let aggression = subj_state
+                .map(|s| s.aggression)
+                .or_else(|| subj_profile().map(|p| p.aggression))
+                .unwrap_or(0);
+            let mut reaction = ctx.faction_runtime.reaction_between(esm, &a, &b);
+            if other == PLAYER_REF && a.iter().any(|(f, _)| ctx.pc_enemy_factions.contains(f)) {
+                reaction = crate::factions::REACTION_ENEMY;
+            }
+            let explicit = subj_state.map(|s| s.combat_target == other).unwrap_or(false);
+            if explicit || crate::factions::aggression_attacks(aggression, reaction) { 1.0 } else { 0.0 }
+        }
+        CTDA_GET_DETECTED => {
+            let other = if cond.param1 != 0 { cond.param1 } else { PLAYER_REF };
+            if subj_is_player {
+                // The player detects any loaded actor it has line of sight to.
+                if ctx.world.actors.get(&other).map(|s| s.los_to_player).unwrap_or(false) { 1.0 } else { 0.0 }
+            } else if let Some(s) = subj_state {
+                let det = if other == PLAYER_REF {
+                    s.detects_player
+                } else {
+                    s.los_refs.contains(&other)
+                };
+                if det { 1.0 } else { 0.0 }
+            } else {
+                0.0
+            }
+        }
+        CTDA_GET_LOS => {
+            let other = if cond.param1 != 0 { cond.param1 } else { PLAYER_REF };
+            if subj_is_player {
+                if ctx.world.actors.get(&other).map(|s| s.los_to_player).unwrap_or(false) { 1.0 } else { 0.0 }
+            } else if let Some(s) = subj_state {
+                let los = if other == PLAYER_REF { s.los_to_player } else { s.los_refs.contains(&other) };
+                if los { 1.0 } else { 0.0 }
+            } else {
+                0.0
+            }
+        }
+        CTDA_GET_SLEEPING => {
+            if subj_state.map(|s| s.sleeping).unwrap_or(false) { 3.0 } else { 0.0 }
+        }
+        CTDA_GET_IS_CURRENT_PACKAGE => {
+            if subj_state.map(|s| s.current_package == cond.param1 && cond.param1 != 0).unwrap_or(false) {
+                1.0
+            } else {
+                0.0
+            }
+        }
+        CTDA_GET_CURRENT_AI_PACKAGE => match subj_state {
+            Some(s) if s.current_package_type >= 0 => s.current_package_type as f32,
+            _ => -1.0,
+        },
+        CTDA_GET_IS_ALERTED => {
+            if subj_state.map(|s| s.alerted || s.in_combat).unwrap_or(false) { 1.0 } else { 0.0 }
+        }
+        CTDA_GET_KNOCKED_STATE => subj_state.map(|s| s.knocked_state as f32).unwrap_or(0.0),
+        CTDA_IS_SNEAKING => {
+            let sn = if subj_is_player {
+                ctx.world.player_sneaking
+            } else {
+                subj_state.map(|s| s.sneaking).unwrap_or(false)
+            };
+            if sn { 1.0 } else { 0.0 }
+        }
+        CTDA_GET_IS_CREATURE_TYPE => {
+            let ct = subj_state
+                .filter(|s| s.is_creature)
+                .map(|s| s.creature_type as u32)
+                .or_else(|| subj_profile().filter(|p| p.is_creature).map(|p| p.stats.creature_type as u32));
+            if ct == Some(cond.param1) { 1.0 } else { 0.0 }
         }
         CTDA_GET_CURRENT_TIME => match ctx.current_hour {
             Some(h) => h.rem_euclid(24.0),
@@ -2741,22 +3390,47 @@ fn eval_condition_inner(
         CTDA_GET_LEVEL => {
             if subj_is_player {
                 ctx.player_level.max(1) as f32
+            } else if let Some(s) = subj_state.filter(|s| s.level > 0) {
+                s.level as f32
             } else {
-                esm.and_then(|e| {
-                    e.npcs
-                        .get(&subj_base)
-                        .map(|n| n.level.max(1) as f32)
-                        .or_else(|| e.creatures.get(&subj_base).map(|c| c.level.max(1) as f32))
-                })
-                .unwrap_or(1.0)
+                subj_profile()
+                    .map(|p| p.effective_level(ctx.player_level.max(1)) as f32)
+                    .unwrap_or(1.0)
             }
         }
         CTDA_GET_ACTOR_VALUE | CTDA_GET_BASE_ACTOR_VALUE | CTDA_GET_PERMANENT_ACTOR_VALUE => {
             if subj_is_player {
                 *ctx.actor_values.get(&cond.param1).unwrap_or(&0.0)
             } else {
+                // `SetActorValue`/`ForceActorValue` overrides first, then live / ESM base stats.
                 let slot = 0x8000 | (cond.param1 as u16 & 0x7FFF);
-                *ctx.script_locals.get(&(subj_ref, slot)).unwrap_or(&0.0)
+                if let Some(&v) = ctx.script_locals.get(&(subj_ref, slot)) {
+                    v
+                } else if let Some(s) = subj_state {
+                    let v = if cond.func_id == CTDA_GET_ACTOR_VALUE {
+                        s.actor_value(cond.param1)
+                    } else {
+                        s.base_actor_value(cond.param1)
+                    };
+                    v.unwrap_or(0.0)
+                } else if let Some(p) = subj_profile() {
+                    let st = ActorConditionState {
+                        aggression: p.aggression,
+                        confidence: p.stats.confidence,
+                        energy: p.stats.energy,
+                        responsibility: p.stats.responsibility,
+                        mood: p.stats.mood,
+                        assistance: p.stats.assistance,
+                        special: p.stats.special,
+                        skills: p.stats.skills,
+                        speed_mult: p.stats.speed_mult as f32,
+                        karma: p.stats.karma,
+                        ..Default::default()
+                    };
+                    st.base_actor_value(cond.param1).unwrap_or(0.0)
+                } else {
+                    0.0
+                }
             }
         }
         CTDA_GET_HEALTH_PERCENTAGE => {
@@ -2764,6 +3438,8 @@ fn eval_condition_inner(
                 ctx.player_hp_pct.clamp(0.0, 1.0)
             } else if ctx.dead_actors.contains(&subj_ref) {
                 0.0
+            } else if let Some(s) = subj_state.filter(|s| s.max_health > 0.0) {
+                (s.health / s.max_health).clamp(0.0, 1.0)
             } else {
                 1.0
             }
@@ -2780,6 +3456,13 @@ fn eval_condition_inner(
                 } else {
                     0.0
                 }
+            } else if let Some(s) = subj_state {
+                let count_of = |id: u32| s.items.iter().filter(|(i, _)| *i == id).map(|(_, c)| *c).sum::<u32>();
+                if let Some(fl) = esm.and_then(|e| e.form_lists.get(&cond.param1)) {
+                    fl.entries.iter().map(|&id| count_of(id)).sum::<u32>() as f32
+                } else {
+                    count_of(cond.param1) as f32
+                }
             } else {
                 return None;
             }
@@ -2792,6 +3475,13 @@ fn eval_condition_inner(
                         .map(|fl| fl.entries.iter().any(|id| ctx.equipped_items.contains(id)))
                         .unwrap_or(false);
                 if eq { 1.0 } else { 0.0 }
+            } else if let Some(s) = subj_state {
+                let eq = s.equipped.contains(&cond.param1)
+                    || esm
+                        .and_then(|e| e.form_lists.get(&cond.param1))
+                        .map(|fl| fl.entries.iter().any(|id| s.equipped.contains(id)))
+                        .unwrap_or(false);
+                if eq { 1.0 } else { 0.0 }
             } else {
                 return None;
             }
@@ -2799,6 +3489,8 @@ fn eval_condition_inner(
         CTDA_IS_WEAPON_OUT => {
             if subj_is_player {
                 if ctx.weapon_out { 1.0 } else { 0.0 }
+            } else if let Some(s) = subj_state {
+                if s.weapon_out { 1.0 } else { 0.0 }
             } else if ctx.combat_refs.contains(&subj_ref) {
                 1.0
             } else {
@@ -2806,17 +3498,18 @@ fn eval_condition_inner(
             }
         }
         CTDA_IS_IN_COMBAT => {
-            if ctx.combat_refs.contains(&subj_ref)
-                || (subj_is_player && !ctx.combat_refs.is_empty())
-            {
-                1.0
+            let in_combat = if subj_is_player {
+                ctx.world.player_in_combat
             } else {
-                0.0
-            }
+                ctx.combat_refs.contains(&subj_ref) || subj_state.map(|s| s.in_combat).unwrap_or(false)
+            };
+            if in_combat { 1.0 } else { 0.0 }
         }
         CTDA_GET_SITTING => {
             if subj_is_player {
                 ctx.player_sitting as f32
+            } else if let Some(s) = subj_state {
+                s.sitting as f32
             } else {
                 return None;
             }
@@ -2877,6 +3570,7 @@ fn eval_condition_inner(
                 .copied()
                 .unwrap_or(0.0)
                 > 0.5
+                || subj_state.map(|s| s.unconscious).unwrap_or(false)
             {
                 1.0
             } else {
@@ -2956,29 +3650,23 @@ fn eval_condition_inner(
 }
 
 /// Evaluate a full `CTDA` condition list respecting Bethesda OR-chaining (`operator & 0x01`).
-/// Unknown functions treat as `unknown_default`.
-pub fn eval_conditions(
-    conditions: &[Condition],
-    ctx: &ConditionContext,
-    unknown_default: bool,
-) -> bool {
-    eval_conditions_inner(conditions, ctx, unknown_default, None)
+/// Unimplemented functions are logged once and evaluated as returning `0`.
+pub fn eval_conditions(conditions: &[Condition], ctx: &ConditionContext) -> bool {
+    eval_conditions_inner(conditions, ctx, None)
 }
 
 /// Evaluate a full `CTDA` condition list respecting OR-chaining and `EsmIndex` `XESP` chains.
 pub fn eval_conditions_with_esm(
     conditions: &[Condition],
     ctx: &ConditionContext,
-    unknown_default: bool,
     esm: &EsmIndex,
 ) -> bool {
-    eval_conditions_inner(conditions, ctx, unknown_default, Some(esm))
+    eval_conditions_inner(conditions, ctx, Some(esm))
 }
 
 fn eval_conditions_inner(
     conditions: &[Condition],
     ctx: &ConditionContext,
-    unknown_default: bool,
     esm: Option<&EsmIndex>,
 ) -> bool {
     let mut i = 0usize;
@@ -2986,7 +3674,25 @@ fn eval_conditions_inner(
         let mut group_ok = false;
         loop {
             let c = &conditions[i];
-            let res = eval_condition_inner(c, ctx, esm).unwrap_or(unknown_default);
+            // Milestone M12: functions without an evaluator (or without the data they need) are
+            // logged once and evaluated as returning `0`, like an engine stub, instead of passing.
+            let res = match eval_condition_inner(c, ctx, esm) {
+                Some(b) => b,
+                None => {
+                    note_unimplemented_ctda(c.func_id);
+                    let rhs = if c.use_global() {
+                        let gid = c.comp_val.to_bits();
+                        ctx.globals
+                            .get(&gid)
+                            .copied()
+                            .or_else(|| esm.and_then(|e| e.globals.get(&gid).map(|g| g.value)))
+                            .unwrap_or(0.0)
+                    } else {
+                        c.comp_val
+                    };
+                    c.compare_rhs(0.0, rhs)
+                }
+            };
             group_ok |= res;
             let chained_or = c.is_or();
             i += 1;
@@ -3145,7 +3851,17 @@ pub struct LeveledItemRecord {
     pub entries: Vec<u32>,
     /// Parallel `LVLO` minimum-level thresholds per entry (empty in legacy packs < v29).
     pub entry_levels: Vec<u16>,
+    /// Milestone M12 (Pack v32): parallel `LVLO[8..10]` counts per entry (empty in legacy packs).
+    pub entry_counts: Vec<u16>,
+    /// `LVLF` flags: `0x01` all levels <= PC, `0x02` calculate for each item, `0x04` use all.
+    pub flags: u8,
+    /// `LVLD` chance none (percent).
+    pub chance_none: u8,
 }
+
+pub const LVL_FLAG_ALL_LEVELS: u8 = 0x01;
+pub const LVL_FLAG_EACH_ITEM: u8 = 0x02;
+pub const LVL_FLAG_USE_ALL: u8 = 0x04;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TextureSet {
@@ -4420,6 +5136,8 @@ pub struct EsmIndex {
     pub door_portals: Vec<DoorPortalRecord>,
     /// Persistent `ACHR`/`ACRE` actor metadata (`ref_id -> base_id, home_owner, home_pos`).
     pub persistent_actors: HashMap<u32, PersistentActorMeta>,
+    /// Milestone M12 (Pack v32): `ACHR::XMRC` merchant chests (`actor_ref -> (chest_ref, chest CONT base)`).
+    pub merchant_containers: HashMap<u32, (u32, u32)>,
     /// O(1) world positions for quest-objective (`QSTA`), `PACK`, & script-referenced persistent refs.
     pub persistent_positions: HashMap<u32, [f32; 3]>,
     /// Route A Phase 4: All persistent Worldspace Map Marker `REFR`s (`XMRK` + `FULL`/`FNAM`/`TNAM`).
@@ -5140,6 +5858,16 @@ impl EsmIndex {
             needed_refs.insert(mm.form_id);
         }
         persistent_positions.retain(|id, _| needed_refs.contains(id));
+        let merchant_containers: HashMap<u32, (u32, u32)> = enable_idx
+            .merchant_links
+            .iter()
+            .filter_map(|(&actor, &chest)| {
+                enable_idx
+                    .persistent_ref_bases
+                    .get(&chest)
+                    .map(|&base| (actor, (chest, base)))
+            })
+            .collect();
 
         let mut gmst_by_name = HashMap::with_capacity(gmsts.len());
         for rec in gmsts.values() {
@@ -5265,6 +5993,7 @@ impl EsmIndex {
             door_owners,
             door_portals,
             persistent_actors,
+            merchant_containers,
             persistent_positions,
             map_markers,
             enable_parents: enable_idx.enable_parents,
@@ -5541,6 +6270,7 @@ impl EsmIndex {
             door_owners,
             door_portals: Vec::new(),
             persistent_actors: HashMap::new(),
+            merchant_containers: HashMap::new(),
             persistent_positions: HashMap::new(),
             map_markers: Vec::new(),
             enable_parents: HashMap::new(),
@@ -6057,6 +6787,11 @@ impl EsmIndex {
 
     pub fn with_map_markers(mut self, map_markers: Vec<MapMarkerRecord>) -> Self {
         self.map_markers = map_markers;
+        self
+    }
+
+    pub fn with_merchant_containers(mut self, merchant_containers: HashMap<u32, (u32, u32)>) -> Self {
+        self.merchant_containers = merchant_containers;
         self
     }
 
@@ -6634,6 +7369,96 @@ impl EsmIndex {
 
     /// Resolve a possibly leveled item (`LVLI`) respecting an encounter-zone-clamped `level`!
     /// Selects the highest eligible tier `<= level` (or lowest available when below all thresholds).
+    /// Milestone M12: roll `count` of `item_id` (concrete item or `LVLI`) into concrete stacks,
+    /// honoring `LVLO` levels/counts, `LVLD` chance none and `LVLF` flags (`all levels <= PC`,
+    /// `calculate for each item`, `use all`). `rng` is a caller-owned xorshift state.
+    pub fn roll_leveled_items(
+        &self,
+        item_id: u32,
+        count: u32,
+        level: u32,
+        rng: &mut u32,
+        out: &mut Vec<(u32, u32)>,
+    ) {
+        self.roll_leveled_items_depth(item_id, count, level, rng, out, 6);
+    }
+
+    fn roll_leveled_items_depth(
+        &self,
+        item_id: u32,
+        count: u32,
+        level: u32,
+        rng: &mut u32,
+        out: &mut Vec<(u32, u32)>,
+        depth: u8,
+    ) {
+        if count == 0 {
+            return;
+        }
+        if self.weapons.contains_key(&item_id)
+            || self.armors.contains_key(&item_id)
+            || self.alchs.contains_key(&item_id)
+            || self.ammos.contains_key(&item_id)
+            || self.miscs.contains_key(&item_id)
+            || self.ingredients.contains_key(&item_id)
+            || self.base_objects.get(&item_id).is_some_and(|b| &b.sig == b"KEYM" || &b.sig == b"NOTE" || &b.sig == b"BOOK")
+        {
+            if let Some(e) = out.iter_mut().find(|(id, _)| *id == item_id) {
+                e.1 = e.1.saturating_add(count);
+            } else {
+                out.push((item_id, count));
+            }
+            return;
+        }
+        if depth == 0 {
+            return;
+        }
+        let Some(lvli) = self.leveled_items.get(&item_id) else {
+            return;
+        };
+        if lvli.entries.is_empty() {
+            return;
+        }
+        let next = |rng: &mut u32| -> u32 {
+            let mut x = (*rng).max(1);
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            *rng = x;
+            x
+        };
+        let each = (lvli.flags & LVL_FLAG_EACH_ITEM) != 0;
+        let (rolls, mult) = if each { (count, 1) } else { (1, count) };
+        let plvl = level.clamp(1, u16::MAX as u32) as u16;
+        let lvl_of = |i: usize| lvli.entry_levels.get(i).copied().unwrap_or(1);
+        let cnt_of = |i: usize| lvli.entry_counts.get(i).copied().unwrap_or(1).max(1) as u32;
+        let eligible: Vec<usize> = (0..lvli.entries.len()).filter(|&i| lvl_of(i) <= plvl).collect();
+        let pool: Vec<usize> = if eligible.is_empty() {
+            Vec::new()
+        } else if (lvli.flags & (LVL_FLAG_ALL_LEVELS | LVL_FLAG_USE_ALL)) != 0 {
+            eligible
+        } else {
+            let top = eligible.iter().map(|&i| lvl_of(i)).max().unwrap_or(1);
+            eligible.into_iter().filter(|&i| lvl_of(i) == top).collect()
+        };
+        if pool.is_empty() {
+            return;
+        }
+        for _ in 0..rolls.min(512) {
+            if lvli.chance_none > 0 && (next(rng) % 100) < lvli.chance_none as u32 {
+                continue;
+            }
+            if (lvli.flags & LVL_FLAG_USE_ALL) != 0 {
+                for &i in &pool {
+                    self.roll_leveled_items_depth(lvli.entries[i], cnt_of(i) * mult, level, rng, out, depth - 1);
+                }
+            } else {
+                let i = pool[(next(rng) as usize) % pool.len()];
+                self.roll_leveled_items_depth(lvli.entries[i], cnt_of(i) * mult, level, rng, out, depth - 1);
+            }
+        }
+    }
+
     pub fn resolve_leveled_item_for_level(
         &self,
         item_id: u32,
@@ -8805,6 +9630,10 @@ fn merge_weapon_record(
         if let Some(ea) = embedded_ammo {
             existing.embedded_ammo = Some(ea);
         }
+        let combat = weapon_combat_from_body(body);
+        if combat.parsed {
+            existing.combat = combat;
+        }
     } else {
         let (value, health, weight, base_damage, clip_size) =
             data_stats.unwrap_or((0, 100, 0.0, 10, 0));
@@ -8845,6 +9674,7 @@ fn merge_weapon_record(
                 attack_anim: attack_anim.unwrap_or(255),
                 fire_rate: fire_rate.unwrap_or(0.0),
                 embedded_ammo,
+                combat: weapon_combat_from_body(body),
             },
         );
     }
@@ -9516,6 +10346,10 @@ fn apply_npcs_plugin(
             if (flags & REC_FLAG_STARTS_DEAD) != 0 {
                 existing.starts_dead = true;
             }
+            let st = ActorBaseStats::parse_npc(&body);
+            if st.parsed {
+                existing.stats = st;
+            }
         } else {
             let (acbs_flags, level) = acbs
                 .map(|(f, l)| (f, l.unwrap_or(1)))
@@ -9554,6 +10388,7 @@ fn apply_npcs_plugin(
                     fggs,
                     fgga,
                     fgts,
+                    stats: ActorBaseStats::parse_npc(&body),
                 },
             );
         }
@@ -9736,6 +10571,10 @@ fn apply_creatures_plugin(
             if (flags & REC_FLAG_STARTS_DEAD) != 0 {
                 existing.starts_dead = true;
             }
+            let st = ActorBaseStats::parse_crea(&body);
+            if st.parsed {
+                existing.stats = st;
+            }
         } else {
             let (health, attack_damage) = data_stats.unwrap_or((0, 0));
             out.insert(
@@ -9763,6 +10602,7 @@ fn apply_creatures_plugin(
                     kffz,
                     cscr,
                     starts_dead: (flags & REC_FLAG_STARTS_DEAD) != 0,
+                    stats: ActorBaseStats::parse_crea(&body),
                 },
             );
         }
@@ -12108,6 +12948,10 @@ struct RefEnableIndex {
     /// Collected persistent `REFR::XRDO` records:
     /// `(refr_id, base_id, owner, pos, radius, broadcast_type, static_pct, initially_disabled)`.
     raw_radios: Vec<(u32, u32, DoorOwner, [f32; 3], f32, u8, f32, bool)>,
+    /// Milestone M12: `ACHR::XMRC` merchant container links (`actor_ref -> container_ref`).
+    merchant_links: HashMap<u32, u32>,
+    /// Milestone M12: persistent non-actor `REFR -> base` (pruned to merchant chests at the end).
+    persistent_ref_bases: HashMap<u32, u32>,
     scratch: Vec<u8>,
 }
 
@@ -12500,11 +13344,18 @@ fn index_refr_headers_buf(
                 let mut marker_flags: u8 = 0;
                 let mut marker_type: u16 = 0;
                 let mut xrdo: Option<(f32, u8, f32)> = None;
+                let mut merchant_cont: Option<u32> = None;
                 for (sub_sig, sub_data) in SubrecordIter::new(&body) {
                     match &sub_sig {
                         b"EDID" => edid = read_cstr(sub_data),
                         b"NAME" if sub_data.len() >= 4 => {
                             base_id = u32_le(&sub_data[0..4]);
+                        }
+                        b"XMRC" if is_actor && sub_data.len() >= 4 => {
+                            let c = u32_le(&sub_data[0..4]);
+                            if c != 0 {
+                                merchant_cont = Some(c);
+                            }
                         }
                         b"XESP" if sub_data.len() >= 4 => {
                             let parent = u32_le(&sub_data[0..4]);
@@ -12630,6 +13481,12 @@ fn index_refr_headers_buf(
                             (flags & REC_FLAG_INITIALLY_DISABLED) != 0,
                         ));
                     }
+                }
+                if let Some(c) = merchant_cont {
+                    enable_idx.merchant_links.insert(form_id, c);
+                }
+                if !is_actor && base_id != 0 && (flags & REC_FLAG_PERSISTENT) != 0 {
+                    enable_idx.persistent_ref_bases.insert(form_id, base_id);
                 }
                 if is_actor && base_id != 0 {
                     if let Some(sp) = ref_pos {
@@ -13408,6 +14265,7 @@ fn parse_npcs_buf(buf: &[u8], out: &mut HashMap<u32, NpcRecord>) -> Result<()> {
                 fggs,
                 fgga,
                 fgts,
+                stats: ActorBaseStats::parse_npc(&body),
             },
         );
         Ok(())
@@ -13568,6 +14426,7 @@ fn parse_creatures_buf(buf: &[u8], out: &mut HashMap<u32, CreaRecord>) -> Result
                 kffz,
                 cscr,
                 starts_dead: (flags & REC_FLAG_STARTS_DEAD) != 0,
+                stats: ActorBaseStats::parse_crea(&body),
             },
         );
         Ok(())
@@ -14000,10 +14859,22 @@ fn parse_weapons_buf(buf: &[u8], out: &mut HashMap<u32, WeaponRecord>) -> Result
                 attack_anim: attack_anim.unwrap_or(255),
                 fire_rate: fire_rate.unwrap_or(0.0),
                 embedded_ammo,
+                combat: weapon_combat_from_body(&body),
             },
         );
         Ok(())
     })
+}
+
+/// Parse `WeaponCombatData` from the (last) `DNAM` subrecord of a `WEAP` body.
+fn weapon_combat_from_body(body: &[u8]) -> WeaponCombatData {
+    let mut out = WeaponCombatData::default();
+    for (sig, d) in SubrecordIter::new(body) {
+        if &sig == b"DNAM" {
+            out = WeaponCombatData::parse_dnam(d);
+        }
+    }
+    out
 }
 
 fn parse_alchs_buf(
@@ -17171,14 +18042,23 @@ fn parse_leveled_items_buf(buf: &[u8], out: &mut HashMap<u32, LeveledItemRecord>
         let body = maybe_decompress(flags, raw)?;
         let mut entries = Vec::new();
         let mut entry_levels = Vec::new();
+        let mut entry_counts = Vec::new();
+        let mut lvl_flags = 0u8;
+        let mut chance_none = 0u8;
         for (sub_sig, sub_data) in SubrecordIter::new(&body) {
             if &sub_sig == b"LVLO" && sub_data.len() >= 8 {
                 let lvl = u16_le(&sub_data[0..2]);
                 let item_id = u32_le(&sub_data[4..8]);
+                let count = if sub_data.len() >= 10 { u16_le(&sub_data[8..10]).max(1) } else { 1 };
                 if item_id != 0 {
                     entries.push(item_id);
                     entry_levels.push(lvl);
+                    entry_counts.push(count);
                 }
+            } else if &sub_sig == b"LVLF" && !sub_data.is_empty() {
+                lvl_flags = sub_data[0];
+            } else if &sub_sig == b"LVLD" && !sub_data.is_empty() {
+                chance_none = sub_data[0];
             }
         }
         out.insert(
@@ -17187,6 +18067,9 @@ fn parse_leveled_items_buf(buf: &[u8], out: &mut HashMap<u32, LeveledItemRecord>
                 form_id,
                 entries,
                 entry_levels,
+                entry_counts,
+                flags: lvl_flags,
+                chance_none,
             },
         );
         Ok(())
@@ -22085,9 +22968,9 @@ mod tests {
             speaker_base_id: 0x0010_4c0c,
             ..Default::default()
         };
-        assert!(eval_conditions(&info.conditions, &ctx, true));
+        assert!(eval_conditions(&info.conditions, &ctx));
         ctx.speaker_base_id = 0x9999;
-        assert!(!eval_conditions(&info.conditions, &ctx, true));
+        assert!(!eval_conditions(&info.conditions, &ctx));
 
         let _ = std::fs::remove_file(&tmp);
     }
@@ -22732,9 +23615,9 @@ mod tests {
             speaker_voice_type_id: Some(0x0010_512e),
             ..Default::default()
         };
-        assert!(eval_conditions(&pack.conditions, &ctx, false));
+        assert!(eval_conditions(&pack.conditions, &ctx));
         ctx.speaker_voice_type_id = Some(0x0000_0001);
-        assert!(!eval_conditions(&pack.conditions, &ctx, false));
+        assert!(!eval_conditions(&pack.conditions, &ctx));
 
         let mesg = esm.find_message_by_edid("CGTutorialPipboy").unwrap();
         assert!(mesg.is_message_box());
