@@ -513,14 +513,68 @@ fn strip_gate(v: &View<'_>, goal: Goal) -> Option<(u32, Goal)> {
         _ => return None,
     };
     let foot = w.player.foot_pos;
-    w.scene.doors.iter().enumerate()
-        .filter(|(_,d)| {
-            matches!(&d.dest_target, Some(DoorCellTarget::Exterior { world_edid, .. }) if world_edid == &w.world_edid)
+    w.scene
+        .doors
+        .iter()
+        .enumerate()
+        .filter(|(_, d)| {
+            let Some(DoorCellTarget::Exterior { world_edid, .. }) = &d.dest_target else {
+                return false;
+            };
+            world_edid == &w.world_edid
                 && strip_crossing(foot.y, to.y, d.pos.y, d.dest_pos.y)
-                && v.rpg.is_ref_enabled(v.esm,d.form_id)
+                && v.rpg.is_ref_enabled(v.esm, d.form_id)
         })
-        .min_by(|(_,a),(_,b)| (a.pos.y-foot.y).abs().total_cmp(&(b.pos.y-foot.y).abs()))
-        .map(|(i,d)| (d.form_id, Goal::Door(i)))
+        .min_by(|(_, a), (_, b)| {
+            (a.pos.y - foot.y)
+                .abs()
+                .total_cmp(&(b.pos.y - foot.y).abs())
+        })
+        .map(|(i, d)| (d.form_id, Goal::Door(i)))
+}
+
+#[cfg(test)]
+pub(super) fn check_strip_gates(esm: &crate::EsmIndex) {
+    let strip = PortalNode::Worldspace(esm.find_world("TheStripWorldNew").unwrap().form_id);
+    let door = |id| {
+        esm.door_portals
+            .iter()
+            .find(|d| d.door_ref_id == id)
+            .unwrap()
+    };
+    let entry = door(STRIP_GATE).dest_pos[1];
+    let casino = door(0x0013_bad9).source_pos[1];
+    let embassy = door(0x0013_bb0e).source_pos[1];
+    for (from, to) in [(entry, casino), (casino, embassy)] {
+        let gates: Vec<_> = esm
+            .door_portals
+            .iter()
+            .filter(|d| {
+                PortalNode::from_owner(esm, d.source_owner) == Some(strip)
+                    && esm
+                        .door_owners
+                        .get(&d.dest_door_ref_id)
+                        .and_then(|&o| PortalNode::from_owner(esm, o))
+                        == Some(strip)
+                    && strip_crossing(from, to, d.source_pos[1], d.dest_pos[1])
+            })
+            .collect();
+        assert_eq!(gates.len(), 1);
+        let gate = gates[0];
+        let reverse = door(gate.dest_door_ref_id);
+        assert!(strip_crossing(
+            to,
+            from,
+            reverse.source_pos[1],
+            reverse.dest_pos[1]
+        ));
+        assert!(!strip_crossing(
+            gate.dest_pos[1],
+            to,
+            gate.source_pos[1],
+            gate.dest_pos[1]
+        ));
+    }
 }
 
 #[cfg(test)]

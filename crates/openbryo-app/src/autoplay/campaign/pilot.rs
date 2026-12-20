@@ -724,6 +724,7 @@ pub(super) fn check_route_metadata(esm: &crate::EsmIndex) {
 
     // Static reachability only. Walking those hops, locks and all, is checked
     // separately in the continuous integration tests.
+    travel::check_strip_gates(esm);
     let graph = CellPortalGraph::from_esm(esm);
     let mut from = PortalNode::Worldspace(esm.default_world().unwrap().form_id);
     for (name, indices) in [
