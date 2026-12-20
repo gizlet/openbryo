@@ -134,6 +134,8 @@ pub struct ActorActivity {
 #[derive(Clone, Debug, PartialEq)]
 pub struct ItemUse {
     pub base: u32,
+    /// Placed reference verified against the current scene at activation.
+    pub activation_ref: Option<u32>,
     pub activated: bool,
     pub added_lists: Vec<u32>,
 }

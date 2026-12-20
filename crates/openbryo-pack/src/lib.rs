@@ -1,6 +1,7 @@
 //! Offline handheld asset optimizer, binary baking formats (`.obidx`, `.obtex`, `.obcell`,
 //! `.obmsh`), pure-Rust ETC2 RGB8/RGBA8 EAC texture codec, and UV-preserving cell-LOD pipeline.
 
+pub mod activation;
 pub mod binio;
 pub mod destruction;
 pub mod door_bases;

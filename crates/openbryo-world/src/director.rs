@@ -730,6 +730,36 @@ fn resolve_ref_world_pos(
     esm.persistent_positions.get(&ref_id).copied()
 }
 
+/// Retain the selected form across output merges. Only authored player
+/// activations carry a camera sample. Scripted NPC idles use the body rig.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IdlePlayback {
+    pub actor_ref: u32,
+    pub idle_id: u32,
+    pub player_first_person: Option<bool>,
+}
+
+impl IdlePlayback {
+    /// The first-person hands rig samples its action overlay, while a world
+    /// actor can also play a full-body one-shot on its locomotion layer.
+    pub fn play(&self, esm: &EsmIndex, lib: &mut crate::actors::AnimLibrary,
+        vfs: &openbryo_formats::bsa::Vfs, state: &mut crate::actors::ActorAnimState,
+        player_first_person: Option<bool>) -> bool {
+        if self.player_first_person != player_first_person
+            || (self.actor_ref == PLAYER_REF_ID) != player_first_person.is_some() {
+            return false;
+        }
+        let Some(idle) = esm.idles.get(&self.idle_id) else { return false };
+        let Some(key) = idle.kf_path.as_deref().and_then(|p| lib.ensure_key(p, vfs)) else { return false };
+        if player_first_person == Some(true) || idle.anim_flags & 0x08 != 0 {
+            state.trigger_upper(&key, false);
+        } else {
+            state.trigger_idle(&key, idle.loop_max.max(idle.loop_min).max(1));
+        }
+        true
+    }
+}
+
 /// Aggregated events emitted by one `ScriptDirector` tick or event dispatch.
 #[derive(Clone, Debug, Default)]
 pub struct DirectorTickOutput {
@@ -746,7 +776,7 @@ pub struct DirectorTickOutput {
     pub recipe_menus: Vec<u32>,
     pub force_greet_refs: Vec<u32>,
     pub swap_textures: Vec<SwapTextureEvent>,
-    pub play_idles: Vec<(u32, String, Option<String>)>,
+    pub play_idles: Vec<IdlePlayback>,
     pub player_moved_to: Option<Vec3>,
     /// A MoveTo destination's heading is in the destination scene, not the
     /// global position index. Retain its identity across a cell load.
@@ -2935,9 +2965,18 @@ impl ScriptDirector {
         player_pos: Vec3,
         hour: f32,
     ) -> DirectorTickOutput {
-        if esm.base_objects.get(&base_id).is_some_and(|b| matches!(&b.sig, b"ACTI" | b"TACT"))
-            && (!rpg.is_ref_enabled(esm, ref_id) || rpg.destroyed_refs.contains(&ref_id))
-        {
+        // Reject stale interaction pairs before they can run the wrong SCRI.
+        // Trigger-only ACTIs may lack a named placement, but a water source
+        // needs a live device on this scene to supply the activation event.
+        let invalid_device = esm.base_objects.get(&base_id).is_some_and(|b| matches!(&b.sig, b"ACTI" | b"TACT"))
+            && (!rpg.is_ref_enabled(esm, ref_id) || rpg.destroyed_refs.contains(&ref_id)
+                || esm.base_objects.contains_key(&ref_id)
+                || match scene.activators.iter().find(|a| a.form_id == ref_id) {
+                    Some(a) => a.base_id != base_id,
+                    None => matches!(esm.activation.activators.get(&base_id), Some(Some(_))),
+                });
+        if base_id == 0 || ref_id == 0 || invalid_device {
+            Self::cancel_activator_use(rpg, activator_id, None);
             return DirectorTickOutput { activation_consumed: true, ..Default::default() };
         }
         self.dispatch_activation(ref_id, base_id, activator_id, scene, esm, rpg, radiant,
@@ -2958,10 +2997,15 @@ impl ScriptDirector {
         player_pos: Vec3,
         hour: f32,
     ) -> DirectorTickOutput {
-        rpg.record_item_use(activator_id, base_id, true);
+        self.record_activation(ref_id, base_id, activator_id, scene, esm, rpg, runtimes);
         let mut out = DirectorTickOutput::default();
-        let script = esm.resolve_object_script(base_id).and_then(|id| esm.scripts.get(&id));
-        let Some(sc) = script else {
+        let script_id = esm.resolve_object_script(base_id);
+        let Some(sc) = script_id.and_then(|id| esm.scripts.get(&id)) else {
+            if script_id.is_none() {
+                Self::activation_idle(ref_id, activator_id, scene, esm, rpg, runtimes, &mut out);
+            } else {
+                Self::cancel_activator_use(rpg, activator_id, Some(ref_id));
+            }
             self.queue_talking_activator(ref_id, base_id, activator_id, esm, rpg);
             return out;
         };
@@ -3000,9 +3044,66 @@ impl ScriptDirector {
         out.activation_consumed = !run_default;
         self.apply_report(rep, scene, esm, rpg, radiant, runtimes, player_pos, hour, &mut out);
         if !out.activation_consumed && out.player_teleport.is_none() {
+            Self::activation_idle(ref_id, activator_id, scene, esm, rpg, runtimes, &mut out);
             self.queue_talking_activator(ref_id, base_id, activator_id, esm, rpg);
+        } else {
+            Self::cancel_activator_use(rpg, activator_id, Some(ref_id));
         }
         out
+    }
+
+    fn cancel_activator_use(rpg: &mut RpgState, actor: u32, reference: Option<u32>) {
+        if rpg.world_snapshot.condition_frame().and_then(|f| f.item_uses.get(&actor))
+            .and_then(|event| event.activation_ref).is_some_and(|id| reference.is_none() || reference == Some(id)) {
+            // The attempt remains visible to the generic used-item predicates.
+            let frame = std::sync::Arc::make_mut(&mut rpg.world_snapshot).condition_frame_mut();
+            if let Some(event) = frame.item_uses.get_mut(&actor) { event.activation_ref = None; }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_activation(&self, reference: u32, base: u32, actor: u32, scene: &Scene, esm: &EsmIndex,
+        rpg: &mut RpgState, runtimes: &[ActorRuntime]) {
+        let placed = esm.activation.activators.contains_key(&base)
+            && rpg.is_ref_enabled(esm, reference) && !rpg.destroyed_refs.contains(&reference)
+            && scene.activators.iter().any(|a| a.form_id == reference && a.base_id == base)
+            && if actor == PLAYER_REF_ID { rpg.hp > 0.0 } else {
+                scene.actors.iter().zip(runtimes).any(|(a, rt)| a.form_id == actor && rt.is_alive_active())
+            };
+        rpg.record_use(actor, base, true, placed.then_some(reference));
+        if placed {
+            // A camera toggle can occur between the last snapshot and this action.
+            std::sync::Arc::make_mut(&mut rpg.world_snapshot).condition_frame_mut().first_person = self.first_person;
+        }
+    }
+
+    fn activation_idle(reference: u32, actor: u32, scene: &Scene, esm: &EsmIndex, rpg: &RpgState,
+        runtimes: &mut [ActorRuntime], out: &mut DirectorTickOutput) {
+        let Some(frame) = rpg.world_snapshot.condition_frame() else { return };
+        let Some(event) = frame.item_uses.get(&actor) else { return };
+        // A script may have disabled the device, used another item or activated
+        // a second reference. Never deliver the second action a second time.
+        if event.activation_ref != Some(reference)
+            || esm.is_water_object(event, &rpg.enabled_refs, &rpg.disabled_refs, &rpg.destroyed_refs) != Some(true) {
+            return;
+        }
+        let (base, race, idx, view) = if actor == PLAYER_REF_ID {
+            if rpg.hp <= 0.0 || frame.first_person.is_none() { return; }
+            (crate::polish::PLAYER_BASE_ID, None, None, frame.first_person)
+        } else {
+            let Some(i) = scene.actors.iter().zip(runtimes.iter()).position(|(a, rt)| {
+                a.form_id == actor && !a.is_creature && rt.is_alive_active()
+            }) else { return };
+            (scene.actors[i].base_id, scene.actors[i].race_id, Some(i), None)
+        };
+        let mut ctx = rpg.build_condition_context_for_actor(esm, base, race, false, scene.cell_form_id);
+        ctx.speaker_ref_id = actor;
+        ctx.target_ref_id = reference;
+        ctx.target_base_id = event.base;
+        if let Some(idle) = esm.water_activation_idle(&ctx) {
+            if let Some(i) = idx { runtimes[i].active_idle_edid = Some(idle.edid.clone()); }
+            out.play_idles.push(IdlePlayback { actor_ref: actor, idle_id: idle.form_id, player_first_person: view });
+        }
     }
 
     fn queue_talking_activator(
@@ -4212,9 +4313,7 @@ impl ScriptDirector {
             }
         }
         for (actor_ref, idle_edid) in rep.play_idles {
-            let kf_path = esm
-                .find_idle_by_edid(&idle_edid)
-                .and_then(|rec| rec.kf_path.clone());
+            let idle = esm.find_idle_by_edid(&idle_edid);
             if let Some(idx) = scene.actors.iter().position(|a| a.form_id == actor_ref) {
                 runtimes[idx].active_idle_edid = Some(idle_edid.clone());
                 let low = idle_edid.to_ascii_lowercase();
@@ -4222,7 +4321,9 @@ impl ScriptDirector {
                     runtimes[idx].state = ActorAiState::Sit;
                 }
             }
-            out.play_idles.push((actor_ref, idle_edid, kf_path));
+            if let Some(idle) = idle {
+                out.play_idles.push(IdlePlayback { actor_ref, idle_id: idle.form_id, player_first_person: None });
+            }
         }
         let toggled_enable = !rep.disabled_refs.is_empty() || !rep.enabled_refs.is_empty();
         if toggled_enable {
@@ -4636,13 +4737,15 @@ impl ScriptDirector {
                         && !esm.enable_parents.contains_key(&target_ref)
                         && !rpg.disabled_refs.contains(&target_ref);
                     if rpg.destroyed_refs.contains(&target_ref) || (!enabled && !(scripted && dormant)) {
+                        Self::cancel_activator_use(rpg, activator_ref, None);
                         continue;
                     }
                     if scripted {
                         out.merge(self.dispatch_activation(target_ref, act.base_id, activator_ref,
                             scene, esm, rpg, radiant, runtimes, player_pos, hour));
                     } else {
-                        rpg.record_item_use(activator_ref, act.base_id, true);
+                        self.record_activation(target_ref, act.base_id, activator_ref, scene, esm, rpg, runtimes);
+                        Self::activation_idle(target_ref, activator_ref, scene, esm, rpg, runtimes, out);
                     }
                     continue;
                 }
@@ -7129,6 +7232,119 @@ mod tests {
             assert!(dir.loaded_model_triggers.is_empty() && !rpg.actor_anim_groups.contains_key(&model));
             dir.step(0.01, 12., Vec3::ZERO, &scene, &esm, &mut rpg, &mut ai, &mut []);
             assert_eq!(dir.object_groups[&model], (5, 0.));
+        }
+    }
+
+    #[test]
+    fn water_object_needs_the_current_live_activator_and_authored_idle_guards() {
+        use crate::scene::ActivatorInstance;
+        use crate::script::{FN_IS_WATER_OBJECT, FN_UNLOCK};
+        use openbryo_formats::esm::{eval_condition_with_esm, BaseObject, Condition, IdleRecord, WatrRecord};
+        let (mut esm, mut scene) = empty_test_world();
+        scene.actors.push(make_actor(901, 801, "User", Vec3::X));
+        esm.waters.insert(40, WatrRecord { form_id: 40, edid: String::new(), full_name: String::new(),
+            noise_tex: String::new(), opacity: 0, flags: 0, material: 0, ambient_sound_id: None,
+            actor_effect_id: None, variant_ids: [None;3], damage_per_sec: 0, shallow_color: [0;4],
+            deep_color: [0;4], reflection_color: [0;4], fog_near: 0., fog_far: 0. });
+        for (id, link) in [(101, Some(40)), (102, None), (103, Some(41)), (104, Some(40))] {
+            esm.base_objects.insert(id, BaseObject { form_id: id, sig: *b"ACTI", edid: "WaterPump".into(),
+                full_name: "Tap".into(), desc: String::new(), model: None, alt_textures: vec![],
+                open_sound_id: None, close_sound_id: None, script_id: (id == 104).then_some(500), furn_marker_flags: 0 });
+            esm.activation.activators.insert(id, link);
+            scene.activators.push(ActivatorInstance { form_id: id + 100, base_id: id, edid: String::new(),
+                name: "Tap".into(), pos: Vec3::ZERO, aabb: Aabb::EMPTY, is_radio: false, radio_starts_on: false });
+        }
+        let bytecode = event_block(BLOCK_ON_ACTIVATE, &[], &statement(FN_UNLOCK, &[0, 0]));
+        esm.scripts.insert(500, ScriptRecord { form_id: 500, edid: String::new(), script_type: 0, ref_count: 0,
+            compiled_size: bytecode.len() as u32, var_count: 0, bytecode, vars: vec![], refs: vec![] });
+        let guard = |func_id, param1| Condition { operator: 0, comp_val: 1., func_id, param1, param2: 0,
+            run_on: 0, reference: 0 };
+        // The fallback has a lower ID. ANAM controls sibling order.
+        for (id, parent_id, prev_sibling_id, rows) in [
+            (51, None, None, vec![guard(259,0)]),
+            (52, Some(51), None, vec![guard(246,102)]),
+            (53, Some(51), Some(52), vec![guard(304,0)]),
+            (55, Some(53), None, vec![guard(72,7), guard(392,0)]),
+            (54, Some(53), Some(55), vec![]),
+        ] {
+            esm.idles.insert(id, IdleRecord { form_id: id, parent_id, prev_sibling_id, edid: format!("Idle{id}"),
+                kf_path: Some("animation.kf".into()), anim_flags: 7, loop_min: 0, loop_max: 0 });
+            esm.activation.idle_conditions.insert(id, rows);
+        }
+        let mut dir = ScriptDirector::new();
+        let mut rpg = RpgState::default();
+        let mut ai = RadiantAiState::new(&scene, &esm);
+        let mut actors = ActorRuntime::from_scene_actors(&scene.actors, &rpg);
+        let mut act = |dir: &mut ScriptDirector, esm: &EsmIndex, rpg: &mut RpgState, who, id, base| {
+            dir.on_activate(id, base, who, &scene, esm, rpg, &mut ai, &mut actors, Vec3::ZERO, 12.)
+        };
+        let check = |rpg: &mut RpgState, esm: &EsmIndex, actor, wanted: Option<bool>| {
+            let mut ctx = rpg.build_condition_context(801, None, false, None);
+            ctx.speaker_ref_id = 901;
+            ctx.target_ref_id = actor;
+            let row = Condition { run_on: 2, reference: actor, ..guard(304,0) };
+            assert_eq!(eval_condition_with_esm(&row, &ctx, esm), wanted);
+            assert_eq!(eval_condition_with_esm(&Condition { comp_val: 0., ..row }, &ctx, esm), wanted.map(|v| !v));
+            assert_eq!(eval_condition_with_esm(&Condition { run_on: 1, ..row }, &ctx, esm), wanted);
+            let caller = ScriptContext { owner_id: actor, self_ref_id: actor, ..Default::default() };
+            rpg.script_locals.remove(&(actor, 4));
+            let rep = ScriptVm::execute(&assign_call(b's', 4, FN_IS_WATER_OBJECT, &[]), &[], esm, rpg, &caller);
+            assert!(rep.unknown_opcodes.is_empty());
+            assert_eq!(rpg.script_locals.get(&(actor, 4)).copied(), wanted.map(|v| u8::from(v) as f32));
+        };
+        let pc = PLAYER_REF_ID;
+        check(&mut rpg, &esm, pc, None);
+        assert!(act(&mut dir, &esm, &mut rpg, pc, 201, 101).play_idles.is_empty());
+        check(&mut rpg, &esm, pc, Some(true));
+        check(&mut rpg, &esm, 901, None);
+        dir.first_person = Some(true);
+        let player = act(&mut dir, &esm, &mut rpg, pc, 201, 101);
+        assert_eq!(player.play_idles[0].idle_id, 55);
+        let npc = act(&mut dir, &esm, &mut rpg, 901, 201, 101);
+        assert_eq!(npc.play_idles[0].idle_id, 54);
+        assert!(npc.play_idles[0].player_first_person.is_none());
+        check(&mut rpg, &esm, 901, Some(true));
+        assert!(act(&mut dir, &esm, &mut rpg, pc, 202, 102).play_idles.is_empty());
+        check(&mut rpg, &esm, pc, Some(false));
+        check(&mut rpg, &esm, 901, Some(true));
+        for (id, base) in [(203,103), (201,102), (202,101), (101,101), (999,101)] {
+            assert!(act(&mut dir, &esm, &mut rpg, pc, id, base).play_idles.is_empty());
+            check(&mut rpg, &esm, pc, None);
+        }
+        for id in [201, 104, 998] {
+            let bad = act(&mut dir, &esm, &mut rpg, pc, id, 104);
+            assert!(bad.activation_consumed && !rpg.unlocked_refs.contains(&id));
+        }
+        let veto = act(&mut dir, &esm, &mut rpg, pc, 204, 104);
+        assert!(veto.activation_consumed && veto.play_idles.is_empty());
+        assert!(rpg.unlocked_refs.contains(&204));
+        let attempted = rpg.build_condition_context(0, None, false, None);
+        assert_eq!(eval_condition_with_esm(&guard(259, 0), &attempted, &esm), Some(true));
+        check(&mut rpg, &esm, pc, None);
+        esm.enable_parents.insert(201, (299, false));
+        dir.first_person = Some(false);
+        assert_eq!(act(&mut dir, &esm, &mut rpg, pc, 201, 101).play_idles[0].idle_id, 54);
+        assert!(act(&mut dir, &esm, &mut rpg, pc, 201, 0).play_idles.is_empty());
+        check(&mut rpg, &esm, pc, None);
+        act(&mut dir, &esm, &mut rpg, pc, 201, 101);
+        rpg.disabled_refs.insert(299);
+        check(&mut rpg, &esm, pc, None);
+        assert!(act(&mut dir, &esm, &mut rpg, pc, 201, 101).activation_consumed);
+        rpg.disabled_refs.remove(&299);
+        check(&mut rpg, &esm, pc, None);
+        rpg.destroyed_refs.insert(201);
+        assert!(act(&mut dir, &esm, &mut rpg, pc, 201, 101).activation_consumed);
+        rpg.destroyed_refs.remove(&201);
+        assert!(act(&mut dir, &esm, &mut rpg, 990, 201, 101).play_idles.is_empty());
+        check(&mut rpg, &esm, 990, None);
+        for (id, rows) in [(55, vec![guard(258,0)]), (52, vec![guard(246,101)]), (51, vec![guard(259,0), guard(72,801)])] {
+            let original = esm.activation.idle_conditions.insert(id, rows).unwrap();
+            assert!(act(&mut dir, &esm, &mut rpg, pc, 201, 101).play_idles.is_empty());
+            esm.activation.idle_conditions.insert(id, original);
+        }
+        let unknown_ctx = rpg.build_condition_context(0, None, false, None);
+        for func_id in [117,127,601,258,226,397,227,224,464] {
+            assert_eq!(eval_condition_with_esm(&Condition { comp_val:0., ..guard(func_id,0) }, &unknown_ctx, &esm), None);
         }
     }
 

@@ -831,6 +831,11 @@ impl PackedDataset {
         if let Some(path) = self.pack_file_map.get(crate::package_dialogue::FILE_NAME) {
             crate::package_dialogue::load(&mut esm, path)?;
         }
+        if let Some(path) = self.pack_file_map.get(crate::activation::FILE_NAME) {
+            if let Err(error) = crate::activation::load(&mut esm, path) {
+                eprintln!("Water activation unavailable for {} ({error})", path.display());
+            }
+        }
         self.container_notes.get_or_init(|| {
             let mut defaults = HashMap::new();
             for (&base, cont) in &esm.containers {
@@ -1735,6 +1740,70 @@ mod tests {
         assert_eq!(esm.resolve_object_script(door.activation_base(&esm).unwrap()), Some(112));
         door.form_id = 301;
         assert_eq!(door.activation_base(&esm), Some(101));
+    }
+
+    #[test]
+    fn optional_activation_table_binds_to_obidx_across_split_mounts() {
+        use crate::{activation, obidx::encode_esm_index};
+        use openbryo_formats::esm::{BaseObject, Condition, IdleRecord, CTDA_GET_USED_ITEM_ACTIVATE, CTDA_IS_WATER_OBJECT};
+        let mut esm = empty_index();
+        for id in [9, 10] {
+            esm.base_objects.insert(id, BaseObject {
+                form_id: id, sig: *b"ACTI", edid: "Switch".into(), full_name: String::new(), desc: String::new(),
+                model: None, alt_textures: vec![], open_sound_id: None, close_sound_id: None,
+                script_id: None, furn_marker_flags: 0,
+            });
+        }
+        for (id, parent) in [(41, None), (42, Some(41)), (43, Some(42))] {
+            esm.idles.insert(id, IdleRecord { form_id: id, edid: format!("Node{id}"),
+                kf_path: Some("test.kf".into()), anim_flags: 0, loop_min: 0, loop_max: 0,
+                parent_id: parent, prev_sibling_id: None });
+        }
+        let core_bytes = encode_esm_index(&esm);
+        let guard = |func_id| Condition { operator: 0, comp_val: 1.0, func_id,
+            param1: 0, param2: 0, run_on: 0, reference: 0 };
+        esm.activation.activators.extend([(9, None), (10, None)]);
+        esm.activation.idle_conditions.extend([(41, vec![guard(CTDA_GET_USED_ITEM_ACTIVATE)]),
+            (42, vec![guard(CTDA_IS_WATER_OBJECT)]), (43, vec![])]);
+        let candidate = activation::encode(&esm).unwrap();
+        assert_eq!(encode_esm_index(&esm), core_bytes);
+        let tmp = std::env::temp_dir().join(format!("activation-pack-{}", std::process::id()));
+        let core = tmp.join("core").join(PACK_DIR_NAME);
+        let shard = tmp.join("metadata").join(PACK_DIR_NAME);
+        fs::create_dir_all(&core).unwrap();
+        fs::create_dir_all(&shard).unwrap();
+        fs::write(core.join("pack.json"), format!(r#"{{"version":{},"cells":[]}}"#, PACK_SCHEMA_VERSION)).unwrap();
+        fs::write(core.join("index.obidx"), core_bytes).unwrap();
+        let open = || PackedDataset::try_open(&tmp).unwrap().unwrap().load_esm_index().unwrap();
+        assert!(open().activation.activators.is_empty());
+        let path = shard.join(activation::FILE_NAME);
+        fs::write(&path, &candidate).unwrap();
+        let mut loaded = open();
+        assert_eq!(loaded.activation.activators, esm.activation.activators);
+        assert_eq!(loaded.activation.idle_conditions, esm.activation.idle_conditions);
+        assert_eq!(activation::encode(&loaded).unwrap(), candidate);
+        loaded.idles.get_mut(&43).unwrap().parent_id = Some(41);
+        assert!(activation::load(&mut loaded, &path).is_err());
+        assert!(loaded.activation.activators.is_empty());
+        let changed = |offset: usize, value: u32| {
+            let mut b = candidate.clone();
+            b[offset..offset+4].copy_from_slice(&value.to_le_bytes());
+            b
+        };
+        let mut newer = candidate.clone();
+        newer[6] = b'2';
+        for bad in [newer, candidate[..7].to_vec(), candidate[..candidate.len()-1].to_vec(),
+            changed(4, 2), changed(8, u32::MAX), changed(12, u32::MAX), changed(16, 0),
+            changed(20, 999), changed(24, 9), changed(36, u32::MAX), changed(41, 0x7fc0_0000),
+            changed(candidate.len()-4, 0), [candidate.clone(), vec![0]].concat(), vec![0; 1024*1024+1]] {
+            fs::write(&path, &bad).unwrap();
+            let disabled = open();
+            assert!(disabled.activation.activators.is_empty());
+            assert!(disabled.activation.idle_conditions.is_empty());
+            assert_eq!(disabled.base_objects.len(), 2);
+            assert_eq!(disabled.idles.len(), 3);
+        }
+        fs::remove_dir_all(tmp).unwrap();
     }
 
     #[test]
