@@ -1505,7 +1505,10 @@ fn snap_to_scene_ground(scene: &Scene, p: Vec3) -> Vec3 {
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
+pub(crate) use tests::make_two_interior_esm;
+
+#[cfg(test)]
+mod tests {
     use super::*;
     use openbryo_formats::esm::{CellMeta, DoorPortalRecord, WorldMeta};
 
