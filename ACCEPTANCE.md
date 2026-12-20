@@ -140,6 +140,13 @@ OPENBRYO_SOURCE_DATA="$DATA" OPENBRYO_LOCALIZED_ESM="$TRANSLATED_MASTER" OPENBRY
   cargo test --locked --release -p openbryo-app --test control_room_reports -- --ignored --nocapture
 ```
 
+For the Independent meeting check, use an earlier penthouse save with no meeting objective and the casino arrival save after Yes Man accepted the meeting. The fixture checks the elevator, two actor greetings, the player walking into the basement trigger, all 15 recorded lines and the scripted return to the penthouse. Repeat with `OPENBRYO_DATA` pointing to the translated full pack. The controls, voices and timing are exercised within the component. The journey from New Game is verified separately.
+
+```sh
+OPENBRYO_DATA="$DATA" OPENBRYO_TOWER_PREVIOUS="$EARLIER_PENTHOUSE_SAVE" OPENBRYO_TOWER_SAVE="$CASINO_MEETING_SAVE" \
+  cargo test --locked --release -p openbryo-app --test penthouse_meeting -- --ignored --nocapture
+```
+
 ## Controller runs
 
 ```sh

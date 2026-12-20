@@ -27,7 +27,9 @@ pub(super) const TASKS: &[(i32, u32)] = &[
 pub(super) fn offer(v: &View<'_>, speaker: u32, info: u32) -> u8 {
     match (speaker, info) {
         (TROIKE, 0x116f03 | 0x119453 | 0x119451)
-            if active(v, VMS21, 32) && !active(v, VMS21, 51) =>
+            if active(v, VMS21, 32)
+                && !active(v, VMS21, 51)
+                && !v.rpg.completed_objectives.contains(&(VMS21, 55)) =>
         {
             19
         }
@@ -36,6 +38,16 @@ pub(super) fn offer(v: &View<'_>, speaker: u32, info: u32) -> u8 {
         (TROIKE, 0x119458 | 0x11a980 | 0x11a981 | 0x11a97d) if active(v, VMS21, 32) => 20,
         (TROIKE, 0x11a97b) if active(v, VMS21, 57) => 20,
         (CACHINO, 0x11bc73) if active(v, VMS21, 62) => 21,
+        // His Speech response assigns Cachino's role in its End script.
+        // Ask the linked follow-up before agreeing to the meeting. The
+        // first menu still offers the version where the courier acts alone.
+        (CACHINO, 0x11c21e)
+            if v.rpg.completed_objectives.contains(&(VMS21, 62))
+                && matches!(v.overlay, crate::AppOverlay::Dialogue(s)
+                    if s.current_info_id == Some(0x11c222)) =>
+        {
+            23
+        }
         (CACHINO, 0x11bc69 | 0x11c21f | 0x11c222 | 0x11c22a)
             if v.rpg.completed_objectives.contains(&(VMS21, 62)) && !active(v, VMS21, 66) =>
         {
@@ -166,12 +178,51 @@ pub(super) fn check(esm: &crate::EsmIndex) {
         (0x11a980, 0x11a97d),
         (0x11bc69, 0x11c21f),
         (0x11c21f, 0x11c222),
-        (0x11c222, 0x11c22a),
+        (0x11c222, 0x11c21e),
+        (0x11c21e, 0x11c22a),
         (0x11c22d, 0x11c543),
     ] {
         assert!(
             info(from).linked_topics.contains(&info(to).dial_id),
             "Missing link between {from:08X} and {to:08X}"
+        );
+    }
+    let ready = esm.scripts[&q.script_id.unwrap()]
+        .find_var_index("iBossesReady")
+        .unwrap();
+    assert!(info(0x11bc69).conditions.iter().any(|c| {
+        c.func_id == openbryo_formats::esm::CTDA_GET_QUEST_VARIABLE
+            && c.param1 == VMS21
+            && c.param2 == u32::from(ready)
+            && c.cmp_op() == 0
+            && c.comp_val == 1.
+    }));
+    let mut report = false;
+    for script in &info(0x11bc73).end_scripts {
+        super::super::super::dialogue::effects(script, |op, id, number| {
+            report |= op == openbryo_world::script::FN_SET_OBJECTIVE_COMPLETED
+                && id == VMS21
+                && number == Some(62);
+        });
+    }
+    assert!(report, "Cachino finishes the report in his End script");
+    assert!(info(0x11c222)
+        .end_scripts
+        .iter()
+        .any(|s| s.refs.contains(&VMS21)));
+    assert_eq!(info(0x11c229).dial_id, info(0x11c22a).dial_id);
+    for (reply, task) in [(0x11c229, 64), (0x11c22a, 66)] {
+        let mut shown = false;
+        for script in &info(reply).end_scripts {
+            super::super::super::dialogue::effects(script, |op, id, number| {
+                shown |= op == openbryo_world::script::FN_SET_OBJECTIVE_DISPLAYED
+                    && id == VMS21
+                    && number == Some(task);
+            });
+        }
+        assert!(
+            shown,
+            "Meeting reply {reply:08X} must lead to objective {task}"
         );
     }
     assert!(info(0x11a97d)

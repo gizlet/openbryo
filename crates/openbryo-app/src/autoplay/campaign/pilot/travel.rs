@@ -515,6 +515,9 @@ impl Pilot {
                 return Ok(strip_gate(v, goal).or(Some((rid, goal))));
             }
         }
+        if let Some(waypoint) = self.terrace.goal(v, q, obj.map_or(-1, |o| o.index))? {
+            return Ok(Some(waypoint));
+        }
         if let Some(waypoint) = self.nellis.goal(v, q)? {
             return Ok(Some(waypoint));
         }

@@ -25,6 +25,7 @@ mod side_bets;
 mod substation;
 mod takeover;
 mod travel;
+mod ultra_luxe;
 mod valley;
 mod walk;
 mod warning;
@@ -49,6 +50,7 @@ pub(super) struct Pilot {
     valley_visit: valley::Visit,
     substation: substation::Visit,
     power: dam::Receipt,
+    terrace: ultra_luxe::Approach,
     house_investigation: Option<republic::omertas::Investigation>,
     kings: Option<kings::Observation>,
     demo: lucky38::Demonstration,
@@ -786,7 +788,8 @@ impl Pilot {
             || (takeover::prepare(v, q) && w.world_edid == "TheStripWorldNew")
             || recruiting
             || valley::train(&q.edid, recruiting, |i| active(v, id, i))
-            || matches!(q.edid.as_str(), "VMQTops" | "VMS23" | "VMS29" | "VMQ05"))
+            || republic::grant::train(&q.edid, |i| active(v, id, i))
+            || matches!(q.edid.as_str(), "VMQTops" | "VMS23" | "VMS29"))
             && threat.is_none()
             && v.rpg.has_pending_level_up()
             && !w.director.player_controls.pipboy_disabled
@@ -796,11 +799,12 @@ impl Pilot {
             }
             self.level_menu_attempts += 1;
             println!(
-                "[route] Pip-Boy level {} points={} speech={} science={}",
+                "[route] Pip-Boy level {} points={} speech={} science={} repair={}",
                 v.rpg.level,
                 v.rpg.pending_skill_points,
                 v.rpg.skill(Skill::Speech),
-                v.rpg.skill(Skill::Science)
+                v.rpg.skill(Skill::Science),
+                v.rpg.skill(Skill::Repair)
             );
             return Ok(Some(InputFrame::press(CONTROLLER_BUTTON_B)));
         }
@@ -958,6 +962,7 @@ impl Pilot {
                 if (fort_bound && travelling && travel::canyon_bend(self.cove_leg))
                     || (valley_bound && self.valley.on_bend(rid))
                     || self.substation.bend(rid)
+                    || ultra_luxe::bend(rid)
                     || fort::on_trail(rid)
                     || republic::on_road(q, rid) =>
             {
@@ -1221,6 +1226,7 @@ pub(super) fn check_route_metadata(esm: &crate::EsmIndex) {
     substation::check(esm);
     dam::check(esm);
     side_bets::check(esm);
+    ultra_luxe::check(esm);
     let graph = CellPortalGraph::from_esm(esm);
     let mut from = PortalNode::Worldspace(esm.default_world().unwrap().form_id);
     for (name, indices) in [
