@@ -425,6 +425,9 @@ impl Pilot {
         if self.delay > 0.0 || v.dialogue_camera || w.director.player_controls.movement_disabled {
             return Ok(Some(InputFrame::default()));
         }
+        if q.edid == "VMS23" && self.nellis.listening(v, dt)? {
+            return Ok(Some(InputFrame::default()));
+        }
         // After the casino returns the weapons, select one from the ordinary
         // Items tab. Use the pistol or rifle with the most rounds available.
         if q.edid == "VMS23"
