@@ -7,6 +7,7 @@ mod engine_stage1_test;
 mod engine_stage2_test;
 mod engine_stage3_test;
 mod engine_stage4_test;
+mod frame_meter;
 mod frontend;
 mod frontend_test;
 mod living_world_test;
@@ -300,6 +301,7 @@ struct CliArgs {
     audit_esm: bool,
     audit_nifs: bool,
     bench_pack: bool,
+    bench_frames: usize,
     cam_override: Option<(Vec3, f32, f32)>,
 }
 
@@ -446,6 +448,7 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut audit_esm = false;
     let mut audit_nifs = false;
     let mut bench_pack = false;
+    let mut bench_frames = 0usize;
     let mut cam_override: Option<(Vec3, f32, f32)> = None;
 
     let mut args = env::args().skip(1);
@@ -614,6 +617,11 @@ fn parse_args() -> Result<CliArgs, String> {
             "--audit-esm" => audit_esm = true,
             "--audit-nifs" => audit_nifs = true,
             "--bench-pack" => bench_pack = true,
+            "--bench-frames" => {
+                bench_frames = args.next().and_then(|v| v.parse::<usize>().ok())
+                    .filter(|n| (1..=1_000_000).contains(n))
+                    .ok_or("--bench-frames expects a frame count from 1 to 1000000")?;
+            }
             "--cam" => {
                 let v = args.next().ok_or("--cam requires x,y,z,yaw,pitch")?;
                 cam_override = Some(parse_cam_spec(&v)?);
@@ -699,6 +707,7 @@ fn parse_args() -> Result<CliArgs, String> {
         audit_esm,
         audit_nifs,
         bench_pack,
+        bench_frames,
         cam_override,
     })
 }
@@ -896,6 +905,7 @@ fn print_usage() {
           --audit-esm             Audit all WRLDs, CELLs, QUSTs, SCDA opcodes, XTEL doors, XESP chains, respawn flags & MAP markers\n\
           --audit-nifs            (With --audit-esm) parallel-parse every .nif in the VFS and verify 0 panics\n\
           split-assets            Subcommand: split packed Data/ into Gizlet OS Schema 4 .gzla archives + assets-manifest.json\n\
+           --bench-frames N        Sample N world swaps after 60 warm-up frames, then exit\n\
            --bench-pack            Run standardized startup, cell load, draw call & VRAM benchmark"
     );
 }
@@ -6914,6 +6924,23 @@ fn main() {
     let t_start = Instant::now();
     let is_cli_only = args.is_cli_only();
     let is_screenshot = args.screenshot.is_some();
+    let mut benchmark_profile = None;
+    if args.bench_frames != 0 {
+        if is_cli_only || is_screenshot || args.cheats || args.title_screen {
+            eprintln!("--bench-frames requires the normal quick-start path");
+            process::exit(2);
+        }
+        // Do not load personal preferences or overwrite existing autosaves.
+        let dir = env::temp_dir().join(format!("openbryo-frames-{}-{}", process::id(), now_unix_secs()));
+        if let Err(e) = std::fs::create_dir(&dir) {
+            eprintln!("cannot isolate frame sample saves: {e}");
+            process::exit(1);
+        }
+        args.save_path = Some(dir.join("bench-save.json"));
+        args.save_dir = Some(dir.clone());
+        benchmark_profile = Some(dir);
+        args.quick_start = true;
+    }
     let is_interactive_gui = !is_cli_only && !is_screenshot;
     let start_in_title_screen = args.title_screen
         || (!args.quick_start && args.cam_override.is_none() && args.aim_actor.is_none());
@@ -6982,7 +7009,8 @@ fn main() {
         let splash_bd = resolve_main_backdrop_path(&empty_vfs, splash_tex.as_ref());
 
         let t_win = Instant::now();
-        let win_cfg = WindowConfig::new("openbryo", args.width, args.height);
+        let mut win_cfg = WindowConfig::new("openbryo", args.width, args.height);
+        win_cfg.hidden = args.bench_frames != 0;
         let (window, gpu) =
             match GfxDevice::create_window_and_device(&win_cfg, BackendPreference::Auto) {
                 Ok(pair) => pair,
@@ -7686,7 +7714,7 @@ fn main() {
         } else {
             let t_win = Instant::now();
             let mut win_cfg = WindowConfig::new("openbryo", args.width, args.height);
-            win_cfg.hidden = is_screenshot;
+            win_cfg.hidden = is_screenshot || args.bench_frames != 0;
             let (w, gpu) = match GfxDevice::create_window_and_device(&win_cfg, BackendPreference::Auto) {
                 Ok(pair) => pair,
                 Err(e) => {
@@ -8356,9 +8384,8 @@ fn main() {
     let mut saved_capture_before_modal = false;
     let mut last_time = window.now_seconds();
     let start_time = last_time;
-    let mut fps_timer = 0.0f64;
-    let mut fps_frames = 0u32;
-    let mut current_fps = 60.0f64;
+    let mut frame_meter = frame_meter::FrameMeter::new(args.bench_frames);
+    let mut current_fps = 0.0f64;
     let mut toast_msg: Option<(String, f64)> = None;
     let mut corner_notifs: Vec<(String, f64)> = Vec::new();
     let mut ambient_subtitle: Option<(String, String, f64)> = None;
@@ -19694,10 +19721,8 @@ fn main() {
             let fstats = renderer.render(&camera, dw, dh, &params);
             window.swap();
 
-            fps_frames += 1;
-            fps_timer += dt as f64;
-            if fps_timer >= 1.0 {
-                current_fps = fps_frames as f64 / fps_timer;
+            if let Some(fps) = frame_meter.presented(Instant::now()) {
+                current_fps = fps;
                 let title = format!(
                     "openbryo | {} | {} | {:.1} FPS | {} DC | {} tris | {:.1} MiB VRAM",
                     scene.display_name,
@@ -19713,13 +19738,18 @@ fn main() {
                     println!("{title}");
                     let _ = std::io::Write::flush(&mut std::io::stdout());
                 }
-                fps_frames = 0;
-                fps_timer = 0.0;
+            }
+            if frame_meter.done() {
+                running = false;
             }
         }
         } // end ActiveWorld borrow scope
 
         if return_to_main_menu {
+            if args.bench_frames != 0 {
+                running = false;
+            }
+            frame_meter.reset_window();
             audio.stop_voice();
             world_ambience.reset_for_cell(&mut audio);
             audio.set_radio_mode(false);
@@ -19765,6 +19795,18 @@ fn main() {
     }
 
     audio.shutdown(&window);
+    if let Some(owned_dir) = benchmark_profile {
+        if let Err(e) = std::fs::remove_dir_all(owned_dir) {
+            eprintln!("failed to remove isolated benchmark profile: {e}");
+        }
+        match frame_meter.report() {
+            Ok(stats) => println!("{stats}"),
+            Err(e) => {
+                eprintln!("frame benchmark failed: {e}");
+                process::exit(1);
+            }
+        }
+    }
 }
 
 /// Apply the active exterior worldspace's `CNAM` climate and `INAM` image space (resolving
