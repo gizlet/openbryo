@@ -33,6 +33,7 @@ pub(super) struct Pilot {
     bought_supplies: bool,
     primm_leg: usize,
     highway_leg: usize,
+    novac_leg: usize,
     first_exit: Option<Vec3>,
     rescue_cell: Option<u32>,
     rescue_walk: Vec<Vec3>,
@@ -1004,6 +1005,35 @@ impl Pilot {
             } else {
                 None
             };
+        // Once the scripted Nipton exit trigger switches the active waypoint
+        // to Novac, head east toward Wolfhorn Ranch and around the mountains.
+        let east = if travelling
+            && self.highway_leg >= 3
+            && v.rpg.discovered_map_markers.contains(&0x000c_df13)
+            && !v.rpg.is_ref_enabled(v.esm, 0x0017_7d36)
+        {
+            let mut next = None;
+            for &rid in [0x0010_c6c8, 0x0010_c6c9, 0x0015_492c]
+                .iter()
+                .skip(self.novac_leg)
+            {
+                let point = Vec3::from_array(
+                    v.esm
+                        .find_map_marker_by_id(rid)
+                        .ok_or("Missing marker on route to Novac")?
+                        .pos,
+                );
+                if dist(w.player.foot_pos, point) < 1450. {
+                    self.novac_leg += 1;
+                } else {
+                    next = Some((rid, Goal::Reach(point)));
+                    break;
+                }
+            }
+            next
+        } else {
+            None
+        };
         let town_road = if self.returning_to_town {
             v.esm
                 .find_quest_by_edid("VCG02")
@@ -1013,39 +1043,44 @@ impl Pilot {
         } else {
             None
         };
-        let candidate = threat.or(town_road).or(road).or(highway).or_else(|| {
-            let o = obj?;
-            let attack = matches!(
-                (q.edid.as_str(), o.index),
-                ("VMS16b", 10 | 70) | ("VMS16", 70)
-            );
-            let ctx = o
-                .target_conditions
-                .iter()
-                .any(|(_, c)| !c.is_empty())
-                .then(|| {
-                    v.rpg
-                        .build_condition_context(0, None, false, w.scene.cell_form_id)
-                });
-            o.target_refs
-                .iter()
-                .filter_map(|&rid| {
-                    if let Some(ctx) = &ctx {
-                        if !o.target_conditions.iter().any(|(target, conditions)| {
-                            *target == rid && eval_conditions_with_esm(conditions, ctx, v.esm)
-                        }) {
-                            return None;
+        let candidate = threat
+            .or(town_road)
+            .or(road)
+            .or(highway)
+            .or(east)
+            .or_else(|| {
+                let o = obj?;
+                let attack = matches!(
+                    (q.edid.as_str(), o.index),
+                    ("VMS16b", 10 | 70) | ("VMS16", 70)
+                );
+                let ctx = o
+                    .target_conditions
+                    .iter()
+                    .any(|(_, c)| !c.is_empty())
+                    .then(|| {
+                        v.rpg
+                            .build_condition_context(0, None, false, w.scene.cell_form_id)
+                    });
+                o.target_refs
+                    .iter()
+                    .filter_map(|&rid| {
+                        if let Some(ctx) = &ctx {
+                            if !o.target_conditions.iter().any(|(target, conditions)| {
+                                *target == rid && eval_conditions_with_esm(conditions, ctx, v.esm)
+                            }) {
+                                return None;
+                            }
                         }
-                    }
-                    let loot = matches!(
-                        (q.edid.as_str(), o.index),
-                        ("VMQ01", 36 | 46) | ("VMQTops", 43) | ("VMQYesMan01", 10 | 15)
-                    );
-                    target(v, rid, attack, loot).map(|(g, d)| (rid, g, d))
-                })
-                .min_by(|a, b| a.2.total_cmp(&b.2))
-                .map(|(rid, g, _)| (rid, g))
-        });
+                        let loot = matches!(
+                            (q.edid.as_str(), o.index),
+                            ("VMQ01", 36 | 46) | ("VMQTops", 43) | ("VMQYesMan01", 10 | 15)
+                        );
+                        target(v, rid, attack, loot).map(|(g, d)| (rid, g, d))
+                    })
+                    .min_by(|a, b| a.2.total_cmp(&b.2))
+                    .map(|(rid, g, _)| (rid, g))
+            });
         let Some((rid, goal)) = candidate else {
             self.waiting += dt;
             if self.waiting > 30.0 {
