@@ -11,6 +11,7 @@ use openbryo_gfx::sdl::*;
 use openbryo_world::script::{scda_calls_function, FN_SHOW_BARTER_MENU};
 
 mod dialogue;
+mod lake;
 mod nellis;
 mod travel;
 use dialogue::conversation;
@@ -212,7 +213,9 @@ impl Pilot {
             }
             AppOverlay::Dialogue(s) => return conversation(v, plan, id, s).map(Some),
             AppOverlay::MessageBox(m) if v.esm.quests[&id].edid == "VMS23" => {
-                return Ok(self.goal.and_then(|(_, _, rid)| nellis::prompt(v, rid, m)));
+                return Ok(self.goal.and_then(|(_, _, rid)| {
+                    nellis::prompt(v, rid, m).or_else(|| lake::prompt(v, rid, m))
+                }));
             }
             AppOverlay::PipBoy(pb) if self.heal_item.is_some() || self.equip_item.is_some() => {
                 if pb.tab != crate::PipBoyTab::Items {
@@ -646,7 +649,17 @@ impl Pilot {
             );
             self.nav.retrace(std::mem::take(&mut self.rescue_walk));
         }
-        let mut pad = self.nav.approach(v, goal, dt)?;
+        let lake_input = if q.edid == "VMS23" && threat.is_none() {
+            self.nellis
+                .lake
+                .controls(v, rid, goal, dt, &mut self.equip_item)?
+        } else {
+            None
+        };
+        let mut pad = match lake_input {
+            Some(pad) => pad,
+            None => self.nav.approach(v, goal, dt)?,
+        };
         if matches!(goal, Goal::Shoot(_)) {
             // Town raids and street ambushes can exhaust the player in a few
             // seconds. Spend earned AP only for an offered, viable shot.
@@ -821,6 +834,7 @@ pub(super) fn check_route_metadata(esm: &crate::EsmIndex) {
     // separately in the continuous integration tests.
     dialogue::check_persuasion(esm);
     nellis::check(esm);
+    lake::check(esm);
     travel::check_strip_gates(esm);
     let graph = CellPortalGraph::from_esm(esm);
     let mut from = PortalNode::Worldspace(esm.default_world().unwrap().form_id);
