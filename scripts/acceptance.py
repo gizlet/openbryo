@@ -46,7 +46,7 @@ COMPONENTS = {
     'engine-b1': '--test-engine-b1 ALL 3/3 CHECKS PASSED',
     'engine-b2': 'ALL Engine Phase B · Part 2 checks PASSED',
     'engine-b3': 'ALL Engine Phase B · Part 3 checks PASSED',
-    'script-director': '5 SCRIPT DIRECTOR FIXTURES PASSED',
+    'script-director': '6 SCRIPT DIRECTOR FIXTURES PASSED',
     'authentic-polish': 'ALL PR #14 AUTHENTIC POLISH E2E CHECKS PASSED',
     'pr15-authentic': '--test-pr15-authentic ALL 5/5 CHECKS PASSED',
     'route-a-phase1': 'ROUTE A PHASE 1 FIXTURE CHECKS PASSED (6/6)',

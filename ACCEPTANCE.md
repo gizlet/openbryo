@@ -21,7 +21,7 @@ python3 -B scripts/verify_cells.py "$RUNS/packed"
 
 For a translated master, supply `--esm` with its path at pack time. Use `--lang zh` or `--lang en` on the acceptance runner to choose the interface language independently of the master. A zero voice budget selects all matched voices up to the writer's 1.5 GiB limit. Record the actual written counts, missing and undecodable assets and any truncated archives. A larger texture limit cannot restore detail absent from the input. Verify movies and DLC separately with the relevant source files.
 
-The v33 writer records target base IDs, terminal result operands, menu and message conditions, race flags and actor seek directories. New v33 indexes also append an optional `OBEMO01` response table after the race flags. Earlier v33 readers ignore that suffix. Earlier indexes omit it, so the runtime leaves the corresponding emotion queries unavailable. v13–32 remain readable. A legacy pack can lack script operands, weapon values or initially disabled models. Rebuild from source for full script and combat checks. Use a runtime that supports the new pack before switching cards. Retain the previous data and saves for rollback.
+The v34 writer adds NPC and creature death-item lists (`INAM`) and includes placed talking activators in baked scenes. Use a v34-capable runtime before switching data. Keep the previous pack and saves for rollback. The runtime reads v13–33 but cannot recover all fields absent from an older bake. For example, v33 introduced terminal result operands, menu and message conditions, race flags and actor seek directories. Some v33 indexes have an optional `OBEMO01` response table. Without it, the corresponding emotion queries remain unavailable. Rebuild from the original assets to exercise the complete data path.
 
 ## Controller runs
 
@@ -34,7 +34,7 @@ python3 -B scripts/acceptance.py --binary "$BIN" --data "$RUNS/packed" \
 
 `--route` can be repeated. Omitting it runs `ch1`, `goodsprings`, `powder`, `ncr`, `legion`, `house` and `yesman`. Each route starts at New Game. The driver observes the simulation and supplies controller input at a fixed step. Automated runs disable audio for reproducibility. `--render-replay` submits every replay frame and measures completed world swaps. Use separate audio checks and a real device for display and sound judgments.
 
-Recordings contain axis and button samples, idle spans, state checks every 300 frames, and a final outcome. Replay uses a fresh process and profile. The runner validates the mode, data identity through the engine, input fingerprint, frame counts, chapter milestones, target references, objectives and final state. Frame hashes compare repeats of one data set. Different locales and pack generations can follow different timings.
+Recordings contain axis and button samples, idle spans, state checks every 300 frames, and a final outcome. Replay uses a fresh process and profile. The runner validates the mode, data identity through the engine, input fingerprint, frame counts, chapter milestones, target references, objectives and final state. It also verifies the checksum of each autosave generation and compares both snapshots across the two processes, excluding the wall-clock save time and its checksum. Frame hashes compare repeats of one data set. Different locales and pack generations can follow different timings.
 
 | Evidence | What to check |
 | --- | --- |
