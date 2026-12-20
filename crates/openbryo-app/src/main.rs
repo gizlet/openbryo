@@ -178,7 +178,7 @@ use openbryo_world::rpg::{
     sync_actor_enable_states, ActorAiState,
     ActorRenderPose, ActorRuntime, DialogueSession, ItemCategory, Perk, RpgState, ShotOutcome,
     Skill, StealthMovementKind, StealthState, StimpakOutcome, Trait, UseItemOutcome,
-    WaypointTargetKind, COURIER_NAME_PRESETS_EN, COURIER_NAME_PRESETS_ZH, FAST_TRAVEL_LOCATIONS,
+    QuestWaypoint, WaypointTargetKind, COURIER_NAME_PRESETS_EN, COURIER_NAME_PRESETS_ZH, FAST_TRAVEL_LOCATIONS,
 };
 use openbryo_world::script::{CharGenHookRequest, PipBoyRadioCommand, PLAYER_REF_ID};
 use openbryo_world::save::{
@@ -3584,18 +3584,15 @@ fn build_sleep_wait_ui(sw: &SleepWaitState, location: &str, lang: UiLang) -> Sle
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn build_local_map_ui(
-    esm: &EsmIndex,
+    wp: &QuestWaypoint,
     scene: &Scene,
     player: &PlayerController,
-    rpg: &RpgState,
     runtimes: &[ActorRuntime],
     pb: &PipBoyState,
     hour: f32,
     lang: UiLang,
 ) -> PipBoyLocalMapUi {
-    let wp = rpg.resolve_quest_waypoint(esm, player.foot_pos, player.yaw_deg, scene, runtimes);
     let quest_xy = wp.world_pos.map(|p| [p.x, p.y]);
     let quest_actor_idx = if wp.target_kind == WaypointTargetKind::Actor {
         wp.world_pos.and_then(|qp| {
@@ -4036,6 +4033,7 @@ fn nearest_repair_npc(scene: &Scene, runtimes: &[ActorRuntime], player_pos: Vec3
 #[allow(clippy::too_many_arguments)]
 fn build_pipboy_ui(
     esm: &EsmIndex,
+    waypoint: &QuestWaypoint,
     scene: &Scene,
     world_edid: &str,
     player: &PlayerController,
@@ -4519,7 +4517,7 @@ fn build_pipboy_ui(
         radio_track,
         local_map: if pb.tab == PipBoyTab::Map && pb.map_mode == PipBoyMapMode::Local {
             Some(build_local_map_ui(
-                esm, scene, player, rpg, runtimes, pb, hour, lang,
+                waypoint, scene, player, runtimes, pb, hour, lang,
             ))
         } else {
             None
@@ -5050,6 +5048,8 @@ fn format_choice_prompt_for_lang(
 #[allow(clippy::too_many_arguments)]
 fn build_hud_state(
     esm: &EsmIndex,
+    portal_graph: &CellPortalGraph,
+    show_compact_hint: bool,
     scene: &Scene,
     world_edid: &str,
     player: &PlayerController,
@@ -5136,7 +5136,9 @@ fn build_hud_state(
         None => (lang.pick("Unarmed", "徒手").to_string(), None, None),
     };
 
-    let waypoint = rpg.resolve_quest_waypoint(esm, player.foot_pos, player.yaw_deg, scene, runtimes);
+    let waypoint = rpg.resolve_quest_waypoint_with_graph(
+        esm, player.foot_pos, player.yaw_deg, scene, runtimes, world_edid, Some(portal_graph),
+    );
     let hostile_rel_degs =
         collect_hostile_compass_bearings(player.foot_pos, player.yaw_deg, runtimes, 2600.0);
     let compass = CompassState {
@@ -5150,7 +5152,7 @@ fn build_hud_state(
         rpg,
         waypoint.format_banner(),
         waypoint.distance_meters,
-        true,
+        show_compact_hint,
     ));
 
     let mut enemy_bar = None;
@@ -5421,6 +5423,7 @@ fn build_hud_state(
         AppOverlay::LevelUp(lu) => UiOverlay::LevelUp(lu.to_ui(rpg)),
         AppOverlay::PipBoy(pb) => UiOverlay::PipBoy(build_pipboy_ui(
             esm,
+            &waypoint,
             scene,
             world_edid,
             player,
@@ -15393,12 +15396,8 @@ fn main() {
 
             // Show active Quest Objective & Controls Hint (D-Pad Down)
             if objective_hint_pressed {
-                let wp = rpg.resolve_quest_waypoint(
-                    &esm,
-                    player.foot_pos,
-                    player.yaw_deg,
-                    &scene,
-                    &runtimes,
+                let wp = rpg.resolve_quest_waypoint_with_graph(
+                    &esm, player.foot_pos, player.yaw_deg, scene, runtimes, world_edid, Some(&portal_graph),
                 );
                 hint_dismissed_by_action = false;
                 hint_strip_until = now + 6.5;
@@ -19260,6 +19259,8 @@ fn main() {
             let mut hud_state = if show_hud || !matches!(overlay, AppOverlay::None) {
                 Some(build_hud_state(
                     &esm,
+                    &portal_graph,
+                    show_compact_hint,
                     scene,
                     world_edid,
                     player,
@@ -19293,22 +19294,6 @@ fn main() {
                 None
             };
             if let Some(hs) = hud_state.as_mut() {
-                if !show_compact_hint {
-                    let wp = rpg.resolve_quest_waypoint(
-                        &esm,
-                        player.foot_pos,
-                        player.yaw_deg,
-                        scene,
-                        runtimes,
-                    );
-                    hs.objective_banner = Some(localized_objective_banner(
-                        lang,
-                        &rpg,
-                        wp.format_banner(),
-                        wp.distance_meters,
-                        false,
-                    ));
-                }
                 log_imad_transitions(&mut prev_imad_ids, &director.imad_state.active_ids(), &esm);
                 diag_tracker.log_changes(
                     director.player_controls,

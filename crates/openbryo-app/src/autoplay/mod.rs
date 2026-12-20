@@ -154,9 +154,10 @@ impl View<'_> {
             return tag;
         };
         let p = &w.player;
-        let wp =
-            self.rpg
-                .resolve_quest_waypoint(self.esm, p.foot_pos, p.yaw_deg, &w.scene, &w.runtimes);
+        let wp = self.rpg.resolve_quest_waypoint_with_graph(
+            self.esm, p.foot_pos, p.yaw_deg, &w.scene, &w.runtimes, &w.world_edid,
+            w.radiant.portal_graph.as_deref(),
+        );
         format!("{} [{:.1},{:.1},{:.1}] yaw={:.1} pitch={:.1} seated={} {} quest={}/{}/{}/{} {:?} {:?} {} controls={:?} imad={:?} fg={:?} mesg={:?} subtitle={:?}",w.current_cell,p.foot_pos.x,p.foot_pos.y,p.foot_pos.z,p.yaw_deg,p.pitch_deg,p.is_seated,tag,self.stage("VCG00"),self.stage("VCG01"),self.stage("VCG02"),self.stage("VCG03"),wp.target_kind,wp.world_pos,wp.label,w.director.player_controls,w.director.imad_state.active_ids(),w.director.pending_force_greets,w.director.pending_mesg_queue,w.director.active_subtitle())
     }
 }
