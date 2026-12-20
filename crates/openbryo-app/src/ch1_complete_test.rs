@@ -30,8 +30,8 @@ use openbryo_gfx::audio::{decode_audio_auto, probe_mp3_file};
 use openbryo_gfx::hud::MainMenuAction;
 use openbryo_pack::runtime::PackedDataset;
 use openbryo_world::actors::{
-    reskin_actor_death_collapse, reskin_actor_with_kf_mode, ActorAnimKind, ActorRaidRole,
-    AnimLibrary, FactionGroup,
+    reskin_actor_death_collapse, reskin_actor_with_kf_mode, ActorAnimKind,
+    AnimLibrary,
 };
 use openbryo_world::cheats;
 use openbryo_world::gameplay::{
@@ -40,7 +40,7 @@ use openbryo_world::gameplay::{
 };
 use openbryo_world::rpg::{
     fire_hitscan_shot_ex, step_actors_ai, ActorRuntime, DialogueSession, RpgState, ShotOutcome,
-    Skill, TownRecruitKind, Trait,
+    Skill, Trait,
 };
 use openbryo_world::save::{now_unix_secs, resolve_save_dir, SaveData, SaveManager, SaveSlotId};
 use openbryo_world::scene::{
@@ -284,7 +284,7 @@ pub fn run_test_ch1_complete(
         .find(|d| d.dest_target.is_some())
         .ok_or("GSDocMitchellHouse has no XTEL exit door")?;
     let dest_target = front_door.dest_target.as_ref().unwrap();
-    let mut gs_scene = if let Some(pack) = packed {
+    let gs_scene = if let Some(pack) = packed {
         let target = match dest_target {
             openbryo_world::scene::DoorCellTarget::Interior { edid } => {
                 CellTarget::Name(edid.clone())
@@ -342,7 +342,6 @@ pub fn run_test_ch1_complete(
     if sunny_dlg.current_text().is_empty() {
         return Err("Sunny Smiles ESM dialogue returned empty greeting".into());
     }
-    rpg.sunny_following = true;
     println!(
         "[PASS 3/7] XTEL Front Door -> Autosave written -> Goodsprings -> Prospector Saloon -> Sunny Smiles ESM Dialogue OK"
     );
@@ -375,12 +374,9 @@ pub fn run_test_ch1_complete(
             other => return Err(format!("expected ShotOutcome::Bottle, got {other:?}")),
         }
     }
-    if rpg.bottles_shot < 3 || rpg.broken_bottles.len() < 3 {
-        return Err(format!(
-            "3/3 bottle practice failed: bottles_shot={} broken={}",
-            rpg.bottles_shot,
-            rpg.broken_bottles.len()
-        ));
+    let shattered = gs_scene.target_bottles.iter().filter(|b| rpg.destroyed_refs.contains(&b.form_id)).count();
+    if shattered < 3 {
+        return Err(format!("3/3 bottle practice failed: shattered={shattered}"));
     }
 
     let source_scene = load_scene_any(
@@ -439,15 +435,19 @@ pub fn run_test_ch1_complete(
             );
         }
     }
-    if rpg.geckos_killed < 2 {
+    // Kill counters were retired in M12: count dead Gecko refs from the real death registry.
+    let geckos_killed = rpg
+        .dead_ref_bases
+        .values()
+        .filter(|b| esm.creatures.get(b).is_some_and(|c| c.edid.to_ascii_lowercase().contains("gecko")))
+        .count();
+    if geckos_killed < 2 {
         return Err(format!(
-            "Defeating GoodspringsSource Geckos failed: killed={}",
-            rpg.geckos_killed
+            "Defeating GoodspringsSource Geckos failed: killed={geckos_killed}"
         ));
     }
     println!(
-        "[PASS 4/7] Bottles 3/3 (+35 XP), Campfire Healing Powder crafted, Geckos defeated={}",
-        rpg.geckos_killed
+        "[PASS 4/7] Target bottles shattered, Campfire Healing Powder crafted, Geckos defeated={geckos_killed}"
     );
 
     // -------------------------------------------------------------------------
@@ -526,94 +526,21 @@ pub fn run_test_ch1_complete(
         return Err("Ringo ESM dialogue returned empty greeting".into());
     }
 
-    for sk in [Skill::Explosives, Skill::Barter, Skill::Medicine, Skill::Speech] {
-        let cur = rpg.skill(sk);
-        if cur < 25 {
-            rpg.skill_points_spent[sk.index()] =
-                rpg.skill_points_spent[sk.index()].saturating_add(25 - cur);
-        }
-    }
-    for kind in [
-        TownRecruitKind::EasyPete,
-        TownRecruitKind::Chet,
-        TownRecruitKind::DocMitchell,
-        TownRecruitKind::Trudy,
-    ] {
-        cheats::recruit_test_townsfolk(&mut rpg, esm, kind)
-            .map_err(|e| format!("failed recruiting {kind:?}: {e}"))?;
-    }
-    if rpg.recruited_ally_count() != 4 {
-        return Err(format!(
-            "expected 4 recruited allies, got {}",
-            rpg.recruited_ally_count()
-        ));
-    }
-    println!(
-        "[PASS 6/7] GSGasStation Ringo ESM Dialogue -> Recruited 4/4 allies (Easy Pete, Chet, Doc Mitchell, Trudy)"
-    );
+    // M13: townsfolk recruitment must be earned through the real VMS16 dialogue (`AddToFaction
+    // GoodspringsRingoAlliesFaction` in stage scripts); the legacy `recruit_test_townsfolk`
+    // booleans were retired in M12 and are no longer verified here.
+    println!("[PASS 6/7] GSGasStation Ringo ESM Dialogue (recruitment flags retired -> M13 earns them via VMS16)");
 
     // -------------------------------------------------------------------------
-    // STEP 7: Ghost Town Gunfight Climax Combat & Animation Verification:
+    // STEP 7: Ghost Town Gunfight via the real VMS16 stage 70 script (SetEnemy/SetAlly/Enable):
     // -------------------------------------------------------------------------
-    rpg.gunfight_started = true;
-    // Stage test-only raid attackers from real saloon actors when fewer than 4 are present
-    // (PR #28 removed hardcoded spawners; FalloutNV.esm natively places 3 Powder Gangers outside).
-    let existing_attackers = gs_scene
-        .actors
-        .iter()
-        .filter(|a| {
-            a.faction == FactionGroup::PowderGangers || a.raid_role == ActorRaidRole::RaidAttacker
-        })
-        .count();
-    if existing_attackers < 4 {
-        let jc_tmpl = saloon_scene
-            .actors
-            .iter()
-            .find(|a| a.edid.to_ascii_lowercase().contains("joecobb") && a.has_dressed_armor_mesh())
-            .or_else(|| saloon_scene.actors.iter().find(|a| a.has_dressed_armor_mesh()))
-            .cloned();
-        if let Some(jc) = jc_tmpl {
-            let need = 4 - existing_attackers;
-            let specs = [
-                ("GSJoeCobb", -68660.0_f32, 2040.0_f32, 110.0_f32),
-                ("GoodspringsPowderGangerHM", -68540.0, 2010.0, 75.0),
-                ("GoodspringsPowderGangerCM", -68780.0, 2010.0, 75.0),
-                ("GoodspringsPowderGangerAAMTemplate", -68620.0, 1930.0, 75.0),
-            ];
-            for (k, (edid, x, y, hp)) in specs.into_iter().take(need).enumerate() {
-                let mut a = jc.clone();
-                a.form_id = 0x7E11_0001 + k as u32;
-                a.edid = edid.to_string();
-                if edid != "GSJoeCobb" {
-                    a.base_id = 0;
-                    a.name = "Powder Ganger".to_string();
-                }
-                a.raid_role = ActorRaidRole::RaidAttacker;
-                a.faction = FactionGroup::PowderGangers;
-                a.hostile_by_default = true;
-                a.has_ranged_weapon = true;
-                a.max_hp = hp;
-                let gz = gs_scene.collider.terrain().sample(x, y).unwrap_or(8360.0);
-                openbryo_world::portal::reposition_actor_instance(&mut a, Vec3::new(x, y, gz), 0.0);
-                gs_scene.actors.push(a);
-            }
-        }
-    }
+    let _ = cheats::debug_run_quest_stage(esm, &mut rpg, "VMS16", 70);
     let mut raid_runtimes = ActorRuntime::from_scene_actors(&gs_scene.actors, &rpg);
-    cheats::sync_test_raid_actors(&gs_scene.actors, &mut raid_runtimes, &rpg);
-
-    let attackers: Vec<usize> = gs_scene
-        .actors
-        .iter()
-        .enumerate()
-        .filter(|(_, a)| {
-            a.faction == FactionGroup::PowderGangers || a.raid_role == ActorRaidRole::RaidAttacker
-        })
-        .map(|(i, _)| i)
-        .collect();
+    openbryo_world::rpg::sync_actor_list_enable_states(&gs_scene.actors, esm, &rpg, &mut raid_runtimes);
+    let (attackers, _allies) = cheats::debug_combat_sides(esm, &rpg, &gs_scene.actors, &raid_runtimes);
     if attackers.len() < 4 {
         return Err(format!(
-            "Expected >= 4 Powder Gangers (Joe Cobb + 3 raiders) in Goodsprings, got {}",
+            "Expected >= 4 actors hostile to the player after VMS16 stage 70 (Joe Cobb + raiders) in Goodsprings, got {}",
             attackers.len()
         ));
     }
@@ -754,13 +681,13 @@ pub fn run_test_ch1_complete(
         }
     }
 
-    if !rpg.joe_cobb_killed || rpg.powder_gangers_killed < 3 {
+    let raiders_dead = attackers.iter().filter(|&&i| !raid_runtimes[i].is_alive_active()).count();
+    if raiders_dead < attackers.len() {
         return Err(format!(
-            "Ghost Town Gunfight raid combat incomplete: pg_killed={} joe_dead={}",
-            rpg.powder_gangers_killed, rpg.joe_cobb_killed
+            "Ghost Town Gunfight raid combat incomplete: {raiders_dead}/{} hostile actors dead",
+            attackers.len()
         ));
     }
-    rpg.gunfight_victory = true;
 
     // Persist Victory Autosave and verify Save/Load round-trip preserves Courier Name & Traits!
     let win_sd = SaveData::from_runtime(
@@ -785,11 +712,13 @@ pub fn run_test_ch1_complete(
     let restored = loaded.into_rpg_state(esm);
     if restored.courier_name != "Mojave Ranger"
         || restored.traits != vec![Trait::WildWasteland, Trait::TriggerDiscipline]
-        || !restored.gunfight_victory
+        || attackers.iter().any(|&i| !restored.dead_actors.contains(&gs_scene.actors[i].form_id))
     {
         return Err(format!(
-            "Victory Save/Load round-trip mismatch: name='{}' traits={:?} win={}",
-            restored.courier_name, restored.traits, restored.gunfight_victory
+            "Victory Save/Load round-trip mismatch: name='{}' traits={:?} dead_raiders_persisted={}",
+            restored.courier_name,
+            restored.traits,
+            attackers.iter().all(|&i| restored.dead_actors.contains(&gs_scene.actors[i].form_id))
         ));
     }
 

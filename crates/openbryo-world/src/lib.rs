@@ -1,5 +1,6 @@
 pub mod actors;
 pub mod cheats;
+pub mod combat;
 pub mod companion;
 pub mod director;
 pub mod effects;

@@ -1,5 +1,5 @@
 //! Authentic Fallout: New Vegas experience systems (PR #14):
-//! - Iconic Doc Mitchell clinic bed wake-up POV sequence (`ClinicWakeupState`)
+//! - Bed wake-up POV camera effect (`WakeupPovState`), started by the opening quest's data
 //! - Real data-driven Pip-Boy Local Map (`LocalMapData` from `NAVM` + `STAT` footprints + `XTEL` doors + NPCs)
 //! - Authentic `XOWN` ownership, crimson Stealing, and living witness detection + Goodsprings `REPU` infamy
 //! - `FURN` Chair sitting & Bed sleeping / Wait anywhere advancing time & Radiant AI `PACK` schedules
@@ -9,8 +9,8 @@
 use openbryo_formats::esm::{EsmIndex, FurnitureKind};
 use openbryo_formats::math::Vec3;
 
-use crate::actors::{ActorInstance, FactionGroup};
-use crate::director::{ReputationBannerEvent, REPU_GOODSPRINGS_ID, REPU_POWDER_GANGERS_ID};
+use crate::actors::ActorInstance;
+use crate::director::{ReputationBannerEvent, REPU_GOODSPRINGS_ID};
 use crate::gameplay::PlacedExplosive;
 use crate::layer3::GmstRules;
 use crate::physics::{PlayerController, PLAYER_STAND_EYE};
@@ -30,9 +30,9 @@ pub const WITNESS_ALERT_RADIUS: f32 = 550.0;
 // 1. Doc Mitchell Clinic Bed Wake-Up POV Sequence (~2.4s)
 // ============================================================================
 
-/// Camera & eyelid state snapshot produced by [`ClinicWakeupState::sample`].
+/// Camera & eyelid state snapshot produced by [`WakeupPovState::sample`].
 #[derive(Clone, Copy, Debug)]
-pub struct ClinicWakeupSample {
+pub struct WakeupPovSample {
     pub eye_pos: Vec3,
     pub yaw_deg: f32,
     pub pitch_deg: f32,
@@ -41,14 +41,15 @@ pub struct ClinicWakeupSample {
     pub finished: bool,
 }
 
-/// Iconic Fallout: New Vegas clinic bed wake-up sequence (`~2.4s`):
-/// 1. `0.00s..0.50s`: Eyelids part open lying supine on the clinic bed (`pitch ≈ +48°`, low bed eye height)
-///    looking up at the ceiling fan above Doc Mitchell's bed.
+/// Pure camera effect: bed wake-up POV (`~2.4s`). It needs no actor identity; it is anchored to
+/// the player's current stand pose (placed by the opening quest's `MoveTo` marker) and the
+/// nearest `FURN` bed in the cell.
+/// 1. `0.00s..0.50s`: Eyelids part open lying supine on the bed (`pitch ≈ +48°`, low bed eye height).
 /// 2. `0.50s..0.90s`: Brief groggy blink (`0.68s` closes eyelids briefly, opens crisp by `0.90s`).
-/// 3. `0.90s..2.40s`: Smooth rise & pitch-down from supine (`+48°`) to standing bedside height (`~0°`)
-///    facing Doc Mitchell before handing full control to the player.
+/// 3. `0.90s..2.40s`: Smooth rise & pitch-down from supine (`+48°`) to the stand pose (`~0°`)
+///    before handing full control to the player.
 #[derive(Clone, Copy, Debug)]
-pub struct ClinicWakeupState {
+pub struct WakeupPovState {
     pub elapsed: f32,
     pub duration: f32,
     pub bed_eye_pos: Vec3,
@@ -60,32 +61,27 @@ pub struct ClinicWakeupState {
     pub finished: bool,
 }
 
-impl ClinicWakeupState {
+impl WakeupPovState {
     pub const DURATION_SECS: f32 = 2.40;
     pub const SUPINE_PITCH_DEG: f32 = 48.0;
 
-    /// Build the clinic bed wake-up sequence anchored to Doc Mitchell's clinic bed (`NVbedtwin01`)
-    /// and standing bedside position facing Doc Mitchell.
-    pub fn for_clinic_scene(scene: &Scene, stand_player: &PlayerController) -> Self {
+    /// Build the wake-up POV anchored to the bed nearest `stand_player`'s current stand pose.
+    pub fn from_stand_pose(scene: &Scene, stand_player: &PlayerController) -> Self {
         let stand_foot = stand_player.foot_pos;
         let stand_yaw = stand_player.yaw_deg;
         let stand_pitch = stand_player.pitch_deg;
 
-        // Locate the clinic twin bed nearest Doc Mitchell (around (2281.6, 2377.6, 7392.0)).
-        let doc_pos = scene
-            .actors
-            .iter()
-            .find(|a| crate::identity::is_doc_mitchell(&a.edid, a.base_id, &a.name))
-            .map(|a| a.transform.translation)
-            .unwrap_or(stand_foot);
+        // Locate the bed nearest the player's bedside stand position.
+        let anchor = stand_foot;
 
         let bed_pos = scene
             .furniture
             .iter()
             .filter(|f| f.kind == FurnitureKind::Bed)
             .min_by(|a, b| {
-                let da = (a.pos.x - doc_pos.x).hypot(a.pos.y - doc_pos.y);
-                let db = (b.pos.x - doc_pos.x).hypot(b.pos.y - doc_pos.y);
+                let da = (a.pos.x - anchor.x).hypot(a.pos.y - anchor.y);
+                let db = (b.pos.x - anchor.x).hypot(b.pos.y - anchor.y);
+                // (nearest to the stand position)
                 da.total_cmp(&db)
             })
             .map(|b| b.pos)
@@ -99,9 +95,9 @@ impl ClinicWakeupState {
             });
 
         let bed_eye_pos = if let Some(bp) = bed_pos {
-            // Lie supine near the pillow side looking toward the ceiling fan & Doc Mitchell.
-            let dx = doc_pos.x - bp.x;
-            let dy = doc_pos.y - bp.y;
+            // Lie supine near the pillow side looking toward the stand pose.
+            let dx = anchor.x - bp.x;
+            let dy = anchor.y - bp.y;
             let len = dx.hypot(dy).max(1.0);
             let toward_x = dx / len;
             let toward_y = dy / len;
@@ -119,7 +115,7 @@ impl ClinicWakeupState {
             )
         };
 
-        // Slight natural head offset while lying on pillow, slewing cleanly into Doc Mitchell's gaze.
+        // Slight natural head offset while lying on pillow, slewing cleanly into the stand yaw.
         let start_yaw_deg = (stand_yaw - 10.0).rem_euclid(360.0);
 
         Self {
@@ -140,7 +136,7 @@ impl ClinicWakeupState {
         self.finished = true;
     }
 
-    pub fn tick(&mut self, dt: f32) -> ClinicWakeupSample {
+    pub fn tick(&mut self, dt: f32) -> WakeupPovSample {
         if !self.finished {
             self.elapsed = (self.elapsed + dt.max(0.0)).min(self.duration);
             if self.elapsed >= self.duration {
@@ -150,7 +146,7 @@ impl ClinicWakeupState {
         self.sample()
     }
 
-    pub fn sample(&self) -> ClinicWakeupSample {
+    pub fn sample(&self) -> WakeupPovSample {
         let t = self.elapsed.clamp(0.0, self.duration);
 
         // Eyelid envelope:
@@ -198,7 +194,7 @@ impl ClinicWakeupState {
         let yaw_deg = (self.start_yaw_deg + yaw_diff * rise_u + sway_yaw).rem_euclid(360.0);
         let pitch_deg = self.start_pitch_deg + (self.stand_pitch_deg - self.start_pitch_deg) * rise_u;
 
-        ClinicWakeupSample {
+        WakeupPovSample {
             eye_pos,
             yaw_deg,
             pitch_deg,
@@ -208,7 +204,7 @@ impl ClinicWakeupState {
     }
 
     /// Apply current wake-up pose cleanly onto `player` (keeping `foot_pos` synced on finish).
-    pub fn apply_to_player(&self, player: &mut PlayerController) -> ClinicWakeupSample {
+    pub fn apply_to_player(&self, player: &mut PlayerController) -> WakeupPovSample {
         let s = self.sample();
         player.yaw_deg = s.yaw_deg;
         player.pitch_deg = s.pitch_deg;
@@ -455,31 +451,8 @@ impl LocalMapData {
 /// Language-agnostic door label resolver matching `DoorCellTarget` EDID first, while preserving
 /// localized ESM display names (e.g. Chinese `FULL` from `zh-hans/FalloutNV.esm`) on the Zh slot!
 pub fn short_door_labels_for_door(door: &crate::scene::DoorInstance) -> (String, String) {
-    let raw_dest = door.dest_cell_name.trim();
-    let has_localized = crate::identity::has_non_ascii(raw_dest);
-    let (en, zh_fallback) = if crate::identity::door_targets_saloon(door) {
-        ("Prospector Saloon".to_string(), "探矿者酒馆".to_string())
-    } else if crate::identity::door_targets_general_store(door) {
-        ("General Store".to_string(), "杂货店".to_string())
-    } else if crate::identity::door_targets_gas_station(door) {
-        ("Gas Station".to_string(), "加油站".to_string())
-    } else if crate::identity::door_targets_doc_house(door) {
-        ("Doc's Clinic".to_string(), "米切尔诊所".to_string())
-    } else if crate::identity::door_targets_schoolhouse(door) {
-        ("Schoolhouse".to_string(), "清泉小学".to_string())
-    } else if crate::identity::door_targets_victor_shack(door) {
-        ("Victor's Shack".to_string(), "维克多小屋".to_string())
-    } else if crate::identity::door_targets_exterior(door) {
-        ("Goodsprings".to_string(), "清泉镇".to_string())
-    } else {
-        return short_door_labels(&door.dest_cell_name, &door.name);
-    };
-    let zh = if has_localized {
-        raw_dest.to_string()
-    } else {
-        zh_fallback
-    };
-    (en, zh)
+    // Labels come from the `XTEL` destination cell's `FULL` name (localized ESMs supply Zh text).
+    short_door_labels(&door.dest_cell_name, &door.name)
 }
 
 pub fn short_door_labels(dest_cell_name: &str, door_name: &str) -> (String, String) {
@@ -517,22 +490,14 @@ pub fn short_door_labels(dest_cell_name: &str, door_name: &str) -> (String, Stri
 // ============================================================================
 
 /// Returns `true` if taking an item/container with `owner_id` inside `scene` constitutes stealing.
-/// Enforces authentic FNV exceptions:
-/// - `GSDocMitchellHouse` items/containers are free to take (Doc Mitchell invites the Courier).
-/// - Items owned by the player or by an already-defeated (dead) NPC are free to take.
-pub fn is_theft_for_owner(
-    owner_id: Option<u32>,
-    scene: &Scene,
-    runtimes: &[ActorRuntime],
-    allow_doc_clinic_free: bool,
-) -> bool {
+/// Ownership is purely data-driven (`XOWN` on the ref, else the cell's owner, plus runtime
+/// `SetOwnership`/`SetCellOwnership` overrides). Items owned by the player or by an
+/// already-defeated (dead) NPC are free to take.
+pub fn is_theft_for_owner(owner_id: Option<u32>, scene: &Scene, runtimes: &[ActorRuntime]) -> bool {
     let Some(oid) = owner_id else {
         return false;
     };
     if oid == 0 || oid == PLAYER_REF_ID || oid == PLAYER_BASE_ID {
-        return false;
-    }
-    if allow_doc_clinic_free && scene.name.eq_ignore_ascii_case("GSDocMitchellHouse") {
         return false;
     }
     // If the owning NPC is present in the scene and has been defeated, taking their stuff isn't theft.
@@ -577,7 +542,7 @@ pub fn resolve_effective_owner(
 }
 
 pub fn is_item_stealing(item: &WorldItemInstance, scene: &Scene, runtimes: &[ActorRuntime]) -> bool {
-    is_theft_for_owner(item.owner_id, scene, runtimes, true)
+    is_theft_for_owner(item.owner_id, scene, runtimes)
 }
 
 pub fn is_item_stealing_with_rpg(
@@ -587,12 +552,7 @@ pub fn is_item_stealing_with_rpg(
     rpg: &RpgState,
 ) -> bool {
     let eff_owner = resolve_effective_owner(item.form_id, item.owner_id, scene, rpg);
-    let allow_clinic_free = !rpg.ref_ownership_overrides.contains_key(&item.form_id)
-        && scene
-            .cell_form_id
-            .map(|cid| !rpg.cell_ownership_overrides.contains_key(&cid))
-            .unwrap_or(true);
-    is_theft_for_owner(eff_owner, scene, runtimes, allow_clinic_free)
+    is_theft_for_owner(eff_owner, scene, runtimes)
 }
 
 pub fn is_container_stealing(
@@ -600,7 +560,7 @@ pub fn is_container_stealing(
     scene: &Scene,
     runtimes: &[ActorRuntime],
 ) -> bool {
-    is_theft_for_owner(cont.owner_id, scene, runtimes, true)
+    is_theft_for_owner(cont.owner_id, scene, runtimes)
 }
 
 pub fn is_container_stealing_with_rpg(
@@ -610,12 +570,7 @@ pub fn is_container_stealing_with_rpg(
     rpg: &RpgState,
 ) -> bool {
     let eff_owner = resolve_effective_owner(cont.form_id, cont.owner_id, scene, rpg);
-    let allow_clinic_free = !rpg.ref_ownership_overrides.contains_key(&cont.form_id)
-        && scene
-            .cell_form_id
-            .map(|cid| !rpg.cell_ownership_overrides.contains_key(&cid))
-            .unwrap_or(true);
-    is_theft_for_owner(eff_owner, scene, runtimes, allow_clinic_free)
+    is_theft_for_owner(eff_owner, scene, runtimes)
 }
 
 pub fn is_bed_owned(
@@ -626,7 +581,7 @@ pub fn is_bed_owned(
     if !furn.kind.is_bed() {
         return false;
     }
-    is_theft_for_owner(furn.owner_id, scene, runtimes, false)
+    is_theft_for_owner(furn.owner_id, scene, runtimes)
 }
 
 pub fn is_bed_owned_with_rpg(
@@ -639,7 +594,7 @@ pub fn is_bed_owned_with_rpg(
         return false;
     }
     let eff_owner = resolve_effective_owner(furn.form_id, furn.owner_id, scene, rpg);
-    is_theft_for_owner(eff_owner, scene, runtimes, false)
+    is_theft_for_owner(eff_owner, scene, runtimes)
 }
 
 #[derive(Clone, Debug)]
@@ -719,6 +674,7 @@ pub fn commit_theft(
     let turned_hostile = rpg.local_theft_count >= 2;
     if turned_hostile {
         rt.hostile = true;
+        rt.combat_target = Some(crate::script::PLAYER_REF_ID);
         rt.state = ActorAiState::Chase;
     }
 
@@ -1257,16 +1213,12 @@ fn trigger_pickpocket_caught(
 
     // Emit witness alert noise & faction infamy (Powder Gangers vs Goodsprings / local town)
     rpg.push_noise_event(rt.pos, actor.form_id, 70.0, 3.0);
-    let rep_id = if actor.faction == FactionGroup::PowderGangers {
-        REPU_POWDER_GANGERS_ID
-    } else {
-        REPU_GOODSPRINGS_ID
-    };
-    let rep_banner = rpg.apply_reputation_simple(rep_id, false, 4.0);
-    let turned_hostile =
-        actor.faction == FactionGroup::PowderGangers || rpg.local_theft_count >= 2;
+    let rep_banner = rpg.apply_reputation_simple(REPU_GOODSPRINGS_ID, false, 4.0);
+    // FNV: a victim who catches the player pickpocketing turns on the thief.
+    let turned_hostile = true;
     if turned_hostile {
         rt.hostile = true;
+        rt.combat_target = Some(crate::script::PLAYER_REF_ID);
         rt.state = ActorAiState::Chase;
     }
 
@@ -1446,7 +1398,7 @@ mod tests {
     use super::*;
     use openbryo_formats::esm::{NavMeshRecord, NavMeshTriangle};
     use openbryo_formats::math::{Aabb, Mat3, Transform};
-    use crate::actors::{ActorInstance, ActorRaidRole, FactionGroup};
+    use crate::actors::ActorInstance;
     use crate::physics::SpatialCollider;
     use crate::scene::{CameraSpawn, DoorInstance, SceneStats};
 
@@ -1467,10 +1419,7 @@ mod tests {
             max_hp: 100.0,
             attack_damage: 8.0,
             dt: 0.0,
-            hostile_by_default: false,
-            faction: FactionGroup::Neutral,
             has_ranged_weapon: false, equipped_weapon_id: None, initially_dead: false,
-            raid_role: ActorRaidRole::Normal,
             loot_items: Vec::new(),
             transform: Transform {
                 translation: pos,
@@ -1656,16 +1605,20 @@ mod tests {
     }
 
     #[test]
-    fn xown_stealing_hidden_vs_witnessed_and_clinic_exception() {
+    fn xown_stealing_hidden_vs_witnessed_and_ownership_only() {
         let chet = dummy_actor(0x104C79, 0x104C78, "Chet", Vec3::new(150.0, 150.0, 0.0));
         let store = make_polish_scene("GSGeneralStore", vec![chet.clone()]);
-        let clinic = make_polish_scene("GSDocMitchellHouse", vec![chet]);
+        let other_cell = make_polish_scene("AnyOtherInterior", vec![chet]);
         let mut rpg = RpgState::default();
         let mut runtimes = ActorRuntime::from_scene_actors(&store.actors, &rpg);
 
-        // Owned store item triggers theft; Doc Mitchell's clinic items remain permitted
+        // Theft is decided by XOWN alone: the same owned item is theft in any cell, and an
+        // unowned item is free in any cell (no cell-name exceptions).
         assert!(is_item_stealing(&store.world_items[0], &store, &runtimes));
-        assert!(!is_item_stealing(&clinic.world_items[0], &clinic, &runtimes));
+        assert!(is_item_stealing(&other_cell.world_items[0], &other_cell, &runtimes));
+        let mut unowned = other_cell.world_items[0].clone();
+        unowned.owner_id = None;
+        assert!(!is_item_stealing(&unowned, &other_cell, &runtimes));
 
         // 1. Stealing while standing right beside Chet (detected) -> witnessed + Goodsprings infamy +4
         let out1 = commit_theft(
@@ -1734,7 +1687,7 @@ mod tests {
         );
 
         // 1. Clinic bed wake-up sequence: starts at +48 deg supine, blinks around 0.68s, stands at 2.4s
-        let mut wake = ClinicWakeupState::for_clinic_scene(&scene, &player);
+        let mut wake = WakeupPovState::from_stand_pose(&scene, &player);
         let s0 = wake.sample();
         assert!((s0.pitch_deg - 48.0).abs() < 0.1);
         assert!(s0.eyelid_alpha > 0.9);
@@ -1816,6 +1769,7 @@ mod tests {
                 script_id: None,
                 combat_style_id: None, class_id: None, starts_dead: false, repair_skill: 0,
                 fggs: None, fgga: None, fgts: None,
+                stats: Default::default(),
             },
         );
         let mut packages = HashMap::new();
@@ -1997,6 +1951,7 @@ mod tests {
                 crit_mult: 1.0,
                 mod_ids: [None; 3],
                 mod_effects: [(0, 0.0); 3], impact_data_set_id: None, first_person_model_id: None, reload_anim: 0, attack_anim: 255, fire_rate: 0.0, embedded_ammo: None,
+                combat: Default::default(),
             },
         );
         let esm = EsmIndex::from_parts(

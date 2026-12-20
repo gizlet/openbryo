@@ -529,15 +529,7 @@ impl CompanionManager {
                     return CompanionWheelOutcome::AlreadyFullHealth;
                 }
                 let stim_pos = player_inventory.iter().position(|it| {
-                    it.count > 0
-                        && esm
-                            .alchs
-                            .get(&it.form_id)
-                            .map(|a| {
-                                let el = a.edid.to_ascii_lowercase();
-                                el.contains("stimpak") || a.full_name.contains("治疗针")
-                            })
-                            .unwrap_or(false)
+                    it.count > 0 && crate::rpg::is_engine_stimpak(esm, it.form_id)
                 });
                 let Some(sp) = stim_pos else {
                     return CompanionWheelOutcome::NoStimpak;
@@ -787,6 +779,7 @@ mod tests {
                 crit_mult: 2.0,
                 mod_ids: [None; 3],
                 mod_effects: [(0, 0.0); 3], impact_data_set_id: None, first_person_model_id: None, reload_anim: 0, attack_anim: 255, fire_rate: 0.0, embedded_ammo: None,
+                combat: Default::default(),
             },
         );
         weapons.insert(
@@ -817,6 +810,7 @@ mod tests {
                 crit_mult: 1.0,
                 mod_ids: [None; 3],
                 mod_effects: [(0, 0.0); 3], impact_data_set_id: None, first_person_model_id: None, reload_anim: 0, attack_anim: 255, fire_rate: 0.0, embedded_ammo: None,
+                combat: Default::default(),
             },
         );
         let mut armors = HashMap::new();

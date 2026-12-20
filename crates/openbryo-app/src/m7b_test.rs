@@ -932,6 +932,7 @@ pub fn run_test_m7b(
             packages: Vec::new(), script_id: None, combat_style_id: None, class_id: None,
             starts_dead: false, repair_skill: 85,
             fggs: None, fgga: None, fgts: None,
+            stats: Default::default(),
         },
     );
     synth.terminals.insert(

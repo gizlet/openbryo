@@ -845,17 +845,11 @@ pub struct SettingsUiState {
 pub enum DeathAction {
     LoadLatest,
     LoadMenu,
-    RespawnClinic,
     MainMenu,
 }
 
 impl DeathAction {
-    pub const ALL: [Self; 4] = [
-        Self::LoadLatest,
-        Self::LoadMenu,
-        Self::RespawnClinic,
-        Self::MainMenu,
-    ];
+    pub const ALL: [Self; 3] = [Self::LoadLatest, Self::LoadMenu, Self::MainMenu];
 }
 
 #[derive(Clone, Debug)]
@@ -864,6 +858,9 @@ pub struct DeathUiState {
     pub has_any_save: bool,
     pub latest_save_hint: Option<String>,
     pub location: String,
+    /// Seconds until the automatic continue (latest save, else main menu); `None` once the
+    /// player has taken over the menu.
+    pub auto_continue_secs: Option<f32>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -9031,7 +9028,6 @@ fn draw_death_overlay(
     let labels = [
         latest_label,
         lang.pick("LOAD GAME", "读取存档列表").to_string(),
-        lang.pick("RESPAWN AT DOC MITCHELL'S CLINIC", "在米切尔医生家复活").to_string(),
         lang.pick("RETURN TO MAIN MENU", "返回主菜单").to_string(),
     ];
 
@@ -9050,7 +9046,7 @@ fn draw_death_overlay(
         } else {
             let col = if disabled {
                 [120, 92, 68, 180]
-            } else if i == 3 {
+            } else if i == 2 {
                 COL_AMBER
             } else {
                 COL_AMBER_BRIGHT
@@ -9060,6 +9056,18 @@ fn draw_death_overlay(
     }
 
     let footer_y = py + ph - th - 10.0 * s;
+    if let Some(secs) = death.auto_continue_secs {
+        let secs = secs.max(0.0).ceil() as u32;
+        let auto = match (lang, death.has_any_save) {
+            (UiLang::En, true) => format!("Loading latest save in {secs}s"),
+            (UiLang::En, false) => format!("Returning to main menu in {secs}s"),
+            (UiLang::Zh, true) => format!("{secs} 秒后读取最近存档"),
+            (UiLang::Zh, false) => format!("{secs} 秒后返回主菜单"),
+        };
+        let aw = cv.measure(&auto, s);
+        let auto_y = footer_y - row_h;
+        cv.text_shadow((px + (pw - aw) * 0.5).floor(), auto_y, s, &auto, COL_AMBER, COL_SHADOW);
+    }
     let foot = lang.pick("[UP/DN] Select   [A/Enter] Confirm", "[上下] 选择   [A/Enter] 确认");
     let fw = cv.measure(foot, s);
     cv.text_shadow((px + (pw - fw) * 0.5).floor(), footer_y, s, foot, COL_AMBER_DIM, COL_SHADOW);
@@ -10314,6 +10322,7 @@ mod tests {
                 has_any_save: true,
                 latest_save_hint: Some("Goodsprings".into()),
                 location: "Goodsprings Source".into(),
+                auto_continue_secs: Some(4.2),
             },
         );
         assert!(!cv.verts.is_empty() && cv.verts.len() % 6 == 0);

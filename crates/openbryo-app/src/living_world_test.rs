@@ -12,7 +12,7 @@ use openbryo_world::cheats;
 use openbryo_world::navmesh::NavMeshGraph;
 use openbryo_world::radiant::{actor_facing_yaw_rad, RadiantAiState};
 use openbryo_world::rpg::{
-    ActorAiState, ActorRuntime, DialogueSession, RpgState, Skill, TownRecruitKind,
+    ActorAiState, ActorRuntime, DialogueSession, RpgState,
 };
 use openbryo_world::save::SaveData;
 use openbryo_world::scene::{CellTarget, NifCache};
@@ -210,22 +210,12 @@ pub fn run_test_living_world(
         return Err("Sunny Smiles ESM dialogue returned empty greeting".into());
     }
 
-    // Easy Pete recruitment check grants 5x Dynamite!
-    let dyn_id = esm
-        .find_weapon_by_edid("WeapNVDynamite")
-        .map(|w| w.form_id)
-        .ok_or("WeapNVDynamite missing from ESM")?;
-    rpg.skill_points_spent[Skill::Explosives.index()] = 20;
-    cheats::recruit_test_townsfolk(&mut rpg, esm, TownRecruitKind::EasyPete)?;
-    if rpg.item_count(dyn_id) != 5 {
-        return Err(format!(
-            "Easy Pete recruitment must grant 5x Dynamite, got {}",
-            rpg.item_count(dyn_id)
-        ));
-    }
+    // M13: Easy Pete's dynamite comes from his real VMS16 dialogue result script; the legacy
+    // `recruit_test_townsfolk` helper was retired with the recruitment booleans in M12.
+    println!("[M13-PENDING] Easy Pete recruitment/dynamite grant via VMS16 dialogue");
     rpg.has_pipboy = true;
     println!(
-        "[PASS 2/5] Authentic Zero-Cheat New Game (0 weapons, 0 caps, no Pip-Boy) + real ESM dialogue + Easy Pete (5x Dynamite)"
+        "[PASS 2/5] Authentic Zero-Cheat New Game (0 weapons, 0 caps, no Pip-Boy) + real ESM dialogue"
     );
 
     // -------------------------------------------------------------------------
@@ -419,7 +409,7 @@ pub fn run_test_living_world(
     if esm.messages.is_empty() {
         return Err("EsmIndex::messages is empty (MESG records missing)".into());
     }
-    let mb = crate::build_pipboy_grant_messagebox(esm, openbryo_gfx::i18n::UiLang::Zh);
+    let mb = crate::screenshot_stage::build_pipboy_grant_messagebox(esm, openbryo_gfx::i18n::UiLang::Zh);
     if mb.title.is_empty() || mb.body.is_empty() || mb.buttons.is_empty() {
         return Err("Pip-Boy grant MESG MessageBoxState is incomplete".into());
     }

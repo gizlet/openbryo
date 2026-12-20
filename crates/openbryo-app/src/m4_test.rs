@@ -253,7 +253,8 @@ pub fn run_test_m4(
         .actors
         .iter()
         .position(|a| {
-            openbryo_world::identity::is_gecko(&a.edid, a.base_id, &a.name) && a.hostile_by_default
+            openbryo_world::identity::is_gecko(&a.edid, a.base_id, &a.name)
+                && esm.actor_base_profile(a.base_id).is_some_and(|p| p.aggression >= 1)
         })
         .ok_or("Young Gecko missing in GoodspringsSource (-16,-5)")?;
     let gecko_actor = &src_scene.actors[gecko_idx];

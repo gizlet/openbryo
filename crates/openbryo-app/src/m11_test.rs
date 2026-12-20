@@ -1346,7 +1346,7 @@ fn drive_quest_zero_glue(esm: &EsmIndex, edid: &str) -> Result<(u32, usize, usiz
         let cctx = rpg.build_condition_context(0, None, false, None);
         let mut passing_infos = 0usize;
         for info in &dlg.infos {
-            if info.quest_id == qid && eval_conditions_with_esm(&info.conditions, &cctx, true, esm) {
+            if info.quest_id == qid && eval_conditions_with_esm(&info.conditions, &cctx, esm) {
                 passing_infos += 1;
             }
         }
@@ -1551,7 +1551,7 @@ fn verify_pillar_4_quests_companions_endings(esm: &EsmIndex) -> Result<(), Strin
                 for &idx in idxs {
                     let info = &dlg.infos[idx];
                     if info.quest_id == ending_q.form_id
-                        && eval_conditions_with_esm(&info.conditions, &cctx, true, esm)
+                        && eval_conditions_with_esm(&info.conditions, &cctx, esm)
                     {
                         passing_slides.insert(info.form_id);
                     }
@@ -1596,8 +1596,10 @@ fn verify_pillar_4_quests_companions_endings(esm: &EsmIndex) -> Result<(), Strin
 // ============================================================================
 
 fn verify_pillar_5_save_v14_and_compat(esm: &EsmIndex) -> Result<(), String> {
-    if SAVE_FORMAT_VERSION != 14 {
-        return Err(format!("expected SAVE_FORMAT_VERSION == 14, got {SAVE_FORMAT_VERSION}"));
+    // M12 bumped SaveData to v15 (runtime factions, created refs, NPC equipment, RNG seed);
+    // v14 and older saves still load through the backward-compatible defaults.
+    if SAVE_FORMAT_VERSION != 15 {
+        return Err(format!("expected SAVE_FORMAT_VERSION == 15, got {SAVE_FORMAT_VERSION}"));
     }
 
     let mut rpg = RpgState::new_game(esm);

@@ -284,13 +284,13 @@ impl ActivatorInstance {
         self.is_radio
     }
 
-    pub fn is_vigor_tester(&self) -> bool {
-        self.base_id == crate::identity::BASE_VIGOR_TESTER
-            || crate::identity::contains_ascii_ci(&self.edid, "vigortester")
-            || crate::identity::contains_ascii_ci(&self.edid, "vitomatic")
-            || crate::identity::contains_ascii_ci(&self.name, "vigor tester")
-            || crate::identity::contains_ascii_ci(&self.name, "vit-o-matic")
-            || crate::identity::contains_ascii_ci(&self.name, "vitomatic")
+    /// `true` when the activator's object script opens the S.P.E.C.I.A.L. editor
+    /// (`ShowLoveTesterMenuParams`), i.e. a Vit-o-matic style vigor tester.
+    pub fn is_vigor_tester(&self, esm: &EsmIndex) -> bool {
+        esm.resolve_object_script(self.base_id)
+            .and_then(|sid| esm.scripts.get(&sid))
+            .map(|sc| crate::script::scda_calls_function(&sc.bytecode, crate::script::FN_SHOW_LOVE_TESTER_MENU_PARAMS))
+            .unwrap_or(false)
     }
 
     pub fn is_campfire(&self) -> bool {
@@ -1920,29 +1920,8 @@ pub(crate) fn compute_exterior_walk_spawn(
     actors: &[ActorInstance],
     collider: &SpatialCollider,
 ) -> CameraSpawn {
-    // If Prospector Saloon / Easy Pete is nearby (Goodsprings town square), spawn on the dirt
-    // road in front of the Prospector Saloon looking toward the Saloon porch & Easy Pete!
-    if let Some(saloon_door) = doors.iter().find(|d| crate::identity::door_targets_saloon(d)) {
-        let sx = saloon_door.pos.x - 520.0;
-        let sy = saloon_door.pos.y - 420.0;
-        let gz = collider
-            .ground_height_below(sx, sy, saloon_door.pos.z + 200.0, 1000.0)
-            .map(|(z, _)| z)
-            .or_else(|| collider.terrain().sample(sx, sy))
-            .unwrap_or(saloon_door.pos.z);
-        let eye = Vec3::new(sx, sy, gz + PLAYER_STAND_EYE);
-        let look_at = Vec3::new(
-            saloon_door.pos.x - 40.0,
-            saloon_door.pos.y - 120.0,
-            saloon_door.pos.z + 90.0,
-        );
-        let dir = look_at.sub(eye).normalize_or_z();
-        return CameraSpawn {
-            pos: eye,
-            yaw_deg: dir.x.atan2(dir.y).to_degrees(),
-            pitch_deg: dir.z.clamp(-0.6, 0.6).asin().to_degrees(),
-        };
-    }
+    // Milestone M12: no named-building special case; spawn generically from cell data.
+    let _ = doors;
 
     // Otherwise, stand at ground eye-height on open terrain facing the center building/actor cluster.
     let focus_set = if !building_pts.is_empty() {

@@ -1595,7 +1595,7 @@ impl RadioManager {
             let ok = if info.conditions.is_empty() {
                 true
             } else {
-                eval_conditions_with_esm(&info.conditions, &ctx, !has_quest_cond, esm)
+                eval_conditions_with_esm(&info.conditions, &ctx, esm)
             };
             if !ok {
                 continue;

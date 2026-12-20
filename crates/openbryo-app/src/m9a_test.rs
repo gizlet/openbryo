@@ -33,7 +33,7 @@ use openbryo_pack::obstm::{
 };
 use openbryo_pack::runtime::PackedDataset;
 use openbryo_pack::PACK_SCHEMA_VERSION;
-use openbryo_world::actors::{ActorInstance, ActorRaidRole, FactionGroup};
+use openbryo_world::actors::ActorInstance;
 use openbryo_world::physics::{
     compute_fall_damage, MoveInput, PlayerController, SpatialCollider, PLAYER_RADIUS,
     PLAYER_STAND_HEIGHT,
@@ -104,7 +104,7 @@ fn empty_scene(collider: SpatialCollider) -> Scene {
     }
 }
 
-fn make_test_actor(fid: u32, pos: Vec3, is_creature: bool, hostile: bool) -> ActorInstance {
+fn make_test_actor(fid: u32, pos: Vec3, is_creature: bool, _hostile: bool) -> ActorInstance {
     ActorInstance {
         form_id: fid,
         base_id: fid,
@@ -117,14 +117,7 @@ fn make_test_actor(fid: u32, pos: Vec3, is_creature: bool, hostile: bool) -> Act
         max_hp: 100.0,
         attack_damage: 10.0,
         dt: 0.0,
-        hostile_by_default: hostile,
-        faction: if hostile {
-            FactionGroup::PowderGangers
-        } else {
-            FactionGroup::Neutral
-        },
         has_ranged_weapon: false, equipped_weapon_id: None, initially_dead: false,
-        raid_role: ActorRaidRole::Normal,
         loot_items: Vec::new(),
         transform: Transform {
             translation: pos,
@@ -506,6 +499,9 @@ pub fn run_test_m9a(
         let hostile_npc = make_test_actor(10, Vec3::new(0.0, 0.0, 0.0), false, true);
         let rpg0 = RpgState::default();
         let mut rts = ActorRuntime::from_scene_actors(&[hostile_npc.clone()], &rpg0);
+        // M12: hostility is faction/script driven; this synthetic actor has no FACT data, so put it
+        // in combat with the player the way `StartCombat Player` does.
+        rts[0].combat_target = Some(openbryo_world::script::PLAYER_REF_ID);
         for _ in 0..6 {
             let _ = step_actors_ai(
                 0.05,

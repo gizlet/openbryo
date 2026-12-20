@@ -47,7 +47,7 @@ use openbryo_pack::obidx::{decode_esm_index, encode_esm_index};
 use openbryo_pack::obvid::{is_ffmpeg_available, try_transcode_intro_video, ObvidAudioKind, ObvidReader};
 use openbryo_pack::runtime::{normalize_video_stem, PackedDataset};
 use openbryo_pack::PACK_SCHEMA_VERSION;
-use openbryo_world::actors::{ActorInstance, ActorRaidRole, FactionGroup};
+use openbryo_world::actors::ActorInstance;
 use openbryo_world::director::SceneSpeechStartEvent;
 use openbryo_world::music::{
     compute_explore_intensity, is_urban_context, MusicCategory, MusicContext, MusicDirector,
@@ -623,7 +623,7 @@ fn check_music_director(esm: &EsmIndex, data_dir: &Path) -> Result<(), String> {
 
     // Passive Idle hostile must NOT be counted as active combat.
     let rpg = RpgState::new_game(esm);
-    let mk_actor = |form_id: u32, hostile: bool, hp: f32| {
+    let mk_actor = |form_id: u32, _hostile: bool, hp: f32| {
         let local_aabb = Aabb {
             min: Vec3::new(-18.0, -18.0, 0.0),
             max: Vec3::new(18.0, 18.0, 128.0),
@@ -640,12 +640,9 @@ fn check_music_director(esm: &EsmIndex, data_dir: &Path) -> Result<(), String> {
             max_hp: hp,
             attack_damage: 5.0,
             dt: 0.0,
-            hostile_by_default: hostile,
-            faction: FactionGroup::Neutral,
             has_ranged_weapon: false,
             equipped_weapon_id: None,
             initially_dead: false,
-            raid_role: ActorRaidRole::Normal,
             loot_items: Vec::new(),
             transform: Transform {
                 translation: Vec3::ZERO,

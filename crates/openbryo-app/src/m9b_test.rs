@@ -40,7 +40,7 @@ use openbryo_world::actors::{
     build_actor_instances, build_player_actor, compute_corpse_slope_angles,
     creature_ranged_and_weapon, map_play_group_id_to_kind, map_play_group_name_to_kind,
     reskin_actor_blended, step_ragdoll_relax, ActorAnimKind, ActorAnimState, ActorInstance,
-    ActorRaidRole, AnimLibrary, FactionGroup, FirstPersonRig, RagdollRuntimeState,
+    AnimLibrary, FirstPersonRig, RagdollRuntimeState,
 };
 use openbryo_world::physics::{ColliderTri, PlayerController, SpatialCollider};
 use openbryo_world::radiant::apply_actor_gaze_toward;
@@ -65,12 +65,9 @@ fn dummy_actor(form_id: u32, pos: Vec3) -> ActorInstance {
         max_hp: 100.0,
         attack_damage: 10.0,
         dt: 0.0,
-        hostile_by_default: false,
-        faction: FactionGroup::Neutral,
         has_ranged_weapon: false,
         equipped_weapon_id: None,
         initially_dead: false,
-        raid_role: ActorRaidRole::Normal,
         loot_items: Vec::new(),
         transform: Transform {
             translation: pos,

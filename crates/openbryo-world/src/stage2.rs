@@ -1249,6 +1249,9 @@ pub fn sync_scene_disguise_reactions(
             DisguiseReaction::DisguisedFriendly => {
                 if rt.hostile {
                     rt.hostile = false;
+                    if rt.combat_target == Some(crate::script::PLAYER_REF_ID) {
+                        rt.combat_target = None;
+                    }
                     if matches!(rt.state, ActorAiState::Chase | ActorAiState::Attack) {
                         rt.state = ActorAiState::Idle;
                     }
@@ -1261,6 +1264,7 @@ pub fn sync_scene_disguise_reactions(
             DisguiseReaction::DisguisedHostile => {
                 if !rt.hostile {
                     rt.hostile = true;
+                    rt.combat_target = Some(crate::script::PLAYER_REF_ID);
                     rpg.disguise_provoked_refs.insert(actor.form_id);
                 }
                 if rpg.disguise_provoked_refs.contains(&actor.form_id) {
@@ -1268,11 +1272,13 @@ pub fn sync_scene_disguise_reactions(
                 }
             }
             DisguiseReaction::Unaffected => {
-                if rpg.disguise_pacified_refs.remove(&actor.form_id) {
-                    rt.hostile = true;
-                }
+                // Hostility is re-derived from faction reactions by the combat AI each tick.
+                let _ = rpg.disguise_pacified_refs.remove(&actor.form_id);
                 if rpg.disguise_provoked_refs.remove(&actor.form_id) {
-                    rt.hostile = actor.hostile_by_default;
+                    if rt.combat_target == Some(crate::script::PLAYER_REF_ID) {
+                        rt.combat_target = None;
+                    }
+                    rt.hostile = false;
                     if !rt.hostile && matches!(rt.state, ActorAiState::Chase | ActorAiState::Attack) {
                         rt.state = ActorAiState::Idle;
                     }
@@ -1360,6 +1366,7 @@ pub fn step_faction_disguise_detection(
             });
         if is_same_faction && rt.pos.sub(player_foot_pos).length() <= 900.0 {
             rt.hostile = true;
+            rt.combat_target = Some(crate::script::PLAYER_REF_ID);
             rt.state = ActorAiState::Chase;
         }
     }
@@ -1755,7 +1762,6 @@ mod tests {
     };
     use openbryo_formats::math::{Aabb, Mat3, Transform};
 
-    use crate::actors::{ActorRaidRole, FactionGroup};
     use crate::layer3::{degrade_weapon_condition, Limb};
     use crate::physics::SpatialCollider;
     use crate::scene::{CameraSpawn, SceneStats};
@@ -1794,7 +1800,7 @@ mod tests {
         )
     }
 
-    fn make_actor(form_id: u32, base_id: u32, edid: &str, name: &str, pos: Vec3, hostile: bool) -> ActorInstance {
+    fn make_actor(form_id: u32, base_id: u32, edid: &str, name: &str, pos: Vec3, _hostile: bool) -> ActorInstance {
         ActorInstance {
             form_id,
             base_id,
@@ -1807,10 +1813,7 @@ mod tests {
             max_hp: 100.0,
             attack_damage: 10.0,
             dt: 4.0,
-            hostile_by_default: hostile,
-            faction: FactionGroup::Neutral,
             has_ranged_weapon: true, equipped_weapon_id: None, initially_dead: false,
-            raid_role: ActorRaidRole::Normal,
             loot_items: Vec::new(),
             transform: Transform {
                 translation: pos,
@@ -1948,6 +1951,7 @@ mod tests {
                     (WEAP_MOD_INCREASE_ZOOM, 15.0),
                     (WEAP_MOD_SILENCE, 0.0),
                 ], impact_data_set_id: None, first_person_model_id: None, reload_anim: 0, attack_anim: 255, fire_rate: 0.0, embedded_ammo: None,
+                combat: Default::default(),
             },
         );
 
@@ -2140,6 +2144,7 @@ mod tests {
                 crit_mult: 1.0,
                 mod_ids: [None; 3],
                 mod_effects: [(0, 0.0); 3], impact_data_set_id: None, first_person_model_id: None, reload_anim: 0, attack_anim: 255, fire_rate: 0.0, embedded_ammo: None,
+                combat: Default::default(),
             },
         );
 
@@ -2286,6 +2291,7 @@ mod tests {
                 script_id: None,
                 combat_style_id: None, class_id: None, starts_dead: false, repair_skill: 0,
                 fggs: None, fgga: None, fgts: None,
+                stats: Default::default(),
             },
         );
         esm.npcs.insert(
@@ -2315,6 +2321,7 @@ mod tests {
                 script_id: None,
                 combat_style_id: None, class_id: None, starts_dead: false, repair_skill: 0,
                 fggs: None, fgga: None, fgts: None,
+                stats: Default::default(),
             },
         );
         esm.npcs.insert(
@@ -2344,6 +2351,7 @@ mod tests {
                 script_id: None,
                 combat_style_id: None, class_id: None, starts_dead: false, repair_skill: 0,
                 fggs: None, fgga: None, fgts: None,
+                stats: Default::default(),
             },
         );
 

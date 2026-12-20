@@ -10,7 +10,7 @@ use openbryo_formats::esm::{
 use openbryo_formats::lip::LipPose;
 use openbryo_formats::math::{Aabb, Mat3, Transform, Vec3};
 
-use crate::actors::{ActorInstance, ActorRaidRole, FactionGroup};
+use crate::actors::ActorInstance;
 use crate::layer3::{
     apply_alch_effects, apply_limb_damage, bptd_part_stats, compute_combined_modifiers,
     degrade_armor_condition, degrade_weapon_condition, resolve_dismemberment, resolve_hit_limb,
@@ -31,24 +31,7 @@ use crate::stage2::{
 
 pub const BOBBY_PIN_FORM_ID: u32 = 0x0000_000A;
 
-/// Exterior landmark coordinates in `WastelandNV` used for authentic on-foot location discovery.
-pub const GOODSPRINGS_GAS_STATION_EXT_POS: Vec3 = Vec3 {
-    x: -75242.0,
-    y: 4076.0,
-    z: 8802.0,
-};
-pub const GOODSPRINGS_CEMETERY_EXT_POS: Vec3 = Vec3 {
-    x: -70500.0,
-    y: 12500.0,
-    z: 9600.0,
-};
 
-/// Center of exterior cell `GoodspringsSource (-16, -5)` in WastelandNV world units.
-pub const GOODSPRINGS_SOURCE_POS: Vec3 = Vec3 {
-    x: -63488.0,
-    y: -18432.0,
-    z: 7500.0,
-};
 
 /// Gamebryo world units per meter (standard Bethesda RPG scale).
 pub const UNITS_PER_METER: f32 = 70.0;
@@ -622,74 +605,20 @@ pub struct QuestProgress {
     pub objective: String,
 }
 
-#[derive(Clone, Copy, Debug)]
-pub struct FastTravelTarget {
-    pub label: &'static str,
-    pub cell_spec: &'static str,
-    pub world_edid: &'static str,
-    pub is_exterior: bool,
-    pub discovery_key: &'static str,
+/// The engine's Stimpak item: `DOBJ` Default Object Manager slot 0. Only when the loaded data has
+/// no `DOBJ` record does it fall back to the `ALCH` EDID.
+pub fn is_engine_stimpak(esm: &EsmIndex, form_id: u32) -> bool {
+    match esm.default_objects.as_ref().and_then(|d| d.slot(0)) {
+        Some(id) => id == form_id,
+        None => esm
+            .alchs
+            .get(&form_id)
+            .is_some_and(|a| a.edid.to_ascii_lowercase().contains("stimpak")),
+    }
 }
 
-/// All 8 Goodsprings cells (used by `--cheats` Trainer teleport and coverage tests).
-pub const FAST_TRAVEL_LOCATIONS: &[FastTravelTarget] = &[
-    FastTravelTarget {
-        label: "Doc Mitchell's House",
-        cell_spec: "GSDocMitchellHouse",
-        world_edid: "WastelandNV",
-        is_exterior: false,
-        discovery_key: "Doc Mitchell's House",
-    },
-    FastTravelTarget {
-        label: "Goodsprings",
-        cell_spec: "Goodsprings",
-        world_edid: "WastelandNV",
-        is_exterior: true,
-        discovery_key: "Goodsprings",
-    },
-    FastTravelTarget {
-        label: "Prospector Saloon",
-        cell_spec: "GSProspectorSaloonInterior",
-        world_edid: "WastelandNV",
-        is_exterior: false,
-        discovery_key: "Prospector Saloon",
-    },
-    FastTravelTarget {
-        label: "Goodsprings General Store",
-        cell_spec: "GSGeneralStore",
-        world_edid: "WastelandNV",
-        is_exterior: false,
-        discovery_key: "Goodsprings General Store",
-    },
-    FastTravelTarget {
-        label: "Goodsprings Gas Station",
-        cell_spec: "GSGasStation",
-        world_edid: "WastelandNV",
-        is_exterior: false,
-        discovery_key: "Goodsprings Gas Station",
-    },
-    FastTravelTarget {
-        label: "Goodsprings Schoolhouse",
-        cell_spec: "GSSchoolHouse",
-        world_edid: "WastelandNV",
-        is_exterior: false,
-        discovery_key: "Goodsprings Schoolhouse",
-    },
-    FastTravelTarget {
-        label: "Victor's Shack",
-        cell_spec: "GSShackVictorInt",
-        world_edid: "WastelandNV",
-        is_exterior: false,
-        discovery_key: "Victor's Shack",
-    },
-    FastTravelTarget {
-        label: "Goodsprings Source",
-        cell_spec: "-16,-5",
-        world_edid: "WastelandNV",
-        is_exterior: true,
-        discovery_key: "Goodsprings Source",
-    },
-];
+/// Debug `--cheats` Trainer teleport table (lives in `cheats.rs`; never used by gameplay).
+pub use crate::cheats::{FastTravelTarget, FAST_TRAVEL_LOCATIONS};
 
 /// Authentic discovered-only exterior landmarks available for Pip-Boy DATA Fast Travel.
 pub const EXTERIOR_FAST_TRAVEL_TARGETS: &[FastTravelTarget] = &[
@@ -795,7 +724,6 @@ pub struct RpgState {
     /// Global simulation time multiplier (`SetGlobalTimeMultiplier`).
     pub time_scale: f32,
     pub talked_to_npcs: HashSet<u32>,
-    pub geckos_killed: u32,
     /// Runtime `GLOB` values modified by `SCDA` scripts (falls back to `EsmIndex::globals`).
     pub globals: HashMap<u32, f32>,
     /// Door/container `REFR` FormIDs unlocked via lockpicking or `Unlock` script opcode.
@@ -838,31 +766,11 @@ pub struct RpgState {
     pub merchant_stock: HashMap<u32, Vec<InventoryItem>>,
     /// Phase B: Computer terminal `REFR` FormIDs unlocked via ROBCO Termlink hacking.
     pub hacked_terminals: HashSet<u32>,
-    /// Phase B: Target bottles shattered behind Prospector Saloon (`Back in the Saddle`).
-    pub broken_bottles: HashSet<u32>,
-    pub bottles_shot: u32,
     /// Phase B: Whether the player has crafted at a campfire (`By a Campfire on the Trail`).
     pub campfire_crafted: bool,
     /// Phase B: Whether Sunny Smiles & Cheyenne are actively following the player.
-    pub sunny_following: bool,
     /// Phase B: *Ghost Town Gunfight* (`VMS16`) townsfolk recruitment flags & battle progress.
-    pub recruited_easy_pete: bool,
-    pub recruited_chet: bool,
-    pub recruited_doc_mitchell: bool,
-    pub recruited_trudy: bool,
-    pub powder_gangers_killed: u32,
-    pub joe_cobb_killed: bool,
-    pub gunfight_started: bool,
-    pub gunfight_victory: bool,
     /// PR #13: Live Script Director & Evil Route (*Run Goodsprings Run*, `VMS16b`) progress.
-    pub saloon_argument_seen: bool,
-    pub evil_route_started: bool,
-    pub ringo_killed: bool,
-    pub shakedown_chet_done: bool,
-    pub shakedown_doc_done: bool,
-    pub evil_raid_started: bool,
-    pub evil_raid_victory: bool,
-    pub goodsprings_defenders_killed: u32,
     /// Transient queue of Fallout top-left Reputation Gained/Lost banners emitted by quest/script actions.
     pub pending_reputation_banners: Vec<crate::director::ReputationBannerEvent>,
     /// Number of witnessed thefts committed locally (repeated `>= 2` turns witnesses hostile).
@@ -1027,6 +935,27 @@ pub struct RpgState {
     pub dismembered_actors: HashMap<u32, u8>,
     /// Global gore-disabled toggle (`IsGoreDisabled` `0x1226`).
     pub gore_disabled: bool,
+    // ---- Milestone M12: data-driven factions, death pipeline & condition snapshot ----
+    /// Runtime faction memberships & `SetEnemy`/`SetAlly` reaction overrides (persisted).
+    pub faction_runtime: openbryo_formats::factions::FactionRuntime,
+    /// Live per-actor / lock / door snapshot consumed by `CTDA` and script opcodes (transient).
+    pub world_snapshot: std::sync::Arc<openbryo_formats::esm::WorldSnapshot>,
+    /// Deaths awaiting `Begin OnDeath` dispatch by the `ScriptDirector` (transient).
+    pub pending_deaths: Vec<crate::combat::ActorDeathEvent>,
+    /// Seed of the deterministic gameplay RNG (`GetRandomPercent`, to-hit rolls).
+    pub rng_seed: u64,
+    /// Monotonic RNG epoch advanced every director tick.
+    pub rng_epoch: u64,
+    /// Player crouch/sneak state mirrored from the controller each frame.
+    pub player_sneaking: bool,
+    /// Current in-game hour (`0.0..24.0`) mirrored from the clock each frame.
+    pub game_hour: f32,
+    /// Next FormID handed out to refs created by `PlaceAtMe` (`0xFF` created-ref range).
+    pub next_spawn_ref_id: u32,
+    /// Spawned refs `ref -> base` created by `PlaceAtMe` / `PlaceLeveledActorAtMe` (persisted).
+    pub spawned_refs: HashMap<u32, u32>,
+    /// Live equipped items of non-player actors (`EquipItem` / `UnequipItem`), keyed by ref.
+    pub actor_equipped: HashMap<u32, Vec<u32>>,
 }
 
 impl Default for RpgState {
@@ -1070,7 +999,6 @@ impl Default for RpgState {
             is_hardcore: false,
             time_scale: 1.0,
             talked_to_npcs: HashSet::new(),
-            geckos_killed: 0,
             globals: HashMap::new(),
             unlocked_refs: HashSet::new(),
             disabled_refs: HashSet::new(),
@@ -1091,26 +1019,7 @@ impl Default for RpgState {
             merchant_caps: HashMap::new(),
             merchant_stock: HashMap::new(),
             hacked_terminals: HashSet::new(),
-            broken_bottles: HashSet::new(),
-            bottles_shot: 0,
             campfire_crafted: false,
-            sunny_following: false,
-            recruited_easy_pete: false,
-            recruited_chet: false,
-            recruited_doc_mitchell: false,
-            recruited_trudy: false,
-            powder_gangers_killed: 0,
-            joe_cobb_killed: false,
-            gunfight_started: false,
-            gunfight_victory: false,
-            saloon_argument_seen: false,
-            evil_route_started: false,
-            ringo_killed: false,
-            shakedown_chet_done: false,
-            shakedown_doc_done: false,
-            evil_raid_started: false,
-            evil_raid_victory: false,
-            goodsprings_defenders_killed: 0,
             pending_reputation_banners: Vec::new(),
             local_theft_count: 0,
             radio_states: HashMap::new(),
@@ -1196,16 +1105,18 @@ impl Default for RpgState {
             dead_respawnable_actors: HashMap::new(),
             dismembered_actors: HashMap::new(),
             gore_disabled: false,
+            faction_runtime: Default::default(),
+            world_snapshot: Default::default(),
+            pending_deaths: Vec::new(),
+            rng_seed: 0x5EED_0042_D1CE_0001,
+            rng_epoch: 0,
+            player_sneaking: false,
+            game_hour: 8.0,
+            next_spawn_ref_id: 0xFF00_0800,
+            spawned_refs: HashMap::new(),
+            actor_equipped: HashMap::new(),
         }
     }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TownRecruitKind {
-    EasyPete,
-    Chet,
-    DocMitchell,
-    Trudy,
 }
 
 #[derive(Clone, Debug)]
@@ -2660,16 +2571,11 @@ impl RpgState {
 
     /// Quick-use a Stimpak from inventory (D-Pad Up hotkey).
     pub fn quick_use_stimpak(&mut self, esm: &EsmIndex) -> StimpakOutcome {
-        let stim_id = self.inventory.iter().find_map(|it| {
-            let a = esm.alchs.get(&it.form_id)?;
-            if a.edid.to_ascii_lowercase().contains("stimpak")
-                || a.full_name.to_ascii_lowercase().contains("stimpak")
-            {
-                Some(it.form_id)
-            } else {
-                None
-            }
-        });
+        let stim_id = self
+            .inventory
+            .iter()
+            .find(|it| is_engine_stimpak(esm, it.form_id))
+            .map(|it| it.form_id);
         let Some(fid) = stim_id else {
             return StimpakOutcome::NoneLeft;
         };
@@ -2725,29 +2631,6 @@ impl RpgState {
             .copied()
             .filter(|t| self.discovered_locations.contains(t.discovery_key))
             .collect()
-    }
-
-    /// Check proximity to exterior Mojave landmarks while exploring outdoors, returning the newly
-    /// discovered landmark key when the Courier first walks near it.
-    pub fn check_exterior_discoveries(&mut self, is_interior: bool, player_pos: Vec3) -> Option<&'static str> {
-        if is_interior {
-            return None;
-        }
-        let checks: [(&'static str, Vec3, f32); 3] = [
-            ("Goodsprings Source", GOODSPRINGS_SOURCE_POS, 2400.0),
-            ("Goodsprings Gas Station", GOODSPRINGS_GAS_STATION_EXT_POS, 1450.0),
-            ("Goodsprings Cemetery", GOODSPRINGS_CEMETERY_EXT_POS, 1850.0),
-        ];
-        for (key, center, radius) in checks {
-            if !self.discovered_locations.contains(key) {
-                let d = (player_pos.x - center.x).hypot(player_pos.y - center.y);
-                if d <= radius {
-                    self.discovered_locations.insert(key.to_string());
-                    return Some(key);
-                }
-            }
-        }
-        None
     }
 
     /// Generic active quest title & localized ESM `QOBJ::NNAM` objective text for HUD & Pause menu.
@@ -2861,7 +2744,7 @@ impl RpgState {
         let mut candidates: Vec<u32> = Vec::new();
         if !obj.target_conditions.is_empty() {
             for (ref_id, conds) in &obj.target_conditions {
-                if *ref_id != 0 && (conds.is_empty() || eval_conditions_with_esm(conds, &ctx, true, esm)) {
+                if *ref_id != 0 && (conds.is_empty() || eval_conditions_with_esm(conds, &ctx, esm)) {
                     candidates.push(*ref_id);
                 }
             }
@@ -3163,43 +3046,9 @@ impl RpgState {
         self.on_entered_scene(cell_name, cell_name)
     }
 
-    /// Language-agnostic exterior location discovery when entering a scene.
-    pub fn on_entered_scene(&mut self, cell_edid: &str, display_name: &str) -> Option<String> {
-        if crate::identity::is_goodsprings_source_cell(cell_edid, display_name) {
-            let discovered_src = self.discover_location("Goodsprings Source");
-            self.discover_location("Goodsprings");
-            if discovered_src {
-                return Some("Location Discovered: Goodsprings Source".to_string());
-            }
-        } else if crate::identity::is_goodsprings_exterior_cell(cell_edid, display_name) {
-            if self.discover_location("Goodsprings") {
-                return Some("Location Discovered: Goodsprings".to_string());
-            }
-        }
-        None
-    }
-
-    /// Record actor death telemetry (quest stages & reputation are driven by `Begin OnDeath` `SCDA` scripts).
-    pub fn on_actor_killed(&mut self, actor_name: &str) -> Option<String> {
-        self.on_actor_killed_ex(0, "", actor_name)
-    }
-
-    /// Language-agnostic kill telemetry counter.
-    pub fn on_actor_killed_ex(
-        &mut self,
-        actor_base_id: u32,
-        actor_edid: &str,
-        actor_name: &str,
-    ) -> Option<String> {
-        if crate::identity::is_gecko(actor_edid, actor_base_id, actor_name) {
-            self.geckos_killed += 1;
-        } else if crate::identity::is_ringo(actor_edid, actor_base_id, actor_name) {
-            self.ringo_killed = true;
-        } else if crate::identity::is_joe_cobb(actor_edid, actor_base_id, actor_name) {
-            self.joe_cobb_killed = true;
-        } else if crate::identity::is_powder_ganger(actor_edid, actor_base_id, actor_name) {
-            self.powder_gangers_killed += 1;
-        }
+    /// Entering a scene discovers nothing by itself: FNV discovery is map-marker proximity
+    /// (`worldmap::check_map_marker_proximity_discovery`) and `ShowMap` scripts.
+    pub fn on_entered_scene(&mut self, _cell_edid: &str, _display_name: &str) -> Option<String> {
         None
     }
 
@@ -3267,23 +3116,6 @@ impl RpgState {
         }
     }
 
-    pub fn recruited_ally_count(&self) -> u32 {
-        (self.recruited_easy_pete as u32)
-            + (self.recruited_chet as u32)
-            + (self.recruited_doc_mitchell as u32)
-            + (self.recruited_trudy as u32)
-    }
-
-    pub fn gunfight_enemies_remaining(&self) -> u32 {
-        let cobb = if self.joe_cobb_killed { 0 } else { 1 };
-        let raiders = 3u32.saturating_sub(self.powder_gangers_killed);
-        cobb + raiders
-    }
-
-    pub fn evil_raid_defenders_remaining(&self) -> u32 {
-        3u32.saturating_sub(self.goodsprings_defenders_killed)
-    }
-
     /// Apply faction reputation points without requiring `EsmIndex` (using canonical FNV Goodsprings
     /// & Powder Ganger `REPU` thresholds) and build the Fallout Reputation Banner event.
     pub fn apply_reputation_simple(
@@ -3333,25 +3165,17 @@ impl RpgState {
         }
     }
 
-    /// Record a shattered target bottle (`broken_bottles` counter).
+    /// Record a shattered target object: marks the reference destroyed (`GetDestroyed`); quest
+    /// progress is left to the object's / quest's own scripts (`OnDestructionStageChange`, `GetStage`).
     pub fn on_bottle_shattered(&mut self, bottle_ref_id: u32) -> Option<String> {
         self.on_bottle_shattered_localized(bottle_ref_id, false)
     }
 
-    pub fn on_bottle_shattered_localized(
-        &mut self,
-        bottle_ref_id: u32,
-        is_zh: bool,
-    ) -> Option<String> {
-        if !self.broken_bottles.insert(bottle_ref_id) {
+    pub fn on_bottle_shattered_localized(&mut self, bottle_ref_id: u32, is_zh: bool) -> Option<String> {
+        if !self.destroyed_refs.insert(bottle_ref_id) {
             return None;
         }
-        self.bottles_shot = self.bottles_shot.saturating_add(1);
-        Some(if is_zh {
-            format!("目标瓶子已击碎 ({})", self.bottles_shot)
-        } else {
-            format!("Target Bottle Shattered ({})", self.bottles_shot)
-        })
+        Some(if is_zh { "目标已击碎".to_string() } else { "Target Shattered".to_string() })
     }
 
     /// Record a campfire craft toast (`campfire_crafted` telemetry).
@@ -3442,6 +3266,15 @@ impl RpgState {
         } else {
             speaker_base_id
         };
+        let snap = &self.world_snapshot;
+        let combat_refs: HashSet<u32> = snap
+            .actors
+            .iter()
+            .filter(|(_, s)| s.in_combat)
+            .map(|(&r, _)| r)
+            .collect();
+        let in_scene_refs: HashSet<u32> = snap.actors.keys().copied().collect();
+        let is_interior = if snap.loaded { snap.is_interior } else { current_cell_id.is_some() };
         ConditionContext {
             speaker_ref_id,
             speaker_base_id,
@@ -3454,8 +3287,8 @@ impl RpgState {
             target_base_id: 0x0000_0007,
             player_is_female: self.player_is_female,
             current_cell_id,
-            current_worldspace_id: None,
-            is_interior: current_cell_id.is_some(),
+            current_worldspace_id: snap.worldspace_id,
+            is_interior,
             is_hardcore: self.is_hardcore,
             quest_stages,
             completed_stages,
@@ -3475,7 +3308,7 @@ impl RpgState {
             item_counts,
             player_notes: self.notes.clone(),
             reputations: self.reputations.clone(),
-            talking_refs: HashSet::new(),
+            talking_refs: snap.talking.clone(),
             distance_to_player: None,
             player_level: self.level,
             pc_enemy_factions: self.pc_enemy_factions.clone(),
@@ -3483,16 +3316,144 @@ impl RpgState {
             destroyed_refs: self.destroyed_refs.clone(),
             talked_to_npcs: self.talked_to_npcs.clone(),
             equipped_items,
-            combat_refs: HashSet::new(),
-            in_scene_refs: HashSet::new(),
-            current_hour: None,
+            combat_refs,
+            in_scene_refs,
+            current_hour: Some(self.game_hour.rem_euclid(24.0)),
             weapon_out: self.equipped_weapon.is_some() && !self.weapon_holstered,
             player_sitting: if self.player_furniture_ref_id.is_some() { 3 } else { 0 },
             player_hp_pct: (self.hp / self.max_hp.max(1.0)).clamp(0.0, 1.0),
-            random_percent: None,
+            random_percent: Some(self.random_percent_for(speaker_ref_id)),
             dismembered_actors: self.dismembered_actors.clone(),
             gore_disabled: self.gore_disabled,
+            world: self.world_snapshot.clone(),
+            faction_runtime: self.faction_runtime.clone(),
         }
+    }
+
+    /// Milestone M12: live inventory of a non-player reference (NPC/creature `actor_loot` or
+    /// container `container_contents`), lazily initialized from the loaded scene snapshot or the
+    /// ESM base record (`CNTO` rolled through `LVLI`).
+    pub fn ref_inventory_mut(&mut self, esm: &EsmIndex, ref_id: u32) -> Option<&mut Vec<InventoryItem>> {
+        if self.container_contents.contains_key(&ref_id) {
+            return self.container_contents.get_mut(&ref_id);
+        }
+        if self.actor_loot.contains_key(&ref_id) {
+            return self.actor_loot.get_mut(&ref_id);
+        }
+        let to_inv = |v: &[(u32, u32)]| v.iter().map(|&(f, c)| InventoryItem::new(f, c)).collect::<Vec<_>>();
+        if let Some(st) = self.world_snapshot.actors.get(&ref_id) {
+            let items = to_inv(&st.items);
+            return Some(self.actor_loot.entry(ref_id).or_insert(items));
+        }
+        if let Some(items) = self.world_snapshot.containers.get(&ref_id) {
+            let items = to_inv(items);
+            return Some(self.container_contents.entry(ref_id).or_insert(items));
+        }
+        let mut rng = ref_id.wrapping_mul(0x9E37_79B1) | 1;
+        let lvl = self.level.max(1);
+        if let Some(base) = esm
+            .persistent_actors
+            .get(&ref_id)
+            .map(|m| m.base_id)
+            .or_else(|| self.spawned_refs.get(&ref_id).copied())
+        {
+            let raw: Vec<(u32, i32)> = esm
+                .npcs
+                .get(&base)
+                .map(|n| n.item_counts.clone())
+                .or_else(|| esm.creatures.get(&base).map(|c| c.inventory.clone()))
+                .unwrap_or_default();
+            let mut out = Vec::new();
+            for (id, c) in raw {
+                esm.roll_leveled_items(id, c.max(1) as u32, lvl, &mut rng, &mut out);
+            }
+            return Some(self.actor_loot.entry(ref_id).or_insert(to_inv(&out)));
+        }
+        let cont_base = esm
+            .merchant_containers
+            .values()
+            .find(|(chest, _)| *chest == ref_id)
+            .map(|&(_, b)| b);
+        if let Some(cont) = cont_base.and_then(|b| esm.containers.get(&b)) {
+            let mut out = Vec::new();
+            for &(id, c) in &cont.items {
+                esm.roll_leveled_items(id, c.max(1) as u32, lvl, &mut rng, &mut out);
+            }
+            return Some(self.container_contents.entry(ref_id).or_insert(to_inv(&out)));
+        }
+        None
+    }
+
+    /// Count of `item_id` (or any member of an `FLST` `item_id`) held by a non-player reference.
+    pub fn ref_item_count(&mut self, esm: &EsmIndex, ref_id: u32, item_id: u32) -> u32 {
+        let list: Vec<u32> = esm
+            .form_lists
+            .get(&item_id)
+            .map(|fl| fl.entries.clone())
+            .unwrap_or_else(|| vec![item_id]);
+        self.ref_inventory_mut(esm, ref_id)
+            .map(|inv| inv.iter().filter(|it| list.contains(&it.form_id)).map(|it| it.count).sum())
+            .unwrap_or(0)
+    }
+
+    /// Equipped items of a non-player actor (`EquipItem` overrides, else its `CNTO` weapon).
+    pub fn ref_equipped(&self, ref_id: u32) -> Vec<u32> {
+        self.actor_equipped
+            .get(&ref_id)
+            .cloned()
+            .or_else(|| self.world_snapshot.actors.get(&ref_id).map(|s| s.equipped.clone()))
+            .unwrap_or_default()
+    }
+
+    /// Effective lock of a door/container: `Some` (with the `XLOC` key) when currently locked by
+    /// `REFR::XLOC` or a `Lock` script and not unlocked by `Unlock`/lockpicking/key.
+    pub fn effective_lock(
+        &self,
+        ref_id: u32,
+        xloc: Option<openbryo_formats::esm::LockData>,
+    ) -> Option<openbryo_formats::esm::LockData> {
+        let (level, locked) = self.lock_state(ref_id, xloc);
+        locked.then(|| openbryo_formats::esm::LockData {
+            level,
+            key_form_id: xloc.and_then(|l| l.key_form_id),
+            flags: xloc.map(|l| l.flags).unwrap_or(0),
+        })
+    }
+
+    /// Effective lock state `(level, locked)` of a door/container: `Unlock`/lockpicking clears it,
+    /// `Lock` (slot `0xFF04` = level + 1) sets it, otherwise the `REFR::XLOC` data applies.
+    pub fn lock_state(&self, ref_id: u32, xloc: Option<openbryo_formats::esm::LockData>) -> (u8, bool) {
+        let xl = xloc.map(|l| l.level).unwrap_or(0);
+        if self.unlocked_refs.contains(&ref_id) {
+            return (xl, false);
+        }
+        if let Some(&v) = self.script_locals.get(&(ref_id, 0xFF04)) {
+            if v >= 1.0 {
+                return (((v - 1.0).round().clamp(0.0, 255.0)) as u8, true);
+            }
+        }
+        (xl, xloc.map(|l| l.is_locked()).unwrap_or(false))
+    }
+
+    /// Deterministic per-epoch `GetRandomPercent` roll (`0..=99`) for `salt`.
+    pub fn random_percent_for(&self, salt: u32) -> f32 {
+        let mut x = self.rng_seed ^ self.rng_epoch.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ ((salt as u64) << 21);
+        x ^= x >> 33;
+        x = x.wrapping_mul(0xFF51_AFD7_ED55_8CCD);
+        x ^= x >> 33;
+        x = x.wrapping_mul(0xC4CE_B9FE_1A85_EC53);
+        x ^= x >> 33;
+        (x % 100) as f32
+    }
+
+    /// Seed for per-tick combat RNG (to-hit rolls), advancing with `rng_epoch`.
+    pub fn combat_rng_seed(&self) -> u64 {
+        (self.rng_seed ^ self.rng_epoch.wrapping_mul(0xD1B5_4A32_D192_ED03)).max(1)
+    }
+
+    /// Advance the deterministic gameplay RNG epoch (called once per director tick).
+    pub fn advance_rng_epoch(&mut self) {
+        self.rng_epoch = self.rng_epoch.wrapping_add(1);
     }
 
     /// Strip the recurring flag from `chal_id` (`RemoveRecurringFromChallenge` `0x126C`).
@@ -3829,11 +3790,11 @@ impl DialogueSession {
 
             let chosen = candidates
                 .iter()
-                .find(|(running, _, _, info)| *running && eval_conditions_with_esm(&info.conditions, &ctx, true, esm))
+                .find(|(running, _, _, info)| *running && eval_conditions_with_esm(&info.conditions, &ctx, esm))
                 .or_else(|| {
                     candidates
                         .iter()
-                        .find(|(_, _, _, info)| eval_conditions_with_esm(&info.conditions, &ctx, true, esm))
+                        .find(|(_, _, _, info)| eval_conditions_with_esm(&info.conditions, &ctx, esm))
                 })
                 .or_else(|| candidates.first())
                 .map(|(_, _, _, info)| *info);
@@ -4116,7 +4077,7 @@ impl DialogueSession {
                 .iter()
                 .find_map(|&fid| {
                     let info = db.infos.iter().find(|i| i.form_id == fid)?;
-                    if eval_conditions_with_esm(&info.conditions, &cond_ctx, true, esm) {
+                    if eval_conditions_with_esm(&info.conditions, &cond_ctx, esm) {
                         Some(info)
                     } else {
                         None
@@ -4298,7 +4259,7 @@ impl DialogueSession {
                     } else if !strict_ctda {
                         continue;
                     }
-                    let ok = eval_conditions_with_esm(&info.conditions, &ctx, true, esm);
+                    let ok = eval_conditions_with_esm(&info.conditions, &ctx, esm);
                     if strict_ctda && !ok {
                         continue;
                     }
@@ -4784,9 +4745,7 @@ pub fn evaluate_stealth(q: &StealthQuery<'_>) -> StealthEvaluation {
         if !rt.is_alive_active() {
             continue;
         }
-        let is_threat = rt.hostile
-            || actor.faction == FactionGroup::PowderGangers
-            || actor.faction == FactionGroup::Wildlife;
+        let is_threat = rt.hostile;
         let is_witness = !is_threat && !actor.is_creature;
         if !is_threat && !is_witness {
             continue;
@@ -5074,6 +5033,14 @@ pub struct ActorRuntime {
     pub dismembered_mask: u8,
     /// Two-layer skeletal animation mixer & ragdoll settling state (transient; not in `SaveData`).
     pub anim: crate::actors::ActorAnimState,
+    /// Milestone M12: remaining unconscious seconds (essential actors at `0` health, `SetUnconscious`).
+    pub unconscious_timer: f32,
+    /// Milestone M12: explicit combat target (`StartCombat`, being attacked, assault alarms).
+    pub combat_target: Option<u32>,
+    /// Milestone M12: remaining `ForceFlee` seconds.
+    pub flee_timer: f32,
+    /// Milestone M12: rounds fired since the last reload (`WEAP::DATA` clip size).
+    pub shots_fired: u16,
 }
 
 /// Lightweight render pose passed into `openbryo-gfx::Renderer` per actor.
@@ -5316,9 +5283,6 @@ impl ActorRuntime {
                 let is_dead = rpg.dead_actors.contains(&a.form_id) || a.initially_dead;
                 let fwd = a.transform.rotation.mul_vec3(Vec3::Y);
                 let yaw_rad = fwd.x.atan2(fwd.y);
-                let good_battle = rpg.gunfight_started && !rpg.gunfight_victory;
-                let evil_battle = rpg.evil_raid_started && !rpg.evil_raid_victory;
-                let any_battle = good_battle || evil_battle;
                 let comp_state = rpg.companions.get(a.form_id);
                 let is_teammate = comp_state.is_some()
                     || rpg.player_teammates.contains(&a.form_id)
@@ -5329,33 +5293,19 @@ impl ActorRuntime {
                         .unwrap_or(false);
                 let comp_waiting = comp_state.map(|c| c.stance_wait).unwrap_or(false);
                 let comp_unconscious = comp_state.map(|c| c.is_unconscious()).unwrap_or(false);
-                let active_role = match a.raid_role {
-                    ActorRaidRole::Normal => true,
-                    ActorRaidRole::RaidAttacker | ActorRaidRole::RaidDefender => any_battle,
-                    ActorRaidRole::CompanionFollower => {
-                        (rpg.sunny_following || is_teammate) && !any_battle
-                    }
-                };
                 let state = if is_dead {
                     ActorAiState::Dead
-                } else if !active_role || rpg.disabled_refs.contains(&a.form_id) {
+                } else if rpg.disabled_refs.contains(&a.form_id) {
                     ActorAiState::Inactive
                 } else if comp_unconscious || comp_waiting {
                     ActorAiState::Idle
-                } else if a.raid_role == ActorRaidRole::CompanionFollower || is_teammate {
+                } else if is_teammate {
                     ActorAiState::Follow
                 } else {
                     ActorAiState::Idle
                 };
-                let hostile = if is_dead || !active_role || is_teammate {
-                    false
-                } else if a.raid_role == ActorRaidRole::RaidAttacker {
-                    good_battle
-                } else if a.raid_role == ActorRaidRole::RaidDefender {
-                    evil_battle
-                } else {
-                    a.hostile_by_default
-                };
+                // Hostility is evaluated by the data-driven combat AI on its first tick.
+                let hostile = false;
                 let max_hp = comp_state.map(|c| c.max_hp).unwrap_or(a.max_hp);
                 let hp = if is_dead {
                     0.0
@@ -5390,11 +5340,7 @@ impl ActorRuntime {
                     hp,
                     max_hp,
                     hostile,
-                    following_player: ((a.raid_role == ActorRaidRole::CompanionFollower
-                        && active_role)
-                        || (is_teammate && !is_dead))
-                        && !comp_waiting
-                        && !comp_unconscious,
+                    following_player: is_teammate && !is_dead && !comp_waiting && !comp_unconscious,
                     state,
                     pos: a.transform.translation,
                     home_pos: a.transform.translation,
@@ -5446,6 +5392,10 @@ impl ActorRuntime {
                     sneaking: force_snk,
                     dismembered_mask: rpg.dismembered_actors.get(&a.form_id).copied().unwrap_or(0),
                     anim: crate::actors::ActorAnimState::with_initial_phase(a.phase),
+                    unconscious_timer: 0.0,
+                    combat_target: None,
+                    flee_timer: 0.0,
+                    shots_fired: 0,
                 };
                 if (scale_ov - 1.0).abs() > 1e-3 || saved_angles.is_some() {
                     rt.update_aabb(a);
@@ -5546,7 +5496,7 @@ impl ActorRuntime {
     }
 }
 
-/// Live 3D gunfire tracer event emitted by ranged NPCs (Powder Gangers & Goodsprings defenders).
+/// Live 3D gunfire tracer event emitted by ranged NPCs.
 #[derive(Clone, Copy, Debug)]
 pub struct TracerEvent {
     pub start: Vec3,
@@ -5556,16 +5506,30 @@ pub struct TracerEvent {
     pub hit_player: bool,
 }
 
+/// One NPC hit landed on the player (damage already DT-mitigated).
+#[derive(Clone, Copy, Debug)]
+pub struct PlayerHitEvent {
+    pub damage: f32,
+    pub limb: Limb,
+    pub attacker_idx: usize,
+    pub hit_point: Vec3,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct CombatTickEvents {
     pub player_damage_taken: f32,
     pub attacker_name: Option<String>,
     pub tracers: Vec<TracerEvent>,
+    /// `(actor_idx, ref, name)` of actors killed by NPC fire this tick.
     pub npc_kills: Vec<(usize, u32, String)>,
+    /// Milestone M12: per-hit player damage with the geometrically resolved limb.
+    pub player_hits: Vec<PlayerHitEvent>,
+    /// Milestone M12: `(actor_idx, ref)` of essential actors knocked unconscious this tick.
+    pub knocked_out: Vec<(usize, u32)>,
 }
 
-/// Advance all scene actors' combat/follow AI for one frame.
-/// Supports Companion Follow AI, Faction Allies vs Powder Gangers, and Ranged Gunfire with 3D tracers & LOS!
+/// Advance all scene actors' combat/follow AI for one frame without persistent game state
+/// (scratch `RpgState`; faction runtime / essential flags / kill XP are not persisted).
 pub fn step_actors_ai(
     dt: f32,
     player_foot_pos: Vec3,
@@ -5578,7 +5542,7 @@ pub fn step_actors_ai(
 }
 
 /// Extended combat AI step allowing `RadiantAiState` to take over follower NavMesh pathfinding
-/// (`steer_followers = false`) while preserving combat, aggro, and ranged tracers.
+/// (`steer_followers = false`). Uses a scratch `RpgState`.
 pub fn step_actors_ai_ex(
     dt: f32,
     player_foot_pos: Vec3,
@@ -5600,9 +5564,7 @@ pub fn step_actors_ai_ex(
     )
 }
 
-/// Full Layer-3 Combat AI step consulting real `FalloutNV.esm` `CSTY` Combat Style records
-/// (`strafe_mult`, `dodge_chance`, `lr_chance`, `ranged_mult`, `cover_search_radius`) and
-/// 6-limb crippled leg slowdown!
+/// Combat AI step consulting `esm` without persistent game state (scratch `RpgState`).
 #[allow(clippy::too_many_arguments)]
 pub fn step_actors_ai_with_esm(
     dt: f32,
@@ -5614,34 +5576,86 @@ pub fn step_actors_ai_with_esm(
     steer_followers: bool,
     esm: Option<&EsmIndex>,
 ) -> CombatTickEvents {
+    let mut scratch = RpgState::default();
+    step_actors_ai_rpg(
+        dt,
+        player_foot_pos,
+        player_dt,
+        actors,
+        runtimes,
+        collider,
+        steer_followers,
+        esm,
+        &mut scratch,
+    )
+}
+
+/// Legacy-pack fallback ranges (Pack v13..=v31 `.obidx` lacks `WEAP::DNAM[44..52]`).
+const LEGACY_PACK_RANGED_MIN: f32 = 340.0;
+const LEGACY_PACK_RANGED_MAX: f32 = 920.0;
+/// Base melee contact distance (units) multiplied by `WEAP::DNAM` reach.
+const MELEE_BASE_REACH: f32 = 125.0;
+/// Seconds between unarmed swings when no `WEAP` record backs the attack.
+const UNARMED_ATTACK_INTERVAL: f32 = 0.55;
+
+#[derive(Clone, Copy)]
+enum AiTarget {
+    Player,
+    Actor(usize),
+}
+
+/// Full data-driven combat AI step (Milestone M12).
+///
+/// - Hostility: [`crate::combat::CombatEnv`] (FACT `XNAM`, runtime `SetEnemy`/`SetAlly`, `SNAM` +
+///   runtime memberships, `pc_enemy_factions`, `AIDT` aggression/assistance) plus explicit
+///   `combat_target`s from `StartCombat`, assault alarms and retaliation.
+/// - Detection: the per-observer perception snapshot (`rpg.world_snapshot`) when present, else
+///   collider line of sight within `fSneakMaxDistance`.
+/// - Weapons: `WEAP::DATA` damage split over `DNAM` projectile count, skill `GMST` multiplier,
+///   spread cone from `fGunSpreadSkill*`, ranges `DNAM[44..52]`, refire from `DNAM` fire rates,
+///   reload after `DATA` clip size using `DNAM[92]`; to-hit is a real spread-perturbed ray against
+///   the collider and the target capsule / AABB.
+/// - Deaths go through [`crate::combat::apply_lethal`] (essential → unconscious, XP, `OnDeath`).
+#[allow(clippy::too_many_arguments)]
+pub fn step_actors_ai_rpg(
+    dt: f32,
+    player_foot_pos: Vec3,
+    player_dt: f32,
+    actors: &[ActorInstance],
+    runtimes: &mut [ActorRuntime],
+    collider: &SpatialCollider,
+    steer_followers: bool,
+    esm: Option<&EsmIndex>,
+    rpg: &mut RpgState,
+) -> CombatTickEvents {
+    use crate::combat::{gmst_f, CombatEnv};
     let dt = dt.clamp(0.0001, 0.05);
     let mut events = CombatTickEvents::default();
+    let mut env = CombatEnv::new(esm, rpg, actors);
 
-    const MELEE_AGGRO_RANGE: f32 = 900.0;
-    const MELEE_ATTACK_RANGE: f32 = 125.0;
-    const RANGED_ENGAGE_RANGE: f32 = 1350.0;
-    const RANGED_MIN_DIST: f32 = 340.0;
-    const RANGED_MAX_DIST: f32 = 920.0;
     const CHASE_SPEED: f32 = 175.0;
     const FOLLOW_SPACING: f32 = 185.0;
+    let detect_max = gmst_f(esm, "fSneakMaxDistance", 2500.0);
+    let abs_range_mult = gmst_f(esm, "fCombatCurrentWeaponAbsoluteMaxRangeMult", 1.25);
 
-    let snap: Vec<(Vec3, f32, FactionGroup, bool, bool)> = actors
-        .iter()
-        .zip(runtimes.iter())
-        .map(|(a, r)| {
+    let n = actors.len().min(runtimes.len());
+    let snap: Vec<(Vec3, f32, bool, Option<u32>, u32)> = (0..n)
+        .map(|i| {
             (
-                r.pos,
-                a.local_height,
-                a.faction,
-                r.is_alive_active(),
-                r.hostile,
+                runtimes[i].pos,
+                actors[i].local_height,
+                runtimes[i].is_alive_active() && runtimes[i].unconscious_timer <= 0.0,
+                runtimes[i].combat_target,
+                actors[i].form_id,
             )
         })
         .collect();
+    let idx_of = |r: u32| snap.iter().position(|s| s.4 == r);
 
-    let mut actor_damage_queue: Vec<(usize, f32)> = Vec::new();
+    // (target_idx, damage, attacker_idx, limb)
+    let mut actor_damage_queue: Vec<(usize, f32, usize, Limb)> = Vec::new();
 
-    for i in 0..actors.len().min(runtimes.len()) {
+    for i in 0..n {
         let actor = &actors[i];
         let rt = &mut runtimes[i];
 
@@ -5653,6 +5667,9 @@ pub fn step_actors_ai_with_esm(
         }
         if rt.attack_cooldown > 0.0 {
             rt.attack_cooldown = (rt.attack_cooldown - dt).max(0.0);
+        }
+        if rt.flee_timer > 0.0 {
+            rt.flee_timer = (rt.flee_timer - dt).max(0.0);
         }
         if rt.anim_group_timer > 0.0 {
             rt.anim_group_timer = (rt.anim_group_timer - dt).max(0.0);
@@ -5671,7 +5688,6 @@ pub fn step_actors_ai_with_esm(
             rt.target_head_pitch_rad = 0.0;
             rt.death_anim_time += dt;
             let mut moved = rt.step_knockback(dt, collider);
-            // Smoothly settle directional death collapse pose aligned with knockback impulse.
             let scale = if actor.skin_rig.is_none() { 1.0 } else { 0.32 };
             let tp = rt.death_target_pitch * scale;
             let tr = rt.death_target_roll * scale;
@@ -5695,62 +5711,101 @@ pub fn step_actors_ai_with_esm(
             continue;
         }
 
-        // Integrate physical knockback velocity & directional knockdown/get-up tumble cycle
         if rt.step_knockback(dt, collider) {
             rt.update_aabb(actor);
+        }
+        // Essential actors at 0 health stay down until the unconscious timer expires.
+        if rt.unconscious_timer > 0.0 {
+            rt.unconscious_timer = (rt.unconscious_timer - dt).max(0.0);
+            rt.state = ActorAiState::Idle;
+            if rt.unconscious_timer <= 0.0 {
+                rt.hp = rt.hp.max(rt.max_hp * crate::combat::ESSENTIAL_RECOVER_HEALTH_FRAC).max(1.0);
+                rt.knocked_timer = rt.knocked_timer.min(0.6);
+                rpg.script_locals.remove(&(actor.form_id, crate::combat::UNCONSCIOUS_SLOT));
+            }
+            continue;
         }
         if rt.knocked_timer > 0.0 {
             continue;
         }
 
-        #[derive(Clone, Copy)]
-        enum AiTarget {
-            Player(Vec3),
-            Actor(usize, Vec3, f32),
+        let profile = env.profile(i);
+        // ---- Target selection ----
+        let mut target: Option<AiTarget> = None;
+        if let Some(t) = rt.combat_target {
+            if t == crate::script::PLAYER_REF_ID {
+                target = Some(AiTarget::Player);
+            } else if let Some(j) = idx_of(t).filter(|&j| j != i && snap[j].2) {
+                target = Some(AiTarget::Actor(j));
+            } else {
+                rt.combat_target = None;
+            }
         }
-
-        let engage_range = if actor.has_ranged_weapon {
-            RANGED_ENGAGE_RANGE
-        } else {
-            MELEE_AGGRO_RANGE
-        };
-
-        let mut chosen_target: Option<(f32, AiTarget)> = None;
-
-        if rt.hostile {
+        let attacks_player = !profile.is_teammate && env.attacks_player(i);
+        if target.is_none() && attacks_player {
             let d = player_foot_pos.sub(rt.pos).length();
-            if d <= engage_range * 1.4 {
-                chosen_target = Some((d, AiTarget::Player(player_foot_pos)));
+            let detected = match env.detects_player.get(i).copied().flatten() {
+                Some(v) => v,
+                None => {
+                    d <= detect_max && {
+                        let eye = Vec3::new(rt.pos.x, rt.pos.y, rt.pos.z + (actor.local_height * 0.82).max(40.0));
+                        let peye = Vec3::new(player_foot_pos.x, player_foot_pos.y, player_foot_pos.z + 96.0);
+                        let dv = peye.sub(eye);
+                        let dl = dv.length().max(1.0);
+                        collider
+                            .raycast_distance(eye, dv.scale(1.0 / dl), (dl - 24.0).max(1.0))
+                            .map(|wd| wd >= dl - 26.0)
+                            .unwrap_or(true)
+                    }
+                }
+            };
+            if detected {
+                target = Some(AiTarget::Player);
             }
         }
-
-        let can_fight_factions = rt.hostile
-            || actor.faction == FactionGroup::PlayerAllies
-            || actor.raid_role == ActorRaidRole::RaidDefender
-            || actor.raid_role == ActorRaidRole::RaidAttacker
-            || rt.following_player;
-        if can_fight_factions && actor.faction != FactionGroup::Neutral {
-            for (j, &(other_pos, other_h, other_fac, other_alive, other_hostile)) in
-                snap.iter().enumerate()
-            {
-                if j == i || !other_alive {
+        if target.is_none() {
+            let mut best: Option<(f32, usize)> = None;
+            for j in 0..n {
+                if j == i || !snap[j].2 {
                     continue;
                 }
-                if !actor.faction.is_enemy_of(other_fac) {
+                let d = snap[j].0.sub(rt.pos).length();
+                if d > detect_max || best.map(|(bd, _)| d >= bd).unwrap_or(false) {
                     continue;
                 }
-                if !rt.hostile && !other_hostile {
-                    continue;
+                let engage = env.attacks_actor(i, j)
+                    // Assistance: defend allies/friends already fighting someone.
+                    || snap.iter().enumerate().any(|(k, s)| {
+                        k != i && s.2 && s.3 == Some(snap[j].4) && env.assists(i, k)
+                    })
+                    // Teammates fight whoever is in combat with the player.
+                    || (profile.is_teammate && snap[j].3 == Some(crate::script::PLAYER_REF_ID));
+                if engage {
+                    best = Some((d, j));
                 }
-                let d = other_pos.sub(rt.pos).length();
-                if d <= engage_range && chosen_target.map(|(bd, _)| d < bd).unwrap_or(true) {
-                    chosen_target = Some((d, AiTarget::Actor(j, other_pos, other_h)));
+            }
+            if let Some((_, j)) = best {
+                target = Some(AiTarget::Actor(j));
+            }
+            if target.is_none() && !profile.is_teammate {
+                // Assist allies who are fighting the player.
+                let helps = (0..n).any(|k| {
+                    k != i
+                        && snap[k].2
+                        && snap[k].3 == Some(crate::script::PLAYER_REF_ID)
+                        && snap[k].0.sub(rt.pos).length() <= detect_max
+                        && env.assists(i, k)
+                });
+                if helps {
+                    rt.combat_target = Some(crate::script::PLAYER_REF_ID);
+                    target = Some(AiTarget::Player);
                 }
             }
         }
+        rt.hostile = rt.combat_target == Some(crate::script::PLAYER_REF_ID) || attacks_player;
 
         let (cap_r, cap_h) = actor_capsule_dims(&actor.local_aabb, rt.scale_override, actor.is_creature);
-        let Some((target_dist, target)) = chosen_target else {
+        let Some(target) = target else {
             if rt.following_player {
                 if steer_followers {
                     let to_p = player_foot_pos.sub(rt.pos);
@@ -5777,57 +5832,99 @@ pub fn step_actors_ai_with_esm(
                         rt.state = ActorAiState::Idle;
                     }
                 }
-            } else if matches!(
-                rt.state,
-                ActorAiState::Chase | ActorAiState::Attack | ActorAiState::Follow
-            ) {
+            } else if matches!(rt.state, ActorAiState::Chase | ActorAiState::Attack | ActorAiState::Follow) {
                 rt.state = ActorAiState::Idle;
             }
             continue;
         };
 
-        let (target_pos, target_eye_z) = match target {
-            AiTarget::Player(p) => (p, p.z + 96.0),
-            AiTarget::Actor(_, p, h) => (p, p.z + (h * 0.65).max(40.0)),
+        let (target_pos, target_height, target_ref) = match target {
+            AiTarget::Player => (player_foot_pos, crate::physics::PLAYER_STAND_HEIGHT, crate::script::PLAYER_REF_ID),
+            AiTarget::Actor(j) => (snap[j].0, snap[j].1.max(40.0), snap[j].4),
         };
         let to_target = target_pos.sub(rt.pos);
         let horiz_dist = (to_target.x * to_target.x + to_target.y * to_target.y).sqrt();
+        let target_dist = to_target.length();
+        let fleeing = rt.flee_timer > 0.0;
 
         if horiz_dist > 1e-3 {
-            let desired_yaw = actor_facing_yaw_rad(to_target.x, to_target.y, actor.is_creature);
+            let (dx, dy) = if fleeing { (-to_target.x, -to_target.y) } else { (to_target.x, to_target.y) };
+            let desired_yaw = actor_facing_yaw_rad(dx, dy, actor.is_creature);
             let turn_rate = if actor.is_creature { 8.5 } else { 9.5 };
             rt.yaw_rad = slerp_yaw_rad(rt.yaw_rad, desired_yaw, dt * turn_rate);
         }
+        let leg_mult = if rt.limb_conditions[Limb::LeftLeg.index()] <= 0.0
+            || rt.limb_conditions[Limb::RightLeg.index()] <= 0.0
+        {
+            0.55
+        } else {
+            1.0
+        };
+        let speed_mult = env
+            .esm
+            .and_then(|e| e.actor_base_profile(actor.base_id))
+            .map(|p| (p.stats.speed_mult as f32 / 100.0).max(0.1))
+            .unwrap_or(1.0);
 
-        if actor.has_ranged_weapon && !actor.is_creature {
+        let move_step = |rt: &mut ActorRuntime, dir: Vec3, spd: f32| {
+            let mlen = dir.length();
+            if mlen <= 1e-3 {
+                return;
+            }
+            let step = spd * dt;
+            let nxt = Vec3::new(rt.pos.x + dir.x / mlen * step, rt.pos.y + dir.y / mlen * step, rt.pos.z);
+            let res = collider.resolve_capsule_horizontal(nxt, cap_r, cap_h, 28.0);
+            let gz = collider
+                .ground_height_below(res.x, res.y, rt.pos.z + 48.0, 240.0)
+                .map(|(z, _)| z)
+                .or_else(|| collider.terrain().sample(res.x, res.y))
+                .unwrap_or(rt.pos.z);
+            rt.pos = Vec3::new(res.x, res.y, gz);
+            rt.update_aabb(actor);
+        };
+
+        if fleeing {
+            rt.state = ActorAiState::Chase;
+            if horiz_dist > 1e-3 {
+                let away = Vec3::new(-to_target.x / horiz_dist, -to_target.y / horiz_dist, 0.0);
+                move_step(rt, away, CHASE_SPEED * leg_mult * speed_mult);
+            }
+            continue;
+        }
+
+        let weapon_id = actor.equipped_weapon_id.or_else(|| {
+            if actor.is_creature {
+                None
+            } else {
+                env.esm
+                    .and_then(|e| e.npcs.get(&actor.base_id).map(|n| (e, n)))
+                    .and_then(|(e, n)| crate::actors::resolve_npc_equipped_weapon(e, n))
+            }
+        });
+        let weapon = weapon_id.and_then(|w| env.esm.and_then(|e| e.weapons.get(&w)));
+        let ranged = weapon.map(|w| !w.is_melee()).unwrap_or(false);
+
+        if ranged {
+            let weap = weapon.expect("ranged implies weapon");
             let csty = rt
                 .combat_style_override
                 .and_then(|cid| esm.and_then(|e| e.combat_styles.get(&cid)))
                 .or_else(|| esm.and_then(|e| e.resolve_actor_combat_style(actor.base_id, actor.is_creature)));
-            let strafe_mult = csty
-                .map(|c| c.strafe_mult.clamp(0.25, 1.5))
-                .unwrap_or(0.55);
-            let dodge_pct = csty.map(|c| c.dodge_chance as f32).unwrap_or(25.0);
-            let ranged_bias = csty
-                .map(|c| c.ranged_mult.clamp(0.6, 1.5))
-                .unwrap_or(1.0);
-            let pref_min_dist = (RANGED_MIN_DIST * ranged_bias).clamp(260.0, 520.0);
-            let pref_max_dist = (RANGED_MAX_DIST * ranged_bias).clamp(720.0, 1280.0);
-            let leg_mult = if rt.limb_conditions[Limb::LeftLeg.index()] <= 0.0
-                || rt.limb_conditions[Limb::RightLeg.index()] <= 0.0
-            {
-                0.55
+            let strafe_mult = csty.map(|c| c.strafe_mult.max(0.0)).unwrap_or(0.0);
+            let (min_range, max_range) = if weap.combat.parsed && weap.combat.max_range > 0.0 {
+                (weap.combat.min_range, weap.combat.max_range)
             } else {
-                1.0
+                (LEGACY_PACK_RANGED_MIN, LEGACY_PACK_RANGED_MAX)
             };
+            let fire_range = max_range * abs_range_mult;
 
             let (mfx, mfy) = actor_forward_xy(rt.yaw_rad, actor.is_creature);
             let muzzle = Vec3::new(
                 rt.pos.x + mfx * 24.0,
                 rt.pos.y + mfy * 24.0,
-                rt.pos.z + (actor.local_height * 0.76).max(80.0),
+                rt.pos.z + (actor.local_height * 0.76).max(40.0),
             );
-            let aim_pt = Vec3::new(target_pos.x, target_pos.y, target_eye_z);
+            let aim_pt = Vec3::new(target_pos.x, target_pos.y, target_pos.z + target_height * 0.6);
             let shot_vec = aim_pt.sub(muzzle);
             let shot_dist = shot_vec.length().max(1.0);
             let shot_dir = shot_vec.scale(1.0 / shot_dist);
@@ -5837,165 +5934,194 @@ pub fn step_actors_ai_with_esm(
                 .unwrap_or(true);
 
             let mut move_dir = Vec3::ZERO;
-            if horiz_dist > pref_max_dist || !has_los {
+            if horiz_dist > max_range || !has_los {
                 if horiz_dist > 1e-3 {
                     move_dir = Vec3::new(to_target.x / horiz_dist, to_target.y / horiz_dist, 0.0);
                 }
                 rt.state = ActorAiState::Chase;
-            } else if horiz_dist < pref_min_dist {
+            } else if horiz_dist < min_range {
                 if horiz_dist > 1e-3 {
-                    // Backpedal + lateral evade scaled by `CSTY.strafe_mult`
-                    let rx = to_target.y / horiz_dist;
-                    let ry = -to_target.x / horiz_dist;
-                    move_dir = Vec3::new(
-                        -to_target.x / horiz_dist + rx * rt.strafe_dir * 0.35 * strafe_mult,
-                        -to_target.y / horiz_dist + ry * rt.strafe_dir * 0.35 * strafe_mult,
-                        0.0,
-                    );
+                    move_dir = Vec3::new(-to_target.x / horiz_dist, -to_target.y / horiz_dist, 0.0);
                 }
                 rt.state = ActorAiState::Attack;
             } else {
-                if horiz_dist > 1e-3 {
+                if horiz_dist > 1e-3 && strafe_mult > 0.0 {
                     let rx = to_target.y / horiz_dist;
                     let ry = -to_target.x / horiz_dist;
-                    let strafe_w = (0.45 * strafe_mult + (dodge_pct / 100.0) * 0.25).clamp(0.2, 1.0);
-                    move_dir = Vec3::new(rx * rt.strafe_dir * strafe_w, ry * rt.strafe_dir * strafe_w, 0.0);
+                    move_dir = Vec3::new(rx * rt.strafe_dir * strafe_mult, ry * rt.strafe_dir * strafe_mult, 0.0);
                 }
                 rt.state = ActorAiState::Attack;
             }
+            let spd = if rt.state == ActorAiState::Chase { CHASE_SPEED * 0.92 } else { CHASE_SPEED * 0.5 };
+            move_step(rt, move_dir, spd * leg_mult * speed_mult);
 
-            let spd = (if rt.state == ActorAiState::Chase {
-                CHASE_SPEED * 0.92
-            } else {
-                CHASE_SPEED * (0.42 + 0.18 * strafe_mult)
-            }) * leg_mult;
-            let mlen = move_dir.length();
-            if mlen > 1e-3 {
-                let step = spd * dt;
-                let nxt = Vec3::new(
-                    rt.pos.x + (move_dir.x / mlen) * step,
-                    rt.pos.y + (move_dir.y / mlen) * step,
-                    rt.pos.z,
-                );
-                let res = collider.resolve_capsule_horizontal(nxt, cap_r, cap_h, 28.0);
-                let gz = collider
-                    .ground_height_below(res.x, res.y, rt.pos.z + 48.0, 240.0)
-                    .map(|(z, _)| z)
-                    .or_else(|| collider.terrain().sample(res.x, res.y))
-                    .unwrap_or(rt.pos.z);
-                rt.pos = Vec3::new(res.x, res.y, gz);
-                rt.update_aabb(actor);
-            }
-
-            if has_los && target_dist <= RANGED_ENGAGE_RANGE && rt.attack_cooldown <= 0.0 {
+            if has_los && target_dist <= fire_range && rt.attack_cooldown <= 0.0 {
                 rt.state = ActorAiState::Attack;
                 rt.strafe_dir = -rt.strafe_dir;
-                let is_ally = actor.faction == FactionGroup::PlayerAllies;
-                let tracer_color = if is_ally {
-                    [1.0, 0.88, 0.38]
-                } else {
-                    [1.0, 0.36, 0.16]
-                };
-                match target {
-                    AiTarget::Player(_) => {
-                        let raw_dmg = if crate::identity::is_joe_cobb(&actor.edid, actor.base_id, &actor.name) {
-                            11.0
-                        } else {
-                            8.0
-                        };
-                        let dmg = compute_damage(raw_dmg, player_dt, false);
-                        events.player_damage_taken += dmg;
-                        events.attacker_name = Some(actor.name.clone());
-                        events.tracers.push(TracerEvent {
-                            start: muzzle,
-                            end: aim_pt,
-                            color: tracer_color,
-                            shooter_idx: i,
-                            hit_player: true,
-                        });
-                    }
-                    AiTarget::Actor(tgt_idx, _, _) => {
-                        let dmg = if is_ally { 16.0 } else { 7.0 };
-                        actor_damage_queue.push((tgt_idx, dmg));
-                        events.tracers.push(TracerEvent {
-                            start: muzzle,
-                            end: aim_pt,
-                            color: tracer_color,
-                            shooter_idx: i,
-                            hit_player: false,
-                        });
+                let arm_cond = rt.limb_conditions[Limb::LeftArm.index()].min(rt.limb_conditions[Limb::RightArm.index()]);
+                let spread = crate::combat::weapon_spread_deg(env.esm, weap, profile.weapon_skill, arm_cond);
+                let per_proj = crate::combat::npc_weapon_projectile_damage(env.esm, weap, &profile);
+                let pellets = weap.combat.projectile_count.max(1) as usize;
+                let mut tracer_end = aim_pt;
+                let mut any_hit = false;
+                for _ in 0..pellets {
+                    let (u1, u2) = (env.next_unit(), env.next_unit());
+                    let dir = crate::combat::perturb_dir(shot_dir, spread, u1, u2);
+                    let max_t = fire_range.max(shot_dist + 64.0);
+                    let wall = collider.raycast_distance(muzzle, dir, max_t).unwrap_or(max_t);
+                    let hit_t = match target {
+                        AiTarget::Player => crate::combat::ray_capsule(
+                            muzzle,
+                            dir,
+                            wall,
+                            player_foot_pos,
+                            crate::physics::PLAYER_RADIUS,
+                            crate::physics::PLAYER_STAND_HEIGHT,
+                        ),
+                        AiTarget::Actor(j) => {
+                            let tb = Aabb {
+                                min: Vec3::new(snap[j].0.x - 22.0, snap[j].0.y - 22.0, snap[j].0.z),
+                                max: Vec3::new(snap[j].0.x + 22.0, snap[j].0.y + 22.0, snap[j].0.z + snap[j].1.max(40.0)),
+                            };
+                            tb.intersects_ray(muzzle, dir, wall)
+                        }
+                    };
+                    match hit_t {
+                        Some(t) => {
+                            any_hit = true;
+                            let hp = muzzle.add(dir.scale(t));
+                            tracer_end = hp;
+                            match target {
+                                AiTarget::Player => {
+                                    let pa = Aabb {
+                                        min: Vec3::new(player_foot_pos.x - 22.0, player_foot_pos.y - 22.0, player_foot_pos.z),
+                                        max: Vec3::new(
+                                            player_foot_pos.x + 22.0,
+                                            player_foot_pos.y + 22.0,
+                                            player_foot_pos.z + crate::physics::PLAYER_STAND_HEIGHT,
+                                        ),
+                                    };
+                                    // Player assumed to face the shooter for left/right resolution.
+                                    let face_yaw = actor_facing_yaw_rad(-dir.x, -dir.y, false);
+                                    let limb = resolve_hit_limb(hp, pa, face_yaw, false);
+                                    let dmg = crate::combat::mitigate_dt(env.esm, per_proj, player_dt);
+                                    events.player_damage_taken += dmg;
+                                    events.attacker_name = Some(actor.name.clone());
+                                    events.player_hits.push(PlayerHitEvent { damage: dmg, limb, attacker_idx: i, hit_point: hp });
+                                }
+                                AiTarget::Actor(j) => {
+                                    let tb = runtimes_snapshot_aabb(snap[j].0, snap[j].1);
+                                    let limb = resolve_hit_limb(hp, tb, 0.0, false);
+                                    actor_damage_queue.push((j, per_proj, i, limb));
+                                }
+                            }
+                        }
+                        None => {
+                            tracer_end = muzzle.add(dir.scale(wall.min(fire_range)));
+                        }
                     }
                 }
-                rt.attack_cooldown = 1.15 + ((actor.phase.sin().abs()) * 0.55);
+                events.tracers.push(TracerEvent {
+                    start: muzzle,
+                    end: tracer_end,
+                    color: if profile.is_teammate { [1.0, 0.88, 0.38] } else { [1.0, 0.36, 0.16] },
+                    shooter_idx: i,
+                    hit_player: any_hit && matches!(target, AiTarget::Player),
+                });
+                let rt = &mut runtimes[i];
+                rt.shots_fired = rt.shots_fired.saturating_add(weap.combat.ammo_use.max(1) as u16);
+                let mut cd = weap.refire_interval_secs().unwrap_or_else(|| weap.fire_cooldown_secs());
+                if weap.clip_size > 0 && rt.shots_fired >= weap.clip_size as u16 {
+                    rt.shots_fired = 0;
+                    cd += weap.combat.anim_reload_time.max(0.0);
+                }
+                rt.attack_cooldown = cd.max(0.02);
             }
         } else {
-            if horiz_dist <= MELEE_ATTACK_RANGE && to_target.z.abs() < 120.0 {
+            let reach = MELEE_BASE_REACH * weapon.map(|w| w.reach.max(0.1)).unwrap_or(1.0)
+                + cap_r.max(0.0) * if actor.is_creature { 1.0 } else { 0.0 };
+            if horiz_dist <= reach && to_target.z.abs() < 120.0 {
                 rt.state = ActorAiState::Attack;
                 if rt.attack_cooldown <= 0.0 {
+                    let raw = if let Some(w) = weapon {
+                        crate::combat::npc_weapon_projectile_damage(env.esm, w, &profile)
+                    } else if actor.is_creature {
+                        actor.attack_damage
+                    } else {
+                        crate::combat::unarmed_damage(env.esm, profile.unarmed_skill)
+                    };
                     match target {
-                        AiTarget::Player(_) => {
-                            let dmg = compute_damage(actor.attack_damage, player_dt, false);
+                        AiTarget::Player => {
+                            let dmg = crate::combat::mitigate_dt(env.esm, raw, player_dt);
                             events.player_damage_taken += dmg;
                             events.attacker_name = Some(actor.name.clone());
+                            events.player_hits.push(PlayerHitEvent {
+                                damage: dmg,
+                                limb: Limb::Torso,
+                                attacker_idx: i,
+                                hit_point: Vec3::new(player_foot_pos.x, player_foot_pos.y, player_foot_pos.z + 70.0),
+                            });
                         }
-                        AiTarget::Actor(tgt_idx, _, _) => {
-                            actor_damage_queue.push((tgt_idx, actor.attack_damage.max(10.0)));
-                        }
+                        AiTarget::Actor(j) => actor_damage_queue.push((j, raw, i, Limb::Torso)),
                     }
-                    rt.attack_cooldown = 1.25;
+                    rt.attack_cooldown = weapon
+                        .and_then(|w| w.refire_interval_secs())
+                        .unwrap_or(UNARMED_ATTACK_INTERVAL);
                 }
             } else {
                 rt.state = ActorAiState::Chase;
-                let leg_mult = if rt.limb_conditions[Limb::LeftLeg.index()] <= 0.0
-                    || rt.limb_conditions[Limb::RightLeg.index()] <= 0.0
-                {
-                    0.55
-                } else {
-                    1.0
-                };
-                let step =
-                    (CHASE_SPEED * leg_mult * dt).min((horiz_dist - MELEE_ATTACK_RANGE * 0.75).max(0.0));
-                if step > 1e-3 && horiz_dist > 1e-3 {
-                    let nx = to_target.x / horiz_dist;
-                    let ny = to_target.y / horiz_dist;
-                    let nxt = Vec3::new(rt.pos.x + nx * step, rt.pos.y + ny * step, rt.pos.z);
-                    let res = collider.resolve_capsule_horizontal(nxt, cap_r, cap_h, 28.0);
-                    let gz = collider
-                        .ground_height_below(res.x, res.y, rt.pos.z + 48.0, 240.0)
-                        .map(|(z, _)| z)
-                        .or_else(|| collider.terrain().sample(res.x, res.y))
-                        .unwrap_or(rt.pos.z);
-                    rt.pos = Vec3::new(res.x, res.y, gz);
-                    rt.update_aabb(actor);
+                if horiz_dist > 1e-3 {
+                    let step_cap = (horiz_dist - reach * 0.75).max(0.0);
+                    let spd = (CHASE_SPEED * leg_mult * speed_mult).min(step_cap / dt);
+                    move_step(rt, Vec3::new(to_target.x / horiz_dist, to_target.y / horiz_dist, 0.0), spd);
                 }
             }
         }
+        let _ = target_ref;
     }
 
-    for (tgt_idx, raw_dmg) in actor_damage_queue {
-        if tgt_idx >= actors.len() || tgt_idx >= runtimes.len() {
+    for (tgt_idx, raw_dmg, attacker_idx, limb) in actor_damage_queue {
+        if tgt_idx >= n {
             continue;
         }
         let tgt_actor = &actors[tgt_idx];
+        let attacker_ref = actors[attacker_idx].form_id;
         let tgt_rt = &mut runtimes[tgt_idx];
-        if !tgt_rt.is_alive_active() {
+        if !tgt_rt.is_alive_active() || tgt_rt.unconscious_timer > 0.0 {
             continue;
         }
-        let dmg = compute_damage(raw_dmg, tgt_actor.dt, false);
+        let (part_mult, part_hpct) = match env.esm {
+            Some(e) => bptd_part_stats(e, tgt_actor.base_id, tgt_actor.is_creature, limb),
+            None => (1.0, 50.0),
+        };
+        let dmg = crate::combat::mitigate_dt(env.esm, raw_dmg, tgt_actor.dt) * part_mult;
+        let _ = apply_limb_damage(&mut tgt_rt.limb_conditions, limb, dmg, tgt_rt.max_hp, part_hpct, 1.0);
         tgt_rt.hp = (tgt_rt.hp - dmg).max(0.0);
         tgt_rt.hurt_flash = 1.0;
         tgt_rt.flinch_timer = 0.30;
+        // Retaliate against the attacker.
+        tgt_rt.combat_target = Some(attacker_ref);
         if tgt_rt.hp <= 0.0 {
-            tgt_rt.state = ActorAiState::Dead;
-            tgt_rt.hostile = false;
-            tgt_rt.death_anim_time = 0.0;
-            events
-                .npc_kills
-                .push((tgt_idx, tgt_actor.form_id, tgt_actor.name.clone()));
+            match crate::combat::apply_lethal(env.esm, rpg, tgt_actor, tgt_rt, attacker_ref) {
+                crate::combat::LethalOutcome::Killed(_) => {
+                    events.npc_kills.push((tgt_idx, tgt_actor.form_id, tgt_actor.name.clone()));
+                }
+                crate::combat::LethalOutcome::Unconscious => {
+                    events.knocked_out.push((tgt_idx, tgt_actor.form_id));
+                }
+                crate::combat::LethalOutcome::Ignored => {}
+            }
         }
     }
 
     events
+}
+
+fn runtimes_snapshot_aabb(foot: Vec3, height: f32) -> Aabb {
+    Aabb {
+        min: Vec3::new(foot.x - 22.0, foot.y - 22.0, foot.z),
+        max: Vec3::new(foot.x + 22.0, foot.y + 22.0, foot.z + height.max(40.0)),
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -6023,7 +6149,6 @@ pub enum ShotOutcome {
         bottle_ref_id: u32,
         hit_point: Vec3,
         toast: String,
-        all_shattered: bool,
     },
     Miss {
         end_point: Vec3,
@@ -6112,7 +6237,7 @@ pub fn fire_hitscan_shot_with_esm(
 
     let mut best_bottle: Option<(usize, f32)> = None;
     for (idx, b) in scene.target_bottles.iter().enumerate() {
-        if rpg.broken_bottles.contains(&b.form_id)
+        if rpg.destroyed_refs.contains(&b.form_id)
             || esm.is_some_and(|e| !rpg.is_ref_enabled(e, b.form_id))
         {
             continue;
@@ -6131,12 +6256,10 @@ pub fn fire_hitscan_shot_with_esm(
             let toast = rpg
                 .on_bottle_shattered(bottle.form_id)
                 .unwrap_or_else(|| "Bottle Shattered!".to_string());
-            let all_shattered = rpg.bottles_shot >= 3;
             return ShotOutcome::Bottle {
                 bottle_ref_id: bottle.form_id,
                 hit_point,
                 toast,
-                all_shattered,
             };
         }
     }
@@ -6183,6 +6306,8 @@ pub fn fire_hitscan_shot_with_esm(
     let dmg = base_body * part_mult * sneak_mult;
     let crippled_limb = apply_limb_damage(&mut rt.limb_conditions, limb, dmg, actor.max_hp, bptd_hpct, 1.0);
     rt.hp = (rt.hp - dmg).max(0.0);
+    // Being attacked makes the victim fight back against the player (FNV assault response).
+    rt.combat_target = Some(crate::script::PLAYER_REF_ID);
     rt.hostile = true;
     rt.hurt_flash = 1.0;
     rt.flinch_timer = 0.34;
@@ -6193,39 +6318,17 @@ pub fn fire_hitscan_shot_with_esm(
     let mut killed = false;
     let mut xp_awarded = 0;
     let mut level_up_toast = None;
-    let mut quest_toast = None;
+    let quest_toast = None;
     let mut dismemberment = DismemberOutcome::None;
 
-    if rt.hp <= 0.0 {
-        if rpg.companions.is_companion(actor.form_id) {
-            let knocked_out = rpg
-                .companions
-                .apply_damage(actor.form_id, dmg.max(rt.max_hp), rpg.is_hardcore);
-            if knocked_out {
-                rt.hp = 1.0;
-                rt.state = ActorAiState::Idle;
-                rt.hostile = false;
-                rt.following_player = false;
-            } else {
-                rt.state = ActorAiState::Dead;
-                rt.hostile = false;
-                rt.following_player = false;
-                rt.death_anim_time = 0.0;
+    if rt.hp <= 0.0 && rt.unconscious_timer <= 0.0 {
+        match crate::combat::apply_lethal(esm, rpg, actor, rt, crate::script::PLAYER_REF_ID) {
+            crate::combat::LethalOutcome::Killed(ev) => {
                 killed = true;
-                rpg.companions.dismiss(actor.form_id);
-                rpg.dead_actors.insert(actor.form_id);
-                rpg.record_actor_killer(actor.form_id, actor.base_id, crate::script::PLAYER_REF_ID);
+                xp_awarded = ev.xp_awarded;
+                level_up_toast = ev.level_up_toast;
             }
-        } else {
-            rt.state = ActorAiState::Dead;
-            rt.hostile = false;
-            rt.death_anim_time = 0.0;
-            killed = true;
-            rpg.dead_actors.insert(actor.form_id);
-            rpg.record_actor_killer(actor.form_id, actor.base_id, crate::script::PLAYER_REF_ID);
-            xp_awarded = 25;
-            level_up_toast = rpg.award_xp(xp_awarded);
-            quest_toast = rpg.on_actor_killed_ex(actor.base_id, &actor.edid, &actor.name);
+            crate::combat::LethalOutcome::Unconscious | crate::combat::LethalOutcome::Ignored => {}
         }
         if killed {
             if let Some(esm_ref) = esm {
@@ -6344,9 +6447,6 @@ pub fn sync_actor_list_enable_states(
     rpg: &RpgState,
     runtimes: &mut [ActorRuntime],
 ) {
-    let good_battle = rpg.gunfight_started && !rpg.gunfight_victory;
-    let evil_battle = rpg.evil_raid_started && !rpg.evil_raid_victory;
-    let any_battle = good_battle || evil_battle;
     for (a, rt) in actors.iter().zip(runtimes.iter_mut()) {
         if rt.state == ActorAiState::Dead || rpg.dead_actors.contains(&a.form_id) {
             continue;
@@ -6358,17 +6458,12 @@ pub fn sync_actor_list_enable_states(
                 .get(a.form_id)
                 .map(|p| p.is_following_player)
                 .unwrap_or(false);
-        let active_role = match a.raid_role {
-            ActorRaidRole::Normal => true,
-            ActorRaidRole::RaidAttacker | ActorRaidRole::RaidDefender => any_battle,
-            ActorRaidRole::CompanionFollower => (rpg.sunny_following || is_teammate) && !any_battle,
-        };
-        let enabled = active_role && rpg.is_ref_enabled(esm, a.form_id);
+        let enabled = rpg.is_ref_enabled(esm, a.form_id);
         if !enabled {
             rt.state = ActorAiState::Inactive;
             rt.hostile = false;
         } else if rt.state == ActorAiState::Inactive {
-            rt.state = if a.raid_role == ActorRaidRole::CompanionFollower || is_teammate {
+            rt.state = if is_teammate {
                 ActorAiState::Follow
             } else {
                 ActorAiState::Idle
@@ -6767,11 +6862,11 @@ mod tests {
         assert_eq!(wp.target_kind, WaypointTargetKind::Door);
         assert!((wp.distance_meters.unwrap() - 10.0).abs() < 0.2);
 
-        // Exterior discovery still works cleanly
+        // M12: entering a cell by name discovers nothing (discovery is map-marker proximity).
         assert!(rpg.discovered_fast_travel_targets().is_empty());
         let t2 = rpg.on_entered_cell("Goodsprings (-18,0)");
-        assert!(t2.is_some());
-        assert!(rpg.discovered_locations.contains("Goodsprings"));
+        assert!(t2.is_none());
+        assert!(!rpg.discovered_locations.contains("Goodsprings"));
     }
 
     #[test]
@@ -6827,15 +6922,8 @@ mod tests {
         assert_eq!(rpg.ap, rpg.max_ap);
         assert!(rpg.consume_equipped_shot(&esm));
 
-        // Exterior proximity discovery unlocks ONLY exterior landmarks (never unvisited interiors)
-        assert_eq!(
-            rpg.check_exterior_discoveries(true, GOODSPRINGS_SOURCE_POS),
-            None
-        );
-        assert_eq!(
-            rpg.check_exterior_discoveries(false, GOODSPRINGS_SOURCE_POS),
-            Some("Goodsprings Source")
-        );
+        // Fast travel lists only exterior landmarks discovered (by map-marker name).
+        rpg.discover_location("Goodsprings Source");
         let targets = rpg.discovered_fast_travel_targets();
         assert_eq!(targets.len(), 1);
         assert_eq!(targets[0].discovery_key, "Goodsprings Source");
@@ -6876,6 +6964,7 @@ mod tests {
                 crit_mult: 1.0,
                 mod_ids: [None; 3],
                 mod_effects: [(0, 0.0); 3], impact_data_set_id: None, first_person_model_id: None, reload_anim: 0, attack_anim: 255, fire_rate: 0.0, embedded_ammo: None,
+                combat: Default::default(),
             },
         );
         weapons.insert(
@@ -6906,6 +6995,7 @@ mod tests {
                 crit_mult: 1.0,
                 mod_ids: [None; 3],
                 mod_effects: [(0, 0.0); 3], impact_data_set_id: None, first_person_model_id: None, reload_anim: 0, attack_anim: 255, fire_rate: 0.0, embedded_ammo: None,
+                combat: Default::default(),
             },
         );
         let mut alchs = HashMap::new();
@@ -7078,80 +7168,58 @@ mod tests {
     fn stealth_states_sneak_crit_ranged_allies_and_ghost_town_gunfight_chain() {
         use crate::scene::{CameraSpawn, SceneStats};
 
-        let make_actor = |fid: u32, name: &str, pos: Vec3, faction: FactionGroup, hostile: bool| {
-            ActorInstance {
-                form_id: fid,
-                base_id: fid,
-                race_id: None,
-                name: name.into(),
-                edid: name.into(),
-                is_creature: false,
-                is_female: false,
-                services: 0,
-                max_hp: 80.0,
-                attack_damage: 10.0,
-                dt: 0.0,
-                hostile_by_default: hostile,
-                faction,
-                has_ranged_weapon: true, equipped_weapon_id: None, initially_dead: false,
-                raid_role: ActorRaidRole::Normal,
-                loot_items: Vec::new(),
-                transform: Transform {
-                    translation: pos,
-                    rotation: Mat3::IDENTITY,
-                    scale: 1.0,
-                },
-                local_aabb: Aabb {
-                    min: Vec3::new(-20.0, -20.0, 0.0),
-                    max: Vec3::new(20.0, 20.0, 120.0),
-                },
-                local_height: 120.0,
-                aabb: Aabb {
-                    min: pos.add(Vec3::new(-20.0, -20.0, 0.0)),
-                    max: pos.add(Vec3::new(20.0, 20.0, 120.0)),
-                },
-                triangle_count: 0,
-                phase: 0.0,
-                batches: Vec::new(),
-                skin_rig: None,
-            }
-        };
-
+        use crate::combat::test_support as ts;
+        let esm = ts::esm_with(vec![
+            ts::npc(1, &[ts::FAC_PG], 1, false, Some(ts::WEAP_PISTOL)),
+            ts::npc(2, &[ts::FAC_TOWN], 1, false, Some(ts::WEAP_PISTOL)),
+        ]);
         let collider = SpatialCollider::default();
         let actors = vec![
-            make_actor(1, "Joe Cobb", Vec3::new(0.0, 700.0, 0.0), FactionGroup::PowderGangers, true),
-            make_actor(2, "Sunny Smiles", Vec3::new(40.0, 120.0, 0.0), FactionGroup::PlayerAllies, false),
+            ts::actor(1, Vec3::new(0.0, 700.0, 0.0), Some(ts::WEAP_PISTOL)),
+            ts::actor(2, Vec3::new(40.0, 120.0, 0.0), Some(ts::WEAP_PISTOL)),
         ];
         let rpg0 = RpgState::default();
         let mut runtimes = ActorRuntime::from_scene_actors(&actors, &rpg0);
+        // Observer 0 is treated as hostile for the stealth checks below.
+        runtimes[0].hostile = true;
 
         // Standing -> Standing
         assert_eq!(
             compute_stealth_state(false, Vec3::ZERO, Vec3::new(0.0, 0.0, 96.0), 50, &actors, &runtimes, &collider),
             StealthState::Standing
         );
-        // Crouching far behind Joe Cobb with high Sneak -> Hidden
-        runtimes[0].yaw_rad = actor_facing_yaw_rad(0.0, 1.0, false); // facing +Y away from player at (0,0)
-        runtimes[1].yaw_rad = actor_facing_yaw_rad(0.0, 1.0, false); // Sunny also faces +Y away from player
+        // Crouching far behind the hostile observer with high Sneak -> Hidden
+        runtimes[0].yaw_rad = actor_facing_yaw_rad(0.0, 1.0, false);
+        runtimes[1].yaw_rad = actor_facing_yaw_rad(0.0, 1.0, false);
         assert_eq!(
             compute_stealth_state(true, Vec3::ZERO, Vec3::new(0.0, 0.0, 64.0), 80, &actors, &runtimes, &collider),
             StealthState::Hidden
         );
-        // Crouching right in front of Joe Cobb facing us -> Danger
-        runtimes[0].yaw_rad = actor_facing_yaw_rad(0.0, -1.0, false); // facing -Y toward player
+        // Crouching right in front of the hostile observer facing us -> Danger
+        runtimes[0].yaw_rad = actor_facing_yaw_rad(0.0, -1.0, false);
         assert_eq!(
             compute_stealth_state(true, Vec3::new(0.0, 560.0, 0.0), Vec3::new(0.0, 560.0, 64.0), 15, &actors, &runtimes, &collider),
             StealthState::Danger
         );
 
-        // Ranged Gunfire AI: Sunny Smiles (PlayerAllies) actively shoots hostile Joe Cobb (PowderGangers)!
+        // Data-driven ranged combat: the town NPC (FACT town -> PG = Enemy, AIDT aggressive) fires the
+        // WEAP-backed pistol at the Powder Ganger; damage comes from WEAP DATA x skill GMST.
         runtimes[1].attack_cooldown = 0.0;
-        let ev = step_actors_ai(0.03, Vec3::new(0.0, -500.0, 0.0), 0.0, &actors, &mut runtimes, &collider);
-        assert!(
-            ev.tracers.iter().any(|t| t.shooter_idx == 1 && !t.hit_player),
-            "Sunny Smiles ally should emit ranged tracer against Joe Cobb"
-        );
-        assert!(runtimes[0].hp < 80.0, "Joe Cobb should take damage from allied gunfire");
+        let mut rpg_ai = RpgState::default();
+        let mut hp_before = runtimes[0].hp;
+        let mut fired = false;
+        for _ in 0..30 {
+            let ev = step_actors_ai_rpg(0.03, Vec3::new(0.0, -2500.0, 0.0), 0.0, &actors, &mut runtimes, &collider, true, Some(&esm), &mut rpg_ai);
+            fired |= ev.tracers.iter().any(|t| t.shooter_idx == 1 && !t.hit_player);
+            if runtimes[0].hp < hp_before {
+                break;
+            }
+            hp_before = runtimes[0].hp;
+        }
+        assert!(fired, "town NPC should emit a ranged tracer against the enemy-faction NPC");
+        assert!(runtimes[0].hp < 80.0, "enemy-faction NPC should take damage from WEAP-driven gunfire");
+        assert!(runtimes[0].hostile, "PG faction (XNAM Enemy to PlayerFaction) + aggression 1 => hostile");
+        assert!(!runtimes[1].hostile, "town faction (XNAM Ally to PlayerFaction) must not be hostile");
 
         // 2x Sneak Attack Critical doubles hitscan damage cleanly
         let scene = Scene {
@@ -7329,10 +7397,7 @@ mod tests {
             max_hp: 100.0,
             attack_damage: 8.0,
             dt: 0.0,
-            hostile_by_default: false,
-            faction: FactionGroup::Neutral,
             has_ranged_weapon: false, equipped_weapon_id: None, initially_dead: false,
-            raid_role: ActorRaidRole::Normal,
             loot_items: Vec::new(),
             transform: Transform {
                 translation: Vec3::new(0.0, 200.0, 0.0),
@@ -7479,6 +7544,7 @@ mod tests {
                 script_id: None,
                 combat_style_id: None, class_id: None, starts_dead: false, repair_skill: 0,
                 fggs: None, fgga: None, fgts: None,
+                stats: Default::default(),
             },
         );
         npcs.insert(
@@ -7508,6 +7574,7 @@ mod tests {
                 script_id: None,
                 combat_style_id: None, class_id: None, starts_dead: false, repair_skill: 0,
                 fggs: None, fgga: None, fgts: None,
+                stats: Default::default(),
             },
         );
         let mut creatures = HashMap::new();
@@ -7533,6 +7600,7 @@ mod tests {
                 script_id: None,
                 combat_style_id: None,
                 body_part_data_id: None, kffz: Vec::new(), cscr: None, starts_dead: false,
+                stats: Default::default(),
             },
         );
         let mut containers = HashMap::new();
@@ -7655,7 +7723,7 @@ mod tests {
 
     #[test]
     fn combat_ai_turns_smoothly_via_slerp_instead_of_snapping() {
-        use crate::actors::{ActorInstance, ActorRaidRole};
+        use crate::actors::ActorInstance;
         use crate::physics::SpatialCollider;
         use openbryo_formats::math::{Aabb, Transform};
 
@@ -7671,10 +7739,7 @@ mod tests {
             max_hp: 60.0,
             attack_damage: 8.0,
             dt: 0.0,
-            hostile_by_default: true,
-            faction: FactionGroup::PowderGangers,
             has_ranged_weapon: false,
-            raid_role: ActorRaidRole::Normal,
             loot_items: Vec::new(),
             transform: Transform::IDENTITY,
             local_aabb: Aabb {
@@ -7697,6 +7762,8 @@ mod tests {
         let mut rts = ActorRuntime::from_scene_actors(std::slice::from_ref(&actor), &rpg);
         // Facing +Y (yaw = 0); player stands directly behind at (0, -240, 0) -> desired yaw = PI.
         rts[0].yaw_rad = 0.0;
+        // Scripted `StartCombat player` target (no faction data in this synthetic actor).
+        rts[0].combat_target = Some(crate::script::PLAYER_REF_ID);
         let collider = SpatialCollider::default();
         let dt = 0.05f32;
         let _ = step_actors_ai(

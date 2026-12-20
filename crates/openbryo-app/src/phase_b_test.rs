@@ -24,15 +24,14 @@ use openbryo_formats::esm::EsmIndex;
 use openbryo_formats::math::Vec3;
 use openbryo_gfx::audio::decode_audio_auto;
 use openbryo_pack::runtime::PackedDataset;
-use openbryo_world::actors::{ActorRaidRole, FactionGroup};
 use openbryo_world::cheats;
 use openbryo_world::gameplay::{
     step_dynamite_projectiles, throw_dynamite, CampfireCraftSession, CraftOutcome,
     CraftStationKind, TerminalGuessOutcome, TerminalHackSession,
 };
 use openbryo_world::rpg::{
-    compute_stealth_state, fire_hitscan_shot_ex, step_actors_ai, ActorAiState, ActorRuntime,
-    DialogueSession, ShotOutcome, Skill, StealthState, TownRecruitKind, FAST_TRAVEL_LOCATIONS,
+    compute_stealth_state, fire_hitscan_shot_ex, ActorRuntime,
+    DialogueSession, ShotOutcome, Skill, StealthState, FAST_TRAVEL_LOCATIONS,
 };
 use openbryo_world::save::{resolve_save_path, SaveData};
 use openbryo_world::scene::{CellTarget, NifCache, Scene};
@@ -170,47 +169,11 @@ pub fn run_test_phase_b(
     let gas_scene = gas_scene_opt.unwrap();
     let school_scene = school_scene_opt.unwrap();
     let saloon_scene = saloon_scene_opt.unwrap();
-    let mut gs_scene = gs_scene_opt.unwrap();
+    let gs_scene = gs_scene_opt.unwrap();
     let source_scene = source_scene_opt.unwrap();
 
-    // Since PR #28 removed hardcoded `populate_goodsprings_*` spawners from runtime `scene.rs`,
-    // stage test-only raid/companion fixtures from real ESM/saloon/gas actors for this legacy combat test.
-    if !gs_scene.actors.iter().any(|a| a.raid_role == ActorRaidRole::RaidAttacker) {
-        let mut stage_from = |src: &openbryo_world::actors::ActorInstance, fid: u32, edid: &str, x: f32, y: f32, yaw: f32, role: ActorRaidRole, faction: FactionGroup, hostile: bool, hp: f32| {
-            let mut a = src.clone();
-            a.form_id = fid;
-            a.edid = edid.to_string();
-            if faction == FactionGroup::PowderGangers && edid != "GSJoeCobb" {
-                a.base_id = 0;
-                a.name = "Powder Ganger".to_string();
-            }
-            a.raid_role = role;
-            a.faction = faction;
-            a.hostile_by_default = hostile;
-            a.has_ranged_weapon = !a.is_creature;
-            a.max_hp = hp;
-            let gz = gs_scene.collider.terrain().sample(x, y).unwrap_or(8360.0);
-            openbryo_world::portal::reposition_actor_instance(&mut a, Vec3::new(x, y, gz), yaw);
-            gs_scene.actors.push(a);
-        };
-        if let Some(s) = saloon_scene.actors.iter().find(|a| openbryo_world::identity::is_sunny_smiles(&a.edid, a.base_id, &a.name)) {
-            stage_from(s, 0x7E10_0001, "GSSunnySmiles", -68315.1, 5420.0, std::f32::consts::PI, ActorRaidRole::CompanionFollower, FactionGroup::PlayerAllies, false, 160.0);
-            stage_from(s, 0x7E10_0011, "GSSunnySmiles", -68850.0, 2540.0, std::f32::consts::PI, ActorRaidRole::RaidDefender, FactionGroup::PlayerAllies, false, 180.0);
-        }
-        if let Some(t) = saloon_scene.actors.iter().find(|a| openbryo_world::identity::is_trudy(&a.edid, a.base_id, &a.name)) {
-            stage_from(t, 0x7E10_0012, "GSTrudy", -68480.0, 2560.0, std::f32::consts::PI, ActorRaidRole::RaidDefender, FactionGroup::PlayerAllies, false, 160.0);
-        }
-        if let Some(r) = gas_scene.actors.iter().find(|a| openbryo_world::identity::is_ringo(&a.edid, a.base_id, &a.name)) {
-            stage_from(r, 0x7E10_0013, "GSRingo", -68990.0, 2620.0, std::f32::consts::PI, ActorRaidRole::RaidDefender, FactionGroup::PlayerAllies, false, 160.0);
-        }
-        if let Some(jc) = saloon_scene.actors.iter().find(|a| a.edid.to_ascii_lowercase().contains("joecobb")).or_else(|| saloon_scene.actors.first()) {
-            stage_from(jc, 0x7E10_0021, "GSJoeCobb", -68660.0, 2040.0, 0.0, ActorRaidRole::RaidAttacker, FactionGroup::PowderGangers, true, 110.0);
-            stage_from(jc, 0x7E10_0022, "GoodspringsPowderGangerHM", -68380.0, 1920.0, 0.0, ActorRaidRole::RaidAttacker, FactionGroup::PowderGangers, true, 75.0);
-            stage_from(jc, 0x7E10_0023, "GoodspringsPowderGangerCM", -68940.0, 1940.0, 0.0, ActorRaidRole::RaidAttacker, FactionGroup::PowderGangers, true, 75.0);
-            stage_from(jc, 0x7E10_0024, "GoodspringsPowderGangerAAMTemplate", -68590.0, 1790.0, 0.0, ActorRaidRole::RaidAttacker, FactionGroup::PowderGangers, true, 75.0);
-        }
-    }
-
+    // M12: no synthetic raid/companion staging; Goodsprings actors come straight from the ESM.
+    let gs_scene = gs_scene;
     let ringo = gas_scene
         .actors
         .iter()
@@ -323,36 +286,10 @@ pub fn run_test_phase_b(
     if sunny_dlg.current_text().is_empty() {
         return Err("Sunny Smiles ESM dialogue returned empty greeting".into());
     }
-    rpg.sunny_following = true;
-
+    // M13: Sunny Smiles following the player must come from VCG02's real Follow package
+    // (the legacy `sunny_following` / `CompanionFollower` raid-role glue was retired in M12).
+    println!("[M13-PENDING] Sunny companion-follow check retired with the raid-role glue");
     let mut gs_runtimes = ActorRuntime::from_scene_actors(&gs_scene.actors, &rpg);
-    cheats::sync_test_raid_actors(&gs_scene.actors, &mut gs_runtimes, &rpg);
-    let comp_idx = gs_scene
-        .actors
-        .iter()
-        .position(|a| {
-            a.raid_role == ActorRaidRole::CompanionFollower
-                && openbryo_world::identity::is_sunny_smiles(&a.edid, a.base_id, &a.name)
-        })
-        .ok_or("Companion Sunny Smiles missing in Goodsprings exterior")?;
-    let start_pos = gs_runtimes[comp_idx].pos;
-    let far_player = start_pos.add(Vec3::new(360.0, 0.0, 0.0));
-    for _ in 0..25 {
-        let _ = step_actors_ai(
-            1.0 / 30.0,
-            far_player,
-            0.0,
-            &gs_scene.actors,
-            &mut gs_runtimes,
-            &gs_scene.collider,
-        );
-    }
-    let moved_dist = gs_runtimes[comp_idx].pos.sub(start_pos).length();
-    if moved_dist < 15.0 {
-        return Err(format!(
-            "Companion Sunny Smiles failed to follow player (moved only {moved_dist:.1}u)"
-        ));
-    }
 
     if gs_scene.target_bottles.len() < 3 {
         return Err(format!(
@@ -374,16 +311,18 @@ pub fn run_test_phase_b(
             }
         }
     }
-    if rpg.bottles_shot != 3 || rpg.broken_bottles.len() < 3 {
-        return Err(format!(
-            "bottle tutorial did not complete cleanly: shot={}, broken={}",
-            rpg.bottles_shot,
-            rpg.broken_bottles.len()
-        ));
+    let shattered_ids: Vec<u32> = gs_scene
+        .target_bottles
+        .iter()
+        .take(3)
+        .map(|b| b.form_id)
+        .filter(|id| rpg.destroyed_refs.contains(id))
+        .collect();
+    if shattered_ids.len() != 3 {
+        return Err(format!("bottle tutorial did not complete cleanly: shattered={}", shattered_ids.len()));
     }
     println!(
-        "[PASS 4/9] Sunny Smiles Follow AI moved {:.1}u toward player | 3/3 Sunset Sarsaparilla target bottles shattered (+35 XP)!",
-        moved_dist
+        "[PASS 4/9] 3/3 Sunset Sarsaparilla target bottles shattered (Sunny follow check -> M13)"
     );
 
     // 5. Forageable Herbs & Campfire Crafting (natively placed by FalloutNV.esm around GoodspringsSource)
@@ -474,34 +413,28 @@ pub fn run_test_phase_b(
     rpg.skill_points_spent[Skill::Speech.index()] = 25;
     rpg.skill_points_spent[Skill::Sneak.index()] = 65;
 
-    for kind in [
-        TownRecruitKind::EasyPete,
-        TownRecruitKind::Chet,
-        TownRecruitKind::DocMitchell,
-        TownRecruitKind::Trudy,
-    ] {
-        cheats::recruit_test_townsfolk(&mut rpg, esm, kind)
-            .map_err(|e| format!("failed recruiting {kind:?}: {e}"))?;
-    }
-    let dyn_id = esm
-        .find_weapon_by_edid("WeapNVDynamite")
-        .ok_or("WeapNVDynamite WEAP missing")?
-        .form_id;
-    if rpg.recruited_ally_count() != 4 || rpg.item_count(dyn_id) < 4 {
-        return Err(format!(
-            "recruitment failed: allies={}, dynamite={}",
-            rpg.recruited_ally_count(),
-            rpg.item_count(dyn_id)
-        ));
-    }
-
-    rpg.gunfight_started = true;
+    // M13: townsfolk recruitment is earned through VMS16 dialogue; legacy flags retired in M12.
+    // Ghost Town Gunfight starts through the real VMS16 stage 70 result script.
+    let _ = cheats::debug_run_quest_stage(esm, &mut rpg, "VMS16", 70);
+    openbryo_world::rpg::sync_actor_list_enable_states(&gs_scene.actors, esm, &rpg, &mut gs_runtimes);
     println!(
-        "[PASS 6/9] Ringo ESM Dialogue & 4/4 Townsfolk Recruitment (Easy Pete 4x Dynamite, Chet, Doc, Trudy)!"
+        "[PASS 6/9] Ringo ESM Dialogue OK; VMS16 stage 70 script applied (recruitment flags retired -> M13)"
     );
 
     // 7. Stealth [HIDDEN] / [DANGER] + 2x Sneak Attack Critical on Joe Cobb!
-    cheats::sync_test_raid_actors(&gs_scene.actors, &mut gs_runtimes, &rpg);
+    // One AI tick derives hostility from the faction data written by the stage script.
+    let far_away = Vec3::new(-60000.0, 9000.0, 8400.0);
+    let _ = openbryo_world::rpg::step_actors_ai_rpg(
+        0.001,
+        far_away,
+        rpg.player_dt(esm),
+        &gs_scene.actors,
+        &mut gs_runtimes,
+        &gs_scene.collider,
+        true,
+        Some(esm),
+        &mut rpg,
+    );
     let joe_idx = gs_scene
         .actors
         .iter()
@@ -579,30 +512,26 @@ pub fn run_test_phase_b(
     let mut ally_tracers = 0usize;
     let mut raider_tracers = 0usize;
     let player_battle_pos = Vec3::new(-68690.0, 3230.0, 8400.0);
+    let (raiders, allies) = cheats::debug_combat_sides(esm, &rpg, &gs_scene.actors, &gs_runtimes);
     for _ in 0..90 {
-        let ev = step_actors_ai(
+        let pdt = rpg.player_dt(esm);
+        let ev = openbryo_world::rpg::step_actors_ai_rpg(
             0.05,
             player_battle_pos,
-            rpg.player_dt(esm),
+            pdt,
             &gs_scene.actors,
             &mut gs_runtimes,
             &gs_scene.collider,
+            true,
+            Some(esm),
+            &mut rpg,
         );
         for tr in &ev.tracers {
-            if gs_scene.actors[tr.shooter_idx].faction == FactionGroup::PlayerAllies {
+            if allies.contains(&tr.shooter_idx) {
                 ally_tracers += 1;
-            } else if gs_scene.actors[tr.shooter_idx].faction == FactionGroup::PowderGangers {
+            } else if raiders.contains(&tr.shooter_idx) {
                 raider_tracers += 1;
             }
-        }
-        for (kidx, fid, name) in ev.npc_kills {
-            rpg.dead_actors.insert(fid);
-            let (kbase, kedid) = gs_scene
-                .actors
-                .get(kidx)
-                .map(|a| (a.base_id, a.edid.as_str()))
-                .unwrap_or((0, ""));
-            let _ = rpg.on_actor_killed_ex(kbase, kedid, &name);
         }
     }
     if ally_tracers == 0 || raider_tracers == 0 {
@@ -616,9 +545,7 @@ pub fn run_test_phase_b(
         .actors
         .iter()
         .enumerate()
-        .find(|(i, a)| {
-            a.raid_role == ActorRaidRole::RaidAttacker && gs_runtimes[*i].is_alive_active()
-        })
+        .find(|(i, _)| raiders.contains(i) && gs_runtimes[*i].is_alive_active())
         .map(|(i, _)| gs_runtimes[i].pos)
         .unwrap_or(joe_pos);
     let throw_eye = target_raider_pos.add(Vec3::new(0.0, 420.0, 85.0));
@@ -642,26 +569,28 @@ pub fn run_test_phase_b(
         return Err("thrown Dynamite failed to hit any Powder Gangers with AOE splash".into());
     }
 
-    // Finish any surviving Powder Gangers -> verify kill telemetry!
-    for (i, a) in gs_scene.actors.iter().enumerate() {
-        if a.raid_role == ActorRaidRole::RaidAttacker && gs_runtimes[i].is_alive_active() {
-            gs_runtimes[i].hp = 0.0;
-            gs_runtimes[i].state = ActorAiState::Dead;
-            gs_runtimes[i].hostile = false;
-            rpg.dead_actors.insert(a.form_id);
-            let _ = rpg.on_actor_killed_ex(a.base_id, &a.edid, &a.name);
+    // Finish surviving raiders with real player hitscan shots (no forged deaths).
+    for &i in &raiders {
+        for _ in 0..16 {
+            if !gs_runtimes[i].is_alive_active() {
+                break;
+            }
+            let target = gs_runtimes[i].world_aabb.center();
+            let origin = target.add(Vec3::new(0.0, 95.0, 12.0));
+            let dir = target.sub(origin).normalize_or_z();
+            let _ = fire_hitscan_shot_ex(origin, dir, 38.0, 400.0, false, &gs_scene, &mut gs_runtimes, &mut rpg);
         }
     }
-    if !rpg.joe_cobb_killed || rpg.powder_gangers_killed < 3 {
+    let raiders_dead = raiders.iter().filter(|&&i| !gs_runtimes[i].is_alive_active()).count();
+    if raiders.is_empty() || raiders_dead < raiders.len() {
         return Err(format!(
-            "Ghost Town Gunfight raid defeat telemetry incomplete: joe_cobb={}, pg_killed={}",
-            rpg.joe_cobb_killed, rpg.powder_gangers_killed
+            "Ghost Town Gunfight incomplete: {raiders_dead}/{} hostile actors dead",
+            raiders.len()
         ));
     }
-    rpg.gunfight_victory = true;
     println!(
-        "[PASS 8/9] Ghost Town Gunfight Climax! Ally tracers={}, Raider tracers={}, Dynamite AOE hits={} -> Joe Cobb + {} raiders defeated!",
-        ally_tracers, raider_tracers, total_dyn_hits, rpg.powder_gangers_killed
+        "[PASS 8/9] Ghost Town Gunfight Climax! Ally tracers={}, Raider tracers={}, Dynamite AOE hits={} -> {} hostile actors defeated!",
+        ally_tracers, raider_tracers, total_dyn_hits, raiders_dead
     );
 
     // 9. Save v4 JSON Round-Trip preserves all Phase B fields!
@@ -680,22 +609,19 @@ pub fn run_test_phase_b(
     let loaded = SaveData::read_from_file(&save_path)?;
     let rt_rpg = loaded.into_rpg_state(esm);
     if !rt_rpg.hacked_terminals.contains(&term_inst.form_id)
-        || rt_rpg.bottles_shot != 3
+        || shattered_ids.iter().any(|id| !rt_rpg.destroyed_refs.contains(id))
         || !rt_rpg.campfire_crafted
-        || !rt_rpg.recruited_easy_pete
-        || !rt_rpg.recruited_trudy
-        || !rt_rpg.gunfight_victory
+        || raiders.iter().any(|&i| !rt_rpg.dead_actors.contains(&gs_scene.actors[i].form_id))
     {
         return Err("Save JSON round-trip lost Phase B RPG state".into());
     }
     println!(
-        "[PASS 9/9] Save JSON round-trip ({}) verified: hacked_terms={}, bottles={}/3, campfire={}, allies={}/4, gunfight_victory={}",
+        "[PASS 9/9] Save JSON round-trip ({}) verified: hacked_terms={}, bottles={}/3, campfire={}, dead raiders persisted={}",
         save_path.display(),
         rt_rpg.hacked_terminals.len(),
-        rt_rpg.bottles_shot,
+        shattered_ids.len(),
         rt_rpg.campfire_crafted,
-        rt_rpg.recruited_ally_count(),
-        rt_rpg.gunfight_victory
+        raiders.len()
     );
 
     println!(

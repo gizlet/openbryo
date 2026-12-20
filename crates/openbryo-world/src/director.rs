@@ -743,6 +743,12 @@ pub struct DirectorTickOutput {
     pub blocks_executed: usize,
     pub triggers_fired: usize,
     pub unknown_opcodes: Vec<u16>,
+    /// Milestone M12: `SetOpenState` requests `(door_ref, open)` for the app to animate.
+    pub open_state_changes: Vec<(u32, bool)>,
+    /// Milestone M12: `PlaceAtMe` / `PlaceLeveledActorAtMe` refs to instantiate in the scene.
+    pub spawn_requests: Vec<crate::script::SpawnRequest>,
+    /// Milestone M12: deaths dispatched to `OnDeath` this tick.
+    pub deaths: Vec<crate::combat::ActorDeathEvent>,
 }
 
 impl DirectorTickOutput {
@@ -796,6 +802,9 @@ impl DirectorTickOutput {
         self.blocks_executed += other.blocks_executed;
         self.triggers_fired += other.triggers_fired;
         self.unknown_opcodes.extend(other.unknown_opcodes);
+        self.open_state_changes.extend(other.open_state_changes);
+        self.spawn_requests.extend(other.spawn_requests);
+        self.deaths.extend(other.deaths);
     }
 }
 
@@ -803,6 +812,26 @@ impl DirectorTickOutput {
 /// cell-object `GameMode` scripts, `XPRM` `TriggerVolume` enter/inside/leave transitions,
 /// `OnActivate`/`OnDeath`/`OnHit`/`MenuMode` dispatch, `MESG`/`GetButtonPressed` queues,
 /// `IMAD` screen modifiers, 7-flag `PlayerControlFlags`, and multi-NPC `Say`/`SayTo` scenes.
+/// New-game start location resolved from the opening quest's `player.MoveTo` marker
+/// (see [`ScriptDirector::new_game_start_location`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct NewGameStartLocation {
+    /// Interior cell EDID, or `"gx,gy"` grid for an exterior marker (parse with `CellTarget::parse`).
+    pub cell_spec: String,
+    /// Worldspace EDID for exterior markers; empty for interiors.
+    pub world_edid: String,
+    /// The persistent marker `REFR` the player is moved to.
+    pub marker_ref: u32,
+    /// The marker's placed position.
+    pub marker_pos: Vec3,
+}
+
+/// The quest whose stage 0 opens a new game (the engine starts it alongside every
+/// `Start Game Enabled` quest).
+fn opening_quest(esm: &EsmIndex) -> Option<&openbryo_formats::esm::QuestRecord> {
+    esm.find_quest_by_edid("VCG00")
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct ScriptDirector {
     tick_accum: f32,
@@ -959,6 +988,51 @@ impl ScriptDirector {
     /// 2. Starts `VCG00` and executes `VCG00` Stage 0 compiled `SCDA` bytecode (`imod WhiteISFX`,
     ///    `player.moveto VCG01PlayerStartMarkerREF`, `playmusic`, `PlayBink`, `SetStage VCG00 90`)!
     #[allow(clippy::too_many_arguments)]
+    /// Where a new game begins, derived purely from `FalloutNV.esm`: the persistent marker that the
+    /// opening quest's stage-0 result script sends the player to (`player.MoveTo <marker>`), resolved
+    /// to its owning cell. The scripts run in a throwaway VM/`RpgState`, so nothing is mutated.
+    pub fn new_game_start_location(esm: &EsmIndex) -> Option<NewGameStartLocation> {
+        let quest = opening_quest(esm)?;
+        let stage0 = quest.stages.iter().find(|s| s.index == 0)?;
+        let mut scratch = RpgState::new_game(esm);
+        let ctx = ScriptContext {
+            owner_id: quest.form_id,
+            self_ref_id: quest.form_id,
+            ..ScriptContext::default()
+        };
+        for rs in &stage0.result_scripts {
+            let rep = ScriptVm::execute_compiled(rs, esm, &mut scratch, &ctx);
+            for (actor_ref, dest_ref) in rep.moved_refs {
+                if actor_ref != PLAYER_REF_ID {
+                    continue;
+                }
+                let (Some(&owner), Some(&pos)) =
+                    (esm.door_owners.get(&dest_ref), esm.persistent_positions.get(&dest_ref))
+                else {
+                    continue;
+                };
+                let (_cid, cname, wedid) = describe_owner_at_pos(esm, owner, pos);
+                if cname.is_empty() {
+                    continue;
+                }
+                let cell_spec = if wedid.is_empty() {
+                    cname
+                } else {
+                    let gx = (pos[0] / crate::terrain::CELL_SIZE).floor() as i32;
+                    let gy = (pos[1] / crate::terrain::CELL_SIZE).floor() as i32;
+                    format!("{gx},{gy}")
+                };
+                return Some(NewGameStartLocation {
+                    cell_spec,
+                    world_edid: wedid,
+                    marker_ref: dest_ref,
+                    marker_pos: Vec3::from_array(pos),
+                });
+            }
+        }
+        None
+    }
+
     pub fn start_new_game(
         &mut self,
         scene: &Scene,
@@ -991,7 +1065,7 @@ impl ScriptDirector {
         }
 
         // 2. Start `VCG00` and execute Stage 0 real `SCDA` result scripts!
-        if let Some(vcg00) = esm.find_quest_by_edid("VCG00") {
+        if let Some(vcg00) = opening_quest(esm) {
             let qid = vcg00.form_id;
             if !rpg.quests.iter().any(|q| q.quest_id == qid) {
                 rpg.quests.push(crate::rpg::QuestProgress {
@@ -1896,6 +1970,12 @@ impl ScriptDirector {
     ) -> DirectorTickOutput {
         let dt = dt.clamp(0.0, 0.25);
         let mut out = DirectorTickOutput::default();
+        rpg.game_hour = hour.rem_euclid(24.0);
+        rpg.advance_rng_epoch();
+        let refresh_perception = self.tick_accum + dt >= 0.25 || !rpg.world_snapshot.loaded;
+        self.refresh_world_snapshot(scene, esm, rpg, radiant, runtimes, player_pos, refresh_perception);
+        let early_deaths = self.dispatch_pending_deaths(scene, esm, rpg, radiant, runtimes, player_pos, hour);
+        out.merge(early_deaths);
 
         // 0. Step `IMAD` curves & splatter decay (zero FBO overhead!)
         self.imad_state.step(dt, esm);
@@ -2027,7 +2107,89 @@ impl ScriptDirector {
         // 3. Advance active multi-NPC `Say` / `SayTo` scene lines + facing + Begin/End scripts + `SayToDone`
         self.step_scene_dialogue(dt, scene, esm, rpg, radiant, runtimes, player_pos, hour, &mut out);
 
+        // 4. `OnDeath` for deaths caused by this tick's scripts (`Kill`, explosions, ...).
+        let late = self.dispatch_pending_deaths(scene, esm, rpg, radiant, runtimes, player_pos, hour);
+        out.merge(late);
+
         out
+    }
+
+    /// Milestone M12: dispatch `Begin OnDeath` for every death queued in `rpg.pending_deaths`
+    /// (player shots, NPC fire, explosions, `Kill`), recording cell-respawn bookkeeping.
+    #[allow(clippy::too_many_arguments)]
+    pub fn dispatch_pending_deaths(
+        &mut self,
+        scene: &Scene,
+        esm: &EsmIndex,
+        rpg: &mut RpgState,
+        radiant: &mut RadiantAiState,
+        runtimes: &mut [ActorRuntime],
+        player_pos: Vec3,
+        hour: f32,
+    ) -> DirectorTickOutput {
+        let mut out = DirectorTickOutput::default();
+        // `OnDeath` scripts may kill further actors; bound the cascade.
+        for _ in 0..8 {
+            if rpg.pending_deaths.is_empty() {
+                break;
+            }
+            let deaths = std::mem::take(&mut rpg.pending_deaths);
+            for ev in deaths {
+                if let Some(a) = scene.actors.iter().find(|a| a.form_id == ev.victim_ref) {
+                    if let Some(cell_id) = scene.cell_form_id {
+                        rpg.record_actor_death_for_respawn(esm, a.form_id, a.base_id, a.is_creature, cell_id);
+                    }
+                    let _ = rpg.ensure_actor_loot_initialized(a);
+                }
+                let sub = self.on_death(
+                    ev.victim_ref,
+                    ev.victim_base,
+                    ev.killer_ref,
+                    scene,
+                    esm,
+                    rpg,
+                    radiant,
+                    runtimes,
+                    player_pos,
+                    hour,
+                );
+                out.merge(sub);
+                out.deaths.push(ev);
+            }
+        }
+        out
+    }
+
+    /// Milestone M12: rebuild `rpg.world_snapshot` from the live scene (perception refreshed
+    /// when `refresh_perception`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn refresh_world_snapshot(
+        &self,
+        scene: &Scene,
+        esm: &EsmIndex,
+        rpg: &mut RpgState,
+        radiant: &RadiantAiState,
+        runtimes: &[ActorRuntime],
+        player_pos: Vec3,
+        refresh_perception: bool,
+    ) {
+        let mut talking: Vec<u32> = Vec::new();
+        if let Some(l) = &self.current_scene_line {
+            talking.push(l.speaker_ref_id);
+        }
+        let snap = crate::combat::build_world_snapshot(
+            scene,
+            runtimes,
+            radiant,
+            esm,
+            rpg,
+            &talking,
+            player_pos,
+            &rpg.world_snapshot,
+            refresh_perception,
+            self.current_worldspace_id(),
+        );
+        rpg.world_snapshot = std::sync::Arc::new(snap);
     }
 
     /// Dispatch `Begin OnActivate` on a scripted object/actor/activator reference.
@@ -3274,15 +3436,17 @@ impl ScriptDirector {
             out.pipboy_radio_cmd = rep.pipboy_radio_cmd;
         }
         out.detection_events.extend(rep.detection_events);
-        for (attacker_ref, _target_ref) in rep.combat_starts {
+        for (attacker_ref, target_ref) in rep.combat_starts {
             if let Some(idx) = scene.actors.iter().position(|a| a.form_id == attacker_ref) {
-                if runtimes[idx].is_alive_active() {
-                    runtimes[idx].hostile = true;
+                if runtimes[idx].is_alive_active() && target_ref != attacker_ref {
+                    runtimes[idx].combat_target = Some(target_ref);
+                    runtimes[idx].hostile = target_ref == PLAYER_REF_ID;
                 }
             }
         }
         for stop_ref in rep.combat_stops {
             if let Some(idx) = scene.actors.iter().position(|a| a.form_id == stop_ref) {
+                runtimes[idx].combat_target = None;
                 runtimes[idx].hostile = false;
                 if matches!(runtimes[idx].state, ActorAiState::Chase | ActorAiState::Attack) {
                     runtimes[idx].state = ActorAiState::Idle;
@@ -3292,14 +3456,77 @@ impl ScriptDirector {
         for alarm_ref in rep.stop_combat_alarms {
             if alarm_ref == PLAYER_REF_ID {
                 for rt in runtimes.iter_mut() {
-                    if rt.is_alive_active() {
-                        rt.hostile = false;
+                    if rt.combat_target == Some(PLAYER_REF_ID) {
+                        rt.combat_target = None;
                     }
+                    rt.hostile = false;
                 }
             } else if let Some(idx) = scene.actors.iter().position(|a| a.form_id == alarm_ref) {
+                runtimes[idx].combat_target = None;
                 runtimes[idx].hostile = false;
             }
         }
+        // `SendAssaultAlarm` / `SendTrespassAlarm`: the victim, members of the alarm faction and
+        // `AIDT`-assisting allies of the victim turn on the perpetrator.
+        for (victim, perp, fac) in rep.assault_alarms {
+            let victim_f = crate::script::script_ref_factions(esm, rpg, victim, 0);
+            for (a, rt) in scene.actors.iter().zip(runtimes.iter_mut()) {
+                if !rt.is_alive_active() || a.form_id == perp {
+                    continue;
+                }
+                if perp == PLAYER_REF_ID
+                    && (rpg.player_teammates.contains(&a.form_id) || rpg.companions.is_companion(a.form_id))
+                {
+                    continue;
+                }
+                let af = crate::script::script_ref_factions(esm, rpg, a.form_id, a.base_id);
+                let assist = esm.actor_base_profile(a.base_id).map(|p| p.stats.assistance).unwrap_or(0);
+                let r = rpg.faction_runtime.reaction_between(Some(esm), &af, &victim_f);
+                let joins = a.form_id == victim
+                    || (fac != 0 && af.iter().any(|(f, _)| *f == fac))
+                    || (assist >= 1 && r == openbryo_formats::factions::REACTION_ALLY)
+                    || (assist >= 2 && r == openbryo_formats::factions::REACTION_FRIEND);
+                if joins {
+                    rt.combat_target = Some(perp);
+                    rt.hostile = perp == PLAYER_REF_ID;
+                }
+            }
+        }
+        let flee_secs = crate::combat::gmst_f(Some(esm), "fCombatFleeWaitTime", 30.0);
+        for flee_ref in rep.force_flee_refs {
+            if let Some(idx) = scene.actors.iter().position(|a| a.form_id == flee_ref) {
+                runtimes[idx].flee_timer = flee_secs;
+            }
+        }
+        for (victim, killer) in rep.kill_requests {
+            if let Some(idx) = scene.actors.iter().position(|a| a.form_id == victim) {
+                let _ = crate::combat::apply_lethal(Some(esm), rpg, &scene.actors[idx], &mut runtimes[idx], killer);
+                runtimes[idx].update_aabb_public(&scene.actors[idx]);
+            } else {
+                let base = esm.persistent_actors.get(&victim).map(|m| m.base_id).unwrap_or(0);
+                crate::combat::kill_unloaded(esm, rpg, victim, base, killer);
+            }
+        }
+        for r in rep.resurrect_requests {
+            if let Some(idx) = scene.actors.iter().position(|a| a.form_id == r) {
+                crate::combat::resurrect_actor(rpg, &scene.actors[idx], &mut runtimes[idx]);
+            }
+        }
+        for (r, on) in rep.unconscious_requests {
+            if let Some(idx) = scene.actors.iter().position(|a| a.form_id == r) {
+                if on {
+                    if runtimes[idx].is_alive_active() {
+                        crate::combat::knock_unconscious(rpg, &scene.actors[idx], &mut runtimes[idx], f32::MAX / 4.0);
+                    }
+                } else if runtimes[idx].unconscious_timer > 0.0 {
+                    runtimes[idx].unconscious_timer = 0.0;
+                    runtimes[idx].knocked_timer = runtimes[idx].knocked_timer.min(0.6);
+                    rpg.script_locals.remove(&(r, crate::combat::UNCONSCIOUS_SLOT));
+                }
+            }
+        }
+        out.open_state_changes.extend(rep.open_state_requests);
+        out.spawn_requests.extend(rep.spawned_objects);
         if rep.open_teammate_container.is_some() {
             out.open_teammate_container = rep.open_teammate_container;
         }
@@ -3575,7 +3802,7 @@ fn resolve_scene_line(
                     return false;
                 }
             }
-            eval_conditions_with_esm(&i.conditions, &cond_ctx, true, esm)
+            eval_conditions_with_esm(&i.conditions, &cond_ctx, esm)
         })
         .or_else(|| {
             topic_infos
@@ -3636,7 +3863,7 @@ mod tests {
         DialogueDatabase, DialogueInfo, DialogueTopic, ReputationRecord, ScriptRecord,
     };
     use openbryo_formats::math::{Aabb, Mat3, Transform};
-    use crate::actors::{ActorInstance, ActorRaidRole, FactionGroup};
+    use crate::actors::ActorInstance;
     use crate::physics::SpatialCollider;
     use crate::scene::{CameraSpawn, SceneStats, TriggerVolume};
     use std::path::PathBuf;
@@ -3654,10 +3881,7 @@ mod tests {
             max_hp: 100.0,
             attack_damage: 10.0,
             dt: 0.0,
-            hostile_by_default: false,
-            faction: FactionGroup::Neutral,
             has_ranged_weapon: false, equipped_weapon_id: None, initially_dead: false,
-            raid_role: ActorRaidRole::Normal,
             loot_items: Vec::new(),
             transform: Transform {
                 translation: pos,
@@ -4064,6 +4288,7 @@ mod tests {
                 script_id: Some(0x0099_0001),
                 combat_style_id: None, class_id: None, starts_dead: false, repair_skill: 0,
                 fggs: None, fgga: None, fgts: None,
+                stats: Default::default(),
             },
         );
         let esm = EsmIndex::from_parts(
@@ -4171,6 +4396,110 @@ mod tests {
         assert_eq!(rpg.script_locals.get(&(0x0099_0020, 3)), Some(&3.0));
         let _ = dir.on_death(0x0099_0020, 0x0099_0010, PLAYER_REF_ID, &scene, &esm, &mut rpg, &mut radiant, &mut runtimes, Vec3::ZERO, 12.0);
         assert_eq!(rpg.script_locals.get(&(0x0099_0020, 4)), Some(&4.0));
+    }
+
+    #[test]
+    fn new_game_start_location_comes_from_opening_quest_moveto_marker() {
+        use openbryo_formats::esm::{CellMeta, DoorOwner, QuestRecord, QuestStage};
+
+        let mut esm = EsmIndex::from_parts(
+            PathBuf::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            Vec::new(),
+            Vec::new(),
+            HashMap::new(),
+            None,
+            None,
+        );
+        // No opening quest -> no data-derived start.
+        assert_eq!(ScriptDirector::new_game_start_location(&esm), None);
+
+        const MARKER: u32 = 0x0030_0001;
+        esm.interior_cells.push(CellMeta {
+            form_id: 0x0030_0100,
+            edid: "SyntheticStartRoom".into(),
+            full_name: "Start Room".into(),
+            is_interior: true,
+            flags: 1,
+            water_height: None,
+            grid: None,
+            lighting: None,
+            world_form_id: None,
+            child_grup: None,
+            overlay_child_grups: Vec::new(),
+            owner_id: None,
+            owner_rank: None,
+            music_type_id: None,
+            lighting_template_id: None,
+            inherit_flags: 0,
+            water_id: None,
+            region_ids: Vec::new(),
+            image_space_id: None,
+            encounter_zone_id: None,
+            acoustic_space_id: None,
+            ref_count: 0,
+        });
+        esm.door_owners.insert(MARKER, DoorOwner::Interior { cell_idx: 0 });
+        esm.persistent_positions.insert(MARKER, [120.0, -64.0, 8.0]);
+
+        // Stage 0: `player.MoveTo <marker>` (OP_REF ref[1]=PlayerRef, then MoveTo ref[2]).
+        let mut scda = Vec::new();
+        scda.extend_from_slice(&0x001Cu16.to_le_bytes());
+        scda.extend_from_slice(&1u16.to_le_bytes());
+        scda.extend_from_slice(&crate::script::FN_MOVE_TO.to_le_bytes());
+        scda.extend_from_slice(&5u16.to_le_bytes());
+        scda.extend_from_slice(&1u16.to_le_bytes());
+        scda.push(b'r');
+        scda.extend_from_slice(&2u16.to_le_bytes());
+        esm.quests.insert(
+            0x0030_0009,
+            QuestRecord {
+                form_id: 0x0030_0009,
+                edid: "VCG00".into(),
+                full_name: String::new(),
+                flags: 0,
+                priority: 90,
+                script_id: None,
+                stages: vec![QuestStage {
+                    index: 0,
+                    log_entry: String::new(),
+                    flags: 0,
+                    result_scripts: vec![openbryo_formats::esm::CompiledScript {
+                        bytecode: scda,
+                        refs: vec![PLAYER_REF_ID, MARKER],
+                    }],
+                }],
+                objectives: Vec::new(),
+            },
+        );
+
+        let start = ScriptDirector::new_game_start_location(&esm).expect("start from MoveTo marker");
+        assert_eq!(start.cell_spec, "SyntheticStartRoom");
+        assert!(start.world_edid.is_empty());
+        assert_eq!(start.marker_ref, MARKER);
+        assert_eq!(start.marker_pos, Vec3::new(120.0, -64.0, 8.0));
     }
 
     #[test]

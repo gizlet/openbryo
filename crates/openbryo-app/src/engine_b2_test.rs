@@ -40,7 +40,7 @@ use openbryo_formats::lod::{load_lod_tile_from_vfs, WorldLodCatalog};
 use openbryo_formats::math::Vec3;
 use openbryo_pack::packer::{enumerate_multi_world_plan, PackPlanOptions, PackPreset};
 use openbryo_pack::runtime::PackedDataset;
-use openbryo_world::actors::{ActorInstance, ActorRaidRole, FactionGroup};
+use openbryo_world::actors::ActorInstance;
 use openbryo_world::director::ScriptDirector;
 use openbryo_world::layer3::WeatherEngine;
 use openbryo_world::lod::WorldLodManager;
@@ -412,10 +412,7 @@ pub fn run_test_engine_b2(
         max_hp: 150.0,
         attack_damage: 10.0,
         dt: 0.0,
-        hostile_by_default: false,
-        faction: FactionGroup::PlayerAllies,
         has_ranged_weapon: true, equipped_weapon_id: None, initially_dead: false,
-        raid_role: ActorRaidRole::Normal,
         loot_items: Vec::new(),
         transform: openbryo_formats::math::Transform {
             translation: Vec3::new(-70_850.0, 2_500.0, 8_400.0),

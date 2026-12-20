@@ -551,7 +551,7 @@ fn run_chapter1_playthrough(
     let vigor = doc_scene
         .activators
         .iter()
-        .find(|a| a.is_vigor_tester())
+        .find(|a| a.is_vigor_tester(esm))
         .ok_or("Vigor Tester missing")?;
     ppos = vigor.pos;
     let _ = director.on_activate(

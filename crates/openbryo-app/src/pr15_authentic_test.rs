@@ -17,7 +17,7 @@ use openbryo_pack::PACK_SCHEMA_VERSION;
 use openbryo_world::cheats;
 use openbryo_world::radiant::RadiantAiState;
 use openbryo_world::rpg::{
-    ActorRuntime, DialogueSession, RpgState, FAST_TRAVEL_LOCATIONS, GOODSPRINGS_SOURCE_POS,
+    ActorRuntime, DialogueSession, RpgState, FAST_TRAVEL_LOCATIONS,
 };
 use openbryo_world::save::SaveData;
 use openbryo_world::scene::{CellTarget, NifCache};
@@ -194,7 +194,7 @@ pub fn run_test_pr15_authentic(
             tester_dist_walked
         ));
     }
-    if !doc_scene.activators.iter().any(|a| a.is_vigor_tester()) {
+    if !doc_scene.activators.iter().any(|a| a.is_vigor_tester(esm)) {
         return Err("Vit-o-matic Vigor Tester activator missing in GSDocMitchellHouse".into());
     }
 
@@ -246,8 +246,8 @@ pub fn run_test_pr15_authentic(
         .ok_or("Sunny Smiles missing in Prospector Saloon")?;
 
     let _ = rpg.on_talked_to_npc(sunny.base_id, &sunny.name);
-    if rpg.sunny_following {
-        return Err("Closing Sunny Smiles dialogue must NOT auto-set sunny_following".into());
+    if rpg.player_teammates.contains(&sunny.form_id) {
+        return Err("Talking to Sunny Smiles must NOT auto-recruit her as a teammate".into());
     }
     let sunny_dlg = DialogueSession::start(
         esm,
@@ -271,15 +271,28 @@ pub fn run_test_pr15_authentic(
     if !ft_rpg.discovered_fast_travel_targets().is_empty() {
         return Err("Fresh clinic RpgState must have 0 discovered Fast Travel targets".into());
     }
-    let _ = ft_rpg.on_entered_cell("Goodsprings");
+    // M12: discovery comes from real `XMRK` map-marker proximity (no cell-name matching).
+    let gs_marker = esm
+        .map_markers
+        .iter()
+        .find(|m| m.full_name.trim().eq_ignore_ascii_case("Goodsprings"))
+        .map(|m| (m.world_edid.clone(), openbryo_formats::math::Vec3::from_array(m.pos)))
+        .ok_or("Goodsprings map marker missing")?;
+    let _ = openbryo_world::worldmap::check_map_marker_proximity_discovery(esm, &mut ft_rpg, &gs_marker.0, false, gs_marker.1);
     let after_gs = ft_rpg.discovered_fast_travel_targets();
     if after_gs.len() != 1 || after_gs[0].discovery_key != "Goodsprings" || !after_gs[0].is_exterior
     {
         return Err(format!("Expected only exterior Goodsprings discovered, got {:?}", after_gs.len()));
     }
-    let src_disc = ft_rpg.check_exterior_discoveries(false, GOODSPRINGS_SOURCE_POS);
-    if src_disc != Some("Goodsprings Source") {
-        return Err(format!("Expected Goodsprings Source exterior discovery, got {src_disc:?}"));
+    let src_marker = esm
+        .map_markers
+        .iter()
+        .find(|m| m.full_name.trim().eq_ignore_ascii_case("Goodsprings Source"))
+        .map(|m| (m.world_edid.clone(), openbryo_formats::math::Vec3::from_array(m.pos)))
+        .ok_or("Goodsprings Source map marker missing")?;
+    let src_disc = openbryo_world::worldmap::check_map_marker_proximity_discovery(esm, &mut ft_rpg, &src_marker.0, false, src_marker.1);
+    if src_disc.as_ref().map(|e| e.name.as_str()) != Some("Goodsprings Source") {
+        return Err(format!("Expected Goodsprings Source map-marker discovery, got {:?}", src_disc.map(|e| e.name)));
     }
     let after_src = ft_rpg.discovered_fast_travel_targets();
     if after_src.len() != 2 || after_src.iter().any(|t| !t.is_exterior) {

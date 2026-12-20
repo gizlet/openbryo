@@ -681,6 +681,59 @@ pub fn set_quest_var(
     true
 }
 
+/// Execute `SetStage <quest> <stage>` (running the stage's `QUST` result script) and return
+/// the script report for the caller to apply.
+pub fn run_quest_stage(esm: &EsmIndex, rpg: &mut RpgState, quest_id: u32, stage: i16) -> ScriptExecReport {
+    let mut payload = Vec::new();
+    payload.extend_from_slice(&2u16.to_le_bytes());
+    payload.push(b'r');
+    payload.extend_from_slice(&1u16.to_le_bytes());
+    payload.push(b'n');
+    payload.extend_from_slice(&(stage as i32).to_le_bytes());
+    let mut bc = Vec::new();
+    bc.extend_from_slice(&FN_SET_STAGE.to_le_bytes());
+    bc.extend_from_slice(&(payload.len() as u16).to_le_bytes());
+    bc.extend_from_slice(&payload);
+    let ctx = ScriptContext {
+        owner_id: quest_id,
+        self_ref_id: quest_id,
+        ..ScriptContext::default()
+    };
+    ScriptVm::execute(&bc, &[quest_id], esm, rpg, &ctx)
+}
+
+/// Milestone M12: one reference created by `PlaceAtMe`-family opcodes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SpawnRequest {
+    /// Newly allocated reference FormID (`0xFF` created-ref range).
+    pub new_ref_id: u32,
+    /// Concrete base FormID (`LVLN`/`LVLC` already resolved).
+    pub base_id: u32,
+    /// Reference the object is placed at.
+    pub anchor_ref_id: u32,
+    /// Fallback world position of the anchor (when known at script time).
+    pub anchor_pos: Option<[f32; 3]>,
+    /// `PlaceAtMe` distance / direction arguments.
+    pub distance: f32,
+    pub direction: i32,
+}
+
+/// Effective faction memberships of `ref_id` (player, loaded actor snapshot, or ESM base + runtime).
+pub fn script_ref_factions(esm: &EsmIndex, rpg: &RpgState, ref_id: u32, base_hint: u32) -> Vec<(u32, i8)> {
+    if ref_id == PLAYER_REF_ID || ref_id == 0 {
+        return rpg.faction_runtime.player_factions(PLAYER_REF_ID);
+    }
+    if let Some(st) = rpg.world_snapshot.actors.get(&ref_id) {
+        return st.factions.clone();
+    }
+    let base = if base_hint != 0 {
+        base_hint
+    } else {
+        esm.persistent_actors.get(&ref_id).map(|m| m.base_id).unwrap_or(ref_id)
+    };
+    rpg.faction_runtime.effective_factions(ref_id, &esm.actor_base_factions(base))
+}
+
 /// Runtime context supplied to `ScriptVm::execute`.
 #[derive(Clone, Debug)]
 pub struct ScriptContext {
@@ -874,10 +927,21 @@ pub struct ScriptExecReport {
     pub combat_stops: Vec<u32>,
     pub stop_combat_alarms: Vec<u32>,
     pub force_flee_refs: Vec<u32>,
-    pub assault_alarms: Vec<(u32, u32)>,
+    /// `SendAssaultAlarm` / `SendTrespassAlarm` `(victim, perpetrator, faction)`.
+    pub assault_alarms: Vec<(u32, u32, u32)>,
+    /// Milestone M12: `Kill` on loaded actors `(victim, killer)` (applied by the director).
+    pub kill_requests: Vec<(u32, u32)>,
+    /// Milestone M12: `Resurrect` on loaded actors.
+    pub resurrect_requests: Vec<u32>,
+    /// Milestone M12: `SetUnconscious` `(ref, flag)` on loaded actors.
+    pub unconscious_requests: Vec<(u32, bool)>,
+    /// Milestone M12: `SetOpenState` `(door_ref, open)`.
+    pub open_state_requests: Vec<(u32, bool)>,
+
     pub control_patches: Vec<PlayerControlPatch>,
     pub imod_events: Vec<(u32, bool)>,
-    pub spawned_objects: Vec<(u32, u32, u32)>,
+    /// Milestone M12: `PlaceAtMe` / `PlaceAtReticle` / `PlaceLeveledActorAtMe` created refs.
+    pub spawned_objects: Vec<SpawnRequest>,
     pub destroyed_refs: Vec<(u32, bool)>,
     pub destruction_stage_changes: Vec<(u32, u8)>,
     pub shown_map_markers: Vec<u32>,
@@ -986,6 +1050,11 @@ impl ScriptExecReport {
         self.stop_combat_alarms.extend(other.stop_combat_alarms);
         self.force_flee_refs.extend(other.force_flee_refs);
         self.assault_alarms.extend(other.assault_alarms);
+        self.kill_requests.extend(other.kill_requests);
+        self.resurrect_requests.extend(other.resurrect_requests);
+        self.unconscious_requests.extend(other.unconscious_requests);
+        self.open_state_requests.extend(other.open_state_requests);
+
         self.control_patches.extend(other.control_patches);
         self.imod_events.extend(other.imod_events);
         self.spawned_objects.extend(other.spawned_objects);
@@ -1069,6 +1138,38 @@ impl ArgVal {
             _ => "",
         }
     }
+}
+
+/// `true` when a compiled `SCDA` stream contains a statement-level call to function `op`.
+pub fn scda_calls_function(bytecode: &[u8], op: u16) -> bool {
+    let mut pc = 0usize;
+    let len = bytecode.len();
+    while pc + 2 <= len {
+        let cur = u16_le(bytecode, pc);
+        pc += 2;
+        if cur == OP_REF {
+            pc += 2;
+            continue;
+        }
+        if cur == op {
+            return true;
+        }
+        if pc + 2 > len {
+            break;
+        }
+        let slen = u16_le(bytecode, pc) as usize;
+        pc += 2;
+        if cur == OP_BEGIN {
+            // `Begin` header length covers only the block header; continue into the body.
+            pc += slen.min(len.saturating_sub(pc));
+            continue;
+        }
+        if pc + slen > len {
+            break;
+        }
+        pc += slen;
+    }
+    false
 }
 
 /// Inspect all `Begin <block_type>` block IDs contained inside a compiled `SCDA` stream.
@@ -2065,6 +2166,22 @@ fn exec_builtin_call(
                     // `Ammo9mm75`, Sunny's `CondNVVarmintRifleLoot`) into real inventory items!
                     let concrete_id = esm.resolve_leveled_item(raw_item_id, 4).unwrap_or(raw_item_id);
                     grant_player_script_item(esm, rpg, report, concrete_id, count);
+                } else if raw_item_id != 0 && count > 0 && effective_target != 0 {
+                    // NPC / creature / container inventory (`LVLI` rolled with counts).
+                    let mut rolled = Vec::new();
+                    let mut rng = effective_target ^ raw_item_id.wrapping_mul(0x9E37_79B1) ^ rpg.next_spawn_ref_id;
+                    let lvl = rpg.level.max(1);
+                    esm.roll_leveled_items(raw_item_id, count, lvl, &mut rng, &mut rolled);
+                    if let Some(inv) = rpg.ref_inventory_mut(esm, effective_target) {
+                        for (fid, c) in rolled {
+                            if let Some(it) = inv.iter_mut().find(|it| it.form_id == fid) {
+                                it.count = it.count.saturating_add(c);
+                            } else {
+                                inv.push(crate::rpg::InventoryItem::new(fid, c));
+                            }
+                            report.added_items.push((effective_target, fid));
+                        }
+                    }
                 }
             }
             0.0
@@ -2073,6 +2190,35 @@ fn exec_builtin_call(
             if let (Some(item_arg), Some(cnt_arg)) = (args.first(), args.get(1)) {
                 let item_id = item_arg.as_u32();
                 let count = cnt_arg.as_i32().max(0) as u32;
+                if !is_player && item_id != 0 && count > 0 && effective_target != 0 {
+                    let list: Vec<u32> = esm
+                        .form_lists
+                        .get(&item_id)
+                        .map(|fl| fl.entries.clone())
+                        .unwrap_or_else(|| vec![item_id]);
+                    if let Some(inv) = rpg.ref_inventory_mut(esm, effective_target) {
+                        let mut remaining = count;
+                        for it in inv.iter_mut() {
+                            if remaining == 0 {
+                                break;
+                            }
+                            if list.contains(&it.form_id) {
+                                let take = it.count.min(remaining);
+                                it.count -= take;
+                                remaining -= take;
+                            }
+                        }
+                        inv.retain(|it| it.count > 0);
+                    }
+                    // Unequip anything no longer carried.
+                    let held: Vec<u32> = rpg
+                        .ref_inventory_mut(esm, effective_target)
+                        .map(|inv| inv.iter().map(|it| it.form_id).collect())
+                        .unwrap_or_default();
+                    if let Some(eq) = rpg.actor_equipped.get_mut(&effective_target) {
+                        eq.retain(|e| !list.contains(e) || held.contains(e));
+                    }
+                }
                 if is_player && item_id != 0 && count > 0 {
                     if item_id == PIPBOY_FORM_ID {
                         rpg.has_pipboy = false;
@@ -2144,6 +2290,8 @@ fn exec_builtin_call(
                 } else {
                     0.0
                 }
+            } else if effective_target != 0 {
+                rpg.ref_item_count(esm, effective_target, item_id) as f64
             } else {
                 0.0
             }
@@ -2160,7 +2308,14 @@ fn exec_builtin_call(
                         .unwrap_or(false);
                 if matched { 1.0 } else { 0.0 }
             } else {
-                0.0
+                let eq = rpg.ref_equipped(effective_target);
+                let matched = eq.contains(&item_id)
+                    || esm
+                        .form_lists
+                        .get(&item_id)
+                        .map(|fl| fl.entries.iter().any(|id| eq.contains(id)))
+                        .unwrap_or(false);
+                if matched { 1.0 } else { 0.0 }
             }
         }
         FN_EQUIP_ITEM => {
@@ -2182,6 +2337,22 @@ fn exec_builtin_call(
                         report.equipped_items.push((PLAYER_REF_ID, fid));
                     }
                 }
+            } else if let Some(fid) = args.first().map(|a| a.as_u32()).filter(|&f| f != 0) {
+                // NPC `EquipItem`: one weapon slot (replaces the current weapon), armor stacks.
+                let mut eq = rpg.ref_equipped(effective_target);
+                if esm.weapons.contains_key(&fid) {
+                    eq.retain(|e| !esm.weapons.contains_key(e));
+                }
+                if !eq.contains(&fid) {
+                    eq.push(fid);
+                }
+                if rpg.ref_item_count(esm, effective_target, fid) == 0 {
+                    if let Some(inv) = rpg.ref_inventory_mut(esm, effective_target) {
+                        inv.push(crate::rpg::InventoryItem::new(fid, 1));
+                    }
+                }
+                rpg.actor_equipped.insert(effective_target, eq);
+                report.equipped_items.push((effective_target, fid));
             }
             0.0
         }
@@ -2199,6 +2370,11 @@ fn exec_builtin_call(
                         report.unequipped_items.push((PLAYER_REF_ID, fid));
                     }
                 }
+            } else if let Some(fid) = args.first().map(|a| a.as_u32()).filter(|&f| f != 0) {
+                let mut eq = rpg.ref_equipped(effective_target);
+                eq.retain(|&e| e != fid);
+                rpg.actor_equipped.insert(effective_target, eq);
+                report.unequipped_items.push((effective_target, fid));
             }
             0.0
         }
@@ -2569,18 +2745,25 @@ fn exec_builtin_call(
         }
         FN_GET_IS_CURRENT_PACKAGE => {
             let pkg_id = args.first().map(|a| a.as_u32()).unwrap_or(0);
+            // Package Radiant AI actually selected (snapshot), else the `AddScriptPackage` override.
             let active = rpg
-                .script_locals
-                .get(&(effective_target, 0xFF10))
-                .map(|&v| v as u32)
+                .world_snapshot
+                .actors
+                .get(&effective_target)
+                .map(|s| s.current_package)
+                .filter(|&p| p != 0)
+                .or_else(|| rpg.script_locals.get(&(effective_target, 0xFF10)).map(|&v| v as u32))
                 .unwrap_or(0);
             if pkg_id != 0 && active == pkg_id { 1.0 } else { 0.0 }
         }
         FN_GET_CURRENT_AI_PACKAGE => {
             let pkg_id = rpg
-                .script_locals
-                .get(&(effective_target, 0xFF10))
-                .map(|&v| v as u32)
+                .world_snapshot
+                .actors
+                .get(&effective_target)
+                .map(|s| s.current_package)
+                .filter(|&p| p != 0)
+                .or_else(|| rpg.script_locals.get(&(effective_target, 0xFF10)).map(|&v| v as u32))
                 .unwrap_or(0);
             if pkg_id == 0 {
                 -1.0
@@ -2682,6 +2865,7 @@ fn exec_builtin_call(
         FN_SET_UNCONSCIOUS => {
             let v = args.first().map(|a| a.as_i32()).unwrap_or(0);
             rpg.script_locals.insert((effective_target, 0xFF15), v as f32);
+            report.unconscious_requests.push((effective_target, v != 0));
             0.0
         }
         FN_GET_UNCONSCIOUS => *rpg.script_locals.get(&(effective_target, 0xFF15)).unwrap_or(&0.0) as f64,
@@ -2831,7 +3015,7 @@ fn exec_builtin_call(
         FN_SEND_ASSAULT_ALARM | FN_SEND_TRESPASS_ALARM => {
             let perp = args.first().map(|a| a.as_u32()).unwrap_or(PLAYER_REF_ID);
             let fac = args.get(1).map(|a| a.as_u32()).unwrap_or(0);
-            report.assault_alarms.push((perp, fac));
+            report.assault_alarms.push((effective_target, perp, fac));
             if fac != 0 && perp == PLAYER_REF_ID {
                 rpg.pc_enemy_factions.insert(fac);
             }
@@ -2880,24 +3064,18 @@ fn exec_builtin_call(
             if is_enemy { 1.0 } else { 0.0 }
         }
         FN_GET_FACTION_RELATION => {
+            // `0 = Neutral, 1 = Enemy, 2 = Ally, 3 = Friend` between the calling actor and `other`.
             let other = args.first().map(|a| a.as_u32()).unwrap_or(PLAYER_REF_ID);
-            if other == PLAYER_REF_ID {
-                let base_id = esm
-                    .persistent_actors
-                    .get(&effective_target)
-                    .map(|m| m.base_id)
-                    .unwrap_or(ctx.self_base_id);
-                let is_enemy = esm
-                    .npcs
-                    .get(&base_id)
-                    .map(|n| n.factions.iter().any(|&(f, _)| rpg.pc_enemy_factions.contains(&f)))
-                    .unwrap_or(false);
-                if is_enemy { 1.0 } else { 0.0 }
-            } else {
-                0.0
+            let a_f = script_ref_factions(esm, rpg, effective_target, target_base_id);
+            let b_f = script_ref_factions(esm, rpg, other, 0);
+            let mut r = rpg.faction_runtime.reaction_between(Some(esm), &a_f, &b_f);
+            if other == PLAYER_REF_ID && a_f.iter().any(|(f, _)| rpg.pc_enemy_factions.contains(f)) {
+                r = openbryo_formats::factions::REACTION_ENEMY;
             }
+            r as f64
         }
         FN_REMOVE_FROM_ALL_FACTIONS => {
+            rpg.faction_runtime.clear_all(effective_target);
             // Only clear faction range `0xC000..=0xFEFF`; never touch `0xFF00..=0xFFFF` synthetic flags.
             rpg.script_locals.retain(|&(owner, slot), _| {
                 !(owner == effective_target && (0xC000..=0xFEFF).contains(&slot))
@@ -2929,6 +3107,8 @@ fn exec_builtin_call(
             let rank = args.get(1).map(|a| a.as_i32().clamp(-128, 127) as i8).unwrap_or(0);
             if fac_id != 0 {
                 let slot = openbryo_formats::esm::faction_local_slot(fac_id);
+                rpg.faction_runtime
+                    .set_membership(effective_target, fac_id, (rank >= 0).then_some(rank));
                 if rank < 0 {
                     rpg.script_locals.insert((effective_target, slot), -1.0);
                     report
@@ -2949,6 +3129,7 @@ fn exec_builtin_call(
             if fac_id != 0 {
                 // Store `-1.0` tombstone so static ESM base factions are also hidden.
                 let slot = openbryo_formats::esm::faction_local_slot(fac_id);
+                rpg.faction_runtime.set_membership(effective_target, fac_id, None);
                 rpg.script_locals.insert((effective_target, slot), -1.0);
                 report
                     .faction_memberships
@@ -2979,6 +3160,8 @@ fn exec_builtin_call(
             let rank = args.get(1).map(|a| a.as_i32().clamp(-128, 127) as i8).unwrap_or(0);
             if fac_id != 0 {
                 let slot = openbryo_formats::esm::faction_local_slot(fac_id);
+                rpg.faction_runtime
+                    .set_membership(effective_target, fac_id, (rank >= 0).then_some(rank));
                 if rank < 0 {
                     rpg.script_locals.insert((effective_target, slot), -1.0);
                     report
@@ -2995,22 +3178,31 @@ fn exec_builtin_call(
             0.0
         }
         FN_SET_ENEMY => {
+            // `SetEnemy Faction1 Faction2 [F1toF2] [F2toF1]` (`0 = Enemy`, `1 = Neutral`).
             if let (Some(fa), Some(fb)) = (args.first(), args.get(1)) {
+                let a_flag = args.get(2).map(|a| a.as_i32()).unwrap_or(0) != 0;
+                let b_flag = args.get(3).map(|a| a.as_i32()).unwrap_or(0) != 0;
+                rpg.faction_runtime.set_enemy(fa.as_u32(), fb.as_u32(), a_flag, b_flag);
                 report.faction_reactions.push((fa.as_u32(), fb.as_u32(), true));
             }
             0.0
         }
         FN_SET_ALLY => {
+            // `SetAlly Faction1 Faction2 [F1toF2] [F2toF1]` (`0 = Ally`, `1 = Friend`).
             if let (Some(fa), Some(fb)) = (args.first(), args.get(1)) {
+                let a_flag = args.get(2).map(|a| a.as_i32()).unwrap_or(0) != 0;
+                let b_flag = args.get(3).map(|a| a.as_i32()).unwrap_or(0) != 0;
+                rpg.faction_runtime.set_ally(fa.as_u32(), fb.as_u32(), a_flag, b_flag);
                 report.faction_reactions.push((fa.as_u32(), fb.as_u32(), false));
             }
             0.0
         }
         FN_SET_FACTION_REACTION => {
+            // `SetFactionReaction Faction1 Faction2 Modifier`: disposition modifier (not combat reaction).
             if let (Some(fa), Some(fb), Some(val)) = (args.first(), args.get(1), args.get(2)) {
-                report
-                    .faction_reactions
-                    .push((fa.as_u32(), fb.as_u32(), val.as_i32() <= 1));
+                rpg.faction_runtime
+                    .modifier_overrides
+                    .insert((fa.as_u32(), fb.as_u32()), val.as_f32().round() as i32);
             }
             0.0
         }
@@ -3425,10 +3617,6 @@ fn exec_builtin_call(
                     }
                 }
                 if let Some(&pos) = esm.persistent_positions.get(&marker_id) {
-                    let p = openbryo_formats::math::Vec3::from_array(pos);
-                    if rpg.check_exterior_discoveries(false, p).is_some() {
-                        discovered_any = true;
-                    }
                     if let Some(&owner) = esm.door_owners.get(&marker_id) {
                         let (_, cell_name, _) =
                             crate::portal::describe_owner_at_pos(esm, owner, pos);
@@ -3540,10 +3728,32 @@ fn exec_builtin_call(
             let av = args.first().map(|a| a.as_i32()).unwrap_or(0);
             if is_player {
                 player_actor_value(rpg, av) as f64
+            } else if let Some(&v) = rpg.script_locals.get(&(effective_target, 0x8000 | (av as u16 & 0x7FFF))) {
+                v as f64
+            } else if let Some(st) = rpg.world_snapshot.actors.get(&effective_target) {
+                let v = if func_op == FN_GET_ACTOR_VALUE {
+                    st.actor_value(av.max(0) as u32)
+                } else {
+                    st.base_actor_value(av.max(0) as u32)
+                };
+                v.unwrap_or(0.0) as f64
+            } else if let Some(p) = esm.actor_base_profile(target_base_id) {
+                let st = openbryo_formats::esm::ActorConditionState {
+                    aggression: p.aggression,
+                    confidence: p.stats.confidence,
+                    energy: p.stats.energy,
+                    responsibility: p.stats.responsibility,
+                    mood: p.stats.mood,
+                    assistance: p.stats.assistance,
+                    special: p.stats.special,
+                    skills: p.stats.skills,
+                    speed_mult: p.stats.speed_mult as f32,
+                    karma: p.stats.karma,
+                    ..Default::default()
+                };
+                st.base_actor_value(av.max(0) as u32).unwrap_or(0.0) as f64
             } else {
-                *rpg.script_locals
-                    .get(&(effective_target, 0x8000 | (av as u16 & 0x7FFF)))
-                    .unwrap_or(&0.0) as f64
+                0.0
             }
         }
         FN_GET_HEALTH_PERCENTAGE => {
@@ -3551,6 +3761,8 @@ fn exec_builtin_call(
                 (rpg.hp / rpg.max_hp.max(1.0)) as f64
             } else if rpg.dead_actors.contains(&effective_target) {
                 0.0
+            } else if let Some(st) = rpg.world_snapshot.actors.get(&effective_target).filter(|s| s.max_health > 0.0) {
+                (st.health / st.max_health).clamp(0.0, 1.0) as f64
             } else {
                 1.0
             }
@@ -3685,31 +3897,36 @@ fn exec_builtin_call(
             0.0
         }
         FN_GET_LOCKED => {
-            if rpg.unlocked_refs.contains(&effective_target) {
-                0.0
-            } else if rpg
-                .script_locals
-                .get(&(effective_target, 0xFF04))
-                .copied()
-                .unwrap_or(0.0)
-                >= 1.0
-            {
-                1.0
+            // `REFR::XLOC` + `Lock`/`Unlock`/lockpicking state of the loaded door/container.
+            // Same-frame `Lock`/`Unlock` (runtime state) win over the per-tick snapshot.
+            let runtime_lock = rpg.script_locals.get(&(effective_target, 0xFF04)).is_some_and(|&v| v >= 1.0);
+            let locked = if rpg.unlocked_refs.contains(&effective_target) {
+                false
+            } else if runtime_lock {
+                true
             } else {
-                0.0
-            }
+                match rpg.world_snapshot.locks.get(&effective_target) {
+                    Some(&(_, l)) => l,
+                    None => rpg.lock_state(effective_target, None).1,
+                }
+            };
+            if locked { 1.0 } else { 0.0 }
         }
         FN_SET_OPEN_STATE => {
             let open = args.first().map(|a| a.as_i32()).unwrap_or(0);
-            // GECK `GetOpenState`: `1` = open, `3` = closed.
+            // GECK `GetOpenState`: `1` = open, `3` = closed. The app animates the real door.
             rpg.script_locals
                 .insert((effective_target, 0xFF01), if open != 0 { 1.0 } else { 3.0 });
+            report.open_state_requests.push((effective_target, open != 0));
             0.0
         }
-        FN_GET_OPEN_STATE => *rpg
-            .script_locals
-            .get(&(effective_target, 0xFF01))
-            .unwrap_or(&3.0) as f64,
+        FN_GET_OPEN_STATE => rpg
+            .world_snapshot
+            .open_states
+            .get(&effective_target)
+            .map(|&v| v as f64)
+            .or_else(|| rpg.script_locals.get(&(effective_target, 0xFF01)).map(|&v| v as f64))
+            .unwrap_or(3.0),
         FN_MOVE_TO => {
             if let Some(dest) = args.first().map(|a| a.as_u32()) {
                 if dest != 0 {
@@ -3748,24 +3965,68 @@ fn exec_builtin_call(
             }
             0.0
         }
-        FN_PLACE_AT_ME | FN_PLACE_AT_RETICLE => {
-            let base_id = args.first().map(|a| a.as_u32()).unwrap_or(0);
-            let count = args.get(1).map(|a| a.as_i32().max(1) as u32).unwrap_or(1);
-            if base_id != 0 {
-                report.spawned_objects.push((effective_target, base_id, count));
-                if func_op == FN_PLACE_AT_RETICLE {
-                    return 1.0;
+        FN_PLACE_AT_ME | FN_PLACE_AT_RETICLE | FN_PLACE_LEVELED_ACTOR_AT_ME => {
+            // `PlaceAtMe Base [Count] [Distance] [Direction]` / `PlaceLeveledActorAtMe LVLC [Level]`:
+            // allocate real created refs (resolved to concrete bases) and return the first one.
+            let raw = args.first().map(|a| a.as_u32()).unwrap_or(0);
+            let count = if func_op == FN_PLACE_LEVELED_ACTOR_AT_ME {
+                1
+            } else {
+                args.get(1).map(|a| a.as_i32().max(1) as u32).unwrap_or(1).min(64)
+            };
+            let distance = if func_op == FN_PLACE_LEVELED_ACTOR_AT_ME {
+                0.0
+            } else {
+                args.get(2).map(|a| a.as_f32()).unwrap_or(0.0)
+            };
+            let direction = if func_op == FN_PLACE_LEVELED_ACTOR_AT_ME {
+                0
+            } else {
+                args.get(3).map(|a| a.as_i32()).unwrap_or(0)
+            };
+            let anchor_pos = if effective_target == ctx.self_ref_id {
+                Some(ctx.self_pos)
+            } else if effective_target == PLAYER_REF_ID {
+                Some(ctx.player_pos)
+            } else {
+                ctx.actor_positions
+                    .iter()
+                    .find(|(r, _)| *r == effective_target)
+                    .map(|(_, p)| *p)
+                    .or_else(|| esm.persistent_positions.get(&effective_target).copied())
+            };
+            let mut first = 0u32;
+            if raw != 0 {
+                for k in 0..count {
+                    let seed = rpg.next_spawn_ref_id ^ k.wrapping_mul(0x9E37_79B1);
+                    let lvl = rpg.level.max(1);
+                    let base_id = if esm.leveled_npcs.contains_key(&raw) {
+                        esm.resolve_leveled_npc(raw, lvl, seed, 6).unwrap_or(0)
+                    } else if esm.leveled_creatures.contains_key(&raw) {
+                        esm.resolve_leveled_creature_for_level(raw, lvl, seed, 6).unwrap_or(0)
+                    } else {
+                        raw
+                    };
+                    if base_id == 0 {
+                        continue;
+                    }
+                    let new_ref_id = rpg.next_spawn_ref_id;
+                    rpg.next_spawn_ref_id = rpg.next_spawn_ref_id.wrapping_add(1).max(0xFF00_0800);
+                    rpg.spawned_refs.insert(new_ref_id, base_id);
+                    if first == 0 {
+                        first = new_ref_id;
+                    }
+                    report.spawned_objects.push(SpawnRequest {
+                        new_ref_id,
+                        base_id,
+                        anchor_ref_id: effective_target,
+                        anchor_pos,
+                        distance,
+                        direction,
+                    });
                 }
             }
-            0.0
-        }
-        FN_PLACE_LEVELED_ACTOR_AT_ME => {
-            let lvl_id = args.first().map(|a| a.as_u32()).unwrap_or(0);
-            let concrete = esm.resolve_leveled_creature(lvl_id, 4).unwrap_or(lvl_id);
-            if concrete != 0 {
-                report.spawned_objects.push((effective_target, concrete, 1));
-            }
-            0.0
+            first as f64
         }
         FN_ENTER_TRIGGER => {
             let actor_ref = args
@@ -3925,7 +4186,7 @@ fn exec_builtin_call(
             if ctx.is_interior { 1.0 } else { 0.0 }
         }
         FN_IS_IN_INTERIOR => {
-            // `0x1135` (`CTDA 309`) is `IsXBox`, distinct from `0x112C` (`IsInInterior`).
+            // `0x1135` (`CTDA 309`) is `IsXBox` (the PC build is never an Xbox).
             0.0
         }
         FN_IS_PLAYER_IN_REGION => {
@@ -3947,19 +4208,21 @@ fn exec_builtin_call(
             }
         }
         FN_GET_DETECTED | FN_GET_LOS => {
-            let other = args.first().map(|a| a.as_u32()).unwrap_or(PLAYER_REF_ID);
-            if func_op == FN_GET_DETECTED && other == PLAYER_REF_ID && ctx.player_sneaking {
-                return 0.0;
-            }
-            if let (Some(a), Some(b)) = (
-                lookup_ref_pos(effective_target, ctx),
-                lookup_ref_pos(other, ctx),
-            ) {
-                let d2 = (a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2);
-                if d2 <= 1800.0 * 1800.0 { 1.0 } else { 0.0 }
+            // Collider line of sight + per-observer stealth from the perception snapshot.
+            let other = args.first().map(|a| a.as_u32()).filter(|&r| r != 0).unwrap_or(PLAYER_REF_ID);
+            let snap = &rpg.world_snapshot;
+            let v = if effective_target == PLAYER_REF_ID {
+                snap.actors.get(&other).map(|s| s.los_to_player).unwrap_or(false)
+            } else if let Some(st) = snap.actors.get(&effective_target) {
+                if other == PLAYER_REF_ID {
+                    if func_op == FN_GET_DETECTED { st.detects_player } else { st.los_to_player }
+                } else {
+                    st.los_refs.contains(&other)
+                }
             } else {
-                0.0
-            }
+                false
+            };
+            if v { 1.0 } else { 0.0 }
         }
         FN_GET_TALKED_TO_PC => {
             if rpg.talked_to_npcs.contains(&effective_target)
@@ -3979,22 +4242,13 @@ fn exec_builtin_call(
                 0.0
             }
         }
-        FN_GET_LOCK_LEVEL => {
-            if rpg.unlocked_refs.contains(&effective_target) {
-                0.0
-            } else {
-                let stored = rpg
-                    .script_locals
-                    .get(&(effective_target, 0xFF04))
-                    .copied()
-                    .unwrap_or(0.0);
-                if stored >= 1.0 {
-                    (stored - 1.0) as f64
-                } else {
-                    0.0
-                }
-            }
-        }
+        FN_GET_LOCK_LEVEL => match rpg.script_locals.get(&(effective_target, 0xFF04)) {
+            Some(&v) if v >= 1.0 => (v - 1.0).round() as f64,
+            _ => match rpg.world_snapshot.locks.get(&effective_target) {
+                Some(&(lvl, _)) => lvl as f64,
+                None => rpg.lock_state(effective_target, None).0 as f64,
+            },
+        },
         FN_GET_ARMOR_RATING => {
             if is_player {
                 rpg.equipped_armor
@@ -4390,8 +4644,14 @@ fn exec_builtin_call(
             0.0
         }
         FN_GET_SLEEPING => {
-            let hrs = *rpg.script_locals.get(&(effective_target, 0xFF2D)).unwrap_or(&0.0);
-            if hrs > 0.0 { 3.0 } else { 0.0 }
+            if effective_target == PLAYER_REF_ID {
+                let hrs = *rpg.script_locals.get(&(PLAYER_REF_ID, 0xFF2D)).unwrap_or(&0.0);
+                if hrs > 0.0 { 3.0 } else { 0.0 }
+            } else if rpg.world_snapshot.actors.get(&effective_target).map(|s| s.sleeping).unwrap_or(false) {
+                3.0
+            } else {
+                0.0
+            }
         }
         FN_IS_PC_SLEEPING => {
             let hrs = *rpg.script_locals.get(&(PLAYER_REF_ID, 0xFF2D)).unwrap_or(&0.0);
@@ -4513,16 +4773,6 @@ fn exec_builtin_call(
                 (effective_target, PLAYER_REF_ID)
             };
             if victim != PLAYER_REF_ID {
-                let victim_base = if victim == effective_target && target_base_id != 0 {
-                    target_base_id
-                } else {
-                    esm.persistent_actors
-                        .get(&victim)
-                        .map(|m| m.base_id)
-                        .unwrap_or(0)
-                };
-                rpg.dead_actors.insert(victim);
-                rpg.record_actor_killer(victim, victim_base, killer);
                 // Optional GECK `Kill [Killer] [Limb] [Cause]` dismemberment argument.
                 if !rpg.gore_disabled {
                     if let Some(limb_arg) = args.get(1).map(|a| a.as_i32()) {
@@ -4538,6 +4788,17 @@ fn exec_builtin_call(
                         }
                     }
                 }
+                if rpg.world_snapshot.actors.contains_key(&victim) {
+                    // Loaded: the director runs the full death pipeline on the live runtime.
+                    report.kill_requests.push((victim, killer));
+                } else {
+                    let victim_base = if victim == effective_target && target_base_id != 0 {
+                        target_base_id
+                    } else {
+                        esm.persistent_actors.get(&victim).map(|m| m.base_id).unwrap_or(0)
+                    };
+                    crate::combat::kill_unloaded(esm, rpg, victim, victim_base, killer);
+                }
             }
             0.0
         }
@@ -4547,6 +4808,7 @@ fn exec_builtin_call(
             rpg.actor_killers.remove(&effective_target);
             rpg.ash_piles.remove(&effective_target);
             rpg.dismembered_actors.remove(&effective_target);
+            report.resurrect_requests.push(effective_target);
             0.0
         }
         FN_GET_RANDOM_PERCENT => {
@@ -4557,10 +4819,9 @@ fn exec_builtin_call(
             if is_player {
                 rpg.level as f64
             } else {
-                esm.npcs
-                    .get(&target_base_id)
-                    .map(|n| n.level.max(1) as f64)
-                    .or_else(|| esm.creatures.get(&target_base_id).map(|c| c.level.max(1) as f64))
+                // `ACBS` PC-level-mult aware (`level / 1000 x PC level`, clamped to calc min/max).
+                esm.actor_base_profile(target_base_id)
+                    .map(|p| p.effective_level(rpg.level.max(1)) as f64)
                     .unwrap_or(1.0)
             }
         }
@@ -7422,5 +7683,109 @@ mod tests {
         assert_eq!(rpg.item_count(PIPBOY_FORM_ID), 1);
         assert_eq!(rpg.item_count(0x0000_433F), 0);
         assert_eq!(rpg.container_contents[&0x0010_C099].len(), 1);
+    }
+
+    /// M12: NPC/container inventory, NPC `EquipItem`/`GetEquipped`, `REFR::XLOC` lock opcodes
+    /// and `PlaceAtMe` created references all act on real runtime state.
+    #[test]
+    fn m12_npc_inventory_locks_and_place_at_me_change_runtime_state() {
+        use openbryo_formats::esm::{ActorConditionState, WorldSnapshot};
+        const NPC_REF: u32 = 0x0010_E001;
+        const DOOR_REF: u32 = 0x0010_E002;
+        const STIM: u32 = 0x0001_5169;
+        const WEAP: u32 = 0x0010_E0AA;
+        const SPAWN_BASE: u32 = 0x0010_E0BB;
+        const OWNER: u32 = 0x0010_E0FF;
+        let mut esm = empty_esm();
+        // Real item bases so `LVLI`-aware AddItem rolling recognizes them as concrete items.
+        esm.miscs.insert(
+            STIM,
+            openbryo_formats::esm::MiscRecord {
+                form_id: STIM,
+                edid: "TestMedkit".into(),
+                full_name: "Medkit".into(),
+                model: None,
+                value: 10,
+                weight: 0.0,
+            },
+        );
+        let mut rpg = RpgState::default();
+        let mut snap = WorldSnapshot { loaded: true, ..Default::default() };
+        snap.actors.insert(
+            NPC_REF,
+            ActorConditionState { base_id: 0x0010_E101, items: vec![(STIM, 2)], ..Default::default() },
+        );
+        snap.locks.insert(DOOR_REF, (25, true));
+        rpg.world_snapshot = std::sync::Arc::new(snap);
+
+        let push_call = |buf: &mut Vec<u8>, op: u16, payload: &[u8]| {
+            buf.extend_from_slice(&op.to_le_bytes());
+            buf.extend_from_slice(&(payload.len() as u16).to_le_bytes());
+            buf.extend_from_slice(payload);
+        };
+        let push_set_from = |buf: &mut Vec<u8>, var_idx: u16, op: u16, params: &[u8]| {
+            let mut expr = vec![b' ', b'X'];
+            expr.extend_from_slice(&op.to_le_bytes());
+            expr.extend_from_slice(&(params.len() as u16).to_le_bytes());
+            expr.extend_from_slice(params);
+            let mut pl = vec![b'f'];
+            pl.extend_from_slice(&var_idx.to_le_bytes());
+            pl.extend_from_slice(&(expr.len() as u16).to_le_bytes());
+            pl.extend_from_slice(&expr);
+            push_call(buf, OP_SET, &pl);
+        };
+        let ref_and_count = |r: u8, n: i32| {
+            let mut v = vec![2, 0, b'r', r, 0, b'n'];
+            v.extend_from_slice(&n.to_le_bytes());
+            v
+        };
+        // refs: 1 = Stimpak, 2 = weapon, 3 = spawn base
+        let refs = [STIM, WEAP, SPAWN_BASE];
+
+        // --- NPC inventory (self = NPC_REF) ---
+        let mut bc = Vec::new();
+        push_call(&mut bc, FN_ADD_ITEM, &ref_and_count(1, 3));
+        push_set_from(&mut bc, 1, FN_GET_ITEM_COUNT, &[1, 0, b'r', 1, 0]);
+        push_call(&mut bc, FN_REMOVE_ITEM, &ref_and_count(1, 4));
+        push_set_from(&mut bc, 2, FN_GET_ITEM_COUNT, &[1, 0, b'r', 1, 0]);
+        push_call(&mut bc, FN_EQUIP_ITEM, &[1, 0, b'r', 2, 0]);
+        push_set_from(&mut bc, 3, FN_GET_EQUIPPED, &[1, 0, b'r', 2, 0]);
+        push_call(&mut bc, FN_PLACE_AT_ME, &ref_and_count(3, 2));
+        let ctx = ScriptContext { owner_id: OWNER, self_ref_id: NPC_REF, ..ScriptContext::default() };
+        let next0 = rpg.next_spawn_ref_id;
+        let rep = ScriptVm::execute(&bc, &refs, &esm, &mut rpg, &ctx);
+        assert!((rpg.script_locals[&(OWNER, 1)] - 5.0).abs() < 1e-3, "2 (CNTO) + 3 (AddItem)");
+        assert!((rpg.script_locals[&(OWNER, 2)] - 1.0).abs() < 1e-3, "RemoveItem 4 leaves 1");
+        assert!((rpg.script_locals[&(OWNER, 3)] - 1.0).abs() < 1e-3, "NPC GetEquipped after EquipItem");
+        assert_eq!(rpg.ref_equipped(NPC_REF), vec![WEAP]);
+        assert!(rep.equipped_items.contains(&(NPC_REF, WEAP)));
+        // PlaceAtMe 2: two created refs with fresh ids, recorded for the app to instantiate.
+        assert_eq!(rep.spawned_objects.len(), 2);
+        assert_eq!(rep.spawned_objects[0].new_ref_id, next0);
+        assert_eq!(rep.spawned_objects[1].new_ref_id, next0 + 1);
+        assert!(rep.spawned_objects.iter().all(|s| s.base_id == SPAWN_BASE && s.anchor_ref_id == NPC_REF));
+        assert_eq!(rpg.spawned_refs.get(&next0), Some(&SPAWN_BASE));
+        assert!(rpg.next_spawn_ref_id >= 0xFF00_0800);
+
+        // --- XLOC lock state (self = DOOR_REF) ---
+        let mut lb = Vec::new();
+        push_set_from(&mut lb, 1, FN_GET_LOCKED, &[0, 0]);
+        push_set_from(&mut lb, 2, FN_GET_LOCK_LEVEL, &[0, 0]);
+        push_call(&mut lb, FN_UNLOCK, &[0, 0]);
+        push_set_from(&mut lb, 3, FN_GET_LOCKED, &[0, 0]);
+        let mut lock75 = vec![1, 0, b'n'];
+        lock75.extend_from_slice(&75i32.to_le_bytes());
+        push_call(&mut lb, FN_LOCK, &lock75);
+        push_set_from(&mut lb, 4, FN_GET_LOCKED, &[0, 0]);
+        push_set_from(&mut lb, 5, FN_GET_LOCK_LEVEL, &[0, 0]);
+        let dctx = ScriptContext { owner_id: OWNER + 1, self_ref_id: DOOR_REF, ..ScriptContext::default() };
+        let _ = ScriptVm::execute(&lb, &[], &esm, &mut rpg, &dctx);
+        let v = |i: u16| rpg.script_locals[&(OWNER + 1, i)];
+        assert_eq!(v(1), 1.0, "XLOC locked");
+        assert_eq!(v(2), 25.0, "XLOC level");
+        assert_eq!(v(3), 0.0, "Unlock takes effect in the same frame");
+        assert_eq!(v(4), 1.0, "Lock re-locks");
+        assert_eq!(v(5), 75.0, "Lock level argument");
+        assert!(rpg.effective_lock(DOOR_REF, None).is_some());
     }
 }
