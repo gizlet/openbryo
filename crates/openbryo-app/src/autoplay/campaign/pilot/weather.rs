@@ -41,13 +41,17 @@ fn requested(quest: &str, visible: impl Fn(u32, i32) -> bool) -> bool {
     }
 }
 
-fn upgrading(v: &View<'_>, q: &QuestRecord) -> bool {
-    requested(&q.edid, |id, index| active(v, id, index))
+fn entering(v: &View<'_>, q: &QuestRecord) -> bool {
+    (requested(&q.edid, |id, index| active(v, id, index))
+        || (q.form_id == CAESAR && active(v, CAESAR, 5)))
         && v.rpg.item_count(CHIP) > 0
         && v.rpg.get_global(v.esm, UPGRADE) == 0.
 }
 
 fn returning(v: &View<'_>, q: &QuestRecord) -> bool {
+    if q.form_id == CAESAR {
+        return active(v, CAESAR, 7) && v.rpg.get_global(v.esm, UPGRADE) == 2.;
+    }
     matches!(q.edid.as_str(), "VMQHouse1" | "VMQHouse2" | "VMQYesMan01")
         && v.rpg.destroyed_refs.contains(&MAIN_CONSOLE)
         && v.rpg.get_global(v.esm, UPGRADE) == 1.
@@ -56,7 +60,7 @@ fn returning(v: &View<'_>, q: &QuestRecord) -> bool {
 pub(super) fn goal(v: &View<'_>, q: &QuestRecord) -> Result<Option<(u32, Goal)>, String> {
     let Some(w) = v.world else { return Ok(None) };
     let leaving = returning(v, q);
-    if !leaving && !upgrading(v, q) {
+    if !leaving && !entering(v, q) {
         return Ok(None);
     }
     let rid = match w.scene.cell_form_id {
@@ -109,6 +113,10 @@ pub(super) fn goal(v: &View<'_>, q: &QuestRecord) -> Result<Option<(u32, Goal)>,
                 } else {
                     MONITOR
                 }
+            } else if q.form_id == CAESAR {
+                // Leave the Legion's own objective to its route after the
+                // monitor grants access. Never use the upgrade console here.
+                return Ok(None);
             } else if q.edid == "VMQYesMan01" && active(v, ARMY, 43) {
                 GALLERY_TRIGGER
             } else {
@@ -146,10 +154,12 @@ pub(super) fn goal(v: &View<'_>, q: &QuestRecord) -> Result<Option<(u32, Goal)>,
 // Called only for rows already offered and checked for the current speaker.
 pub(super) fn priority(v: &View<'_>, q: &QuestRecord, speaker: u32, info: u32) -> u8 {
     match (speaker, info) {
-        (GUARD, 0x15bca1 | 0x165712) if upgrading(v, q) => 25,
+        (GUARD, 0x15bca1 | 0x165712) if entering(v, q) => 25,
         (GUARD, 0x156fab) if returning(v, q) => 25,
-        (MONITOR, 0x1550f5 | 0x14b64b | 0x14b657 | 0x14b64a) if upgrading(v, q) => 25,
-        (MONITOR, 0x14b65b) if upgrading(v, q) => 24,
+        (MONITOR, 0x1550f5 | 0x14b64b) if entering(v, q) => 25,
+        (MONITOR, 0x14b65b) if entering(v, q) => 24,
+        (MONITOR, 0x14b654 | 0x14b658) if q.form_id == CAESAR && entering(v, q) => 26,
+        (MONITOR, 0x14b657 | 0x14b64a) if q.form_id != CAESAR && entering(v, q) => 26,
         _ => 0,
     }
 }
@@ -164,10 +174,10 @@ pub(super) fn prompt(
     };
     let message = match rid {
         STATION_CONSOLE => STATION_MENU,
-        MAIN_CONSOLE => UPGRADE_MENU,
+        MAIN_CONSOLE if q.form_id != CAESAR => UPGRADE_MENU,
         _ => return Ok(None),
     };
-    if qid != q.form_id || !upgrading(v, q) {
+    if qid != q.form_id || !entering(v, q) {
         return Ok(None);
     }
     let record = v.esm.messages.get(&message).ok_or("Missing chip prompt")?;
@@ -231,7 +241,9 @@ pub(super) fn check(esm: &crate::EsmIndex) {
         (GUARD, &[0x15bca1, 0x165712, 0x156fab][..]),
         (
             MONITOR,
-            &[0x1550f5, 0x14b64b, 0x14b657, 0x14b64a, 0x14b65b][..],
+            &[
+                0x1550f5, 0x14b64b, 0x14b657, 0x14b64a, 0x14b65b, 0x14b654, 0x14b658,
+            ][..],
         ),
     ] {
         let base = esm.persistent_actors[&actor].base_id;
