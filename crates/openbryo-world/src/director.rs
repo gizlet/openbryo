@@ -2583,6 +2583,20 @@ impl ScriptDirector {
                 }
             }
             Self::extend_door_scripts(&mut ref_scripts, scene, esm, rpg, BLOCK_GAME_MODE);
+            // A seat can start a timed script on activation. A bed may need
+            // the first GameMode pass after its sleep menu has closed. Both
+            // retain locals on the placement even after the player stands.
+            for f in &scene.furniture {
+                let Some(base) = esm.base_objects.get(&f.base_id) else { continue };
+                let Some(sid) = base.script_id else { continue };
+                if &base.sig == b"FURN" && rpg.is_ref_enabled(esm, f.form_id)
+                    && !rpg.destroyed_refs.contains(&f.form_id)
+                    && esm.scripts.get(&sid).is_some_and(|s| crate::script::has_event_block(&s.bytecode, BLOCK_GAME_MODE))
+                    && !ref_scripts.iter().any(|s| s.0 == f.form_id)
+                {
+                    ref_scripts.push((f.form_id, f.base_id, sid, f.pos.to_array()));
+                }
+            }
             for (ref_id, base_id, script_id, pos) in ref_scripts {
                 let Some(sc) = esm.scripts.get(&script_id) else {
                     continue;
@@ -7954,6 +7968,57 @@ mod tests {
         request(&mut dir, &scene, &mut state, PLAYER_REF_ID, false);
         dir.on_enter_cell(&scene, &esm, &mut state, &mut ai, &mut [], Vec3::ZERO, 12.);
         assert!(dir.take_player_door(&scene, &esm, &state).is_none());
+    }
+
+    #[test]
+    fn furniture_game_mode_requires_one_live_owner_per_placement() {
+        use crate::scene::FurnitureInstance;
+        use crate::script::{FN_GET_SELF, FN_SHOW_MESSAGE};
+        use openbryo_formats::esm::{BaseObject, FurnitureKind};
+        let (mut esm, mut scene) = empty_test_world();
+        let body = [assign_call(b's', 1, FN_GET_SELF, &[]),
+            statement(FN_SHOW_MESSAGE, &[1, 0, b'r', 1, 0])].concat();
+        for (base, sig, event) in [(11, *b"FURN", BLOCK_GAME_MODE), (12, *b"ACTI", BLOCK_GAME_MODE),
+            (13, *b"FURN", BLOCK_ON_ACTIVATE)] {
+            let script = base + 20;
+            let bytecode = event_block(event, &[], &body);
+            esm.base_objects.insert(base, BaseObject {
+                form_id: base, sig, edid: String::new(), full_name: "Seat".into(),
+                desc: String::new(), model: None, alt_textures: vec![], open_sound_id: None,
+                close_sound_id: None, script_id: Some(script), furn_marker_flags: 1 << 30,
+            });
+            esm.scripts.insert(script, ScriptRecord {
+                form_id: script, edid: String::new(), script_type: 0, ref_count: 1,
+                compiled_size: bytecode.len() as u32, var_count: 1, bytecode, vars: vec![], refs: vec![333],
+            });
+        }
+        for (form_id, base_id) in [(101, 11), (101, 11), (102, 11), (103, 11), (104, 11), (105, 12), (106, 13)] {
+            scene.furniture.push(FurnitureInstance {
+                form_id, base_id, edid: String::new(), name: "Seat".into(), pos: Vec3::ZERO,
+                rot_z: 0., aabb: Aabb::EMPTY, owner_id: None, markers: vec![], kind: FurnitureKind::Chair,
+            });
+        }
+        let mut rpg = RpgState::default();
+        rpg.disabled_refs.insert(103);
+        rpg.destroyed_refs.insert(104);
+        let mut dir = ScriptDirector::new();
+        let mut ai = RadiantAiState::default();
+        for _ in 0..2 {
+            let tick = dir.step(0.25, 12., Vec3::ZERO, &scene, &esm, &mut rpg, &mut ai, &mut []);
+            assert_eq!(tick.queued_messages, [333, 333]);
+            assert_eq!(dir.pending_mesg_queue.pop_front(), Some((333, Some(101))));
+            assert_eq!(dir.pending_mesg_queue.pop_front(), Some((333, Some(102))));
+            assert!(dir.pending_mesg_queue.is_empty());
+        }
+        assert_eq!(rpg.script_locals[&(101, 1)], 101.);
+        assert_eq!(rpg.script_locals[&(102, 1)], 102.);
+        for id in 103..=106 { assert!(!rpg.script_locals.contains_key(&(id, 1))); }
+        rpg.destroyed_refs.insert(101);
+        rpg.disabled_refs.remove(&103);
+        let tick = dir.step(0.25, 12., Vec3::ZERO, &scene, &esm, &mut rpg, &mut ai, &mut []);
+        assert_eq!(tick.queued_messages.len(), 2);
+        assert_eq!(dir.pending_mesg_queue.pop_front(), Some((333, Some(102))));
+        assert_eq!(dir.pending_mesg_queue.pop_front(), Some((333, Some(103))));
     }
 
     #[test]
