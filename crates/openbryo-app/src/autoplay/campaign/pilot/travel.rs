@@ -186,7 +186,9 @@ pub(super) fn objective<'a>(v: &View<'a>, q: &'a QuestRecord) -> Option<&'a Ques
         "VMQ01" => &[60, 50, 45, 40, 36, 34, 30, 20],
         "VMQTops" => &[43, 40, 60, 65, 20, 10, 5],
         "VMS29" => &[90, 75, 70, 51, 50, 41, 40, 10],
-        "VMQYesMan01" => &[15, 10, 50, 60, 70],
+        // The chip can unlock the return conversation while the takeover
+        // marker is still live. Follow the offered conversation first.
+        "VMQYesMan01" => &[15, 10, 36, 50, 60, 70],
         "VMQHouse1" => &[12, 20, 25, 26, 27],
         "VHDLegionBattle" => &[41, 40, 30, 20, 10],
         "vHDBattleController" => &[45, 10],

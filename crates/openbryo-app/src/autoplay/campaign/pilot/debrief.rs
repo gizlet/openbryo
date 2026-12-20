@@ -14,21 +14,27 @@ const CUSTODY: u32 = 0x164762;
 const LOCKER: u32 = 0x139b6b;
 pub(super) const STRIP_GATE: u32 = 0x15ec3f;
 
-fn branch(q: &str, pending: bool, upgraded: bool) -> bool {
-    matches!(q, "VMQHouse1" | "VMQHouse2" | "VMQYesMan01") && pending && upgraded
+fn report_matches(q: &str, result: f32) -> bool {
+    match q {
+        "VMQHouse1" | "VMQHouse2" | "VMQYesMan01" => result == 1.,
+        "VMQ02" => result == 2.,
+        _ => false,
+    }
+}
+
+// The Legion's debrief still leaves work inside the tent. Wait until Caesar
+// actually assigns the next trip to the Strip before taking the exit.
+fn ready_to_leave(v: &View<'_>, q: &QuestRecord) -> bool {
+    report_matches(&q.edid, v.rpg.get_global(v.esm, RESULT))
+        && v.rpg.completed_objectives.contains(&(LEGION, 7))
+        && (q.form_id != LEGION || active(v, LEGION, 10))
 }
 
 pub(super) fn goal(v: &View<'_>, q: &QuestRecord) -> Result<Option<(u32, Goal)>, String> {
     let Some(w) = v.world else { return Ok(None) };
-    let pending = active(v, LEGION, 7);
-    let upgraded = v.rpg.get_global(v.esm, RESULT) == 1.;
-    let leave_tent = w.world_edid == "TheFortWorld"
-        && matches!(q.edid.as_str(), "VMQHouse1" | "VMQHouse2")
-        && upgraded
-        && v.rpg.completed_objectives.contains(&(LEGION, 7));
-    let rid = if leave_tent {
+    let rid = if w.world_edid == "TheFortWorld" && ready_to_leave(v, q) {
         BACK
-    } else if !branch(&q.edid, pending, upgraded) {
+    } else if !active(v, LEGION, 7) || !report_matches(&q.edid, v.rpg.get_global(v.esm, RESULT)) {
         return Ok(None);
     } else if w.world_edid == "TheFortWorld" {
         CAESAR
@@ -49,9 +55,7 @@ pub(super) fn goal(v: &View<'_>, q: &QuestRecord) -> Result<Option<(u32, Goal)>,
 }
 
 pub(super) fn gate(v: &View<'_>, q: &QuestRecord) -> bool {
-    matches!(q.edid.as_str(), "VMQHouse1" | "VMQHouse2")
-        && v.rpg.completed_objectives.contains(&(LEGION, 7))
-        && v.rpg.get_global(v.esm, RESULT) == 1.
+    ready_to_leave(v, q)
         && v.rpg.fast_travel_enabled
         && v.world
             .is_some_and(|w| !w.scene.is_interior && w.world_edid == "WastelandNV")
@@ -68,7 +72,7 @@ impl Custody {
     // Record the locker stacks on both live play and replay. When the
     // original custody script stops, match them against the player's gain.
     pub(in super::super) fn observe(&mut self, v: &View<'_>, frame: u64) -> Result<(), String> {
-        if self.finished || v.rpg.get_global(v.esm, RESULT) != 1. {
+        if self.finished || !matches!(v.rpg.get_global(v.esm, RESULT), 1. | 2.) {
             return Ok(());
         }
         let Some(w) = v.world else { return Ok(()) };
@@ -119,13 +123,17 @@ impl Custody {
 }
 
 #[test]
-fn only_a_live_upgrade_report_brings_other_routes_back_to_caesar() {
+fn bunker_reports_cannot_substitute_another_routes_outcome() {
     for q in ["VMQHouse1", "VMQHouse2", "VMQYesMan01"] {
-        assert!(branch(q, true, true));
-        assert!(!branch(q, false, true));
-        assert!(!branch(q, true, false));
+        assert!(report_matches(q, 1.));
+        assert!(!report_matches(q, 0.));
+        assert!(!report_matches(q, 2.));
     }
-    assert!(!branch("VMQ02", true, true));
+    assert!(report_matches("VMQ02", 2.));
+    assert!(!report_matches("VMQ02", 1.));
+    assert!(!report_matches("VMQ02", 0.));
+    assert!(!report_matches("VMQ05", 1.));
+    assert!(!report_matches("VMQ05", 2.));
 }
 
 #[cfg(test)]
@@ -144,6 +152,14 @@ pub(super) fn check(esm: &crate::EsmIndex) {
         .objectives
         .iter()
         .any(|o| o.index == 7 && o.target_refs.contains(&CAESAR)));
+    assert!(esm.quests[&LEGION]
+        .objectives
+        .iter()
+        .any(|o| o.index == 10 && o.target_refs.contains(&BACK)));
+    let independent = esm.find_quest_by_edid("VMQYesMan01").unwrap();
+    assert!(independent.objectives.iter().any(|o| o.index == 36
+        && o.target_refs.contains(&0x1164fa)
+        && o.target_refs.contains(&0x16a21e)));
     assert!(esm.find_map_marker_by_id(STRIP_GATE).is_some());
     let keeper = &esm.scripts[&esm.quests[&CUSTODY].script_id.unwrap()];
     assert!(keeper.refs.contains(&LOCKER));
