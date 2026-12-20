@@ -3,6 +3,9 @@
 use super::{active, dist, target, travel, Goal, Vec3, View};
 use openbryo_formats::esm::{QuestObjective, QuestRecord};
 
+mod visits;
+use visits::{GOODSPRINGS, MEMORIAL};
+
 const CITY: u32 = travel::BOULDER[2];
 const DELTA: u32 = 0x0011_24b4;
 const DAM: u32 = 0x0013_5e5f;
@@ -91,7 +94,7 @@ pub(super) fn on_road(q: &QuestRecord, id: u32) -> bool {
     q.edid == "VMQ05"
         && matches!(
             id,
-            CITY | DELTA | DAM | CAMP | HQ | GAS | CHANCE | RANCH | CANYON
+            CITY | DELTA | DAM | CAMP | HQ | GAS | CHANCE | RANCH | CANYON | GOODSPRINGS | MEMORIAL
         )
 }
 
@@ -108,6 +111,7 @@ pub(super) struct Road {
     west: Option<usize>,
     assignment: Option<i32>,
     discussion: Option<(i32, i32, u32, i32)>,
+    visits: visits::Visits,
     room: Option<(u32, bool)>,
     dose: Option<u32>,
 }
@@ -286,6 +290,9 @@ impl Road {
         if who == LOCKER && !inside {
             return Ok(approach(0x0013_e64b));
         }
+        if let Some(point) = self.visits.waypoint(v, step, who)? {
+            return Ok(Some(point));
+        }
         Ok(approach(who))
     }
 }
@@ -308,6 +315,7 @@ pub(super) fn return_marker(v: &View<'_>, id: u32, goal: Goal) -> Option<u32> {
     }
     match (id, goal) {
         (DECK, Goal::Reach(pos)) if dist(w.player.foot_pos, pos) > 22000. => Some(CITY),
+        (MELISSA, Goal::Reach(_)) if w.player.foot_pos.y > 50000. => Some(GOODSPRINGS),
         (PAPA, Goal::Reach(_)) if w.player.foot_pos.x > 0. => Some(CAMP),
         (PAPA, Goal::Reach(_)) if w.player.foot_pos.y < 50000. => Some(CANYON),
         _ => None,
@@ -342,6 +350,9 @@ pub(super) fn priority(topic: &str) -> u8 {
 
 #[cfg(test)]
 pub(super) fn check(esm: &crate::EsmIndex) {
+    for id in [GOODSPRINGS, MEMORIAL] {
+        landmark(esm, id).unwrap();
+    }
     for &(id, _, _) in DAM_ROAD.iter().chain(WEST_ROAD) {
         landmark(esm, id).unwrap();
     }
