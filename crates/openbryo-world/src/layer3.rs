@@ -1175,6 +1175,11 @@ pub fn apply_alch_effects(esm: &EsmIndex, form_id: u32, rpg: &mut RpgState) -> A
                 continue;
             }
 
+            if av == crate::rpg::breath::WATER_BREATHING {
+                rpg.apply_water_effect(esm, form_id, &source_name, ef, None);
+                continue;
+            }
+
             // 4. Radiation (`AV 54`)
             if av == 54 {
                 let is_radaway = ef.mgef_id == 0x0001_517a || mgef_low.contains("restorerad");
@@ -1315,7 +1320,7 @@ pub fn apply_alch_effects(esm: &EsmIndex, form_id: u32, rpg: &mut RpgState) -> A
     out
 }
 
-fn upsert_active_effect(list: &mut Vec<ActiveEffect>, eff: ActiveEffect) {
+pub(crate) fn upsert_active_effect(list: &mut Vec<ActiveEffect>, eff: ActiveEffect) {
     if let Some(ex) = list
         .iter_mut()
         .find(|e| e.source_form_id == eff.source_form_id && e.mgef_id == eff.mgef_id && e.actor_value == eff.actor_value)
@@ -2840,6 +2845,65 @@ mod tests {
         assert!(g.weapon_condition_damage_mult(0.0, false) < 0.70);
         assert_eq!(g.xp_for_next_level(1), 200);
         assert_eq!(g.xp_for_next_level(2), 350);
+    }
+
+    #[test]
+    fn water_breathing_checks_apparel_ownership_and_resolved_value_modifiers() {
+        let mut esm = empty_esm();
+        let entry = SpellEffectEntry { mgef_id: 101, magnitude: 0.0, area: 0, duration: 0, actor_value: 53 };
+        esm.enchantments.insert(201, EnchRecord {
+            form_id: 201, edid: String::new(), full_name: String::new(), ench_type: 3, effects: vec![entry],
+        });
+        esm.armors.insert(301, ArmorRecord {
+            form_id: 301, edid: String::new(), full_name: String::new(), biped_flags: 4,
+            male_model: None, female_model: None, world_model: None, male_alt_textures: vec![],
+            female_alt_textures: vec![], value: 1, health: 100, weight: 1.0, ar: 0, dt: 0.0,
+            enchantment_id: Some(201), repair_list_id: None, script_id: None, biped_model_list_id: None,
+        });
+        let mut rpg = RpgState::default();
+        rpg.equipped_armor = Some(301);
+        rpg.add_item(&esm, 301, 1);
+        assert!(!rpg.can_breathe_underwater(&esm)); // Missing MGEF.
+        esm.magic_effects.insert(101, MagicEffectRecord {
+            form_id: 101, edid: String::new(), full_name: String::new(), flags: 4,
+            base_cost: 0.0, associated_item: 0, archetype: 0, actor_value: -1, script_id: None,
+        });
+        assert!(!rpg.can_breathe_underwater(&esm)); // Detrimental.
+        esm.magic_effects.get_mut(&101).unwrap().flags = 0;
+        assert!(rpg.can_breathe_underwater(&esm)); // EFIT override, zero magnitude.
+        esm.enchantments.get_mut(&201).unwrap().ench_type = 2;
+        assert!(!rpg.can_breathe_underwater(&esm));
+        esm.enchantments.get_mut(&201).unwrap().ench_type = 3;
+        esm.magic_effects.get_mut(&101).unwrap().archetype = 1;
+        assert!(!rpg.can_breathe_underwater(&esm));
+        esm.magic_effects.get_mut(&101).unwrap().archetype = 0;
+        rpg.inventory.clear(); // A stale equipped FormID alone must grant nothing.
+        assert!(!rpg.can_breathe_underwater(&esm));
+        rpg.equipped_armor = None;
+        let hp = rpg.hp;
+        rpg.breath_secs = 0.5;
+        assert!(!rpg.step_breath(&esm, true, 0.25));
+        assert_eq!(rpg.breath_secs, 0.25);
+        assert!(rpg.step_breath(&esm, true, 0.25));
+        assert_eq!(rpg.hp, hp - 2.0);
+        assert_eq!(rpg.breath_fraction(&esm), Some(0.0));
+        assert!(!rpg.step_breath(&esm, false, 0.25));
+        assert_eq!(rpg.breath_secs, 3.0);
+        esm.alchs.insert(401, AlchRecord {
+            form_id: 401, edid: String::new(), full_name: String::new(), model: None, weight: 0.1,
+            value: 20, heal_hp: 0.0, rad_delta: 0.0, enit_flags: 0, addiction_id: None,
+            addiction_chance: 0.0, withdrawal_effect_id: None,
+        });
+        esm.alch_effects.insert(401, vec![SpellEffectEntry { duration: 1, ..entry }]);
+        apply_alch_effects(&esm, 401, &mut rpg);
+        assert!(rpg.can_breathe_underwater(&esm));
+        assert!(!rpg.step_breath(&esm, true, 0.25));
+        assert_eq!(rpg.breath_secs, 6.0);
+        assert_eq!(rpg.breath_fraction(&esm), None);
+        for _ in 0..4 { rpg.step_active_effects(0.25, &esm); }
+        assert!(!rpg.can_breathe_underwater(&esm));
+        assert!(!rpg.step_breath(&esm, true, 0.25));
+        assert_eq!(rpg.breath_secs, 5.75);
     }
 
     #[test]
