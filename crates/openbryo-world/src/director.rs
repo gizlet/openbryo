@@ -3400,6 +3400,25 @@ impl ScriptDirector {
         esm: &EsmIndex,
         rpg: &RpgState,
     ) -> bool {
+        // A bound device can explicitly start an interactive greeting after
+        // its own message. Ordinary Say/SayTo and concrete dialogue topics
+        // retain their scene semantics, including all speaker conditions.
+        if req.kind == SayKind::StartConversation && req.target_ref_id == Some(PLAYER_REF_ID)
+            && rpg.talking_activator_actor(req.speaker_ref_id).is_some()
+            && esm.dialogue().topics.get(&req.topic_id)
+                .is_some_and(|t| t.edid.eq_ignore_ascii_case("GREETING"))
+        {
+            let Some(device) = scene.activators.iter().find(|a| a.form_id == req.speaker_ref_id
+                && esm.talking_activators.contains_key(&a.base_id)) else { return false };
+            if self.pending_talking_activator.is_some() || !rpg.is_ref_enabled(esm, device.form_id)
+                || rpg.destroyed_refs.contains(&device.form_id)
+                || DialogueSession::through_activator(device.form_id, scene, esm, rpg).is_none()
+            {
+                return false;
+            }
+            self.queue_talking_activator(device.form_id, device.base_id, PLAYER_REF_ID, esm, rpg);
+            return self.pending_talking_activator == Some(device.form_id);
+        }
         if let Some(line) = resolve_scene_line(&req, scene, esm, rpg) {
             self.scene_queue.push_back(line);
             true
@@ -7633,6 +7652,66 @@ mod tests {
         let (local, _) = DialogueSession::start_interactive(&esm, &mut rpg, SPEAKER, NPC,
             "Operator", None, false, scene.cell_form_id, 12.0);
         assert_eq!(local.current_info_id, None);
+        // A device script can request GREETING from its own GameMode block
+        // instead of calling Activate. Only the bound target owns the call.
+        let say = |kind, target, topic| SayRequest {
+            kind, speaker_ref_id: DEVICE, target_ref_id: Some(target), topic_id: topic,
+        };
+        for req in [say(SayKind::SayTo, PLAYER_REF_ID, 700), say(SayKind::Say, PLAYER_REF_ID, 700),
+            say(SayKind::StartConversation, PLAYER_REF_ID, 701), say(SayKind::StartConversation, NPC, 700)] {
+            dir.enqueue_say_request(req, &scene, &esm, &rpg);
+            assert_eq!(dir.pending_talking_activator, None);
+        }
+        let call = |dir: &mut ScriptDirector, rpg: &RpgState| {
+            dir.enqueue_say_request(say(SayKind::StartConversation, PLAYER_REF_ID, 700), &scene, &esm, rpg)
+        };
+        assert!(call(&mut dir, &rpg));
+        assert!(!call(&mut dir, &rpg));
+        rpg.destroyed_refs.insert(DEVICE);
+        assert!(dir.take_talking_activator_dialogue(&scene, &esm, &mut rpg, 12.).is_none());
+        assert!(!call(&mut dir, &rpg));
+        rpg.destroyed_refs.remove(&DEVICE);
+        rpg.disabled_refs.insert(DEVICE);
+        assert!(!call(&mut dir, &rpg));
+        rpg.disabled_refs.remove(&DEVICE);
+        assert!(!call(&mut dir, &RpgState::default()));
+        assert_eq!(dir.pending_talking_activator, None);
+        let mut invalid = rpg.clone();
+        invalid.set_talking_activator_actor(DEVICE, 0x111111);
+        assert!(!call(&mut dir, &invalid));
+        let mut ordinary = scene.clone();
+        ordinary.actors.push(make_actor(9001, 9002, "Local", Vec3::ZERO));
+        let mut local_db = DialogueDatabase::default();
+        local_db.topics.insert(700, esm.dialogue().topics[&700].clone());
+        let mut local_info = esm.dialogue().infos[0].clone();
+        local_info.speaker_id = Some(9002);
+        local_info.conditions.clear();
+        local_db.infos.push(local_info);
+        local_db.topic_infos.insert(700, vec![0]);
+        local_db.speaker_infos.insert(9002, vec![0]);
+        let local_esm = crate::rpg::test_dialogue_esm(local_db);
+        let request = SayRequest { kind: SayKind::StartConversation, speaker_ref_id: 9001,
+            target_ref_id: Some(PLAYER_REF_ID), topic_id: 700 };
+        assert!(dir.enqueue_say_request(request, &ordinary, &local_esm, &rpg));
+        assert_eq!(dir.scene_queue.pop_back().unwrap().speaker_ref_id, 9001);
+        assert_eq!(dir.pending_talking_activator, None);
+        let count = dir.scene_queue.len();
+        let command = ScriptVm::execute(
+            &statement(crate::script::FN_START_CONVERSATION, &[2, 0, b'r', 1, 0, b'r', 2, 0]),
+            &[PLAYER_REF_ID, 700], &esm, &mut rpg,
+            &ScriptContext { self_ref_id: DEVICE, self_base_id: BASE, owner_id: DEVICE, ..Default::default() },
+        );
+        assert_eq!(command.say_requests.len(), 1);
+        dir.ingest_external_report(command, &scene, &esm, &mut rpg, &mut ai, &mut [], Vec3::ZERO, 12.);
+        let (session, result) = dir.take_talking_activator_dialogue(&scene, &esm, &mut rpg, 12.).unwrap();
+        assert_eq!(dir.scene_queue.len(), count);
+        assert_eq!(session.talking_activator_ref, Some(DEVICE));
+        assert_eq!(session.speaker_ref_id, SPEAKER);
+        assert_eq!(session.current_info_id, Some(710));
+        assert_eq!(result.unlocked_refs, [SPEAKER]);
+        assert_eq!(session.choices[0].info_form_id, Some(711));
+        assert!(dir.take_talking_activator_dialogue(&scene, &esm, &mut rpg, 12.).is_none());
+        dir.sample_dialogue(&mut rpg, None);
         // Physical activation that calls Activate on self passes through once.
         esm.scripts.get_mut(&600).unwrap().bytecode = event_block(BLOCK_ON_ACTIVATE, &[],
             &[bind, statement(FN_ACTIVATE, &[])].concat());
