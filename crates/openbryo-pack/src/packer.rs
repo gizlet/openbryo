@@ -1283,6 +1283,7 @@ pub fn run_pack(cfg: &PackConfig) -> Result<PackReport> {
     fs::create_dir_all(&cells_dir)?;
 
     let index_bytes = write_esm_index_file(&esm, pack_dir.join("index.obidx"))? as u64;
+    fs::write(pack_dir.join(crate::door_bases::FILE_NAME), crate::door_bases::encode(&esm)?)?;
     let esm_index_secs = t_idx.elapsed().as_secs_f64();
 
     // 2. Build, deduplicate shared static NIFs into `statics.obstm`, optimize unique batches,
