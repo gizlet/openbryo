@@ -166,6 +166,7 @@ pub(crate) struct Driver {
     delay: f32,
     last_goal: Option<nav::Goal>,
     last_overlay: String,
+    last_cell: String,
     previous: InputFrame,
 }
 
@@ -309,8 +310,74 @@ impl Driver {
 
     fn decide(&mut self, view: &View<'_>, dt: f32) -> Result<InputFrame, String> {
         let elapsed = self.frame as f64 * dt as f64;
+        if let Some(w) = view.world {
+            if self.last_cell != w.current_cell {
+                self.last_cell = w.current_cell.clone();
+                if let Some(q) = view.esm.find_quest_by_edid("VCG02") {
+                    for o in q
+                        .objectives
+                        .iter()
+                        .filter(|o| [20, 30, 50].contains(&o.index))
+                    {
+                        for id in &o.target_refs {
+                            let rt = w.runtimes.iter().find(|a| a.form_id == *id);
+                            let placement = view.rpg.world_actors.get(*id).map(|p| p.pos);
+                            let original = view.esm.persistent_positions.get(id);
+                            println!("[stream] f={} cell={} p={:?} objective={} ref={:08X} rt={:?} placement={placement:?} original={original:?}",self.frame,w.current_cell,w.player.foot_pos,o.index,id,rt.map(|a|(a.pos,a.state)));
+                        }
+                    }
+                }
+            }
+        }
         if self.frame % 150 == 0 && view.stage("VCG02") > 0 {
             if let (Some(w), Some(q)) = (view.world, view.esm.find_quest_by_edid("VCG02")) {
+                if let Some((i, a)) = w
+                    .scene
+                    .actors
+                    .iter()
+                    .enumerate()
+                    .find(|(_, a)| a.edid.eq_ignore_ascii_case("GSSunnySmiles"))
+                {
+                    let snap = w.radiant.actor_snapshot(i);
+                    let dest = snap
+                        .as_ref()
+                        .and_then(|s| s.active_pack_id)
+                        .and_then(|id| view.esm.packages.get(&id))
+                        .map(|pack| (pack.target, pack.location));
+                    println!(
+                        "[guide] f={} pos={:?} runtime={:?} {snap:?} {dest:?}",
+                        self.frame, w.runtimes[i].pos, w.runtimes[i].state
+                    );
+                    if view.stage("VCG02") == 25 && self.frame % 600 == 0 {
+                        let mut ctx = view.rpg.build_condition_context_for_actor(
+                            view.esm,
+                            a.base_id,
+                            a.race_id,
+                            a.is_creature,
+                            w.scene.cell_form_id,
+                        );
+                        ctx.speaker_ref_id = a.form_id;
+                        for id in view.esm.resolve_actor_packages(a.base_id, a.is_creature) {
+                            if let Some(pkg) = view.esm.packages.get(&id) {
+                                let eligible = openbryo_formats::esm::eval_conditions_with_esm(
+                                    &pkg.conditions,
+                                    &ctx,
+                                    view.esm,
+                                );
+                                let target = pkg
+                                    .location
+                                    .and_then(|l| view.esm.persistent_positions.get(&l.loc_id));
+                                let loaded = pkg.location.is_some_and(|l| {
+                                    w.scene.markers.iter().any(|m| m.form_id == l.loc_id)
+                                });
+                                println!("[pack] id={id} {} type={} {:?} eligible={eligible} loaded={loaded} target={target:?}",pkg.edid,pkg.package_type,pkg.location);
+                                if eligible {
+                                    println!("[eligible] {} cond={:?}", pkg.edid, pkg.conditions);
+                                }
+                            }
+                        }
+                    }
+                }
                 let active: Vec<_> = q
                     .objectives
                     .iter()
