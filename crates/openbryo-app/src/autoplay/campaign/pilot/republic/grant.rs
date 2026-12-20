@@ -14,7 +14,9 @@ const KIMBALL: u32 = 0x0012_fcd2;
 const AIRCRAFT: u32 = 0x0012_fccd;
 const PODIUM: u32 = 0x0013_0c75;
 const OUTSIDE: u32 = 0x0013_1519;
-const ROOF: u32 = 0x0016_4c64;
+const LADDER_UP: u32 = 0x0016_4c64;
+const LADDER_DOWN: u32 = 0x0016_4c63;
+const JENSEN: u32 = 0x0013_d482;
 const SNIPER: u32 = 0x0012_fcee;
 const BOMBER: u32 = 0x0013_4ff6;
 const MOORE: u32 = 0x0012_06fe;
@@ -173,7 +175,7 @@ pub(super) fn observe(
         loss: actors.map(|a| v.rpg.dead_actors.contains(&a)),
         dialogue: match v.overlay {
             crate::AppOverlay::Dialogue(d)
-                if matches!(d.speaker_ref_id, GRANT | MOORE | SNIPER | BOMBER) =>
+                if matches!(d.speaker_ref_id, GRANT | MOORE | JENSEN | SNIPER | BOMBER) =>
             {
                 d.current_info_id
             }
@@ -237,7 +239,17 @@ pub(in super::super) fn offer(v: &View<'_>, q: &QuestRecord, actor: u32, info: u
             _ => 0,
         };
     }
-    if !duty(v, q) || actor != GRANT {
+    if !duty(v, q) {
+        return 0;
+    }
+    if actor == JENSEN
+        && active(v, PROTECTION, 20)
+        && matches!(info, 0x142db4 | 0x142db5)
+        && request_access(v)
+    {
+        return 23;
+    }
+    if actor != GRANT {
         return 0;
     }
     match info {
@@ -269,6 +281,11 @@ pub(super) fn goal(v: &View<'_>, q: &QuestRecord) -> Result<Option<(u32, Goal)>,
     let eligible = v.rpg.eligible_quest_targets(v.esm, o, w.scene.cell_form_id);
     let approach = |id| target(v, id, false, false).map(|(goal, _)| (id, goal));
     if step != 20 && eligible.contains(&GRANT) {
+        if step == 60 && mission(v, "iVertibirdBombActive")? == 2 {
+            if let Some(exit) = ladder(v, false)? {
+                return Ok(Some(exit));
+            }
+        }
         if q.edid == "VMQYesMan03"
             && step == 10
             && !w.scene.is_interior
@@ -304,22 +321,79 @@ pub(super) fn goal(v: &View<'_>, q: &QuestRecord) -> Result<Option<(u32, Goal)>,
         return Ok(approach(GRANT));
     }
     if step == 20 && eligible.contains(&PODIUM) {
-        if mission(v, "iVertibirdBombActive")? == 1
-            && mission(v, "bRoofAccess")? == 1
-            && can_search(v)
-        {
-            let flight = w.scene.activators.iter().find(|a| a.form_id == AIRCRAFT);
-            if flight.is_some_and(|a| {
-                a.pos.z - w.player.foot_pos.z > openbryo_world::physics::PLAYER_STAND_HEIGHT
-            }) && w.scene.activators.iter().any(|a| a.form_id == ROOF)
-            {
-                return Ok(approach(ROOF));
+        if mission(v, "iVertibirdBombActive")? == 1 && can_search(v) {
+            if mission(v, "bRoofAccess")? == 1 {
+                if let Some(entry) = ladder(v, true)? {
+                    return Ok(Some(entry));
+                }
+                return Ok(approach(AIRCRAFT));
             }
-            return Ok(approach(AIRCRAFT));
+            if request_access(v) {
+                if let Some(guard @ (_, Goal::Actor(_))) = approach(JENSEN) {
+                    return Ok(Some(guard));
+                }
+            }
         }
         return Ok(approach(PODIUM));
     }
     Ok(None)
+}
+
+fn request_access(v: &View<'_>) -> bool {
+    get_quest_var(v.esm, v.rpg, PROTECTION, "bRoofAccess") == Some(0.)
+        && v.rpg.skill(crate::Skill::Speech) >= 50
+        && can_search(v)
+}
+
+// The exterior ladder connects two XTEL doors in the same worldspace.
+// Only use the end leading to the other level. The player still has to
+// reach its prompt and the door script controls the transition.
+fn crossing(foot: f32, deck: f32, roof: f32, climbing: bool) -> Option<u32> {
+    if roof - deck <= openbryo_world::physics::PLAYER_STAND_HEIGHT {
+        return None;
+    }
+    match (climbing, foot > (deck + roof) * 0.5) {
+        (true, false) => Some(LADDER_UP),
+        (false, true) => Some(LADDER_DOWN),
+        _ => None,
+    }
+}
+
+fn ladder(v: &View<'_>, climbing: bool) -> Result<Option<(u32, Goal)>, String> {
+    let Some(w) = v.world else { return Ok(None) };
+    let end = |from, to| {
+        w.scene
+            .doors
+            .iter()
+            .enumerate()
+            .find(|(_, d)| d.form_id == from && d.dest_door_ref_id == to)
+    };
+    let (Some(up), Some(down)) = (end(LADDER_UP, LADDER_DOWN), end(LADDER_DOWN, LADDER_UP)) else {
+        return Ok(None);
+    };
+    let Some(id) = crossing(
+        w.player.foot_pos.z,
+        down.1.dest_pos.z,
+        up.1.dest_pos.z,
+        climbing,
+    ) else {
+        return Ok(None);
+    };
+    let (i, door) = if id == LADDER_UP { up } else { down };
+    if !v.rpg.is_ref_enabled(v.esm, id) || v.rpg.effective_lock(id, door.lock).is_some() {
+        return Err(format!("Unavailable observation deck ladder {id:08X}"));
+    }
+    Ok(Some((id, Goal::Door(i))))
+}
+
+#[test]
+fn the_observation_deck_ladder_is_used_once_in_each_direction() {
+    let ladder = |foot, climb| crossing(foot, 4806., 5100., climb);
+    assert_eq!(ladder(4801., true), Some(LADDER_UP));
+    assert_eq!(ladder(5100., true), None);
+    assert_eq!(ladder(5100., false), Some(LADDER_DOWN));
+    assert_eq!(ladder(4806., false), None);
+    assert_eq!(crossing(4806., 4806., 4806., true), None);
 }
 
 fn can_search(v: &View<'_>) -> bool {
@@ -401,6 +475,7 @@ pub(super) fn check(esm: &crate::EsmIndex) {
         (0x144697, 0x14469d),
         (0x14469d, 0x1446a7),
         (0x14469c, 0x14469a),
+        (0x142db4, 0x142db5),
         (0x136db9, 0x136dc1),
         (0x136dc1, 0x136db5),
     ] {
@@ -410,6 +485,30 @@ pub(super) fn check(esm: &crate::EsmIndex) {
         );
     }
     assert!(esm.packages.contains_key(&GRANT_PACKAGE));
+    let permission = info(0x142db5);
+    assert_eq!(
+        permission.speaker_id,
+        Some(esm.persistent_actors[&JENSEN].base_id)
+    );
+    assert!(permission.conditions.iter().any(|c| {
+        c.func_id == openbryo_formats::esm::CTDA_GET_ACTOR_VALUE
+            && c.param1 == crate::Skill::Speech.av_index()
+            && c.run_on == 1
+            && c.cmp_op() == 3
+            && c.comp_val == 50.
+    }));
+    for (from, to) in [(LADDER_UP, LADDER_DOWN), (LADDER_DOWN, LADDER_UP)] {
+        let door = esm
+            .door_portals
+            .iter()
+            .find(|p| p.door_ref_id == from)
+            .unwrap();
+        assert_eq!(door.dest_door_ref_id, to);
+        assert_eq!(
+            crossing(door.source_pos[2], 4806., 5100., from == LADDER_UP),
+            Some(from)
+        );
+    }
     let script = esm.resolve_object_script(0x130c72).unwrap();
     assert!(esm.scripts[&script].refs.contains(&SEARCH));
     assert_eq!(esm.messages[&SEARCH].buttons.len(), 2);

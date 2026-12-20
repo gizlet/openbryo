@@ -781,7 +781,8 @@ impl Pilot {
             || (takeover::prepare(v, q) && w.world_edid == "TheStripWorldNew")
             || recruiting
             || valley::train(&q.edid, recruiting, |i| active(v, id, i))
-            || matches!(q.edid.as_str(), "VMQTops" | "VMS23" | "VMS29" | "VMQ05"))
+            || republic::grant::train(&q.edid, |i| active(v, id, i))
+            || matches!(q.edid.as_str(), "VMQTops" | "VMS23" | "VMS29"))
             && threat.is_none()
             && v.rpg.has_pending_level_up()
             && !w.director.player_controls.pipboy_disabled
@@ -791,11 +792,12 @@ impl Pilot {
             }
             self.level_menu_attempts += 1;
             println!(
-                "[route] Pip-Boy level {} points={} speech={} science={}",
+                "[route] Pip-Boy level {} points={} speech={} science={} repair={}",
                 v.rpg.level,
                 v.rpg.pending_skill_points,
                 v.rpg.skill(Skill::Speech),
-                v.rpg.skill(Skill::Science)
+                v.rpg.skill(Skill::Science),
+                v.rpg.skill(Skill::Repair)
             );
             return Ok(Some(InputFrame::press(CONTROLLER_BUTTON_B)));
         }
