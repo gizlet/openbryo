@@ -40,7 +40,13 @@ pub(super) struct Progress {
     exit: bool,
     exterior: bool,
     talked: bool,
+    weapons_before: BTreeSet<u32>,
+    received_weapon: Option<u32>,
+    target_geckos: BTreeSet<u32>,
+    gecko_deaths: BTreeSet<u32>,
     targets: BTreeSet<u32>,
+    last_rt: bool,
+    guide_package: Option<u32>,
     pub bottles: usize,
     pub geckos: usize,
     pub sunny_distance: f32,
@@ -64,8 +70,16 @@ impl Progress {
             .map(|s| quote(s))
             .collect::<Vec<_>>()
             .join(",");
+        let rifle = self
+            .received_weapon
+            .map_or_else(|| "null".to_string(), |id| id.to_string());
+        let travel = self
+            .guide_package
+            .map_or_else(|| "null".to_string(), |id| id.to_string());
+        let geckos: Vec<_> = self.target_geckos.iter().copied().collect();
+        let deaths: Vec<_> = self.gecko_deaths.iter().copied().collect();
         format!(
-            r#""milestones":[{}],"hooks":[{hooks}],"dialogue_turns":{{{turns}}},"bottles":{},"geckos":{},"sunny_distance":{},"shots":{}"#,
+            r#""tutorial_weapon":{rifle},"guide_package":{travel},"gecko_targets":{geckos:?},"gecko_deaths":{deaths:?},"milestones":[{}],"hooks":[{hooks}],"dialogue_turns":{{{turns}}},"bottles":{},"geckos":{},"sunny_distance":{},"shots":{}"#,
             self.milestones.join(","),
             self.bottles,
             self.geckos,
@@ -149,12 +163,25 @@ impl Progress {
         } else {
             None
         };
-        if let Some(q) = view.esm.find_quest_by_edid("VCG02") {
-            if view.rpg.failed_quests.contains(&q.form_id) {
-                return Err("VCG02 failed".into());
-            }
+        let q = view
+            .esm
+            .find_quest_by_edid("VCG02")
+            .ok_or("Missing chapter quest record")?;
+        let done = |index| view.rpg.completed_objectives.contains(&(q.form_id, index));
+        let shown = |index| view.rpg.displayed_objectives.contains(&(q.form_id, index));
+        if view.rpg.failed_quests.contains(&q.form_id) {
+            return Err("VCG02 failed".into());
         }
-        if !w.scene.is_interior {
+        if !self.talked {
+            self.weapons_before.extend(
+                view.rpg
+                    .inventory
+                    .iter()
+                    .filter(|item| view.esm.weapons.contains_key(&item.form_id))
+                    .map(|item| item.form_id),
+            );
+        }
+        if !w.scene.is_interior && self.talked {
             self.targets
                 .extend(w.scene.target_bottles.iter().map(|a| a.form_id));
             self.bottles = self
@@ -162,44 +189,75 @@ impl Progress {
                 .iter()
                 .filter(|id| view.rpg.destroyed_refs.contains(id))
                 .count();
-            if pad.rt > 0.35 {
+            if pad.rt > 0.35 && !self.last_rt {
                 self.shots += 1;
-            }
-            if self.bottles >= 3 {
-                self.geckos = view
-                    .rpg
-                    .dead_ref_bases
-                    .values()
-                    .filter(|id| {
-                        view.esm
-                            .creatures
-                            .get(id)
-                            .is_some_and(|c| c.edid.to_ascii_lowercase().contains("gecko"))
-                    })
-                    .count();
-                if let Some((i, _)) = w
-                    .scene
-                    .actors
-                    .iter()
-                    .enumerate()
-                    .find(|(_, a)| a.edid.eq_ignore_ascii_case("GSSunnySmiles"))
+                if shown(10)
+                    && !self
+                        .weapons_before
+                        .contains(&view.rpg.equipped_weapon.unwrap_or(0))
                 {
-                    let pos = w.runtimes[i].pos;
-                    if let Some(prev) = self.last_sunny {
-                        let d = dist(prev, pos);
-                        if d < 64.0
-                            && dist(p.foot_pos, pos) < 1200.0
-                            && w.radiant
-                                .actor_snapshot(i)
-                                .is_some_and(|a| a.active_pack_id.is_some())
-                        {
+                    self.received_weapon = view.rpg.equipped_weapon;
+                }
+            }
+            self.last_rt = pad.rt > 0.35;
+            if shown(20) {
+                if let Some(o) = q.objectives.iter().find(|o| o.index == 30) {
+                    self.target_geckos.extend(&o.target_refs);
+                }
+                for &id in &self.target_geckos {
+                    if view.rpg.dead_actors.contains(&id)
+                        && view
+                            .rpg
+                            .dead_ref_bases
+                            .get(&id)
+                            .and_then(|base| view.esm.creatures.get(base))
+                            .is_some_and(|c| c.edid.to_ascii_lowercase().contains("gecko"))
+                    {
+                        self.gecko_deaths.insert(id);
+                    }
+                }
+                self.geckos = self.gecko_deaths.len();
+            }
+            if shown(20) && !done(20) {
+                let guide = q
+                    .objectives
+                    .iter()
+                    .find(|o| o.index == 20)
+                    .and_then(|o| o.target_refs.first())
+                    .copied()
+                    .ok_or("Missing escort QSTA")?;
+                let Some(i) = w
+                    .runtimes
+                    .iter()
+                    .position(|a| a.form_id == guide && a.is_alive_active())
+                else {
+                    return Err(format!(
+                        "Escort {guide:08X} disappeared in {} previous={:?} placement={:?}",
+                        w.current_cell,
+                        self.last_sunny,
+                        view.rpg.world_actors.get(guide).map(|p| p.pos)
+                    ));
+                };
+                let pos = w.runtimes[i].pos;
+                if let Some(prev) = self.last_sunny {
+                    let d = dist(prev, pos);
+                    let pkg = w
+                        .radiant
+                        .actor_snapshot(i)
+                        .and_then(|a| a.active_pack_id)
+                        .and_then(|id| view.esm.packages.get(&id));
+                    if d < 64.0 && dist(p.foot_pos, pos) < 1200.0 {
+                        if let Some(pack) = pkg.filter(|p| {
+                            p.location.is_some_and(|l| l.loc_type == 0 && l.loc_id != 0)
+                        }) {
                             self.sunny_distance += d;
+                            if d > 0.1 {
+                                self.guide_package = Some(pack.form_id);
+                            }
                         }
                     }
-                    self.last_sunny = Some(pos);
-                } else {
-                    self.last_sunny = None;
                 }
+                self.last_sunny = Some(pos);
             }
         }
         let reached = match self.milestones.len() {
@@ -233,16 +291,13 @@ impl Progress {
             }
             6 => self.exit && self.exterior,
             7 => self.talked && view.stage("VCG02") > 0,
-            8 => self.bottles >= 3 && self.shots >= 3 && view.rpg.equipped_weapon.is_some(),
-            9 => {
-                self.sunny_distance >= 64.0
-                    && w.scene.actors.iter().enumerate().any(|(i, a)| {
-                        a.is_creature
-                            && a.edid.to_ascii_lowercase().contains("gecko")
-                            && dist(w.runtimes[i].pos, p.foot_pos) < 1600.0
-                    })
+            8 => self.bottles >= 3 && self.shots >= 3 && self.received_weapon.is_some() && done(10),
+            9 => self.sunny_distance >= 64.0 && self.guide_package.is_some() && done(20),
+            10 => {
+                !self.target_geckos.is_empty()
+                    && self.gecko_deaths == self.target_geckos
+                    && done(30)
             }
-            10 => self.geckos >= 3,
             11 => view.quest_done("VCG02"),
             _ => false,
         };
