@@ -6849,10 +6849,13 @@ pub fn evaluate_scene_cell_respawn(
 }
 
 #[cfg(test)]
+pub(crate) use tests::test_dialogue_esm;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
-    fn test_dialogue_esm(db: openbryo_formats::esm::DialogueDatabase) -> EsmIndex {
+    pub(crate) fn test_dialogue_esm(db: openbryo_formats::esm::DialogueDatabase) -> EsmIndex {
         EsmIndex::from_parts(
             Default::default(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(),
             HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(),

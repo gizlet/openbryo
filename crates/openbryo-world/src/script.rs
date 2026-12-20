@@ -955,8 +955,10 @@ pub struct ScriptExecReport {
     pub combat_stops: Vec<u32>,
     pub stop_combat_alarms: Vec<u32>,
     pub force_flee_refs: Vec<u32>,
-    /// `SendAssaultAlarm` / `SendTrespassAlarm` `(victim, perpetrator, faction)`.
+    /// `(victim, perpetrator, faction)` for immediate combat alarms.
     pub assault_alarms: Vec<(u32, u32, u32)>,
+    /// Trespassing has a warning phase before combat can begin.
+    pub trespass_alarms: Vec<(u32, u32, u32)>,
     /// Milestone M12: `Kill` on loaded actors `(victim, killer)` (applied by the director).
     pub kill_requests: Vec<(u32, u32)>,
     /// Milestone M12: `Resurrect` on loaded actors.
@@ -1079,6 +1081,7 @@ impl ScriptExecReport {
         self.stop_combat_alarms.extend(other.stop_combat_alarms);
         self.force_flee_refs.extend(other.force_flee_refs);
         self.assault_alarms.extend(other.assault_alarms);
+        self.trespass_alarms.extend(other.trespass_alarms);
         self.kill_requests.extend(other.kill_requests);
         self.resurrect_requests.extend(other.resurrect_requests);
         self.unconscious_requests.extend(other.unconscious_requests);
@@ -3076,6 +3079,10 @@ fn exec_builtin_call(
         FN_SEND_ASSAULT_ALARM | FN_SEND_TRESPASS_ALARM => {
             let perp = args.first().map(|a| a.as_u32()).unwrap_or(PLAYER_REF_ID);
             let fac = args.get(1).map(|a| a.as_u32()).unwrap_or(0);
+            if func_op == FN_SEND_TRESPASS_ALARM {
+                report.trespass_alarms.push((effective_target, perp, fac));
+                return 0.0;
+            }
             report.assault_alarms.push((effective_target, perp, fac));
             if fac != 0 && perp == PLAYER_REF_ID {
                 rpg.pc_enemy_factions.insert(fac);
@@ -6598,6 +6605,26 @@ mod tests {
         expr.extend_from_slice(&(params.len() as u16).to_le_bytes());
         expr.extend_from_slice(params);
         expr
+    }
+
+    #[test]
+    fn trespass_alarm_survives_report_merge_without_starting_an_assault() {
+        let esm = empty_esm();
+        let mut rpg = RpgState::default();
+        let mut rep = ScriptExecReport::default();
+        let params = [2, 0, b'r', 1, 0, b'r', 2, 0];
+        let refs = [PLAYER_REF_ID, 99];
+        exec_builtin_call(FN_SEND_TRESPASS_ALARM, &params, Some(88), &refs, &esm,
+            &mut rpg, &ScriptContext::default(), &mut rep, &mut 0);
+        let mut merged = ScriptExecReport::default();
+        merged.merge(rep);
+        assert_eq!(merged.trespass_alarms, vec![(88, PLAYER_REF_ID, 99)]);
+        assert!(merged.assault_alarms.is_empty());
+        assert!(!rpg.pc_enemy_factions.contains(&99));
+        exec_builtin_call(FN_SEND_ASSAULT_ALARM, &params, Some(88), &refs, &esm,
+            &mut rpg, &ScriptContext::default(), &mut merged, &mut 0);
+        assert_eq!(merged.assault_alarms, vec![(88, PLAYER_REF_ID, 99)]);
+        assert!(rpg.pc_enemy_factions.contains(&99));
     }
 
     #[test]

@@ -862,9 +862,12 @@ fn opening_quest(esm: &EsmIndex) -> Option<&openbryo_formats::esm::QuestRecord> 
     esm.find_quest_by_edid("VCG00")
 }
 
+mod trespass;
+
 #[derive(Clone, Debug, Default)]
 pub struct ScriptDirector {
     tick_accum: f32,
+    trespass: HashMap<u32, trespass::Warning>,
     /// A VM event may enable or move an actor that is absent from the loaded tile.
     pending_arrivals: bool,
     /// Actual gameplay camera, supplied by the renderer before ticking. Unset in headless runs.
@@ -2047,6 +2050,7 @@ impl ScriptDirector {
         self.trigger_inside.clear();
         self.fired_onload.clear();
         self.in_combat_actors.clear();
+        self.stop_trespass(PLAYER_REF_ID, rpg);
         self.current_scene_line = None;
         self.scene_queue.clear();
         self.current_worldspace_id = if scene.is_interior {
@@ -2145,7 +2149,13 @@ impl ScriptDirector {
         rpg.game_hour = hour.rem_euclid(24.0);
         rpg.advance_rng_epoch();
         let refresh_perception = self.tick_accum + dt >= 0.25 || !rpg.world_snapshot.loaded;
+        self.advance_trespass(dt, scene, esm, rpg, runtimes);
         self.refresh_world_snapshot(scene, esm, rpg, radiant, runtimes, player_pos, refresh_perception);
+        if let Some(witness) = self.trespass_witness(scene, esm, rpg, runtimes) {
+            let mut alarm = ScriptExecReport::default();
+            alarm.trespass_alarms.push((witness, PLAYER_REF_ID, 0));
+            self.apply_report(alarm, scene, esm, rpg, radiant, runtimes, player_pos, hour, &mut out);
+        }
         let early_deaths = self.dispatch_pending_deaths(scene, esm, rpg, radiant, runtimes, player_pos, hour);
         out.merge(early_deaths);
 
@@ -2412,6 +2422,7 @@ impl ScriptDirector {
         frame.actors.reserve(runtimes.len() + 1);
         frame.first_person = self.first_person;
         frame.vats = self.vats;
+        self.sample_trespass(scene, esm, rpg, frame);
         frame
             .map_markers
             .extend(rpg.visible_map_markers.iter().chain(&rpg.shown_map_markers).map(|&id| (id, 1)));
@@ -3910,6 +3921,7 @@ impl ScriptDirector {
             }
         }
         for alarm_ref in rep.stop_combat_alarms {
+            self.stop_trespass(alarm_ref, rpg);
             if alarm_ref == PLAYER_REF_ID {
                 for rt in runtimes.iter_mut() {
                     if rt.combat_target == Some(PLAYER_REF_ID) {
@@ -3922,16 +3934,22 @@ impl ScriptDirector {
                 runtimes[idx].hostile = false;
             }
         }
-        // `SendAssaultAlarm` / `SendTrespassAlarm`: the victim, members of the alarm faction and
-        // `AIDT`-assisting allies of the victim turn on the perpetrator.
-        for (victim, perp, fac) in rep.assault_alarms {
+        let mut alarms = rep.assault_alarms;
+        for (witness, perp, fac) in rep.trespass_alarms {
+            if perp == PLAYER_REF_ID && self.trespass_escalates(witness, scene, esm, rpg, runtimes) {
+                // Assemble local responders. Permanent faction hostility is a separate script action.
+                alarms.push((witness, perp, fac));
+            }
+        }
+        // Only an assault or an escalated trespass can mobilize allies.
+        for (victim, perp, fac) in alarms {
             let victim_f = crate::script::script_ref_factions(esm, rpg, victim, 0);
             for (a, rt) in scene.actors.iter().zip(runtimes.iter_mut()) {
                 if !rt.is_alive_active() || a.form_id == perp {
                     continue;
                 }
                 if perp == PLAYER_REF_ID
-                    && (rpg.player_teammates.contains(&a.form_id) || rpg.companions.is_companion(a.form_id))
+                    && (rt.following_player || crate::combat::is_player_side(rpg, a.form_id))
                 {
                     continue;
                 }

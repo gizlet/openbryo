@@ -2119,6 +2119,9 @@ fn horiz_dist(a: Vec3, b: Vec3) -> f32 {
 }
 
 #[cfg(test)]
+pub(crate) use tests::test_room_for_guards;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use openbryo_formats::esm::{
@@ -2236,6 +2239,13 @@ mod tests {
             },
             stats: SceneStats::default(),
         }
+    }
+
+    pub(crate) fn test_room_for_guards() -> Scene {
+        make_test_scene("owned room", vec![
+            make_test_actor(501, 500, "Owner", "Owner", Vec3::ZERO),
+            make_test_actor(503, 502, "Visitor", "Visitor", Vec3::new(45.0, 0.0, 0.0)),
+        ], vec![])
     }
 
     #[test]

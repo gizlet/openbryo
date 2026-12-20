@@ -70,6 +70,9 @@ pub struct ConditionFrame {
     pub other_refs: HashSet<u32>,
     /// Companions, teammates and followers as identified by the combat system.
     pub player_allies: HashSet<u32>,
+    /// Active warning number by witness. Absence means no alarm was sampled.
+    pub trespass_warnings: HashMap<u32, u32>,
+    pub player_trespassing: Option<bool>,
     pub vats: Option<VatsConditionState>,
 }
 

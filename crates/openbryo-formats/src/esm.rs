@@ -2849,6 +2849,8 @@ pub const CTDA_GET_IS_CREATURE_TYPE: u16 = 438;
 pub const CTDA_GET_FACTION_RELATION: u16 = 450;
 pub const CTDA_GET_SCALE: u16 = 24;
 pub const CTDA_GET_DISPOSITION: u16 = 76;
+pub const CTDA_GET_TRESPASS_WARNING_LEVEL: u16 = 144;
+pub const CTDA_IS_TRESPASSING: u16 = 145;
 pub const CTDA_GET_HEADING_ANGLE: u16 = 99;
 pub const CTDA_IS_FACING_UP: u16 = 106;
 pub const CTDA_IS_LEFT_UP: u16 = 285;
@@ -3334,6 +3336,8 @@ fn eval_condition_inner(
             let owner_base = |id| if id == PLAYER_REF { PLAYER_BASE } else { id };
             flag(owner.is_some_and(|id| owner_base(id) == owner_base(cond.param1)))
         }
+        CTDA_GET_TRESPASS_WARNING_LEVEL => *frame?.trespass_warnings.get(&subj_ref)? as f32,
+        CTDA_IS_TRESPASSING if subj_is_player => flag(frame?.player_trespassing?),
         CTDA_GET_DISPOSITION => {
             // SetDisposition currently stores one value per actor, toward the player.
             // Do not apply that override to a different pair of actors.
