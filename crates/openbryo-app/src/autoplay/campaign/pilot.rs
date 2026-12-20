@@ -17,7 +17,9 @@ use dialogue::conversation;
 use travel::objective;
 pub(super) use travel::target;
 
-const MAIN_BUILD: [u8; 7] = [4, 3, 7, 7, 10, 6, 3];
+// Leave a health margin under fire on Primm's exposed approach. Earn the
+// remaining Speech points before questioning the deputy.
+const MAIN_BUILD: [u8; 7] = [4, 3, 8, 6, 10, 6, 3];
 const GREETER_TOPIC: &str = "VFreeformFreesideVFSSecuritronGreeterTopic003";
 
 #[derive(Default)]
