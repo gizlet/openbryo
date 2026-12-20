@@ -4,35 +4,83 @@
 //! actors animate smoothly with zero `.bsa` files on handheld storage.
 
 use std::collections::HashMap;
-use std::fs;
+use std::fs::{self, File};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use openbryo_formats::kf::{BoneTrack, KfClip};
 use openbryo_formats::math::Quat;
 use openbryo_formats::{normalize_vfs_path, FormatError, Result};
-use openbryo_world::actors::AnimLibrary;
+use openbryo_world::actors::{AnimLibrary, ClipSource};
 
 use crate::binio::{BinReader, BinWriter};
 use crate::{is_supported_pack_schema_version, PACK_SCHEMA_VERSION};
 
 const OBANIM_MAGIC: &[u8; 8] = b"OBANM01\0";
 
-/// In-memory catalog of pre-decoded `.kf` clips loaded from `anims.obanim`.
+/// Use the same file handle for indexing and for later reads, even if the path
+/// is replaced. Hold the lock for the read only, never during decoding.
+#[derive(Debug)]
+struct ClipRange {
+    file: Arc<Mutex<File>>,
+    start: u64,
+    len: usize,
+    version: u32,
+    decoded: OnceLock<Option<KfClip>>,
+}
+
+impl ClipSource for ClipRange {
+    fn clip(&self) -> Option<&KfClip> {
+        self.decoded
+            .get_or_init(|| {
+                let mut data = vec![0; self.len];
+                {
+                    let mut file = self.file.lock().ok()?;
+                    file.seek(SeekFrom::Start(self.start)).ok()?;
+                    file.read_exact(&mut data).ok()?;
+                }
+                let mut reader = BinReader::new(&data);
+                let clip = read_kf_clip(&mut reader, self.version).ok()?;
+                (reader.remaining() == 0).then_some(clip)
+            })
+            .as_ref()
+    }
+}
+
+#[derive(Clone, Debug)]
+enum Entry {
+    Ready(Arc<KfClip>),
+    Indexed(Arc<ClipRange>),
+}
+
+impl Entry {
+    fn get(&self) -> Option<&KfClip> {
+        match self {
+            Self::Ready(c) => Some(c.as_ref()),
+            Self::Indexed(c) => c.clip(),
+        }
+    }
+}
+
+/// The pack and all actor libraries share the same decoded clip allocation.
 #[derive(Clone, Debug, Default)]
 pub struct AnimPack {
-    clips: HashMap<String, KfClip>,
+    clips: HashMap<String, Entry>,
 }
 
 impl AnimPack {
     pub fn open<P: AsRef<Path>>(path: P) -> Result<Self> {
-        let bytes = fs::read(path.as_ref())?;
-        decode_anim_pack(&bytes)
+        let mut file = File::open(path)?;
+        let mut data = Vec::new();
+        file.read_to_end(&mut data)?;
+        parse_directory(&data, Some(Arc::new(Mutex::new(file))))
     }
 
     pub fn from_entries(entries: Vec<(String, KfClip)>) -> Self {
         let mut clips = HashMap::with_capacity(entries.len());
         for (p, c) in entries {
-            clips.insert(normalize_vfs_path(&p), c);
+            clips.insert(normalize_vfs_path(&p), Entry::Ready(Arc::new(c)));
         }
         Self { clips }
     }
@@ -46,17 +94,22 @@ impl AnimPack {
     }
 
     pub fn get(&self, vfs_path: &str) -> Option<&KfClip> {
-        self.clips.get(&normalize_vfs_path(vfs_path))
+        self.clips.get(&normalize_vfs_path(vfs_path))?.get()
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (&str, &KfClip)> {
-        self.clips.iter().map(|(k, v)| (k.as_str(), v))
+        self.clips
+            .iter()
+            .filter_map(|(k, v)| Some((k.as_str(), v.get()?)))
     }
 
     /// Seed an `AnimLibrary` with every pre-baked `.kf` clip in this pack.
     pub fn populate_library(&self, lib: &mut AnimLibrary) {
         for (path, clip) in &self.clips {
-            lib.insert_prebaked(path.clone(), clip.clone());
+            match clip {
+                Entry::Ready(source) => lib.insert_source(path.clone(), source.clone()),
+                Entry::Indexed(source) => lib.insert_source(path.clone(), source.clone()),
+            }
         }
     }
 }
@@ -88,6 +141,10 @@ pub fn write_anim_pack<P: AsRef<Path>>(path: P, entries: &[(String, KfClip)]) ->
 }
 
 pub fn decode_anim_pack(bytes: &[u8]) -> Result<AnimPack> {
+    parse_directory(bytes, None)
+}
+
+fn parse_directory(bytes: &[u8], file: Option<Arc<Mutex<File>>>) -> Result<AnimPack> {
     let mut r = BinReader::new(bytes);
     let magic = r.read_array::<8>()?;
     if &magic != OBANIM_MAGIC {
@@ -100,13 +157,61 @@ pub fn decode_anim_pack(bytes: &[u8]) -> Result<AnimPack> {
         )));
     }
     let count = r.read_u32()? as usize;
-    let mut clips = HashMap::with_capacity(count);
+    let mut clips = HashMap::with_capacity(count.min(4096));
     for _ in 0..count {
         let path = normalize_vfs_path(&r.read_str()?);
-        let clip = read_kf_clip(&mut r, version)?;
-        clips.insert(path, clip);
+        let entry = if let Some(f) = &file {
+            let start = r.pos();
+            skip_clip(&mut r, version)?;
+            Entry::Indexed(Arc::new(ClipRange {
+                file: f.clone(),
+                start: start as u64,
+                len: r.pos() - start,
+                version,
+                decoded: OnceLock::new(),
+            }))
+        } else {
+            Entry::Ready(Arc::new(read_kf_clip(&mut r, version)?))
+        };
+        clips.insert(path, entry);
     }
     Ok(AnimPack { clips })
+}
+
+// Legacy streams have no per-clip lengths. Walk variable-sized headers once,
+// skipping fixed-stride samples without allocating any tracks or key arrays.
+fn skip_clip(r: &mut BinReader<'_>, version: u32) -> Result<()> {
+    r.read_str()?;
+    r.read_slice(12)?;
+    r.read_opt_str()?;
+    if version >= 23 {
+        r.read_f32()?;
+        for _ in 0..r.read_u32()? {
+            r.read_f32()?;
+            r.read_str()?;
+        }
+    }
+    for _ in 0..r.read_u32()? {
+        r.read_str()?;
+        if version >= 23 {
+            r.read_u8()?;
+        }
+        if r.read_u8()? != 0 {
+            r.read_slice(12)?;
+        }
+        if r.read_u8()? != 0 {
+            r.read_slice(16)?;
+        }
+        r.read_opt_f32()?;
+        for stride in [20, 16, 8] {
+            let n = r.read_u32()? as usize;
+            let bytes = n
+                .checked_mul(stride)
+                .ok_or_else(|| FormatError::InvalidData("animation key count overflow".into()))?;
+            r.read_slice(bytes)?;
+        }
+    }
+    Ok(())
 }
 
 fn write_kf_clip(w: &mut BinWriter, clip: &KfClip) {
@@ -185,7 +290,7 @@ fn read_kf_clip(r: &mut BinReader<'_>, version: u32) -> Result<KfClip> {
     };
 
     let tn = r.read_u32()? as usize;
-    let mut tracks = HashMap::with_capacity(tn);
+    let mut tracks = HashMap::with_capacity(tn.min(1024));
     for _ in 0..tn {
         let bone = r.read_str()?;
         let priority = if version >= 23 { r.read_u8()? } else { 0 };
@@ -202,18 +307,27 @@ fn read_kf_clip(r: &mut BinReader<'_>, version: u32) -> Result<KfClip> {
         let base_scale = r.read_opt_f32()?;
 
         let rn = r.read_u32()? as usize;
+        if rn > r.remaining() / 20 {
+            return Err(FormatError::InvalidData("truncated animation keys".into()));
+        }
         let mut rot_keys = Vec::with_capacity(rn);
         for _ in 0..rn {
             rot_keys.push((r.read_f32()?, read_quat(r)?));
         }
 
         let trn = r.read_u32()? as usize;
+        if trn > r.remaining() / 16 {
+            return Err(FormatError::InvalidData("truncated animation keys".into()));
+        }
         let mut trans_keys = Vec::with_capacity(trn);
         for _ in 0..trn {
             trans_keys.push((r.read_f32()?, r.read_vec3()?));
         }
 
         let sn = r.read_u32()? as usize;
+        if sn > r.remaining() / 8 {
+            return Err(FormatError::InvalidData("truncated animation keys".into()));
+        }
         let mut scale_keys = Vec::with_capacity(sn);
         for _ in 0..sn {
             scale_keys.push((r.read_f32()?, r.read_f32()?));
@@ -303,6 +417,26 @@ mod tests {
             "meshes\\characters\\_male\\locomotion\\mtidle.kf".into(),
             clip.clone(),
         )]);
+        let file = std::env::temp_dir().join(format!("anim-{}-test.obanim", std::process::id()));
+        let mut handle = fs::File::create_new(&file).unwrap();
+        std::io::Write::write_all(&mut handle, &bytes).unwrap();
+        drop(handle);
+        let lazy = AnimPack::open(&file).unwrap();
+        let mut library = AnimLibrary::new();
+        lazy.populate_library(&mut library);
+        let key = lazy.clips.keys().next().unwrap();
+        let Entry::Indexed(slot) = &lazy.clips[key] else {
+            panic!("expected an indexed clip")
+        };
+        assert!(slot.decoded.get().is_none());
+        let shared = library.peek_by_key(key).unwrap();
+        assert!(std::ptr::eq(shared, lazy.get(key).unwrap()));
+        assert_eq!(shared.text_keys, clip.text_keys);
+        assert_eq!(shared.tracks.len(), clip.tracks.len());
+        assert!(parse_directory(&bytes[..bytes.len() - 1], Some(slot.file.clone())).is_err());
+        drop(library);
+        drop(lazy);
+        fs::remove_file(file).unwrap();
         let dec = decode_anim_pack(&bytes).unwrap();
         assert_eq!(dec.len(), 1);
         let got = dec
