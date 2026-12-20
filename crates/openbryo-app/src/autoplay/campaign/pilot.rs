@@ -10,6 +10,7 @@ use openbryo_formats::esm::QuestRecord;
 use openbryo_gfx::sdl::*;
 use openbryo_world::script::{scda_calls_function, FN_SHOW_BARTER_MENU};
 
+mod debrief;
 mod dialogue;
 mod fort;
 mod kings;
@@ -37,6 +38,7 @@ pub(super) struct Pilot {
     kings: Option<kings::Observation>,
     demo: lucky38::Demonstration,
     visit: fort::Visit,
+    pub(super) custody: debrief::Custody,
     pub(super) returns: super::returns::Returns,
     delay: f32,
     waiting: f32,
@@ -726,6 +728,7 @@ impl Pilot {
         }
         if threat.is_none() && lake_input.is_none() {
             let marker = match (q.edid.as_str(), obj.map(|o| o.index), rid) {
+                _ if debrief::gate(v, q) => Some(debrief::STRIP_GATE),
                 // Return to the city visited during the hostage exchange,
                 // then take the dam road south of the lake. Once on that
                 // road, keep walking even as distance from the city grows.
@@ -980,6 +983,7 @@ pub(super) fn check_route_metadata(esm: &crate::EsmIndex) {
     // separately in the continuous integration tests.
     dialogue::check_persuasion(esm);
     lucky38::check(esm);
+    debrief::check(esm);
     fort::check(esm);
     nellis::check(esm);
     lake::check(esm);
