@@ -105,16 +105,24 @@ pub(super) struct Road {
     dam: Option<usize>,
     west: Option<usize>,
     assignment: Option<(i32, i32)>,
-    room: Option<u32>,
+    room: Option<(u32, bool)>,
     dose: Option<u32>,
 }
 
 impl super::Pilot {
-    pub(in super::super) fn observe_plant(&mut self, v: &View<'_>, frame: u64) {
+    pub(in super::super) fn observe_water(&mut self, v: &View<'_>, frame: u64) {
         let Some(w) = v.world else { return };
-        let room = w.scene.cell_form_id.filter(|id| {
-            w.scene.is_interior && matches!(*id, 0x0012_06d8 | 0x0017_5d68 | 0x0013_0dde)
-        });
+        let room = w
+            .scene
+            .cell_form_id
+            .filter(|id| {
+                w.scene.is_interior
+                    && matches!(
+                        *id,
+                        0x0012_06d8 | 0x0017_5d68 | 0x0013_0dde | 0x0010_e19b | 0x0010_e429
+                    )
+            })
+            .map(|id| (id, w.player.is_swimming));
         let state = &mut self.republic;
         let dose = (v.rpg.rads / 100.).floor() as u32;
         if room != state.room || (room.is_some() && state.dose != Some(dose)) {
