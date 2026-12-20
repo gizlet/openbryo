@@ -73,6 +73,18 @@ impl NifCache {
         None
     }
 
+    /// Parse controller data only when a placement's compiled script uses
+    /// model animation. The static packer reuses this cached copy.
+    fn ensure_model_motion(&mut self, vfs: &Vfs, path: &str) {
+        if let Some((_, Some(nif))) = self.entries.get_mut(path) {
+            if nif.motion.is_none() {
+                nif.motion = vfs.read(path).ok().and_then(|bytes| {
+                    openbryo_formats::nif::motion::parse_model_motion(&bytes).ok().flatten()
+                });
+            }
+        }
+    }
+
     pub fn ensure_door_model(&mut self, vfs: &Vfs, path: &str) {
         if !self.door_models.contains_key(path) {
             let parsed = vfs
@@ -975,6 +987,7 @@ pub fn build_local_nif_batches(
         };
         let mut material = MaterialProps::from_nif_mesh(mesh);
         material.texture_target = scripts.target(0, &mesh.node_name);
+        material.motion = nif.motion.as_ref().and_then(|m| m.bind(&mesh.node_name, Transform::IDENTITY));
 
         let key = LocalKey {
             texture: tex_path,
@@ -1685,6 +1698,7 @@ fn load_exterior_scene(
         }
     }
 
+    stats.persistent_refrs += esm.include_controlled_models(&mut all_refrs);
     stats.refrs_total = all_refrs.len();
 
     // Preload all unique uncached NIFs in parallel across up to 4 CPU cores.
@@ -2390,7 +2404,9 @@ pub(crate) fn try_build_activator(
     }
     let is_radio = base.is_radio_object();
     let name = base.full_name.trim();
-    if name.is_empty() && !is_radio && !talking {
+    // A scripted model can be unnamed. Keep its script and position, but
+    // leave the empty FULL intact so the HUD cannot offer manual activation.
+    if name.is_empty() && !is_radio && !talking && !esm.scripted_disabled_refs.contains_key(&refr.form_id) {
         return None;
     }
     // Trigger volumes have primitive bounds and trigger events, not a name convention.
@@ -2851,6 +2867,10 @@ pub(crate) fn emit_refr(
     let is_swing_door = &base.sig == b"DOOR" && refr.xtel.is_none() && initially_enabled;
     if is_swing_door {
         nif_cache.ensure_door_model(vfs, model_path);
+    } else if script_visible && base.script_id.and_then(|id| esm.scripts.get(&id))
+        .is_some_and(|sc| sc.has_model_groups())
+    {
+        nif_cache.ensure_model_motion(vfs, model_path);
     }
     let scripts = nif_cache.script_textures(esm);
     let (nif_opt, door_model_opt) = nif_cache.get_with_door_model(model_path);
@@ -3281,6 +3301,7 @@ pub(crate) fn emit_refr(
         let mut material = MaterialProps::from_nif_mesh(mesh);
         if script_visible {
             material.visibility_ref = refr.form_id;
+            material.motion = nif.motion.as_ref().and_then(|m| m.bind(&mesh.node_name, xform));
         }
         material.texture_target = scripts.target(refr.form_id, &mesh.node_name);
         if !base.alt_textures.is_empty() {

@@ -911,6 +911,10 @@ pub struct ScriptDirector {
     trigger_inside: HashMap<u32, HashSet<u32>>,
     /// Scripted refs whose `Begin OnLoad` already ran in the current cell.
     fired_onload: HashSet<u32>,
+    /// Active non-actor PlayGroup selections and their elapsed game seconds.
+    pub object_groups: HashMap<u32, (u16, f32)>,
+    /// XPRM references whose loaded model targets were initialized in this window.
+    loaded_model_triggers: HashSet<u32>,
     /// Currently playing multi-NPC `Say`/`SayTo` line.
     pub current_scene_line: Option<ActiveSceneLine>,
     /// Queued follow-up `Say`/`SayTo` scene lines.
@@ -2181,6 +2185,17 @@ impl ScriptDirector {
                 .is_some_and(|sc| sc.self_enables_in_game_mode())
     }
 
+    /// Load the authored initial group for a controlled model before an
+    /// external script changes its state. GameMode still waits for Enable.
+    fn model_load_eligible(esm: &EsmIndex, rpg: &RpgState, id: u32, base: u32) -> bool {
+        esm.initially_disabled_refs.contains(&id)
+            && !esm.enable_parents.contains_key(&id)
+            && !rpg.disabled_refs.contains(&id) && !rpg.destroyed_refs.contains(&id)
+            && esm.base_objects.get(&base).is_some_and(|b| &b.sig == b"ACTI")
+            && esm.resolve_object_script(base).and_then(|sid| esm.scripts.get(&sid))
+                .is_some_and(|sc| sc.has_model_groups())
+    }
+
     /// Reset per-cell trigger/load state when entering a new cell, fire `Begin OnLoad` on scripted
     /// cell refs, and run an immediate generic `XPRM` `TriggerVolume` containment check (so entry
     /// triggers like `GSJoeCobbTriggerRef` in Prospector Saloon fire naturally with zero special-casing!).
@@ -2205,6 +2220,9 @@ impl ScriptDirector {
         self.planted_on = None;
         self.trigger_inside.clear();
         self.fired_onload.clear();
+        for id in self.object_groups.keys() { rpg.actor_anim_groups.remove(id); }
+        self.object_groups.clear();
+        self.loaded_model_triggers.clear();
         self.pending_talking_activator = None;
         self.in_combat_actors.clear();
         self.stop_trespass(PLAYER_REF_ID, rpg);
@@ -2238,6 +2256,7 @@ impl ScriptDirector {
         for act in &scene.activators {
             if !rpg.is_ref_enabled(esm, act.form_id)
                 && !Self::awaiting_self_enable(esm, rpg, act.form_id, act.base_id)
+                && !Self::model_load_eligible(esm, rpg, act.form_id, act.base_id)
             {
                 continue;
             }
@@ -2308,6 +2327,20 @@ impl ScriptDirector {
         let mut out = DirectorTickOutput::default();
         rpg.game_hour = hour.rem_euclid(24.0);
         rpg.advance_rng_epoch();
+        self.object_groups.retain(|&id, (_, elapsed)| {
+            if !scene.activators.iter().any(|a| a.form_id == id) {
+                self.fired_onload.remove(&id);
+                rpg.actor_anim_groups.remove(&id);
+                return false;
+            }
+            if rpg.is_ref_enabled(esm, id) { *elapsed += dt; }
+            true
+        });
+        self.loaded_model_triggers.retain(|id| {
+            if scene.triggers.iter().any(|tv| tv.form_id == *id) { return true; }
+            self.trigger_inside.remove(id);
+            false
+        });
         let refresh_perception = self.tick_accum + dt >= 0.25 || !rpg.world_snapshot.loaded;
         self.advance_trespass(dt, scene, esm, rpg, runtimes);
         self.refresh_world_snapshot(scene, esm, rpg, radiant, runtimes, player_pos, refresh_perception);
@@ -2399,12 +2432,10 @@ impl ScriptDirector {
                 }
             }
             for act in &scene.activators {
-                if rpg.is_ref_enabled(esm, act.form_id)
-                    || Self::awaiting_self_enable(esm, rpg, act.form_id, act.base_id)
-                {
-                    if let Some(sid) = esm.resolve_object_script(act.base_id) {
-                        ref_scripts.push((act.form_id, act.base_id, sid, act.pos.to_array()));
-                    }
+                let (id, base, pos) = (act.form_id, act.base_id, act.pos.to_array());
+                let Some(sid) = esm.resolve_object_script(base) else { continue };
+                if rpg.is_ref_enabled(esm, id) || Self::awaiting_self_enable(esm, rpg, id, base) {
+                    ref_scripts.push((id, base, sid, pos));
                 }
             }
             for term in &scene.terminals {
@@ -2425,24 +2456,11 @@ impl ScriptDirector {
                 let Some(sc) = esm.scripts.get(&script_id) else {
                     continue;
                 };
-                if !rpg.is_ref_enabled(esm, ref_id) {
-                    if !Self::awaiting_self_enable(esm, rpg, ref_id, base_id)
-                        || !scene.activators.iter().any(|a| a.form_id == ref_id)
-                    {
-                        continue;
-                    }
-                    // Walking into a new exterior tile does not re-enter the cell.
-                    // Initialize just this new placement before its first tick.
-                    if self.fired_onload.insert(ref_id) {
-                        let ctx = self.build_context(ref_id, ref_id, base_id, pos, player_pos,
-                            scene, runtimes, hour, 0.0, Some(BLOCK_ON_LOAD), None, None,
-                            PLAYER_REF_ID, None);
-                        let rep = ScriptVm::execute_script_record(sc, esm, rpg, ctx);
-                        self.apply_report(rep, scene, esm, rpg, radiant, runtimes, player_pos, hour, &mut out);
-                        if rpg.disabled_refs.contains(&ref_id) {
-                            continue;
-                        }
-                    }
+                if !rpg.is_ref_enabled(esm, ref_id)
+                    && !(Self::awaiting_self_enable(esm, rpg, ref_id, base_id)
+                        && scene.activators.iter().any(|a| a.form_id == ref_id))
+                {
+                    continue;
                 }
                 let ctx = self.build_context(
                     ref_id,
@@ -3415,6 +3433,26 @@ impl ScriptDirector {
         runtimes: &mut [ActorRuntime],
         out: &mut DirectorTickOutput,
     ) {
+        // A streamed placement must receive its OnLoad before the first
+        // trigger-enter event can enable it, including between 4 Hz ticks.
+        for act in &scene.activators {
+            let (id, base) = (act.form_id, act.base_id);
+            if self.fired_onload.contains(&id) || !esm.initially_disabled_refs.contains(&id) {
+                continue;
+            }
+            if Self::model_load_eligible(esm, rpg, id, base)
+                || Self::awaiting_self_enable(esm, rpg, id, base)
+            {
+                if let Some(sc) = esm.resolve_object_script(base).and_then(|sid| esm.scripts.get(&sid)) {
+                    self.fired_onload.insert(id);
+                    let ctx = self.build_context(id, id, base, act.pos.to_array(), player_pos,
+                        scene, runtimes, hour, 0.0, Some(BLOCK_ON_LOAD), None, None,
+                        PLAYER_REF_ID, None);
+                    let rep = ScriptVm::execute_script_record(sc, esm, rpg, ctx);
+                    self.apply_report(rep, scene, esm, rpg, radiant, runtimes, player_pos, hour, out);
+                }
+            }
+        }
         if scene.triggers.is_empty() {
             return;
         }
@@ -3431,6 +3469,19 @@ impl ScriptDirector {
         for tv in &scene.triggers {
             if !rpg.is_ref_enabled(esm, tv.form_id) {
                 continue;
+            }
+            if !self.object_groups.is_empty() && !self.loaded_model_triggers.contains(&tv.form_id) {
+                if let Some(sc) = esm.scripts.get(&tv.script_id).filter(|sc| {
+                    self.object_groups.keys().any(|&id| sc.selects_model_on_load(id))
+                }) {
+                    self.loaded_model_triggers.insert(tv.form_id);
+                    let ctx = self.build_context(tv.form_id, tv.form_id, tv.base_id, tv.pos.to_array(),
+                        player_pos, scene, runtimes, hour, 0.0, Some(BLOCK_ON_LOAD), None, None,
+                        PLAYER_REF_ID, None);
+                    let rep = ScriptVm::execute_script_record(sc, esm, rpg, ctx);
+                    self.apply_report(rep, scene, esm, rpg, radiant, runtimes, player_pos, hour, out);
+                    if !rpg.is_ref_enabled(esm, tv.form_id) { continue; }
+                }
             }
             let prev = self.trigger_inside.entry(tv.form_id).or_default().clone();
             let mut now_inside: HashSet<u32> = HashSet::new();
@@ -4234,9 +4285,15 @@ impl ScriptDirector {
             if let Some(idx) = scene.actors.iter().position(|a| a.form_id == actor_ref) {
                 runtimes[idx].active_anim_group = Some(group_id);
                 runtimes[idx].anim_group_timer = 2.5;
+            } else if scene.activators.iter().find(|a| a.form_id == actor_ref)
+                .and_then(|a| esm.resolve_object_script(a.base_id))
+                .and_then(|sid| esm.scripts.get(&sid)).is_some_and(|sc| sc.has_model_groups())
+            {
+                self.object_groups.insert(actor_ref, (group_id, 0.0));
             }
         }
         for actor_ref in rep.skip_anim_refs {
+            self.object_groups.remove(&actor_ref);
             if let Some(idx) = scene.actors.iter().position(|a| a.form_id == actor_ref) {
                 runtimes[idx].active_anim_group = None;
                 runtimes[idx].anim_group_timer = 0.0;
@@ -6488,6 +6545,63 @@ mod tests {
             director.on_enter_cell(&dest, &esm, &mut rpg, &mut dest_ai, &mut [], Vec3::ZERO, 12.0);
             director.step(0.25, 12.0, Vec3::ZERO, &dest, &esm, &mut rpg, &mut dest_ai, &mut []);
             assert_eq!(selected(&rpg, &scene), 602);
+        }
+    }
+
+    #[test]
+    fn controlled_model_load_precedes_triggers_and_game_mode_waits_for_enable() {
+        use crate::scene::ActivatorInstance;
+        use crate::script::{FN_HAS_LOADED_3D, FN_PLAY_GROUP};
+        use openbryo_formats::esm::BaseObject;
+        let (mut esm, mut scene) = empty_test_world();
+        let model = 101;
+        esm.initially_disabled_refs.insert(model);
+        esm.base_objects.insert(11, BaseObject {
+            form_id: 11, sig: *b"ACTI", edid: String::new(), full_name: String::new(),
+            desc: String::new(), model: Some("test.nif".into()), alt_textures: vec![],
+            open_sound_id: None, close_sound_id: None, script_id: Some(21), furn_marker_flags: 0,
+        });
+        scene.activators.push(ActivatorInstance {
+            form_id: model, base_id: 11, edid: String::new(), name: String::new(),
+            pos: Vec3::ZERO, aabb: Aabb::EMPTY, is_radio: false, radio_starts_on: false,
+        });
+        scene.triggers.push(TriggerVolume {
+            form_id: 102, base_id: 12, edid: String::new(), base_edid: String::new(),
+            script_id: 22, pos: Vec3::ZERO, rot: [0.; 3], half_extents: [1.; 3], prim_type: 1,
+        });
+        let play = |id| statement(FN_PLAY_GROUP, &[2, 0, id, 0, b'n', 1, 0, 0, 0]);
+        let check = |slot| assign_call(b's', slot, FN_HAS_LOADED_3D, &[]);
+        let load = event_block(BLOCK_ON_LOAD, &[], &[play(6), check(1)].concat());
+        let game = event_block(BLOCK_GAME_MODE, &[], &[play(3), check(2)].concat());
+        let trigger = event_block(BLOCK_ON_LOAD, &[], &[vec![0x1c, 0, 1, 0], play(5)].concat());
+        for (id, bytecode) in [(21, [load, game].concat()), (22, trigger)] {
+            esm.scripts.insert(id, ScriptRecord {
+                form_id: id, edid: String::new(), script_type: 0, ref_count: 1,
+                compiled_size: bytecode.len() as u32, var_count: 2, bytecode, vars: vec![], refs: vec![model],
+            });
+        }
+        for streamed in [false, true] {
+            let mut dir = ScriptDirector::new();
+            let mut ai = RadiantAiState::default();
+            let mut rpg = RpgState::default();
+            if !streamed { dir.on_enter_cell(&scene, &esm, &mut rpg, &mut ai, &mut [], Vec3::ZERO, 12.); }
+            dir.step(0.01, 12., Vec3::ZERO, &scene, &esm, &mut rpg, &mut ai, &mut []);
+            assert_eq!(dir.object_groups[&model], (5, 0.));
+            assert_eq!(rpg.script_locals[&(model, 1)], 0.);
+            dir.step(0.25, 12., Vec3::ZERO, &scene, &esm, &mut rpg, &mut ai, &mut []);
+            assert!(!rpg.script_locals.contains_key(&(model, 2)));
+            assert!(rpg.set_ref_enabled(&esm, model, true));
+            dir.step(0.25, 12., Vec3::ZERO, &scene, &esm, &mut rpg, &mut ai, &mut []);
+            assert_eq!(dir.object_groups[&model], (3, 0.));
+            assert_eq!(rpg.script_locals[&(model, 2)], 1.);
+            dir.step(0.1, 12., Vec3::ZERO, &scene, &esm, &mut rpg, &mut ai, &mut []);
+            assert_eq!(dir.object_groups[&model], (3, 0.1));
+            let (_, empty) = empty_test_world();
+            dir.step(0.1, 12., Vec3::ZERO, &empty, &esm, &mut rpg, &mut ai, &mut []);
+            assert!(dir.object_groups.is_empty() && !dir.fired_onload.contains(&model));
+            assert!(dir.loaded_model_triggers.is_empty() && !rpg.actor_anim_groups.contains_key(&model));
+            dir.step(0.01, 12., Vec3::ZERO, &scene, &esm, &mut rpg, &mut ai, &mut []);
+            assert_eq!(dir.object_groups[&model], (5, 0.));
         }
     }
 
