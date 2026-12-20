@@ -113,6 +113,13 @@ fn score(info: &DialogueInfo, view: &View<'_>, plan: &Plan, current: u32) -> Opt
                     || plan.battles.iter().any(|(_, battle)| *battle == id);
             } else if id == current {
                 advances = true;
+                if plan.route == Route::Goodsprings
+                    && op == FN_SET_OBJECTIVE_COMPLETED
+                    && number
+                        .is_some_and(|i| matches!(i, 20 | 30 | 40 | 45) && !active(view, id, i))
+                {
+                    reject = true;
+                }
                 // During the good branch collect help before telling Ringo to start.
                 if plan.route == Route::Goodsprings
                     && op == FN_SET_STAGE
@@ -154,6 +161,20 @@ fn conversation(
         return Ok(InputFrame::press(CONTROLLER_BUTTON_A));
     }
     let dialogue = view.esm.dialogue();
+    // Some versions of the dialogue overlay expose named linked INFOs even
+    // after a failed condition. A visible row alone cannot authorize a branch.
+    let mut ctx = view.rpg.build_condition_context_for_actor(
+        view.esm,
+        s.speaker_base_id,
+        s.speaker_race_id,
+        s.speaker_is_creature,
+        s.cell_form_id,
+    );
+    ctx.speaker_ref_id = s.speaker_ref_id;
+    let eligible = |i: &DialogueInfo| {
+        i.speaker_id.is_none_or(|id| id == s.speaker_base_id)
+            && eval_conditions_with_esm(&i.conditions, &ctx, view.esm)
+    };
     let target = objective(view, &view.esm.quests[&id]);
     // A completed objective often leaves the speaker at the top-level menu.
     // Prefer closing it once the next task points elsewhere, while still
@@ -181,10 +202,16 @@ fn conversation(
                 return None;
             }
             let info = c.info_idx.and_then(|index| dialogue.infos.get(index))?;
+            if !eligible(info) {
+                return None;
+            }
             let mut rank = score(info, view, plan, id)?;
             // Menus can lead to a second topic before any quest result is attached.
             for linked in &info.linked_topics {
                 for &index in dialogue.topic_infos.get(linked).into_iter().flatten() {
+                    if !eligible(&dialogue.infos[index]) {
+                        continue;
+                    }
                     if let Some(value) = score(&dialogue.infos[index], view, plan, id) {
                         rank = rank.max(value.saturating_sub(2));
                     }
