@@ -3207,20 +3207,12 @@ fn exec_builtin_call(
         }
         FN_GET_IN_FACTION => {
             let fac_id = args.first().map(|a| a.as_u32()).unwrap_or(0);
-            let base_fs = if is_player {
-                None
-            } else {
-                esm.npcs
-                    .get(&target_base_id)
-                    .map(|n| n.factions.as_slice())
-                    .or_else(|| esm.creatures.get(&target_base_id).map(|c| c.factions.as_slice()))
-            };
-            let rank = openbryo_formats::esm::effective_faction_rank(
-                effective_target,
-                fac_id,
-                &rpg.script_locals,
-                base_fs,
-            );
+            if effective_target == 0 {
+                return f64::NAN;
+            }
+            let actor = if effective_target == crate::polish::PLAYER_BASE_ID { PLAYER_REF_ID } else { effective_target };
+            let memberships = script_ref_factions(esm, rpg, actor, target_base_id);
+            let rank = rpg.faction_runtime.rank_for_query(actor, fac_id, &rpg.script_locals, &memberships);
             if rank >= 0 { 1.0 } else { 0.0 }
         }
         FN_SET_FACTION_RANK => {
@@ -6606,6 +6598,47 @@ mod tests {
         expr.extend_from_slice(&(params.len() as u16).to_le_bytes());
         expr.extend_from_slice(params);
         expr
+    }
+
+    #[test]
+    fn faction_queries_from_trigger_references_match_condition_queries() {
+        use openbryo_formats::esm::{eval_condition_with_esm, Condition, CTDA_GET_FACTION_RANK, CTDA_GET_IN_FACTION, SCRV_REF_TAG};
+        use openbryo_formats::factions::PLAYER_FACTION_ID;
+        let esm = empty_esm();
+        let mut rpg = RpgState::default();
+        let owner = 92;
+        let ctx = ScriptContext { owner_id: owner, self_ref_id: owner, ..Default::default() };
+        // A trigger stores its entrant in a ref variable and calls entrant.GetInFaction.
+        let refs = [SCRV_REF_TAG | 1, PLAYER_FACTION_ID];
+        let mut expr = vec![b' ', b'r', 1, 0];
+        expr.extend_from_slice(&query(FN_GET_IN_FACTION, &[1, 0, b'r', 2, 0])[1..]);
+        let verify = |rpg: &mut RpgState, actor, rank: i8| {
+            rpg.script_ref_locals.insert((owner, 1), actor);
+            let member = if rank >= 0 { 1.0 } else { 0.0 };
+            let mut report = ScriptExecReport::default();
+            assert_eq!(eval_rpn(&expr, &refs, &esm, rpg, &ctx, &mut report, &mut 0), Some(member));
+            let conditions = rpg.build_condition_context(owner, None, false, None);
+            for (func_id, comp_val) in [(CTDA_GET_IN_FACTION, member as f32), (CTDA_GET_FACTION_RANK, rank as f32)] {
+                let c = Condition { operator: 0, comp_val, func_id, param1: PLAYER_FACTION_ID,
+                    param2: 0, run_on: 2, reference: actor };
+                assert_eq!(eval_condition_with_esm(&c, &conditions, &esm), Some(true));
+            }
+        };
+        verify(&mut rpg, PLAYER_REF_ID, 0);
+        verify(&mut rpg, 93, -1);
+        let old_slot = openbryo_formats::esm::faction_local_slot(PLAYER_FACTION_ID);
+        rpg.script_locals.insert((93, old_slot), 2.0);
+        verify(&mut rpg, 93, 1);
+        rpg.faction_runtime.set_membership(93, PLAYER_FACTION_ID + 0x10000, Some(1));
+        verify(&mut rpg, 93, -1);
+        rpg.faction_runtime.set_membership(93, PLAYER_FACTION_ID, Some(2));
+        verify(&mut rpg, 93, 2);
+        rpg.faction_runtime.set_membership(PLAYER_REF_ID, PLAYER_FACTION_ID, None);
+        verify(&mut rpg, PLAYER_REF_ID, -1);
+        rpg.faction_runtime.clear_all(93);
+        verify(&mut rpg, 93, -1);
+        rpg.faction_runtime.set_membership(93, PLAYER_FACTION_ID, Some(3));
+        verify(&mut rpg, 93, 3);
     }
 
     #[test]

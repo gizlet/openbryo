@@ -1,5 +1,6 @@
 mod authentic_polish_test;
 pub mod autoplay;
+mod autosave;
 mod ch1_complete_test;
 mod engine_b1_test;
 mod engine_b2_test;
@@ -8510,6 +8511,9 @@ fn main() {
     let mut gib_rng: u32 = 0xD15B_CAFE;
     let mut terminal_effects = None;
 
+    // Own both paths here so every save operation waits for pending disk writes.
+    let mut saves = autosave::SessionSaves::new(save_dir, save_path);
+    let mut autosave_error: Option<(String, f64)> = None;
     while running {
         // This boundary follows the entire preceding tick, including every modal
         // pop and the title-screen `continue`. Only the input adapter is writable.
@@ -8521,12 +8525,29 @@ fn main() {
             match driver.advance(&args.autoplay, &mut input, &window, view()) {
                 Ok(Some(present)) => present,
                 end => {
-                    autoplay_exit = Some(driver.finish(&args.autoplay, end.err().as_deref(), view(), &mut renderer, hour));
+                    let save_failure = saves.finish();
+                    let error = end.err();
+                    let reason = error.as_deref().or(save_failure);
+                    autoplay_exit = Some(driver.finish(&args.autoplay, reason, view(), &mut renderer, hour));
                     break;
                 }
             }
         } else { true };
         let now = input.now_seconds(&window);
+        if let Some(result) = saves.poll() {
+            match result {
+                Ok(()) if active_world.is_some()
+                    && toast_msg.as_ref().is_none_or(|(_, until)| now >= *until) =>
+                {
+                    toast_msg = Some((lang.pick("Autosaved", "已自动存档").into(), now + 1.8));
+                }
+                Ok(()) => {}
+                Err(error) => {
+                    let label = lang.pick("Autosave failed", "自动存档失败");
+                    autosave_error = Some((format!("{label}: {error}"), now + 5.0));
+                }
+            }
+        }
         let dt = ((now - last_time) as f32).clamp(0.0001, 0.05);
         last_time = now;
         let elapsed = (now - start_time) as f32;
@@ -8964,7 +8985,7 @@ fn main() {
                                     SaveLoadOverlayState::open(
                                         SaveLoadMode::Load,
                                         OverlayOrigin::MainMenu,
-                                        &save_dir,
+                                        saves.synced_dir(),
                                     ),
                                 ));
                             }
@@ -9006,7 +9027,7 @@ fn main() {
                 }
                 AppOverlay::SaveLoad(sl) => {
                     if nav_back {
-                        next_fe_overlay = Some(AppOverlay::MainMenu(MainMenuState::open(&save_dir)));
+                        next_fe_overlay = Some(AppOverlay::MainMenu(MainMenuState::open(saves.synced_dir())));
                     } else {
                         if nav_up {
                             sl.move_selection(-1);
@@ -9018,9 +9039,9 @@ fn main() {
                             if let Some(sel) = sl.selected_slot().cloned() {
                                 if sel.occupied {
                                     if sl.confirm_delete {
-                                        match SaveManager::delete_slot(&save_dir, sel.slot) {
+                                        match SaveManager::delete_slot(saves.synced_dir(), sel.slot) {
                                             Ok(()) => {
-                                                sl.refresh(&save_dir);
+                                                sl.refresh(saves.synced_dir());
                                                 sl.status = lang
                                                     .pick("Save deleted", "已删除该存档")
                                                     .into();
@@ -9051,7 +9072,7 @@ fn main() {
                 }
                 AppOverlay::Settings(st) => {
                     if nav_back {
-                        next_fe_overlay = Some(AppOverlay::MainMenu(MainMenuState::open(&save_dir)));
+                        next_fe_overlay = Some(AppOverlay::MainMenu(MainMenuState::open(saves.synced_dir())));
                     } else {
                         if nav_up {
                             st.move_selection(-1);
@@ -9144,7 +9165,7 @@ fn main() {
                             if let Some(sfx) = pipboy_tab_wav.as_deref() {
                                 audio.play_vfs_wav(&vfs, sfx, 0.45);
                             }
-                            let _ = settings.save_to_dir(&save_dir);
+                            let _ = settings.save_to_dir(saves.synced_dir());
                             st.status = lang
                                 .pick("Settings saved", "设置已保存并立即生效")
                                 .into();
@@ -9152,7 +9173,7 @@ fn main() {
                     }
                 }
                 _ => {
-                    next_fe_overlay = Some(AppOverlay::MainMenu(MainMenuState::open(&save_dir)));
+                    next_fe_overlay = Some(AppOverlay::MainMenu(MainMenuState::open(saves.synced_dir())));
                 }
             }
 
@@ -9182,7 +9203,7 @@ fn main() {
                     .into(),
                     now + 3.0,
                 ));
-                overlay = AppOverlay::MainMenu(MainMenuState::open(&save_dir));
+                overlay = AppOverlay::MainMenu(MainMenuState::open(saves.synced_dir()));
             } else if let Some((ng_cell, ng_world)) = new_game_target {
                 show_loading_art(
                     present,
@@ -9322,11 +9343,11 @@ fn main() {
                             },
                             now + 3.0,
                         ));
-                        overlay = AppOverlay::MainMenu(MainMenuState::open(&save_dir));
+                        overlay = AppOverlay::MainMenu(MainMenuState::open(saves.synced_dir()));
                     }
                 }
             } else if let Some(slot_id) = load_slot_now {
-                match SaveManager::load_from_slot(&save_dir, slot_id)
+                match SaveManager::load_from_slot(saves.synced_dir(), slot_id)
                     .and_then(|sd| sd.for_load_order(&esm.loaded_plugins))
                 {
                     Ok(sd) => {
@@ -9525,9 +9546,10 @@ fn main() {
             if active_world.is_none() {
                 if !present { continue; }
                 let (dw, dh) = window.drawable_size();
-                let active_toast = toast_msg
-                    .as_ref()
-                    .and_then(|(msg, until)| if now < *until { Some(msg.as_str()) } else { None });
+                let active_toast = autosave_error
+                    .iter()
+                    .chain(&toast_msg)
+                    .find_map(|(msg, until)| (now < *until).then_some(msg.as_str()));
                 let hud_state = build_frontend_hud_state(
                     &overlay,
                     &settings,
@@ -10022,7 +10044,7 @@ fn main() {
                 now_unix_secs(),
             )
             .with_loaded_plugins(&esm.loaded_plugins);
-            let res = SaveManager::quicksave(&save_dir, args.save_path.as_deref(), &sd);
+            let res = SaveManager::quicksave(saves.synced_dir(), args.save_path.as_deref(), &sd);
             match res {
                 Ok(_) => {
                     toast_msg = Some((
@@ -11501,7 +11523,7 @@ fn main() {
                                         )
                                         .with_loaded_plugins(&esm.loaded_plugins);
                                         let res = SaveManager::quicksave(
-                                            &save_dir,
+                                            saves.synced_dir(),
                                             args.save_path.as_deref(),
                                             &sd,
                                         );
@@ -11522,10 +11544,10 @@ fn main() {
                                             }
                                         }
                                     } else if act_idx == 2 {
-                                        if let Some(latest) = SaveManager::latest_slot(&save_dir) {
+                                        if let Some(latest) = SaveManager::latest_slot(saves.synced_dir()) {
                                             pending_load_slot = Some(latest.slot);
                                             close_overlay = true;
-                                        } else if SaveData::read_from_file(&save_path).is_ok() {
+                                        } else if SaveData::read_from_file(saves.synced_quick_path()).is_ok() {
                                             pending_quick_load = true;
                                             close_overlay = true;
                                         } else {
@@ -13000,7 +13022,7 @@ fn main() {
                                     SaveLoadOverlayState::open(
                                         SaveLoadMode::Save,
                                         OverlayOrigin::Pause,
-                                        &save_dir,
+                                        saves.synced_dir(),
                                     ),
                                 ));
                             }
@@ -13009,7 +13031,7 @@ fn main() {
                                     SaveLoadOverlayState::open(
                                         SaveLoadMode::Load,
                                         OverlayOrigin::Pause,
-                                        &save_dir,
+                                        saves.synced_dir(),
                                     ),
                                 ));
                             }
@@ -13035,7 +13057,7 @@ fn main() {
                                 )
                                 .with_loaded_plugins(&esm.loaded_plugins);
                                 let res = SaveManager::quicksave(
-                                    &save_dir,
+                                    saves.synced_dir(),
                                     args.save_path.as_deref(),
                                     &sd,
                                 );
@@ -13351,7 +13373,7 @@ fn main() {
                         OverlayOrigin::Death => {
                             next_overlay_override = Some(AppOverlay::Death(
                                 DeathOverlayState::open_with_delay(
-                                &save_dir,
+                                saves.synced_dir(),
                                 &scene.display_name,
                                 esm.gmst_float("fPlayerDeathReloadTime", DEFAULT_PLAYER_DEATH_RELOAD_SECS),
                             ),
@@ -13380,9 +13402,9 @@ fn main() {
                         if let Some(sel) = sl.selected_slot().cloned() {
                             if sel.occupied {
                                 if sl.confirm_delete {
-                                    match SaveManager::delete_slot(&save_dir, sel.slot) {
+                                    match SaveManager::delete_slot(saves.synced_dir(), sel.slot) {
                                         Ok(()) => {
-                                            sl.refresh(&save_dir);
+                                            sl.refresh(saves.synced_dir());
                                             sl.status =
                                                 lang.pick("Save deleted", "已删除该存档").into();
                                         }
@@ -13429,12 +13451,12 @@ fn main() {
                                             now_unix_secs(),
                                         )
                                         .with_loaded_plugins(&esm.loaded_plugins);
-                                        match SaveManager::save_to_slot(&save_dir, sel.slot, &sd) {
+                                        match SaveManager::save_to_slot(saves.synced_dir(), sel.slot, &sd) {
                                             Ok(_) => {
                                                 if let Some(sfx) = ui_ok_wav.as_deref() {
                                                     audio.play_vfs_wav(&vfs, sfx, 0.72);
                                                 }
-                                                sl.refresh(&save_dir);
+                                                sl.refresh(saves.synced_dir());
                                                 let lbl = match lang {
                                                     UiLang::En => sel.slot.label_en(),
                                                     UiLang::Zh => sel.slot.label_zh(),
@@ -13477,7 +13499,7 @@ fn main() {
                         OverlayOrigin::Death => {
                             next_overlay_override = Some(AppOverlay::Death(
                                 DeathOverlayState::open_with_delay(
-                                &save_dir,
+                                saves.synced_dir(),
                                 &scene.display_name,
                                 esm.gmst_float("fPlayerDeathReloadTime", DEFAULT_PLAYER_DEATH_RELOAD_SECS),
                             ),
@@ -13617,7 +13639,7 @@ fn main() {
                         if let Some(sfx) = pipboy_tab_wav.as_deref() {
                             audio.play_vfs_wav(&vfs, sfx, 0.45);
                         }
-                        let _ = settings.save_to_dir(&save_dir);
+                        let _ = settings.save_to_dir(saves.synced_dir());
                         st.status = lang
                             .pick("Settings saved", "设置已保存并立即生效")
                             .into();
@@ -13658,7 +13680,7 @@ fn main() {
                                 SaveLoadOverlayState::open(
                                     SaveLoadMode::Load,
                                     OverlayOrigin::Death,
-                                    &save_dir,
+                                    saves.synced_dir(),
                                 ),
                             ));
                         }
@@ -13697,7 +13719,7 @@ fn main() {
                                     SaveLoadOverlayState::open(
                                         SaveLoadMode::Load,
                                         OverlayOrigin::Ending,
-                                        &save_dir,
+                                        saves.synced_dir(),
                                     ),
                                 ));
                             }
@@ -14383,7 +14405,7 @@ fn main() {
 
         // Handle Multi-Slot Load OR Quick Load (F9)
         let load_data_opt: Option<(SaveData, String)> = if let Some(slot_id) = pending_load_slot {
-            match SaveManager::load_from_slot(&save_dir, slot_id)
+            match SaveManager::load_from_slot(saves.synced_dir(), slot_id)
                 .and_then(|sd| sd.for_load_order(&esm.loaded_plugins))
             {
                 Ok(sd) => {
@@ -14411,10 +14433,10 @@ fn main() {
                 }
             }
         } else if pending_quick_load {
-            let loaded = SaveManager::load_from_slot(&save_dir, SaveSlotId::Quicksave)
+            let loaded = SaveManager::load_from_slot(saves.synced_dir(), SaveSlotId::Quicksave)
                 .or_else(|slot_err| {
                     // A committed legacy backup can outlive its primary file.
-                    SaveData::read_from_file(&save_path).map_err(|_| slot_err)
+                    SaveData::read_from_file(saves.synced_quick_path()).map_err(|_| slot_err)
                 })
                 .and_then(|sd| sd.for_load_order(&esm.loaded_plugins));
             match loaded {
@@ -17290,7 +17312,7 @@ fn main() {
                     mouse_captured = false;
                     window.set_relative_mouse(false);
                     overlay = AppOverlay::Death(DeathOverlayState::open_with_delay(
-                                &save_dir,
+                                saves.synced_dir(),
                                 &scene.display_name,
                                 esm.gmst_float("fPlayerDeathReloadTime", DEFAULT_PLAYER_DEATH_RELOAD_SECS),
                             ));
@@ -18422,7 +18444,7 @@ fn main() {
                         mouse_captured = false;
                         window.set_relative_mouse(false);
                         overlay = AppOverlay::Death(DeathOverlayState::open_with_delay(
-                                &save_dir,
+                                saves.synced_dir(),
                                 &scene.display_name,
                                 esm.gmst_float("fPlayerDeathReloadTime", DEFAULT_PLAYER_DEATH_RELOAD_SECS),
                             ));
@@ -18617,7 +18639,7 @@ fn main() {
         decal_ring.enforce_cap(max_decals);
         decal_ring.step(dt_sim);
 
-        // Commit the autosave and previous valid generation after door transitions, Fast Travel & quest progress
+        // Capture all simulation state here. Only the durable write runs off-thread.
         if trigger_autosave && !return_to_main_menu && rpg.hp > 0.0 {
             let (qtitle, _) = rpg.active_quest_objective_text(&esm);
             let sd = SaveData::from_runtime(
@@ -18639,14 +18661,7 @@ fn main() {
                 now_unix_secs(),
             )
             .with_loaded_plugins(&esm.loaded_plugins);
-            if SaveManager::save_to_slot(&save_dir, SaveSlotId::Autosave, &sd).is_ok() {
-                if toast_msg.is_none() {
-                    toast_msg = Some((
-                        lang.pick("Autosaved...", "自动存档...").into(),
-                        now + 1.8,
-                    ));
-                }
-            }
+            saves.autosave(sd);
         }
 
         // Step expressive NPC speaking motion (head-nod + upper-body conversational cadence)
@@ -18952,9 +18967,10 @@ fn main() {
         if present && !return_to_main_menu {
             if let AppOverlay::IntroVideo(vid) = &mut overlay {
                 let (dw, dh) = window.drawable_size();
-                let active_toast = toast_msg
-                    .as_ref()
-                    .and_then(|(msg, until)| if now < *until { Some(msg.as_str()) } else { None });
+                let active_toast = autosave_error
+                    .iter()
+                    .chain(&toast_msg)
+                    .find_map(|(msg, until)| (now < *until).then_some(msg.as_str()));
                 let vid_hud = HudState {
                     lang,
                     toast: active_toast.map(ToString::to_string),
@@ -19279,9 +19295,10 @@ fn main() {
             } else {
                 sticky_look.update(raw_look_hit, dt, scene, runtimes, &rpg.picked_up_refs)
             };
-            let active_toast = toast_msg
-                .as_ref()
-                .and_then(|(msg, until)| if now < *until { Some(msg.as_str()) } else { None });
+            let active_toast = autosave_error
+                .iter()
+                .chain(&toast_msg)
+                .find_map(|(msg, until)| (now < *until).then_some(msg.as_str()));
             let active_hitmarker = hitmarker.as_ref().and_then(|(label, hs, sc, until)| {
                 if now < *until {
                     Some(HitMarkerState {
@@ -19688,6 +19705,7 @@ fn main() {
         } // end ActiveWorld borrow scope
 
         if return_to_main_menu {
+            saves.flush();
             if args.bench_frames != 0 {
                 running = false;
             }
@@ -19732,16 +19750,21 @@ fn main() {
             {
                 audio.start_music_file(p, 0.42);
             }
-            overlay = AppOverlay::MainMenu(MainMenuState::open(&save_dir));
+            overlay = AppOverlay::MainMenu(MainMenuState::open(saves.synced_dir()));
         }
     }
 
+    // Join before exit reports, profile cleanup and process::exit (which skips Drop).
+    let save_failure = saves.finish();
     if let Some(driver) = driver.as_mut().filter(|_| autoplay_exit.is_none()) {
         let view = autoplay::View {
             world: active_world.as_ref(), overlay: &overlay, esm: &esm, rpg: &rpg,
             wakeup: wakeup_pov.is_some(), dialogue_camera: dialogue_cam.is_some(),
         };
-        autoplay_exit = Some(driver.on_quit(&args.autoplay, view, &mut renderer, hour));
+        autoplay_exit = Some(match save_failure {
+            Some(error) => driver.finish(&args.autoplay, Some(error), view, &mut renderer, hour),
+            None => driver.on_quit(&args.autoplay, view, &mut renderer, hour),
+        });
     }
     audio.shutdown(&window);
     if let Some(owned_dir) = benchmark_profile {
@@ -19767,6 +19790,7 @@ fn main() {
         }
     }
     if let Some(code) = autoplay_exit { process::exit(code); }
+    if save_failure.is_some() { process::exit(1); }
 }
 
 /// Apply the active exterior worldspace's `CNAM` climate and `INAM` image space (resolving
