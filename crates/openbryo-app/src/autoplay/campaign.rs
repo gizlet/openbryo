@@ -46,8 +46,7 @@ impl Plan {
         for &name in route.quests() {
             let qid = id(name)?;
             let q = &esm.quests[&qid];
-            if q.objectives.is_empty()
-                || !q.stages.iter().any(|s| s.has_flag(QUEST_STAGE_COMPLETE))
+            if q.objectives.is_empty() || !q.stages.iter().any(|s| s.has_flag(QUEST_STAGE_COMPLETE))
             {
                 return Err(format!("{name} has no objectives or successful QSDT stage"));
             }
@@ -103,7 +102,11 @@ pub(super) fn travel_goal(
 
 fn successful(view: &View<'_>, q: &QuestRecord) -> bool {
     !view.rpg.failed_quests.contains(&q.form_id)
-        && view.rpg.quests.iter().any(|p| p.quest_id == q.form_id && p.completed)
+        && view
+            .rpg
+            .quests
+            .iter()
+            .any(|p| p.quest_id == q.form_id && p.completed)
         && q.stages.iter().any(|s| {
             s.has_flag(QUEST_STAGE_COMPLETE)
                 && view.rpg.completed_stages.contains(&(q.form_id, s.index))
@@ -161,6 +164,7 @@ pub(super) struct Campaign {
     last_target: Option<(usize, u16, Option<i32>)>,
     last_hp: Option<f32>,
     last_exchange: Option<(u16, bool, bool, bool)>,
+    tops_experience: Option<(u32, u32)>,
     checks: Vec<String>,
     battle_frame: Option<u64>,
     faction_line: Option<(String, u64, u32)>,
@@ -263,6 +267,16 @@ impl Campaign {
         if let Some(&id) = plan.quests.get(e.index) {
             let q = &view.esm.quests[&id];
             let completed = done(id);
+            if q.edid == "VMQTops" || q.edid == "VMS23" {
+                let sample = (r.level, r.xp);
+                if self.tops_experience != Some(sample) {
+                    println!(
+                        "[route-xp] f={frame} quest={} level={} xp={}/{}",
+                        q.edid, r.level, r.xp, r.xp_next
+                    );
+                    self.tops_experience = Some(sample);
+                }
+            }
             if q.edid == "VMQTops" {
                 if let Some(exchange) = view.esm.find_quest_by_edid("VMS20") {
                     let qid = exchange.form_id;

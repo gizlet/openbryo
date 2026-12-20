@@ -17,7 +17,9 @@ use dialogue::conversation;
 use travel::objective;
 pub(super) use travel::target;
 
-const MAIN_BUILD: [u8; 7] = [4, 3, 7, 7, 10, 6, 3];
+// Leave a health margin under fire on Primm's exposed approach. Earn the
+// remaining Speech points before questioning the deputy.
+const MAIN_BUILD: [u8; 7] = [4, 3, 8, 6, 10, 6, 3];
 const GREETER_TOPIC: &str = "VFreeformFreesideVFSSecuritronGreeterTopic003";
 
 #[derive(Default)]
@@ -32,6 +34,8 @@ pub(super) struct Pilot {
     level_menu_attempts: u8,
     bought_supplies: bool,
     heal_item: Option<u32>,
+    equip_item: Option<u32>,
+    checked_equipment: bool,
     last_meal: f32,
     primm_leg: usize,
     highway_leg: usize,
@@ -207,18 +211,22 @@ impl Pilot {
                 return Ok(Some(InputFrame::press(CONTROLLER_BUTTON_B)));
             }
             AppOverlay::Dialogue(s) => return conversation(v, plan, id, s).map(Some),
-            AppOverlay::PipBoy(pb) if self.heal_item.is_some() => {
+            AppOverlay::PipBoy(pb) if self.heal_item.is_some() || self.equip_item.is_some() => {
                 if pb.tab != crate::PipBoyTab::Items {
                     return Ok(Some(InputFrame::press(CONTROLLER_BUTTON_RIGHTSHOULDER)));
                 }
                 let items = crate::filtered_inventory_ids(v.esm, v.rpg, pb.item_cat_idx);
                 let index = items
                     .iter()
-                    .position(|id| Some(*id) == self.heal_item)
-                    .ok_or("Healing item disappeared from the Pip-Boy")?;
+                    .position(|id| Some(*id) == self.heal_item.or(self.equip_item))
+                    .ok_or("Planned item disappeared from the Pip-Boy")?;
                 if pb.item_selected == index {
-                    self.heal_item = None;
-                    self.last_meal = 8.0;
+                    if self.heal_item.take().is_some() {
+                        self.last_meal = 8.0;
+                    } else {
+                        println!("[route] Pip-Boy equip {:08X} at row {index}", items[index]);
+                        self.equip_item = None;
+                    }
                 }
                 return Ok(Some(row(pb.item_selected, index, CONTROLLER_BUTTON_A)));
             }
@@ -413,6 +421,45 @@ impl Pilot {
         self.delay -= dt;
         if self.delay > 0.0 || v.dialogue_camera || w.director.player_controls.movement_disabled {
             return Ok(Some(InputFrame::default()));
+        }
+        // After the casino returns the weapons, select one from the ordinary
+        // Items tab. Use the pistol or rifle with the most rounds available.
+        if q.edid == "VMS23"
+            && !self.checked_equipment
+            && !w.scene.is_interior
+            && w.world_edid == "TheStripWorldNew"
+            && !w.director.player_controls.pipboy_disabled
+        {
+            self.checked_equipment = true;
+            if v.rpg.equipped_weapon.is_none() {
+                let choices: Vec<_> = v
+                    .rpg
+                    .inventory
+                    .iter()
+                    .filter_map(|item| {
+                        let id = item.form_id;
+                        let gun = v.esm.weapons.get(&id)?;
+                        if gun.is_explosive() || gun.is_melee() || item.count == 0 {
+                            return None;
+                        }
+                        let clip = v.rpg.ammo_in_clip.get(&id).copied().unwrap_or_default();
+                        let spare = v
+                            .rpg
+                            .active_weapon_ammo_id(v.esm, id)
+                            .map_or(0, |ammo| v.rpg.item_count(ammo));
+                        Some((id, clip, spare))
+                    })
+                    .collect();
+                println!("[route] returned weapons (id, loaded, reserve)={choices:?}");
+                if let Some(&(id, _, _)) = choices
+                    .iter()
+                    .filter(|(_, clip, spare)| *clip > 0 || *spare > 0)
+                    .max_by_key(|(_, clip, spare)| clip.saturating_add(*spare))
+                {
+                    self.equip_item = Some(id);
+                    return Ok(Some(InputFrame::press(CONTROLLER_BUTTON_B)));
+                }
+            }
         }
         // Approach hostile rooms from stealth. Return to a standing posture
         // for the deputy's dialogue once immediate threats are gone.
