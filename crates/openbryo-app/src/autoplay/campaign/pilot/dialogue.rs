@@ -360,9 +360,18 @@ pub(super) fn conversation(
                 rank = rank.max(24);
             }
             if view.esm.quests[&id].edid == "VMS23" {
-                if let Some(topic) = topic {
-                    rank = rank.max(super::nellis::dialogue_priority(&topic.edid));
+                rank = rank.max(super::nellis::dialogue_priority(edid));
+                if active(view, id, 30)
+                    && matches!(
+                        edid,
+                        "VMS23VStreetDennisCrockerTopic006" | "VMS23VStreetDennisCrockerTopic021"
+                    )
+                {
+                    rank = rank.max(15);
                 }
+            }
+            if view.esm.quests[&id].edid == "VMS29" {
+                rank = rank.max(super::kings::priority(edid));
             }
             // Some of the casino's legitimate opportunities are with people
             // other than the marked target. Only consider the actual eligible

@@ -71,6 +71,7 @@ pub(super) fn objective<'a>(v: &View<'a>, q: &'a QuestRecord) -> Option<&'a Ques
         "VMS16b" => &[70, 10, 15, 20, 60],
         "VMQ01" => &[60, 50, 45, 40, 36, 34, 30, 20],
         "VMQTops" => &[43, 40, 60, 65, 20, 10, 5],
+        "VMS29" => &[90, 75, 70, 51, 50, 41, 40, 10],
         "VHDLegionBattle" => &[41, 40, 30, 20, 10],
         "vHDBattleController" => &[45, 10],
         "VMQYesMan03" => &[100, 90, 80, 77],
@@ -120,6 +121,8 @@ pub(super) fn objective<'a>(v: &View<'a>, q: &'a QuestRecord) -> Option<&'a Ques
         "VMS16" | "VMQHouse1" => 5,
         "VMS16b" => 20,
         "VMQ01" | "VMS23" => 30,
+        // The ambassador offers the next assignment after hearing the report.
+        "VMS29" if v.stage("VMS29") == 0 => 41,
         "VMQTops" if v.rpg.quest_stage(q.form_id) == 20 => 20,
         "VMQTops" => 10,
         "VMQ02" => 1,
@@ -292,6 +295,9 @@ impl Pilot {
         let id = q.form_id;
         if let Some(waypoint) = self.nellis.goal(v, q)? {
             return Ok(Some(waypoint));
+        }
+        if let Some((rid, goal)) = super::kings::goal(v, q, obj) {
+            return Ok(strip_gate(v, goal).or(Some((rid, goal))));
         }
         // The Legion invitation happens on leaving the Tops. The distant barge
         // has no reachable quest marker inside Benny's suite. Take the regular
