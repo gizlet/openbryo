@@ -11,6 +11,7 @@ use openbryo_gfx::sdl::*;
 use openbryo_world::script::{scda_calls_function, FN_SHOW_BARTER_MENU};
 
 mod dialogue;
+mod nellis;
 mod travel;
 use dialogue::conversation;
 use travel::objective;
@@ -23,6 +24,7 @@ const GREETER_TOPIC: &str = "VFreeformFreesideVFSSecuritronGreeterTopic003";
 pub(super) struct Pilot {
     nav: Nav,
     combat: Combat,
+    nellis: nellis::Nellis,
     delay: f32,
     waiting: f32,
     attempts: usize,
@@ -245,6 +247,14 @@ impl Pilot {
                 for (skill, needed) in [
                     (Skill::Speech, speech),
                     (Skill::Science, 80),
+                    (
+                        Skill::Medicine,
+                        if v.esm.quests[&id].edid == "VMS23" {
+                            60
+                        } else {
+                            0
+                        },
+                    ),
                     (Skill::Speech, 100),
                 ] {
                     let i = skill.index();
@@ -480,7 +490,7 @@ impl Pilot {
             && w.world_edid == "WastelandNV"
             && matches!(
                 (q.edid.as_str(), obj.map(|o| o.index)),
-                ("VMQ01", Some(40 | 50)) | ("VMQTops", Some(10))
+                ("VMQ01", Some(40 | 50)) | ("VMQTops", Some(10)) | ("VMS23", Some(10))
             );
         self.last_meal -= dt;
         if (travelling || q.edid == "VMQTops")
@@ -519,7 +529,8 @@ impl Pilot {
         if !v.rpg.has_pending_level_up() {
             self.level_menu_attempts = 0;
         }
-        if ((q.edid == "VMQ01" && w.scene.is_interior) || q.edid == "VMQTops")
+        if ((q.edid == "VMQ01" && w.scene.is_interior)
+            || matches!(q.edid.as_str(), "VMQTops" | "VMS23"))
             && threat.is_none()
             && v.rpg.has_pending_level_up()
             && !w.director.player_controls.pipboy_disabled
@@ -579,7 +590,7 @@ impl Pilot {
         if matches!(goal, Goal::Shoot(_)) {
             // Town raids and street ambushes can exhaust the player in a few
             // seconds. Spend earned AP only for an offered, viable shot.
-            let under_fire = matches!(q.edid.as_str(), "VMS16" | "VMS16b" | "VMQTops")
+            let under_fire = matches!(q.edid.as_str(), "VMS16" | "VMS16b" | "VMQTops" | "VMS23")
                 && v.rpg.hp < v.rpg.max_hp * 0.8
                 && v.rpg
                     .equipped_weapon_ammo_status(v.esm)
@@ -749,6 +760,7 @@ pub(super) fn check_route_metadata(esm: &crate::EsmIndex) {
     // Static reachability only. Walking those hops, locks and all, is checked
     // separately in the continuous integration tests.
     dialogue::check_persuasion(esm);
+    nellis::check(esm);
     travel::check_strip_gates(esm);
     let graph = CellPortalGraph::from_esm(esm);
     let mut from = PortalNode::Worldspace(esm.default_world().unwrap().form_id);

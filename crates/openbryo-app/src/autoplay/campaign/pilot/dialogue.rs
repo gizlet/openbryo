@@ -323,6 +323,11 @@ pub(super) fn conversation(
                 return None;
             }
             let mut rank = score(info, view, plan, id)?;
+            if view.esm.quests[&id].edid == "VMS23" {
+                if let Some(topic) = topic {
+                    rank = rank.max(super::nellis::dialogue_priority(&topic.edid));
+                }
+            }
             // Some of the casino's legitimate opportunities are with people
             // other than the marked target. Only consider the actual eligible
             // row selected by the game's dialogue menu for this speaker.
