@@ -17577,17 +17577,8 @@ fn main() {
                     if let Ok((upd, Some(mut next_scene))) = stream_res {
                         if upd.shifted {
                             let prev_label = scene.display_name.clone();
-                            let _ = transfer_followers_through_portal(
-                                scene,
-                                runtimes,
-                                radiant,
-                                &next_scene,
-                                player.foot_pos,
-                                player.yaw_deg.to_radians(),
-                                &esm,
-                                &mut rpg,
-                                &mut actor_templates,
-                            );
+                            rpg.world_actors.capture_exterior_walkers(scene, runtimes, &esm);
+                            actor_templates.absorb_scene(scene);
                             let _ = reconcile_scene_actors(
                                 &mut next_scene,
                                 &esm,
@@ -17641,7 +17632,7 @@ fn main() {
                     // Promote packed hybrid exterior into live WorldStreamer if player walks outside loaded grid
                     let cur_grid = world_pos_to_grid(player.foot_pos.x, player.foot_pos.y);
                     if !scene.collider.terrain().cells().contains_key(&cur_grid) {
-                        if let Ok((streamer, next_scene)) = WorldStreamer::open(
+                        if let Ok((streamer, mut next_scene)) = WorldStreamer::open(
                             &vfs,
                             &esm,
                             world_edid,
@@ -17650,6 +17641,14 @@ fn main() {
                             args.radius,
                             &mut nif_cache,
                         ) {
+                            rpg.world_actors.capture_exterior_walkers(scene, runtimes, &esm);
+                            actor_templates.absorb_scene(scene);
+                            reconcile_scene_actors(
+                                &mut next_scene, &esm, &rpg, &mut actor_templates, Some(&vfs),
+                                |aid, bid| packed.as_ref().and_then(|p| {
+                                    p.find_actor_instance_in_packed_cells(&esm, aid, bid)
+                                }),
+                            );
                             *runtimes =
                                 WorldStreamer::preserve_actor_runtimes(runtimes, &next_scene, &rpg);
                             sync_actor_enable_states(&next_scene, &esm, &rpg, runtimes);
