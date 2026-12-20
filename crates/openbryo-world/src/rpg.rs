@@ -4386,10 +4386,9 @@ impl DialogueSession {
             // Sort unvisited before visited, then by FormID for deterministic order
             candidate_dials.sort_by_key(|&id| (self.visited_dials.contains(&id), id));
 
+            // The HUD scrolls independently. A visited or newly unlocked topic can
+            // fall below the visible rows and must remain selectable there.
             for dial_id in candidate_dials {
-                if choices.len() >= 5 {
-                    break;
-                }
                 if let Some((info_idx, info_fid, prompt, sc)) = pick_info_for_topic(dial_id) {
                     let key = prompt.to_ascii_lowercase();
                     if seen_prompts.insert(key) {
@@ -6853,6 +6852,52 @@ pub fn evaluate_scene_cell_respawn(
 mod tests {
     use super::*;
 
+    fn test_dialogue_esm(db: openbryo_formats::esm::DialogueDatabase) -> EsmIndex {
+        EsmIndex::from_parts(
+            Default::default(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(),
+            HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(),
+            HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(),
+            HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(),
+            HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(),
+            vec![], vec![], HashMap::new(), None, Some(db),
+        )
+    }
+
+    #[test]
+    fn unlocked_topic_stays_selectable_after_five_other_choices() {
+        use openbryo_formats::esm::{DialogueDatabase, DialogueTopic};
+        let mut db = DialogueDatabase::default();
+        let speaker = 41;
+        for id in 700..=707 {
+            db.topics.insert(id, DialogueTopic {
+                form_id: id, edid: format!("Topic{id}"), full_name: format!("Question {id}"),
+                dialogue_type: 0, flags: if id < 705 { 2 } else { 0 },
+            });
+            let idx = db.infos.len();
+            db.speaker_infos.entry(speaker).or_default().push(idx);
+            db.topic_infos.insert(id, vec![idx]);
+            db.infos.push(DialogueInfo {
+                form_id: id + 100, dial_id: id, quest_id: 0, flags: 0, prev_info_id: None,
+                prompt_override: None, responses: vec!["Answer".into()], response_numbers: vec![1],
+                response_sound_id: None, conditions: vec![], linked_topics: vec![],
+                follow_up_infos: vec![], add_topics: vec![], speaker_id: Some(speaker),
+                result_scripts: vec![], end_scripts: vec![],
+            });
+        }
+        let esm = test_dialogue_esm(db);
+        let mut rpg = RpgState::default();
+        rpg.known_topics.extend([705, 706]);
+        let mut dlg = DialogueSession::start(&esm, &rpg, speaker, "Test", None, false, None);
+        assert_eq!(dlg.choices.iter().map(|c| c.dial_id).collect::<Vec<_>>(),
+            vec![700, 701, 702, 703, 704, 705, 706, 0]);
+        dlg.selected = 5;
+        dlg.choose_selected_with_scripts(&esm, &mut rpg, 8.0);
+        assert_eq!(dlg.current_info_id, Some(805));
+        assert_eq!(dlg.choices[6].dial_id, 705);
+        assert!(dlg.choices[7].is_goodbye);
+        assert!(!dlg.choices.iter().any(|c| c.dial_id == 707));
+    }
+
     #[test]
     fn named_speaker_cannot_offer_or_accept_a_gated_linked_topic_early() {
         use openbryo_formats::esm::{Condition, DialogueDatabase, DialogueTopic, CTDA_GET_OBJECTIVE_DISPLAYED};
@@ -6888,14 +6933,7 @@ mod tests {
         db.speaker_infos.insert(speaker, vec![0, 1, 2]);
         db.topic_infos.insert(700, vec![0]);
         db.topic_infos.insert(701, vec![1, 2]);
-        let esm = EsmIndex::from_parts(
-            Default::default(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(),
-            HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(),
-            HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(),
-            HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(),
-            HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(),
-            vec![], vec![], HashMap::new(), None, Some(db),
-        );
+        let esm = test_dialogue_esm(db);
         let mut rpg = RpgState::default();
         let mut dlg = DialogueSession::start(&esm, &rpg, speaker, "Test", None, false, None);
         assert_eq!(dlg.current_info_id, Some(710));
