@@ -890,6 +890,7 @@ fn opening_quest(esm: &EsmIndex) -> Option<&openbryo_formats::esm::QuestRecord> 
     esm.find_quest_by_edid("VCG00")
 }
 
+pub(crate) mod destruction;
 mod trespass;
 
 #[derive(Clone, Debug, Default)]
@@ -2089,11 +2090,10 @@ impl ScriptDirector {
             eprintln!("unresolved hit target {ref_id:08X}, rebuild the legacy data pack");
             return DirectorTickOutput::default();
         };
-        let mut out = self.on_hit(ref_id, base_id, attacker_id, weapon, scene, esm,
-            rpg, radiant, runtimes, player_pos, hour);
-        out.merge(self.on_destruction_damage(ref_id, base_id, 100.0, scene, esm,
-            rpg, radiant, runtimes, player_pos, hour));
-        out
+        // Shattering is already committed by the collision handler. A bottle
+        // OnHit event carries no numerical damage to apply a second time.
+        self.on_hit(ref_id, base_id, attacker_id, weapon, scene, esm,
+            rpg, radiant, runtimes, player_pos, hour)
     }
 
     /// Apply hit damage to a destructible prop/activator/bottle and dispatch
@@ -2112,38 +2112,10 @@ impl ScriptDirector {
         player_pos: Vec3,
         hour: f32,
     ) -> DirectorTickOutput {
-        let entry = rpg.destruction_stages.entry(ref_id).or_insert((0.0, 0));
-        let old_stage = entry.1;
-        entry.0 += damage.max(1.0);
-        let new_stage = if entry.0 >= 100.0 {
-            3
-        } else if entry.0 >= 50.0 {
-            2
-        } else if entry.0 >= 20.0 {
-            1
-        } else {
-            old_stage
+        let Some(stage) = destruction::damage(esm, rpg, ref_id, base_id, damage, false) else {
+            return DirectorTickOutput::default();
         };
-        if new_stage > old_stage {
-            entry.1 = new_stage;
-            if new_stage >= 3 {
-                rpg.destroyed_refs.insert(ref_id);
-            }
-            self.on_destruction_stage_change(
-                ref_id,
-                base_id,
-                new_stage,
-                scene,
-                esm,
-                rpg,
-                radiant,
-                runtimes,
-                player_pos,
-                hour,
-            )
-        } else {
-            DirectorTickOutput::default()
-        }
+        self.on_destruction_stage_change(ref_id, base_id, stage, scene, esm, rpg, radiant, runtimes, player_pos, hour)
     }
 
     /// Dispatch `Begin OnDestructionStageChange` (`0x0023`) directly on a ref's `SCRI`.
@@ -2171,7 +2143,7 @@ impl ScriptDirector {
         let pos = self
             .find_ref_pos(ref_id, scene, runtimes)
             .unwrap_or(player_pos);
-        let ctx = self.build_context(
+        let mut ctx = self.build_context(
             ref_id,
             ref_id,
             base_id,
@@ -2187,6 +2159,9 @@ impl ScriptDirector {
             PLAYER_REF_ID,
             None,
         );
+        if ctx.linked_ref_id.is_none() {
+            ctx.linked_ref_id = esm.destruction_refs.get(&ref_id).and_then(|r| r.linked_ref_id);
+        }
         let rep = ScriptVm::execute_script_record(sc, esm, rpg, ctx);
         if rep.blocks_entered > 0 {
             *self
@@ -2452,6 +2427,8 @@ impl ScriptDirector {
                 rpg.actor_anim_groups.remove(&a.form_id);
             }
         }
+
+        self.step_destruction(dt, hour, player_pos, scene, esm, rpg, radiant, runtimes, &mut out);
 
         // 0b. Step active timed scripted magic effects (`ScriptEffectStart`/`Update`/`Finish`)!
         self.step_script_effects(dt, hour, player_pos, scene, esm, rpg, radiant, runtimes, &mut out);
@@ -4735,27 +4712,7 @@ impl ScriptDirector {
                 );
                 out.merge(sub);
             }
-            for (ref_id, new_stage) in rep.destruction_stage_changes {
-                let base_id = scene
-                    .activators
-                    .iter()
-                    .find(|a| a.form_id == ref_id)
-                    .map(|a| a.base_id)
-                    .or_else(|| {
-                        scene
-                            .containers
-                            .iter()
-                            .find(|c| c.form_id == ref_id)
-                            .map(|c| c.base_id)
-                    })
-                    .or_else(|| {
-                        scene
-                            .actors
-                            .iter()
-                            .find(|a| a.form_id == ref_id)
-                            .map(|a| a.base_id)
-                    })
-                    .unwrap_or(ref_id);
+            for (ref_id, base_id, new_stage) in rep.destruction_stage_changes {
                 let sub = self.on_destruction_stage_change(
                     ref_id,
                     base_id,
@@ -6081,6 +6038,11 @@ mod tests {
         assert_eq!(rpg.quest_stage(qid), 70);
         let _ = dir.on_package_lifecycle(0x0030_0108, 0x0030_0108, 0, PackageLifecycleKind::End, &scene, &esm, &mut rpg, &mut radiant, &mut runtimes, Vec3::ZERO, 12.0);
         assert_eq!(rpg.quest_stage(qid), 80);
+        esm.destruction.insert(0x0030_0109, openbryo_formats::esm::DestructionProfile {
+            health: 100, flags: 0, stages: vec![openbryo_formats::esm::DestructionStage {
+                flags: openbryo_formats::esm::DestructionStage::DESTROY, ..Default::default()
+            }],
+        });
         let _ = dir.on_destruction_damage(0x7F00_0010, 0x0030_0109, 100.0, &scene, &esm, &mut rpg, &mut radiant, &mut runtimes, Vec3::ZERO, 12.0);
         assert_eq!(rpg.quest_stage(qid), 90);
         assert!(rpg.destroyed_refs.contains(&0x7F00_0010));
