@@ -276,6 +276,14 @@ impl Campaign {
                     e.checkpoint(route)
                 ));
             }
+            // An offered objective can disappear before its quest becomes the
+            // pilot's next destination. Watch those live quests on replay too.
+            if e.chapter && i > e.index && i + 1 < plan.quests.len() && e.observed(i).is_none() {
+                if let Some(o) = q.objectives.iter().find(|o| active(view, id, o.index)) {
+                    e.record_live(route, i, frame, o.index);
+                    println!("[route] f={frame} concurrent {} objective={}", q.edid, o.index);
+                }
+            }
         }
         if let Some(&id) = plan.quests.get(e.index) {
             let q = &view.esm.quests[&id];
@@ -376,9 +384,10 @@ impl Campaign {
             if e.chapter && e.index + 1 == plan.quests.len() {
                 e.battle(route, frame, |index| active(view, id, index), completed)?;
             }
-            let seen = e.objective;
+            let seen = e.observed(e.index);
             e.quest(
                 route,
+                frame,
                 Sample {
                     active_objective: objective,
                     completed,
@@ -387,14 +396,14 @@ impl Campaign {
                 },
             )?;
             if completed {
-                let seen = seen.ok_or("Missing observed objective")?;
+                let (seen, objective_frame) = seen.ok_or("Missing observed objective")?;
                 let edid = route.quests()[e.index - 1];
                 let stage = r.quest_stage(id);
                 if !route.local() && e.index == plan.quests.len() {
                     self.battle_frame = Some(frame);
                 }
                 self.checks.push(format!(
-                    r#"{{"edid":"{edid}","objective":{seen},"stage":{stage},"frame":{frame}}}"#
+                    r#"{{"edid":"{edid}","objective":{seen},"objective_frame":{objective_frame},"stage":{stage},"frame":{frame}}}"#
                 ));
             }
         }

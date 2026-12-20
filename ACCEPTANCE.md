@@ -38,6 +38,21 @@ OPENBRYO_DATA="$RUNS/packed" OPENBRYO_BALLAST_SAVE="$BEFORE_DEPLOYMENT" \
 
 For the second run, set `BEFORE_DEPLOYMENT` to an unmodified save with objective 40 of VMS15 active, both ballasts and the detonator. The test reads the save and uses its inventory. Without a save, it constructs a test inventory after checking that an empty one cannot activate the devices. Both runs load two tiles directly, decline the first prompt, confirm both placements, round-trip the state through save serialization and test the firing trigger on both sides of its boundary. They verify the scripts and placement geometry. Dive controls, the visible animation and campaign progression require separate controller runs.
 
+The following opt-in checks exercise the installed tables, three streamed neighborhoods, the museum patrol and water breathing. Set `MUSEUM_ARRIVAL` to a save taken inside the museum before the tour. Reuse the pre-deployment save with its original outfit for the breath check. Keep those files read-only.
+
+```sh
+OPENBRYO_DATA="$RUNS/packed" cargo test --locked --release -p openbryo-app \
+  --bin openbryo route_metadata_resolves_in_the_user_data -- --ignored --nocapture
+OPENBRYO_DATA="$RUNS/packed" cargo test --locked --release -p openbryo-pack \
+  --lib streaming_chunks_match_complete_tiles -- --ignored --nocapture
+OPENBRYO_SOURCE_DATA="$DATA" OPENBRYO_DATA="$RUNS/packed" \
+  OPENBRYO_MUSEUM_SAVE="$MUSEUM_ARRIVAL" OPENBRYO_REBREATHER_SAVE="$BEFORE_DEPLOYMENT" \
+  cargo test --locked --release -p openbryo-app --test patrol_tour --test water_breathing \
+  -- --ignored --nocapture --test-threads=1
+```
+
+The patrol check compares source and installed actions, linked references and repeat flags, then waits through four stops and nine recorded lines in each format. The breathing check exercises the reward, equipment changes, two 75-second dives and removal of the effect. The streaming check compares triangle placement, collision buckets, terrain, actor references and geometry with full per-tile decoding.
+
 ## Controller runs
 
 ```sh
@@ -57,6 +72,8 @@ Recordings contain axis and button samples, idle spans, state checks every 300 f
 | Town | Each path requires its own objectives and active battle. On the defense path verify all five recruitment results, settlers receiving explosives, the subsequent player reward and the final attack. |
 | Factions | Observe active objectives before quest completion, then the route's battle objectives, matching story state, faction narration, conclusion and final screen. |
 | Failures | Inspect the route report, input tail, log and any failure capture. Preserve the original tape. Fix the earliest divergence and start again. |
+
+Each quest completion includes an `objective_frame` observed while that quest was still live. Objectives can overlap across quests. Completion must follow the itinerary and battle observations begin only after its prerequisites. Both the recording and replay must independently confirm the same frames. For a Pip-Boy return the pilot must have approached the marker in this run, discovered it, selected an available destination with normal inputs and arrived with elapsed game time. The verifier rejects quickloads and unavailable destinations.
 
 `--test-playthrough` and the historical stage fixtures invoke gameplay methods directly. Use them for isolated regression checks only. Their output cannot certify a route.
 

@@ -116,7 +116,7 @@ class AcceptanceTests(unittest.TestCase):
     def test_town_requires_pete_delivery_then_raid(self):
         town = dict(recruits={'10': 310, '20': 320, '30': 330, '40': 340, '45': 350},
                     dynamite_frame=360, raid_frame=600)
-        campaign = dict(complete=True, town=town, quests=[dict(edid='VMS16', stage=100, objective=70, frame=650)],
+        campaign = dict(complete=True, town=town, quests=[dict(edid='VMS16', stage=100, objective=70, objective_frame=600, frame=650)],
                         battle_objectives=[dict(objective=o, frame=f) for o, f in
                                            zip([10, 50, 60, 65, 70], [300, 400, 450, 550, 600])])
         doc = dict(self.doc, route='goodsprings', campaign=campaign)
@@ -130,13 +130,20 @@ class AcceptanceTests(unittest.TestCase):
     def test_faction_requires_its_own_ordered_ending(self):
         ending = dict(battle='VHDLegionBattle', story_state=62, topic='VEndingCLCaesarDead',
                       faction_frame=633, conclusion_frame=677, screen_frame=700)
-        quests = [dict(edid=q, objective=10, stage=100, frame=f) for q, f in
+        quests = [dict(edid=q, objective=10, objective_frame=f-10, stage=100, frame=f) for q, f in
                   zip(['VMQ01', 'VMQTops', 'VMQ02', 'VHDLegionBattle'], [270, 310, 390, 600])]
         campaign = dict(complete=True, quests=quests, ending=ending,
                         battle_objectives=[dict(objective=o, frame=f) for o, f in
                                            zip([10, 20, 41], [410, 480, 560])])
         doc = dict(self.doc, route='legion', campaign=campaign)
         validate_report(doc, 'legion', 'autoplay', 42)
+        # The same quest may already be active during the previous one.
+        quests[2]['objective_frame'] = 285
+        validate_report(doc, 'legion', 'autoplay', 42)
+        for seen in (None, True, 239, 390, 391):
+            changed = [*quests[:2], dict(quests[2], objective_frame=seen), quests[3]]
+            with self.assertRaises(ValueError):
+                validate_report(dict(doc, campaign=dict(campaign, quests=changed)), 'legion', 'autoplay', 42)
         for patch in (dict(ending=None), dict(quests=quests[1:]), dict(battle_objectives=[]),
                       dict(ending=dict(ending, topic='VEndingNCR')), dict(ending=dict(ending, story_state=65)),
                       dict(ending=dict(ending, faction_frame=300)), dict(ending=dict(ending, screen_frame=650))):
