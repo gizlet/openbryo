@@ -133,15 +133,21 @@ def validate_report(doc: dict, route: str, mode: str, seed: int) -> None:
             and doc['guide_package'] and 64 <= doc['sunny_distance'] < math.inf,
             'missing target practice or escort')
     targets = doc['gecko_targets']
-    require(targets and len(set(targets)) == len(targets) == doc['geckos']
-            and sorted(targets) == sorted(doc['gecko_deaths']), 'missing quest targets')
+    killed = doc.get('geckos_killed_by_player') or []
+    require(len(set(doc.get('broken_bottles', []))) == doc['bottles'], 'missing broken target references')
+    require(len(set(targets)) == len(targets) == doc['geckos'] and len(targets) >= 2
+            and sorted(targets) == sorted(doc['gecko_deaths']) and killed and set(killed) <= set(targets),
+            'missing quest targets or no player combat')
+    if 50 in quest.get('displayed', []):
+        require(50 in quest['completed_objectives'] and len(targets) >= 8, 'additional wells incomplete')
     if route != 'ch1':
         validate_campaign(doc, route, times[-1])
 
 
 def validate_replay(original: dict, replay: dict) -> None:
     for key in ('route', 'seed', 'frame', 'fixed_dt', 'state_hash', 'input_hash', 'quests',
-                'gecko_deaths', 'bottles', 'shots', 'guide_package', 'tutorial_weapon'):
+                'gecko_deaths', 'geckos_killed_by_player', 'broken_bottles', 'bottles', 'shots',
+                'guide_package', 'tutorial_weapon'):
         require(original[key] == replay[key], f'replay differed at {key}')
     require(original.get('campaign') == replay.get('campaign'), 'different campaign evidence')
     require([m['frame'] for m in original['milestones']] == [m['frame'] for m in replay['milestones']],
@@ -267,6 +273,9 @@ def main() -> int:
         for suite, marker in COMPONENTS.items():
             def verify_component(text):
                 require(marker in text, f'missing completion marker {marker}')
+                if suite == 'm7b' and manifest.is_file():
+                    require('[PASS 6/8]' in text and '[PASS 7/8]' in text and '10 exact hits' in text,
+                            'missing real packed actor lookups or streaming')
                 require('panicked at' not in text and '[FAIL' not in text, 'failure in component log')
                 return [line for line in text.splitlines() if marker in line or 'skipped' in line.lower()
                         or 'synthetic' in line.lower() or 'exact hits' in line]
@@ -304,6 +313,7 @@ def main() -> int:
                     recorded_sha = captured['tape']['sha256']
                     original = json.loads(evidence.read_text(encoding='utf-8'))
     report['automated_pass'] = bool(report['checks']) and all(c['pass'] for c in report['checks'].values())
+    report['release_review_required'] = True
     report['routes_selected'] = list(dict.fromkeys(args.route or ROUTES)) if args.group in ('routes', 'all') else []
     save()
     print(out / 'summary.json')
