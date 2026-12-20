@@ -76,6 +76,7 @@ pub(super) struct Pilot {
     rescue_cell: Option<u32>,
     rescue_walk: Vec<Vec3>,
     suite_walk: gomorrah::SuiteWalk,
+    office_walk: gomorrah::OfficeWalk,
     penthouse_walk: takeover::PenthouseWalk,
     returning_to_town: bool,
     left_exit: bool,
@@ -848,6 +849,13 @@ impl Pilot {
         if let Some(steps) = self.suite_walk.return_steps(v, rid, goal) {
             println!(
                 "[route] retrace {} observed suite points to lift {rid:08X}",
+                steps.len()
+            );
+            self.nav.retrace(steps);
+        }
+        if let Some(steps) = self.office_walk.return_steps(v, goal) {
+            println!(
+                "[route] retrace {} observed office stairs to the meeting",
                 steps.len()
             );
             self.nav.retrace(steps);
