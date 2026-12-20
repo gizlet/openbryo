@@ -20,6 +20,7 @@ pub mod optimize;
 pub mod packer;
 pub mod patrol;
 pub mod runtime;
+pub mod shared_infos;
 
 pub const PACK_SCHEMA_VERSION: u32 = 35;
 /// Minimum backward-compatible packed schema version still decoded cleanly by runtime loaders.

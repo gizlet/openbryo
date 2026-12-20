@@ -4642,8 +4642,12 @@ impl DialogueEmotion {
     }
 }
 
+mod shared_infos;
+pub use shared_infos::{SharedInfo, SharedInfos};
+
 #[derive(Clone, Debug, Default)]
 pub struct DialogueDatabase {
+    pub shared: SharedInfos,
     /// Keyed by remapped INFO ID and authored response number, independent of localized text.
     pub emotions: std::collections::BTreeMap<(u32, u8), DialogueEmotion>,
     pub topics: HashMap<u32, DialogueTopic>,
@@ -11822,6 +11826,7 @@ fn apply_dialogue_plugin(
     db: &mut DialogueDatabase,
     report: &mut PluginApplyReport,
 ) -> Result<()> {
+    db.detach_shared_infos();
     let mut info_index_by_id: HashMap<u32, usize> = HashMap::with_capacity(db.infos.len());
     for (idx, info) in db.infos.iter().enumerate() {
         info_index_by_id.insert(info.form_id, idx);
@@ -11861,6 +11866,7 @@ fn apply_dialogue_plugin(
         if &sig == b"DIAL" {
             let form_id = remapper.remap(raw_id);
             if (flags & REC_FLAG_DELETED) != 0 {
+                db.remove_shared_topic(form_id);
                 db.topics.remove(&form_id);
                 if let Some(removed_idxs) = db.topic_infos.remove(&form_id) {
                     let removed_set: std::collections::HashSet<usize> =
@@ -11883,6 +11889,7 @@ fn apply_dialogue_plugin(
                 let body = maybe_decompress(flags, &buf[pos + 24..pos + 24 + size])?;
                 let mut edid = String::new();
                 let mut full_name = String::new();
+                db.read_shared_infos(form_id, &body, Some(remapper));
                 let mut data_fields: Option<(u8, Option<u8>)> = None;
                 for (sub_sig, sub_data) in SubrecordIter::new(&body) {
                     match &sub_sig {
@@ -11936,6 +11943,7 @@ fn apply_dialogue_plugin(
         pos += 24 + size;
     }
 
+    db.attach_shared_infos();
     Ok(())
 }
 
@@ -17810,6 +17818,7 @@ fn parse_dialogue_buf(buf: &[u8]) -> Result<DialogueDatabase> {
             let body = maybe_decompress(flags, &buf[pos + 24..pos + 24 + size])?;
             let mut edid = String::new();
             let mut full_name = String::new();
+            db.read_shared_infos(form_id, &body, None);
             let mut dialogue_type = 0u8;
             let mut dflags = 0u8;
             for (sub_sig, sub_data) in SubrecordIter::new(&body) {
@@ -17840,6 +17849,7 @@ fn parse_dialogue_buf(buf: &[u8]) -> Result<DialogueDatabase> {
         pos += 24 + size;
     }
 
+    db.attach_shared_infos();
     Ok(db)
 }
 
@@ -23568,6 +23578,55 @@ mod tests {
             &mut esm.creatures, &mut esm.actor_death_items, &mut report).unwrap();
         assert!(!esm.actor_death_items.contains_key(&601));
         assert_eq!(esm.actor_death_item(602, 1, 9), None);
+    }
+
+    #[test]
+    fn shared_infos_resolve_forward_references_in_quest_order_and_survive_patches() {
+        let id = |tag, value: u32| sub(tag, &value.to_le_bytes());
+        let info = |fid, q| rec(b"INFO", 0, fid, &[id(b"QSTI", q), sub(b"NAM1", b"reply\0")].concat());
+        let dial = |tid: u32, fields: Vec<Vec<u8>>, children: Vec<Vec<u8>>| [
+            rec(b"DIAL", REC_FLAG_COMPRESSED, tid, &fields.concat()),
+            grup(&tid.to_le_bytes(), 7, &children.concat()),
+        ].concat();
+        let records = [
+            dial(1001, vec![
+                id(b"INFC", 17), id(b"INFX", 0), // no QSTI
+                id(b"QSTI", 8), id(b"INFC", 15), id(b"INFX", 1),
+                id(b"INFC", 14), id(b"INFX", 0), id(b"INFC", 18), id(b"INFX", 1),
+                id(b"INFC", 13), id(b"INFC", 15), id(b"INFC", 999),
+                id(b"INFC", 16), id(b"INFX", u32::MAX),
+            ], vec![info(12, 7), info(13, 8)]),
+            dial(1002, vec![id(b"QSTI", 8), id(b"INFC", 15)], vec![]),
+            dial(1003, vec![], (14..=18).map(|fid| info(fid, 8)).collect()),
+        ].concat();
+        let mut db = parse_dialogue_buf(&records).unwrap();
+        let rows = |db: &DialogueDatabase, topic| db.topic_infos.get(&topic).into_iter().flatten()
+            .map(|&idx| db.infos[idx].form_id).collect::<Vec<_>>();
+        assert_eq!(rows(&db, 1001), [12, 14, 15, 18, 13, 16]);
+        assert_eq!(rows(&db, 1002), [15]);
+        assert_eq!(rows(&db, 1003), [14, 15, 16, 17, 18]);
+        assert_eq!(db.infos.len(), 7);
+        assert_eq!(db.topics_for_info(3).collect::<Vec<_>>(), [1003, 1001, 1002]);
+        let remap = FormIdRemapper { master_map: vec![0], plugin_slot: 3 };
+        let apply = |db: &mut DialogueDatabase, data: &[u8]| {
+            apply_dialogue_plugin(data, &remap, db, &mut PluginApplyReport::default()).unwrap();
+        };
+        // A metadata-only override retains the original links. A new QSTI
+        // block replaces that quest's links using the actual plugin slots.
+        apply(&mut db, &dial(1002, vec![sub(b"FULL", b"renamed\0")], vec![]));
+        assert_eq!(rows(&db, 1002), [15]);
+        apply(&mut db, &[
+            dial(1002, vec![id(b"QSTI", 8), id(b"INFC", 0x0100_3001), id(b"INFX", 0)], vec![]),
+            dial(0x0100_3000, vec![], vec![info(0x0100_3001, 0x0100_3002)]),
+        ].concat());
+        assert_eq!(rows(&db, 1002), [0x0300_3001]);
+        assert_eq!(db.infos[db.topic_infos[&1002][0]].quest_id, 0x0300_3002);
+        apply(&mut db, &rec(b"DIAL", REC_FLAG_DELETED, 1001, &[]));
+        assert_eq!(rows(&db, 1003), [14, 15, 16, 17, 18]);
+        assert!(!db.infos[3].responses.is_empty());
+        apply(&mut db, &dial(0x0100_3000, vec![], vec![rec(b"INFO", REC_FLAG_DELETED, 0x0100_3001, &[])]));
+        assert!(rows(&db, 1002).is_empty());
+        assert!(db.shared_infos().is_empty());
     }
 
     #[test]

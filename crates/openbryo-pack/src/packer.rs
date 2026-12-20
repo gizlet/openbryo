@@ -1282,6 +1282,7 @@ pub fn run_pack(cfg: &PackConfig) -> Result<PackReport> {
 
     fs::create_dir_all(&cells_dir)?;
 
+    fs::write(pack_dir.join(crate::shared_infos::FILE_NAME), crate::shared_infos::encode(&esm)?)?;
     let index_bytes = write_esm_index_file(&esm, pack_dir.join("index.obidx"))? as u64;
     fs::write(pack_dir.join(crate::door_bases::FILE_NAME), crate::door_bases::encode(&esm)?)?;
     fs::write(pack_dir.join(crate::patrol::FILE_NAME), crate::patrol::encode(&esm)?)?;
