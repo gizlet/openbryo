@@ -3804,16 +3804,11 @@ impl DialogueSession {
                     .then_with(|| a.2.cmp(&b.2))
             });
 
-            let chosen = candidates
-                .iter()
-                .find(|(running, _, _, info)| *running && eval_conditions_with_esm(&info.conditions, &ctx, esm))
-                .or_else(|| {
-                    candidates
-                        .iter()
-                        .find(|(_, _, _, info)| eval_conditions_with_esm(&info.conditions, &ctx, esm))
-                })
-                .or_else(|| candidates.first())
-                .map(|(_, _, _, info)| *info);
+            // Running quests are already sorted first. A named speaker does not
+            // make an unavailable or false condition eligible for a greeting.
+            let chosen = candidates.into_iter()
+                .find(|(_, _, _, info)| eval_conditions_with_esm(&info.conditions, &ctx, esm))
+                .map(|(_, _, _, info)| info);
 
             if let Some(info) = chosen {
                 for (i, r) in info.responses.iter().enumerate() {
@@ -4089,21 +4084,11 @@ impl DialogueSession {
             );
             cond_ctx.speaker_ref_id = self.speaker_ref_id;
 
-            let next_info = follow_ups
-                .iter()
-                .find_map(|&fid| {
-                    let info = db.infos.iter().find(|i| i.form_id == fid)?;
-                    if eval_conditions_with_esm(&info.conditions, &cond_ctx, esm) {
-                        Some(info)
-                    } else {
-                        None
-                    }
-                })
-                .or_else(|| {
-                    follow_ups
-                        .first()
-                        .and_then(|&fid| db.infos.iter().find(|i| i.form_id == fid))
-                });
+            let next_info = follow_ups.iter().find_map(|&fid| {
+                let info = db.infos.iter().find(|i| i.form_id == fid)?;
+                (!(info.is_say_once() && rpg.said_infos.contains(&fid))
+                    && eval_conditions_with_esm(&info.conditions, &cond_ctx, esm)).then_some(info)
+            });
 
             if let Some(info) = next_info {
                 let info_clone = info.clone();
@@ -4148,6 +4133,18 @@ impl DialogueSession {
         let db = esm.dialogue();
         if let Some(idx) = choice.info_idx {
             if let Some(info_ref) = db.infos.get(idx) {
+                // A script can update a quest or inventory while a choice is on
+                // screen. Do not execute a stale option or award its skill XP.
+                let mut ctx = rpg.build_condition_context_for_actor(esm, self.speaker_base_id,
+                    self.speaker_race_id, self.speaker_is_creature, self.cell_form_id);
+                ctx.speaker_ref_id = self.speaker_ref_id;
+                if choice.info_form_id != Some(info_ref.form_id)
+                    || (info_ref.is_say_once() && rpg.said_infos.contains(&info_ref.form_id))
+                    || !eval_conditions_with_esm(&info_ref.conditions, &ctx, esm)
+                {
+                    self.rebuild_choices(esm, rpg);
+                    return DialogueSelectOutcome::default();
+                }
                 let info = info_ref.clone();
                 let mut combined = self.flush_end_scripts(esm, rpg, current_hour);
                 self.visited_dials.insert(choice.dial_id);
@@ -4251,7 +4248,7 @@ impl DialogueSession {
 
         // Helper to resolve the best matching INFO for a topic & current speaker
         let pick_info_for_topic =
-            |dial_id: u32, strict_ctda: bool| -> Option<(usize, u32, String, Option<DialogueSkillCheck>)> {
+            |dial_id: u32| -> Option<(usize, u32, String, Option<DialogueSkillCheck>)> {
                 let topic = db.topics.get(&dial_id)?;
                 if topic.dialogue_type != 0 || topic.form_id < 0x100 {
                     return None;
@@ -4272,11 +4269,8 @@ impl DialogueSession {
                         if spk != self.speaker_base_id {
                             continue;
                         }
-                    } else if !strict_ctda {
-                        continue;
                     }
-                    let ok = eval_conditions_with_esm(&info.conditions, &ctx, esm);
-                    if strict_ctda && !ok {
+                    if !eval_conditions_with_esm(&info.conditions, &ctx, esm) {
                         continue;
                     }
                     let prompt = info
@@ -4309,7 +4303,7 @@ impl DialogueSession {
                     } else {
                         prompt
                     };
-                    let mut score = if ok { 100 } else { 0 };
+                    let mut score = 100;
                     if let Some(cond) = extract_skill_check(&info.conditions) {
                         let cur = rpg.actor_value(cond.av_index).unwrap_or(15);
                         let player_passes = cur >= cond.threshold;
@@ -4332,8 +4326,7 @@ impl DialogueSession {
         //    present ONLY those authentic linked choices (exact Bethesda behavior!).
         if !self.current_linked.is_empty() {
             for &dial_id in &self.current_linked {
-                if let Some((info_idx, info_fid, prompt, sc)) = pick_info_for_topic(dial_id, true)
-                    .or_else(|| pick_info_for_topic(dial_id, false))
+                if let Some((info_idx, info_fid, prompt, sc)) = pick_info_for_topic(dial_id)
                 {
                     let key = prompt.to_ascii_lowercase();
                     if seen_prompts.insert(key) {
@@ -4406,7 +4399,7 @@ impl DialogueSession {
                 if choices.len() >= 5 {
                     break;
                 }
-                if let Some((info_idx, info_fid, prompt, sc)) = pick_info_for_topic(dial_id, true) {
+                if let Some((info_idx, info_fid, prompt, sc)) = pick_info_for_topic(dial_id) {
                     let key = prompt.to_ascii_lowercase();
                     if seen_prompts.insert(key) {
                         if let Some(s) = sc {
@@ -4432,6 +4425,9 @@ impl DialogueSession {
             for &idx in indices {
                 let info = &db.infos[idx];
                 if info.is_say_once() && rpg.said_infos.contains(&info.form_id) {
+                    continue;
+                }
+                if !eval_conditions_with_esm(&info.conditions, &ctx, esm) {
                     continue;
                 }
                 let Some(cond) = extract_skill_check(&info.conditions) else {
@@ -6848,6 +6844,64 @@ pub fn evaluate_scene_cell_respawn(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn named_speaker_cannot_offer_or_accept_a_gated_linked_topic_early() {
+        use openbryo_formats::esm::{Condition, DialogueDatabase, DialogueTopic, CTDA_GET_OBJECTIVE_DISPLAYED};
+        let mut db = DialogueDatabase::default();
+        let speaker = 41;
+        for (id, name) in [(700, "GREETING"), (701, "Request")] {
+            db.topics.insert(id, DialogueTopic {
+                form_id: id, edid: name.into(), full_name: name.into(), dialogue_type: 0, flags: 0,
+            });
+        }
+        let gate = Condition {
+            operator: 0, comp_val: 1.0, func_id: CTDA_GET_OBJECTIVE_DISPLAYED,
+            param1: 777, param2: 10, run_on: 0, reference: 0,
+        };
+        let mut greeting = DialogueInfo {
+            form_id: 710, dial_id: 700, quest_id: 0, flags: 0, prev_info_id: None,
+            prompt_override: None, responses: vec!["Welcome".into()], response_numbers: vec![1],
+            response_sound_id: None, conditions: vec![], linked_topics: vec![701],
+            follow_up_infos: vec![], add_topics: vec![], speaker_id: Some(speaker),
+            result_scripts: vec![], end_scripts: vec![],
+        };
+        db.infos.push(greeting.clone());
+        greeting.dial_id = 701;
+        greeting.form_id = 711;
+        greeting.conditions.push(gate);
+        greeting.linked_topics.clear();
+        db.infos.push(greeting);
+        db.speaker_infos.insert(speaker, vec![0, 1]);
+        db.topic_infos.insert(700, vec![0]);
+        db.topic_infos.insert(701, vec![1]);
+        let esm = EsmIndex::from_parts(
+            Default::default(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(),
+            HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(),
+            HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(),
+            HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(),
+            HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(),
+            vec![], vec![], HashMap::new(), None, Some(db),
+        );
+        let mut rpg = RpgState::default();
+        let mut dlg = DialogueSession::start(&esm, &rpg, speaker, "Test", None, false, None);
+        assert_eq!(dlg.current_info_id, Some(710));
+        let available = |s: &DialogueSession| s.choices.iter().position(|c| c.info_form_id == Some(711));
+        assert_eq!(available(&dlg), None);
+        rpg.displayed_objectives.insert((777, 10));
+        dlg.rebuild_choices(&esm, &rpg);
+        dlg.selected = available(&dlg).expect("visible after the objective starts");
+        rpg.displayed_objectives.clear();
+        dlg.choose_selected_with_scripts(&esm, &mut rpg, 8.0);
+        assert_eq!(dlg.current_info_id, Some(710));
+        assert_eq!(available(&dlg), None);
+        assert!(!dlg.visited_dials.contains(&701));
+        dlg.current_linked.clear();
+        dlg.current_follow_ups.push(711);
+        dlg.rebuild_choices(&esm, &rpg);
+        assert!(dlg.choose_selected_with_scripts(&esm, &mut rpg, 8.0).closed);
+        assert_eq!(dlg.current_info_id, Some(710));
+    }
 
     #[test]
     fn fnv_dt_damage_formula_respects_floor_and_headshot_multiplier() {
