@@ -8,6 +8,75 @@ use openbryo_formats::esm::EsmIndex;
 
 use crate::rpg::{RpgState, BOBBY_PIN_FORM_ID};
 
+#[derive(Clone, Copy, Debug)]
+pub struct FastTravelTarget {
+    pub label: &'static str,
+    pub cell_spec: &'static str,
+    pub world_edid: &'static str,
+    pub is_exterior: bool,
+    pub discovery_key: &'static str,
+}
+
+/// All 8 Goodsprings cells (used by `--cheats` Trainer teleport and coverage tests).
+pub const FAST_TRAVEL_LOCATIONS: &[FastTravelTarget] = &[
+    FastTravelTarget {
+        label: "Doc Mitchell's House",
+        cell_spec: "GSDocMitchellHouse",
+        world_edid: "WastelandNV",
+        is_exterior: false,
+        discovery_key: "Doc Mitchell's House",
+    },
+    FastTravelTarget {
+        label: "Goodsprings",
+        cell_spec: "Goodsprings",
+        world_edid: "WastelandNV",
+        is_exterior: true,
+        discovery_key: "Goodsprings",
+    },
+    FastTravelTarget {
+        label: "Prospector Saloon",
+        cell_spec: "GSProspectorSaloonInterior",
+        world_edid: "WastelandNV",
+        is_exterior: false,
+        discovery_key: "Prospector Saloon",
+    },
+    FastTravelTarget {
+        label: "Goodsprings General Store",
+        cell_spec: "GSGeneralStore",
+        world_edid: "WastelandNV",
+        is_exterior: false,
+        discovery_key: "Goodsprings General Store",
+    },
+    FastTravelTarget {
+        label: "Goodsprings Gas Station",
+        cell_spec: "GSGasStation",
+        world_edid: "WastelandNV",
+        is_exterior: false,
+        discovery_key: "Goodsprings Gas Station",
+    },
+    FastTravelTarget {
+        label: "Goodsprings Schoolhouse",
+        cell_spec: "GSSchoolHouse",
+        world_edid: "WastelandNV",
+        is_exterior: false,
+        discovery_key: "Goodsprings Schoolhouse",
+    },
+    FastTravelTarget {
+        label: "Victor's Shack",
+        cell_spec: "GSShackVictorInt",
+        world_edid: "WastelandNV",
+        is_exterior: false,
+        discovery_key: "Victor's Shack",
+    },
+    FastTravelTarget {
+        label: "Goodsprings Source",
+        cell_spec: "-16,-5",
+        world_edid: "WastelandNV",
+        is_exterior: true,
+        discovery_key: "Goodsprings Source",
+    },
+];
+
 /// `--cheats` Trainer helper: grants the full Chapter 1 weapons & supplies test kit
 /// (9mm Pistol, Varmint Rifle, 10mm Pistol, 10x Dynamite, 200 rounds each, 10 Stimpaks, 10 Bobby Pins).
 pub fn grant_cheat_weapon_kit(rpg: &mut RpgState, esm: &EsmIndex) {

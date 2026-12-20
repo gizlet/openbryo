@@ -409,7 +409,7 @@ pub fn run_test_living_world(
     if esm.messages.is_empty() {
         return Err("EsmIndex::messages is empty (MESG records missing)".into());
     }
-    let mb = crate::build_pipboy_grant_messagebox(esm, openbryo_gfx::i18n::UiLang::Zh);
+    let mb = crate::screenshot_stage::build_pipboy_grant_messagebox(esm, openbryo_gfx::i18n::UiLang::Zh);
     if mb.title.is_empty() || mb.body.is_empty() || mb.buttons.is_empty() {
         return Err("Pip-Boy grant MESG MessageBoxState is incomplete".into());
     }

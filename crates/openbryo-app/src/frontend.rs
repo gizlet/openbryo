@@ -764,34 +764,80 @@ impl SettingsOverlayState {
     }
 }
 
+/// Engine fallback for the `fPlayerDeathReloadTime` game setting (seconds from death to the
+/// automatic reload) when the loaded ESM does not override it.
+pub const DEFAULT_PLAYER_DEATH_RELOAD_SECS: f32 = 10.0;
+
+/// FNV death flow: the death screen shows, then after `fPlayerDeathReloadTime` the most recent
+/// save (autosave / quicksave / manual, newest by time) loads by itself; with no save the game
+/// returns to the main menu. There is no in-place respawn.
 #[derive(Clone, Debug)]
 pub struct DeathOverlayState {
     pub selected: usize,
     pub latest_save: Option<SaveSlotSummary>,
     pub location: String,
+    /// Remaining seconds before the automatic continue; `None` once the player navigates.
+    pub auto_continue_secs: Option<f32>,
 }
 
 impl DeathOverlayState {
     pub fn open(save_dir: &Path, location: impl Into<String>) -> Self {
+        Self::open_with_delay(save_dir, location, DEFAULT_PLAYER_DEATH_RELOAD_SECS)
+    }
+
+    /// Open with the reload delay from the ESM (`esm.gmst_float("fPlayerDeathReloadTime", ..)`).
+    pub fn open_with_delay(save_dir: &Path, location: impl Into<String>, reload_secs: f32) -> Self {
         let latest_save = SaveManager::latest_slot(save_dir);
-        let selected = if latest_save.is_some() { 0 } else { 2 };
+        let default_action = if latest_save.is_some() {
+            DeathAction::LoadLatest
+        } else {
+            DeathAction::MainMenu
+        };
+        let selected = DeathAction::ALL
+            .iter()
+            .position(|&a| a == default_action)
+            .unwrap_or(0);
         Self {
             selected,
             latest_save,
             location: location.into(),
+            auto_continue_secs: Some(reload_secs.max(0.0)),
         }
     }
 
     pub fn move_selection(&mut self, delta: i32) {
         let n = DeathAction::ALL.len() as i32;
         self.selected = ((self.selected as i32 + delta).rem_euclid(n)) as usize;
+        // The player took over the menu: stop the automatic continue.
+        self.auto_continue_secs = None;
     }
 
     pub fn current_action(&self) -> DeathAction {
         DeathAction::ALL
             .get(self.selected)
             .copied()
-            .unwrap_or(DeathAction::RespawnClinic)
+            .unwrap_or(DeathAction::MainMenu)
+    }
+
+    /// The action the automatic continue takes: latest save if any, else the main menu.
+    pub fn auto_action(&self) -> DeathAction {
+        if self.latest_save.is_some() {
+            DeathAction::LoadLatest
+        } else {
+            DeathAction::MainMenu
+        }
+    }
+
+    /// Advance the reload timer; returns the automatic action once it elapses (exactly once).
+    pub fn tick(&mut self, dt: f32) -> Option<DeathAction> {
+        let left = self.auto_continue_secs.as_mut()?;
+        *left -= dt.max(0.0);
+        if *left <= 0.0 {
+            self.auto_continue_secs = None;
+            Some(self.auto_action())
+        } else {
+            None
+        }
     }
 
     pub fn to_ui(&self, lang: UiLang) -> DeathUiState {
@@ -807,6 +853,7 @@ impl DeathOverlayState {
             has_any_save: self.latest_save.is_some(),
             latest_save_hint: hint,
             location: localized_location_name(&self.location, lang),
+            auto_continue_secs: self.auto_continue_secs,
         }
     }
 }
@@ -1035,9 +1082,14 @@ mod tests {
         assert_eq!(mm_empty.current_action(), MainMenuAction::NewGame);
         assert!(!mm_empty.items.contains(&MainMenuAction::Continue));
 
-        // Death screen with no saves defaults to RespawnClinic (index 2)
-        let death_empty = DeathOverlayState::open(&dir, "Goodsprings Source");
-        assert_eq!(death_empty.current_action(), DeathAction::RespawnClinic);
+        // Death screen with no saves: no respawn option exists; it defaults to (and after the
+        // reload delay automatically takes) Main Menu.
+        assert!(!DeathAction::ALL.iter().any(|a| format!("{a:?}").contains("Respawn")));
+        let mut death_empty = DeathOverlayState::open_with_delay(&dir, "Goodsprings Source", 1.0);
+        assert_eq!(death_empty.current_action(), DeathAction::MainMenu);
+        assert_eq!(death_empty.tick(0.6), None);
+        assert_eq!(death_empty.tick(0.6), Some(DeathAction::MainMenu));
+        assert_eq!(death_empty.tick(5.0), None, "auto-continue fires exactly once");
 
         // Write a real autosave
         let rpg = RpgState::default();
@@ -1060,9 +1112,22 @@ mod tests {
         mm.move_selection(1);
         assert_eq!(mm.current_action(), MainMenuAction::NewGame);
 
-        // Death screen now auto-selects LoadLatest!
+        // Death screen now auto-selects LoadLatest and, after the delay, loads it by itself.
         let death = DeathOverlayState::open(&dir, "Goodsprings Source");
         assert_eq!(death.current_action(), DeathAction::LoadLatest);
+        let mut death_auto = DeathOverlayState::open_with_delay(&dir, "Goodsprings Source", 2.0);
+        assert_eq!(death_auto.tick(1.0), None);
+        assert_eq!(death_auto.tick(1.5), Some(DeathAction::LoadLatest));
+        assert_eq!(
+            death_auto.latest_save.as_ref().map(|s| s.slot),
+            Some(SaveSlotId::Autosave),
+            "auto-continue targets the newest save"
+        );
+        // Navigating hands control to the player and cancels the automatic continue.
+        let mut death_nav = DeathOverlayState::open_with_delay(&dir, "Goodsprings Source", 0.5);
+        death_nav.move_selection(1);
+        assert_eq!(death_nav.current_action(), DeathAction::LoadMenu);
+        assert_eq!(death_nav.tick(10.0), None);
 
         // SaveLoad defaults: Load mode selects latest occupied (Autosave), Save mode selects Slot 1
         let mut sl_load = SaveLoadOverlayState::open(SaveLoadMode::Load, OverlayOrigin::MainMenu, &dir);

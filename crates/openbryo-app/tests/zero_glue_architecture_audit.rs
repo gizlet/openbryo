@@ -75,6 +75,12 @@ const FORBIDDEN_GLUE_IDENTIFIERS: &[&str] = &[
     "classify_creature_faction",
     "fallback_creature_loot",
     "npc_has_ranged_weapon",
+    // M12 follow-up: retired death-respawn / clinic spawn / cell-keyed glue.
+    "RespawnClinic",
+    "pending_respawn_clinic",
+    "for_clinic_scene",
+    "ClinicWakeupState",
+    "allow_doc_clinic_free",
 ];
 
 /// Character / location identity matchers from `openbryo_world::identity`. Gameplay runtime
@@ -97,7 +103,11 @@ const FORBIDDEN_IDENTITY_MATCHERS: &[&str] = &[
 ];
 
 /// Gameplay runtime modules: no identity matcher may appear outside their `#[cfg(test)]` tail.
+/// `main.rs` is the shipping binary's game loop; its `--test-*` drivers live in
+/// `test_drivers.rs` / `*_test.rs` and its `--screenshot*` staging in `screenshot_stage.rs`.
 const GAMEPLAY_RUNTIME_MODULES: &[&str] = &[
+    "crates/openbryo-app/src/main.rs",
+    "crates/openbryo-app/src/frontend.rs",
     "crates/openbryo-world/src/rpg.rs",
     "crates/openbryo-world/src/radiant.rs",
     "crates/openbryo-world/src/director.rs",
@@ -120,13 +130,55 @@ const GAMEPLAY_RUNTIME_MODULES: &[&str] = &[
 ];
 
 /// Explicit allowlist of modules that may use identity matchers, with the reason.
-/// `main.rs` hosts the `--test-*` / `--screenshot-*` CLI drivers (debug camera framing and
-/// scripted test routes); `cheats.rs` is the debug console; `identity.rs` defines them.
+/// `test_drivers.rs` / `screenshot_stage.rs` host the `--test-*` / `--screenshot-*` CLI drivers
+/// (debug camera framing and scripted test routes); `cheats.rs` is the debug console;
+/// `identity.rs` defines them.
 const IDENTITY_MATCHER_ALLOWLIST: &[&str] = &[
     "crates/openbryo-world/src/identity.rs",
     "crates/openbryo-world/src/cheats.rs",
-    "crates/openbryo-app/src/main.rs",
+    "crates/openbryo-app/src/test_drivers.rs",
+    "crates/openbryo-app/src/screenshot_stage.rs",
 ];
+
+/// The clinic interior EDID may only appear in test / screenshot hosts, the debug identity table
+/// (`identity.rs`), the `--cheats` Trainer teleport table (`cheats.rs`) and the offline pack
+/// builder's cell-selection presets (`packer.rs`, which picks what to bake, not how to play).
+/// Gameplay derives the new-game start cell from the start quest's `player.MoveTo` marker in
+/// `FalloutNV.esm`.
+const FORBIDDEN_CELL_LITERAL: &str = "GSDocMitchellHouse";
+const CELL_LITERAL_ALLOWLIST: &[&str] = &[
+    "crates/openbryo-world/src/identity.rs",
+    "crates/openbryo-world/src/cheats.rs",
+    "crates/openbryo-pack/src/packer.rs",
+    "crates/openbryo-app/src/test_drivers.rs",
+    "crates/openbryo-app/src/screenshot_stage.rs",
+];
+
+/// True when `lines[idx]` opens the module's unit-test tail (`#[cfg(test)]` + `mod ...`).
+fn is_test_tail(lines: &[&str], idx: usize) -> bool {
+    if !lines[idx].trim_start().starts_with("#[cfg(test)]") {
+        return false;
+    }
+    lines[idx + 1..]
+        .iter()
+        .map(|l| l.trim())
+        .find(|l| !l.is_empty() && !l.starts_with("#[") && !l.starts_with("//"))
+        .is_some_and(|l| l.starts_with("mod ") || l.starts_with("pub mod "))
+}
+
+fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            collect_rs_files(&p, out);
+        } else if p.extension().is_some_and(|e| e == "rs") {
+            out.push(p);
+        }
+    }
+}
 
 const RUNTIME_FILES_TO_AUDIT: &[&str] = &[
     "crates/openbryo-world/src/rpg.rs",
@@ -147,6 +199,8 @@ const RUNTIME_FILES_TO_AUDIT: &[&str] = &[
     "crates/openbryo-world/src/cheats.rs",
     "crates/openbryo-formats/src/factions.rs",
     "crates/openbryo-app/src/main.rs",
+    "crates/openbryo-app/src/frontend.rs",
+    "crates/openbryo-gfx/src/hud.rs",
 ];
 
 #[test]
@@ -184,8 +238,9 @@ fn zero_glue_architecture_audit() {
         let full = repo_root.join(rel);
         let src = fs::read_to_string(&full)
             .unwrap_or_else(|e| panic!("failed to read {}: {e}", full.display()));
-        for (line_idx, line) in src.lines().enumerate() {
-            if line.trim_start().starts_with("#[cfg(test)]") {
+        let lines: Vec<&str> = src.lines().collect();
+        for (line_idx, line) in lines.iter().enumerate() {
+            if is_test_tail(&lines, line_idx) {
                 break; // unit-test tail of the module
             }
             if line.trim_start().starts_with("//") {
@@ -204,6 +259,43 @@ fn zero_glue_architecture_audit() {
                         ident
                     ));
                 }
+            }
+        }
+    }
+
+    // The clinic cell EDID literal: forbidden in every non-test source file of the workspace
+    // except the explicit allowlist (`*_test.rs` driver modules are test hosts).
+    let mut rs_files = Vec::new();
+    collect_rs_files(&repo_root.join("crates"), &mut rs_files);
+    rs_files.sort();
+    for full in rs_files {
+        let rel = full
+            .strip_prefix(repo_root)
+            .unwrap_or(&full)
+            .to_string_lossy()
+            .replace('\\', "/");
+        let is_src = rel.contains("/src/");
+        let is_test_host = rel.ends_with("_test.rs") || rel.contains("/tests/");
+        if !is_src || is_test_host || CELL_LITERAL_ALLOWLIST.contains(&rel.as_str()) {
+            continue;
+        }
+        let src = fs::read_to_string(&full)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", full.display()));
+        let lines: Vec<&str> = src.lines().collect();
+        for (line_idx, line) in lines.iter().enumerate() {
+            if is_test_tail(&lines, line_idx) {
+                break;
+            }
+            if line.trim_start().starts_with("//") {
+                continue;
+            }
+            if line.contains(FORBIDDEN_CELL_LITERAL) {
+                violations.push(format!(
+                    "{}:{}: cell literal `{}` outside test/screenshot hosts (derive it from ESM data)",
+                    rel,
+                    line_idx + 1,
+                    FORBIDDEN_CELL_LITERAL
+                ));
             }
         }
     }

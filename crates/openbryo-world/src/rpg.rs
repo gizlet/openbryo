@@ -605,74 +605,20 @@ pub struct QuestProgress {
     pub objective: String,
 }
 
-#[derive(Clone, Copy, Debug)]
-pub struct FastTravelTarget {
-    pub label: &'static str,
-    pub cell_spec: &'static str,
-    pub world_edid: &'static str,
-    pub is_exterior: bool,
-    pub discovery_key: &'static str,
+/// The engine's Stimpak item: `DOBJ` Default Object Manager slot 0. Only when the loaded data has
+/// no `DOBJ` record does it fall back to the `ALCH` EDID.
+pub fn is_engine_stimpak(esm: &EsmIndex, form_id: u32) -> bool {
+    match esm.default_objects.as_ref().and_then(|d| d.slot(0)) {
+        Some(id) => id == form_id,
+        None => esm
+            .alchs
+            .get(&form_id)
+            .is_some_and(|a| a.edid.to_ascii_lowercase().contains("stimpak")),
+    }
 }
 
-/// All 8 Goodsprings cells (used by `--cheats` Trainer teleport and coverage tests).
-pub const FAST_TRAVEL_LOCATIONS: &[FastTravelTarget] = &[
-    FastTravelTarget {
-        label: "Doc Mitchell's House",
-        cell_spec: "GSDocMitchellHouse",
-        world_edid: "WastelandNV",
-        is_exterior: false,
-        discovery_key: "Doc Mitchell's House",
-    },
-    FastTravelTarget {
-        label: "Goodsprings",
-        cell_spec: "Goodsprings",
-        world_edid: "WastelandNV",
-        is_exterior: true,
-        discovery_key: "Goodsprings",
-    },
-    FastTravelTarget {
-        label: "Prospector Saloon",
-        cell_spec: "GSProspectorSaloonInterior",
-        world_edid: "WastelandNV",
-        is_exterior: false,
-        discovery_key: "Prospector Saloon",
-    },
-    FastTravelTarget {
-        label: "Goodsprings General Store",
-        cell_spec: "GSGeneralStore",
-        world_edid: "WastelandNV",
-        is_exterior: false,
-        discovery_key: "Goodsprings General Store",
-    },
-    FastTravelTarget {
-        label: "Goodsprings Gas Station",
-        cell_spec: "GSGasStation",
-        world_edid: "WastelandNV",
-        is_exterior: false,
-        discovery_key: "Goodsprings Gas Station",
-    },
-    FastTravelTarget {
-        label: "Goodsprings Schoolhouse",
-        cell_spec: "GSSchoolHouse",
-        world_edid: "WastelandNV",
-        is_exterior: false,
-        discovery_key: "Goodsprings Schoolhouse",
-    },
-    FastTravelTarget {
-        label: "Victor's Shack",
-        cell_spec: "GSShackVictorInt",
-        world_edid: "WastelandNV",
-        is_exterior: false,
-        discovery_key: "Victor's Shack",
-    },
-    FastTravelTarget {
-        label: "Goodsprings Source",
-        cell_spec: "-16,-5",
-        world_edid: "WastelandNV",
-        is_exterior: true,
-        discovery_key: "Goodsprings Source",
-    },
-];
+/// Debug `--cheats` Trainer teleport table (lives in `cheats.rs`; never used by gameplay).
+pub use crate::cheats::{FastTravelTarget, FAST_TRAVEL_LOCATIONS};
 
 /// Authentic discovered-only exterior landmarks available for Pip-Boy DATA Fast Travel.
 pub const EXTERIOR_FAST_TRAVEL_TARGETS: &[FastTravelTarget] = &[
@@ -2625,16 +2571,11 @@ impl RpgState {
 
     /// Quick-use a Stimpak from inventory (D-Pad Up hotkey).
     pub fn quick_use_stimpak(&mut self, esm: &EsmIndex) -> StimpakOutcome {
-        let stim_id = self.inventory.iter().find_map(|it| {
-            let a = esm.alchs.get(&it.form_id)?;
-            if a.edid.to_ascii_lowercase().contains("stimpak")
-                || a.full_name.to_ascii_lowercase().contains("stimpak")
-            {
-                Some(it.form_id)
-            } else {
-                None
-            }
-        });
+        let stim_id = self
+            .inventory
+            .iter()
+            .find(|it| is_engine_stimpak(esm, it.form_id))
+            .map(|it| it.form_id);
         let Some(fid) = stim_id else {
             return StimpakOutcome::NoneLeft;
         };

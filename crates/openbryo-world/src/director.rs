@@ -812,6 +812,26 @@ impl DirectorTickOutput {
 /// cell-object `GameMode` scripts, `XPRM` `TriggerVolume` enter/inside/leave transitions,
 /// `OnActivate`/`OnDeath`/`OnHit`/`MenuMode` dispatch, `MESG`/`GetButtonPressed` queues,
 /// `IMAD` screen modifiers, 7-flag `PlayerControlFlags`, and multi-NPC `Say`/`SayTo` scenes.
+/// New-game start location resolved from the opening quest's `player.MoveTo` marker
+/// (see [`ScriptDirector::new_game_start_location`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct NewGameStartLocation {
+    /// Interior cell EDID, or `"gx,gy"` grid for an exterior marker (parse with `CellTarget::parse`).
+    pub cell_spec: String,
+    /// Worldspace EDID for exterior markers; empty for interiors.
+    pub world_edid: String,
+    /// The persistent marker `REFR` the player is moved to.
+    pub marker_ref: u32,
+    /// The marker's placed position.
+    pub marker_pos: Vec3,
+}
+
+/// The quest whose stage 0 opens a new game (the engine starts it alongside every
+/// `Start Game Enabled` quest).
+fn opening_quest(esm: &EsmIndex) -> Option<&openbryo_formats::esm::QuestRecord> {
+    esm.find_quest_by_edid("VCG00")
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct ScriptDirector {
     tick_accum: f32,
@@ -968,6 +988,51 @@ impl ScriptDirector {
     /// 2. Starts `VCG00` and executes `VCG00` Stage 0 compiled `SCDA` bytecode (`imod WhiteISFX`,
     ///    `player.moveto VCG01PlayerStartMarkerREF`, `playmusic`, `PlayBink`, `SetStage VCG00 90`)!
     #[allow(clippy::too_many_arguments)]
+    /// Where a new game begins, derived purely from `FalloutNV.esm`: the persistent marker that the
+    /// opening quest's stage-0 result script sends the player to (`player.MoveTo <marker>`), resolved
+    /// to its owning cell. The scripts run in a throwaway VM/`RpgState`, so nothing is mutated.
+    pub fn new_game_start_location(esm: &EsmIndex) -> Option<NewGameStartLocation> {
+        let quest = opening_quest(esm)?;
+        let stage0 = quest.stages.iter().find(|s| s.index == 0)?;
+        let mut scratch = RpgState::new_game(esm);
+        let ctx = ScriptContext {
+            owner_id: quest.form_id,
+            self_ref_id: quest.form_id,
+            ..ScriptContext::default()
+        };
+        for rs in &stage0.result_scripts {
+            let rep = ScriptVm::execute_compiled(rs, esm, &mut scratch, &ctx);
+            for (actor_ref, dest_ref) in rep.moved_refs {
+                if actor_ref != PLAYER_REF_ID {
+                    continue;
+                }
+                let (Some(&owner), Some(&pos)) =
+                    (esm.door_owners.get(&dest_ref), esm.persistent_positions.get(&dest_ref))
+                else {
+                    continue;
+                };
+                let (_cid, cname, wedid) = describe_owner_at_pos(esm, owner, pos);
+                if cname.is_empty() {
+                    continue;
+                }
+                let cell_spec = if wedid.is_empty() {
+                    cname
+                } else {
+                    let gx = (pos[0] / crate::terrain::CELL_SIZE).floor() as i32;
+                    let gy = (pos[1] / crate::terrain::CELL_SIZE).floor() as i32;
+                    format!("{gx},{gy}")
+                };
+                return Some(NewGameStartLocation {
+                    cell_spec,
+                    world_edid: wedid,
+                    marker_ref: dest_ref,
+                    marker_pos: Vec3::from_array(pos),
+                });
+            }
+        }
+        None
+    }
+
     pub fn start_new_game(
         &mut self,
         scene: &Scene,
@@ -1000,7 +1065,7 @@ impl ScriptDirector {
         }
 
         // 2. Start `VCG00` and execute Stage 0 real `SCDA` result scripts!
-        if let Some(vcg00) = esm.find_quest_by_edid("VCG00") {
+        if let Some(vcg00) = opening_quest(esm) {
             let qid = vcg00.form_id;
             if !rpg.quests.iter().any(|q| q.quest_id == qid) {
                 rpg.quests.push(crate::rpg::QuestProgress {
@@ -4331,6 +4396,110 @@ mod tests {
         assert_eq!(rpg.script_locals.get(&(0x0099_0020, 3)), Some(&3.0));
         let _ = dir.on_death(0x0099_0020, 0x0099_0010, PLAYER_REF_ID, &scene, &esm, &mut rpg, &mut radiant, &mut runtimes, Vec3::ZERO, 12.0);
         assert_eq!(rpg.script_locals.get(&(0x0099_0020, 4)), Some(&4.0));
+    }
+
+    #[test]
+    fn new_game_start_location_comes_from_opening_quest_moveto_marker() {
+        use openbryo_formats::esm::{CellMeta, DoorOwner, QuestRecord, QuestStage};
+
+        let mut esm = EsmIndex::from_parts(
+            PathBuf::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            Vec::new(),
+            Vec::new(),
+            HashMap::new(),
+            None,
+            None,
+        );
+        // No opening quest -> no data-derived start.
+        assert_eq!(ScriptDirector::new_game_start_location(&esm), None);
+
+        const MARKER: u32 = 0x0030_0001;
+        esm.interior_cells.push(CellMeta {
+            form_id: 0x0030_0100,
+            edid: "SyntheticStartRoom".into(),
+            full_name: "Start Room".into(),
+            is_interior: true,
+            flags: 1,
+            water_height: None,
+            grid: None,
+            lighting: None,
+            world_form_id: None,
+            child_grup: None,
+            overlay_child_grups: Vec::new(),
+            owner_id: None,
+            owner_rank: None,
+            music_type_id: None,
+            lighting_template_id: None,
+            inherit_flags: 0,
+            water_id: None,
+            region_ids: Vec::new(),
+            image_space_id: None,
+            encounter_zone_id: None,
+            acoustic_space_id: None,
+            ref_count: 0,
+        });
+        esm.door_owners.insert(MARKER, DoorOwner::Interior { cell_idx: 0 });
+        esm.persistent_positions.insert(MARKER, [120.0, -64.0, 8.0]);
+
+        // Stage 0: `player.MoveTo <marker>` (OP_REF ref[1]=PlayerRef, then MoveTo ref[2]).
+        let mut scda = Vec::new();
+        scda.extend_from_slice(&0x001Cu16.to_le_bytes());
+        scda.extend_from_slice(&1u16.to_le_bytes());
+        scda.extend_from_slice(&crate::script::FN_MOVE_TO.to_le_bytes());
+        scda.extend_from_slice(&5u16.to_le_bytes());
+        scda.extend_from_slice(&1u16.to_le_bytes());
+        scda.push(b'r');
+        scda.extend_from_slice(&2u16.to_le_bytes());
+        esm.quests.insert(
+            0x0030_0009,
+            QuestRecord {
+                form_id: 0x0030_0009,
+                edid: "VCG00".into(),
+                full_name: String::new(),
+                flags: 0,
+                priority: 90,
+                script_id: None,
+                stages: vec![QuestStage {
+                    index: 0,
+                    log_entry: String::new(),
+                    flags: 0,
+                    result_scripts: vec![openbryo_formats::esm::CompiledScript {
+                        bytecode: scda,
+                        refs: vec![PLAYER_REF_ID, MARKER],
+                    }],
+                }],
+                objectives: Vec::new(),
+            },
+        );
+
+        let start = ScriptDirector::new_game_start_location(&esm).expect("start from MoveTo marker");
+        assert_eq!(start.cell_spec, "SyntheticStartRoom");
+        assert!(start.world_edid.is_empty());
+        assert_eq!(start.marker_ref, MARKER);
+        assert_eq!(start.marker_pos, Vec3::new(120.0, -64.0, 8.0));
     }
 
     #[test]

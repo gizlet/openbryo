@@ -17,7 +17,7 @@ use openbryo_world::director::REPU_GOODSPRINGS_ID;
 use openbryo_world::physics::PlayerController;
 use openbryo_world::polish::{
     apply_sleep_or_wait, commit_theft, is_bed_owned, is_container_stealing, is_item_stealing,
-    is_world_radio_on, step_speaking_motion, toggle_world_radio, ClinicWakeupState, LocalMapData,
+    is_world_radio_on, step_speaking_motion, toggle_world_radio, WakeupPovState, LocalMapData,
     TheftOutcome,
 };
 use openbryo_world::radiant::RadiantAiState;
@@ -117,7 +117,7 @@ pub fn run_test_authentic_polish(
         });
     stand_player.pitch_deg = 0.0;
 
-    let mut wakeup = ClinicWakeupState::for_clinic_scene(&doc_scene, &stand_player);
+    let mut wakeup = WakeupPovState::from_stand_pose(&doc_scene, &stand_player);
     let s0 = wakeup.sample();
     if (s0.pitch_deg - 48.0).abs() > 0.5 {
         return Err(format!(
