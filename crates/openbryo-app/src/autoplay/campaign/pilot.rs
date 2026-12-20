@@ -29,6 +29,7 @@ pub(super) struct Pilot {
     waiting: f32,
     attempts: usize,
     vats_wait: f32,
+    level_menu_attempts: u8,
     primm_leg: usize,
     first_exit: Option<Vec3>,
     returning_to_town: bool,
@@ -608,6 +609,28 @@ impl Pilot {
         };
         match v.overlay {
             AppOverlay::Dialogue(s) => return conversation(v, plan, id, s).map(Some),
+            AppOverlay::PipBoy(pb) if !plan.route.local() && v.rpg.has_pending_level_up() => {
+                let button = if pb.tab == crate::PipBoyTab::Stats {
+                    CONTROLLER_BUTTON_A
+                } else {
+                    CONTROLLER_BUTTON_LEFTSHOULDER
+                };
+                return Ok(Some(InputFrame::press(button)));
+            }
+            AppOverlay::LevelUp(lu) if !plan.route.local() && lu.step == 1 => {
+                // Prefer a defensive perk if one of the eligible rows offers it.
+                let next = lu
+                    .esm_perks
+                    .iter()
+                    .position(|row| {
+                        v.esm
+                            .perks
+                            .get(&row.form_id)
+                            .is_some_and(|p| p.edid.eq_ignore_ascii_case("Toughness"))
+                    })
+                    .unwrap_or(0);
+                return Ok(Some(row(lu.perk_selected, next, CONTROLLER_BUTTON_A)));
+            }
             AppOverlay::Vats { session, .. } => {
                 if session.executing {
                     return Ok(Some(InputFrame::default()));
@@ -744,6 +767,22 @@ impl Pilot {
                 dist(a.pos, w.player.foot_pos).total_cmp(&dist(b.pos, w.player.foot_pos))
             })
             .map(|rt| (rt.form_id, Goal::Shoot(rt.world_aabb.center())));
+        if q.edid == "VMQ01"
+            && w.scene.is_interior
+            && threat.is_none()
+            && v.rpg.has_pending_level_up()
+            && !w.director.player_controls.pipboy_disabled
+        {
+            if self.level_menu_attempts > 6 {
+                return Err("Could not assign earned skill points via Pip-Boy".into());
+            }
+            self.level_menu_attempts += 1;
+            println!(
+                "[route] Pip-Boy level {} points={}",
+                v.rpg.level, v.rpg.pending_skill_points
+            );
+            return Ok(Some(InputFrame::press(CONTROLLER_BUTTON_B)));
+        }
         // Approach the first checkpoint on the road side of Primm's walls.
         // These are named landmarks in the player's data, used only for walking.
         let road =
