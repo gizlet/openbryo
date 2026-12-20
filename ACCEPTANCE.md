@@ -137,8 +137,10 @@ The control room dialogue check reads two saves earned immediately after disconn
 ```sh
 OPENBRYO_SOURCE_DATA="$DATA" OPENBRYO_LOCALIZED_ESM="$TRANSLATED_MASTER" OPENBRYO_DATA="$RUNS/packed" \
   OPENBRYO_LEGION_REPORT_SAVE="$LEGION_CONTROL_SAVE" OPENBRYO_YESMAN_REPORT_SAVE="$YESMAN_CONTROL_SAVE" \
-  cargo test --locked --release -p openbryo-app --test control_room_reports -- --ignored --nocapture
+  cargo test --locked --release -p openbryo-app --test control_room_reports both_reports -- --ignored --nocapture
 ```
+
+For the next Legion assignment, use a save earned after reporting Pearl’s pledge and before talking to either Ultra-Luxe leader. Run `OPENBRYO_DATA="$DATA" OPENBRYO_WHITE_GLOVE_SAVE="$STRIP_SAVE" cargo test --locked -p openbryo-app --test control_room_reports white_glove -- --ignored --nocapture` on the raw game and again with the translated installation. This checks the refusal through both leaders, the return conversation, and the key from Caesar’s follow-up.
 
 For the Independent meeting check, use an earlier penthouse save with no meeting objective and the casino arrival save after Yes Man accepted the meeting. The fixture checks the elevator, two actor greetings, the player walking into the basement trigger, all 15 recorded lines and the scripted return to the penthouse. Repeat with `OPENBRYO_DATA` pointing to the translated full pack. The controls, voices and timing are exercised within the component. The journey from New Game is verified separately.
 
