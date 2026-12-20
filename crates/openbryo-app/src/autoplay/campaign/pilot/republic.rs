@@ -15,6 +15,9 @@ const RANCH: u32 = 0x000c_df54;
 const CANYON: u32 = 0x000c_df53;
 const KHANS: u32 = 0x0013_d90d;
 const REGIS: u32 = 0x0014_0e73;
+const MOORE: u32 = 0x0012_06fe;
+const CABIN_EXIT: u32 = 0x0013_e603;
+const ELEVATOR: u32 = 0x0013_151c;
 
 // Offsets from the map markers for Boulder City, Ranger Station Delta
 // and Hoover Dam. Steer along the road, including on the narrow bridge.
@@ -100,6 +103,7 @@ fn landmark(esm: &crate::EsmIndex, id: u32) -> Result<Vec3, String> {
 pub(super) struct Road {
     dam: Option<usize>,
     west: Option<usize>,
+    assignment: Option<(i32, i32)>,
 }
 
 impl Road {
@@ -117,7 +121,36 @@ impl Road {
         }
         let eligible = v.rpg.eligible_quest_targets(v.esm, o, w.scene.cell_form_id);
         let approach = |id| target(v, id, false, false).map(|(g, _)| (id, g));
-        let westbound = o.index == 20 && eligible.contains(&KHANS);
+        let khans = o.index == 20 && eligible.contains(&KHANS);
+        let assignment = if khans {
+            let side = v
+                .esm
+                .find_quest_by_edid("VMS45")
+                .ok_or("Missing Red Rock assignment")?;
+            [90, 70, 80]
+                .into_iter()
+                .find(|&index| active(v, side.form_id, index))
+                .unwrap_or_default()
+        } else {
+            0
+        };
+        if self.assignment != Some((o.index, assignment)) {
+            self.assignment = Some((o.index, assignment));
+            self.dam = None;
+            self.west = None;
+            println!(
+                "[route] VMQ05 objective={} Great Khans={assignment} health={} ammo={:?}",
+                o.index,
+                v.rpg.hp,
+                v.rpg.equipped_weapon_ammo_status(v.esm)
+            );
+        }
+        let westbound = khans && assignment != 80;
+        let eastbound = assignment == 80
+            || matches!(
+                o.index,
+                10 | 25 | 26 | 35 | 36 | 45 | 55 | 56 | 65 | 66 | 70
+            );
         if westbound {
             // Retrace the elevator and observation deck from the upstairs
             // offices before heading west to ask the second-in-command.
@@ -127,18 +160,38 @@ impl Road {
                 }
             }
         }
+        if eastbound && w.scene.doors.iter().any(|d| d.form_id == CABIN_EXIT) {
+            return Ok(approach(CABIN_EXIT));
+        }
+        if assignment == 80 && w.scene.doors.iter().any(|d| d.form_id == ELEVATOR) {
+            return Ok(approach(ELEVATOR));
+        }
         if w.scene.is_interior || w.world_edid != "WastelandNV" {
-            return Ok(if westbound { approach(REGIS) } else { None });
+            return Ok(if westbound {
+                approach(REGIS)
+            } else if assignment == 80 {
+                approach(MOORE)
+            } else {
+                None
+            });
         }
         let (route, state, start, label) = if westbound {
             (WEST_ROAD, &mut self.west, CAMP, "Red Rock")
-        } else if o.index == 10 && eligible.contains(&DECK) {
+        } else if eastbound && (eligible.contains(&DECK) || assignment == 80) {
             (DAM_ROAD, &mut self.dam, CITY, "dam")
         } else {
             return Ok(None);
         };
         let foot = w.player.foot_pos;
-        let next = || if westbound { approach(REGIS) } else { None };
+        let next = || {
+            if westbound {
+                approach(REGIS)
+            } else if assignment == 80 {
+                approach(DECK)
+            } else {
+                None
+            }
+        };
         if state.is_none() && dist(foot, landmark(v.esm, start)?) > 2200. {
             return Ok(next());
         }
@@ -176,6 +229,10 @@ pub(super) fn priority(topic: &str) -> u8 {
         "VFreeformHooverDamVHDColonelMooreTopic002"
         | "VFreeformHooverDamVHDColonelMooreTopic004"
         | "VFreeformHooverDamVHDColonelMooreTopic009"
+        | "VFreeformHooverDamVHDColonelMooreTopic070"
+        | "VFreeformHooverDamVHDColonelMooreTopic067"
+        | "VMS45VHDColonelMooreTopic003"
+        | "VMS45VHDColonelMooreTopic004"
         | "RegisNCR"
         | "VMS45VRRCKarlTopic005" => 15,
         _ => 0,
@@ -195,7 +252,9 @@ pub(super) fn check(esm: &crate::EsmIndex) {
             .any(|o| o.index == task && o.target_refs.contains(&id)));
     }
     let db = esm.dialogue();
-    for id in [0x136dc7, 0x136dd0, 0x136db6, 0x144eb1, 0x144ea9] {
+    for id in [
+        0x136dc7, 0x136dd0, 0x136db6, 0x144eb1, 0x144ea9, 0x15c411, 0x15a7a7, 0x15a7ae, 0x15a7ab,
+    ] {
         let reply = db.infos.iter().find(|i| i.form_id == id).unwrap();
         let topic = &db.topics[&reply.dial_id];
         assert!(priority(&topic.edid) > 0, "Missing topic {}", topic.edid);
