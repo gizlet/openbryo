@@ -5556,8 +5556,20 @@ pub struct PlayerHitEvent {
     pub damage: f32,
     pub limb: Limb,
     pub attacker_idx: usize,
+    /// Weapon actually used at impact, including live equipment overrides.
+    pub weapon_id: Option<u32>,
     pub limb_mult: f32,
     pub hit_point: Vec3,
+}
+
+/// Applied NPC-to-NPC impact, captured before death scripts or equipment changes.
+#[derive(Clone, Copy, Debug)]
+pub struct NpcHitEvent {
+    pub victim_ref_id: u32,
+    pub victim_base_id: u32,
+    pub attacker_ref_id: u32,
+    pub weapon_id: Option<u32>,
+    pub limb: Limb,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -5569,6 +5581,7 @@ pub struct CombatTickEvents {
     pub npc_kills: Vec<(usize, u32, String)>,
     /// Milestone M12: per-hit player damage with the geometrically resolved limb.
     pub player_hits: Vec<PlayerHitEvent>,
+    pub npc_hits: Vec<NpcHitEvent>,
     /// Milestone M12: `(actor_idx, ref)` of essential actors knocked unconscious this tick.
     pub knocked_out: Vec<(usize, u32)>,
 }
@@ -6118,7 +6131,10 @@ pub fn step_actors_ai_rpg(
                                     let dmg = crate::combat::mitigate_dt(env.esm, per_proj, player_dt) * mult;
                                     events.player_damage_taken += dmg;
                                     events.attacker_name = Some(actor.name.clone());
-                                    events.player_hits.push(PlayerHitEvent { damage: dmg, limb, attacker_idx: i, hit_point: hp, limb_mult: weap.combat.limb_damage_mult });
+                                    events.player_hits.push(PlayerHitEvent {
+                                        damage: dmg, limb, attacker_idx: i, weapon_id: Some(weap.form_id),
+                                        hit_point: hp, limb_mult: weap.combat.limb_damage_mult,
+                                    });
                                 }
                                 AiTarget::Actor(j) => {
                                     let limb = resolve_hit_limb(hp, snap[j].bounds, snap[j].yaw, actors[j].is_creature);
@@ -6191,6 +6207,7 @@ pub fn step_actors_ai_rpg(
                                 damage: dmg,
                                 limb: Limb::Torso,
                                 attacker_idx: i,
+                                weapon_id: weapon.map(|w| w.form_id),
                                 hit_point: player_foot_pos.add(Vec3::Z.scale(player_height * 0.6)),
                                 limb_mult: weapon.map_or(1.0, |w| w.combat.limb_damage_mult),
                             });
@@ -6225,8 +6242,18 @@ pub fn step_actors_ai_rpg(
         let (part_mult, part_hpct) = env.esm.map(|e| bptd_part_stats(e, tgt_actor.base_id, tgt_actor.is_creature, limb))
             .unwrap_or_else(|| crate::layer3::default_part_stats(limb));
         let dmg = crate::combat::mitigate_dt(env.esm, raw_dmg, tgt_actor.dt) * part_mult;
-        let limb_mult = env.profiles[attacker_idx].weapon_id.and_then(|id| esm?.weapons.get(&id))
-            .map_or(1.0, |w| w.combat.limb_damage_mult);
+        let weapon = env.profiles[attacker_idx].weapon_id.and_then(|id| esm?.weapons.get(&id));
+        let limb_mult = weapon.map_or(1.0, |w| w.combat.limb_damage_mult);
+        // The queue is in firing order. Pellets from one attack are adjacent
+        // and damage each limb separately, but produce one OnHit per victim.
+        if !events.npc_hits.last().is_some_and(|hit| {
+            hit.attacker_ref_id == attacker_ref && hit.victim_ref_id == tgt_actor.form_id
+        }) {
+            events.npc_hits.push(NpcHitEvent {
+                victim_ref_id: tgt_actor.form_id, victim_base_id: tgt_actor.base_id,
+                attacker_ref_id: attacker_ref, weapon_id: weapon.map(|w| w.form_id), limb,
+            });
+        }
         let _ = apply_limb_damage(&mut tgt_rt.limb_conditions, limb, dmg, tgt_rt.max_hp, part_hpct, limb_mult);
         tgt_rt.hp = (tgt_rt.hp - dmg).max(0.0);
         tgt_rt.hurt_flash = 1.0;
@@ -7799,6 +7826,144 @@ mod tests {
     }
 
     #[test]
+    fn ctda_planted_explosives_and_animation_actions_are_actor_scoped() {
+        use crate::director::ScriptDirector;
+        use crate::gameplay::PlacedExplosive;
+        use crate::radiant::RadiantAiState;
+        use openbryo_formats::esm::{eval_condition, Condition};
+        let esm = ts::esm_with(Vec::new());
+        let scene = combat_scene(vec![ts::actor(201, Vec3::ZERO, None), ts::actor(202, Vec3::Y, None)]);
+        let mut rpg = RpgState::default();
+        let ai = RadiantAiState::new(&scene, &esm);
+        let mut actors = ActorRuntime::from_scene_actors(&scene.actors, &rpg);
+        let mut dir = ScriptDirector::new();
+        let sample = |dir: &ScriptDirector, rpg: &mut RpgState, actors: &[ActorRuntime]| {
+            dir.refresh_world_snapshot(&scene, &esm, rpg, &ai, actors, Vec3::ZERO, false);
+            rpg.build_condition_context(201, None, false, None)
+        };
+        let query = |ctx: &ConditionContext, reference, func_id, comp_val| {
+            eval_condition(&Condition {
+                operator: 0, func_id, param1: 0, param2: 0, comp_val, run_on: 2, reference,
+            }, ctx)
+        };
+        let ctx = sample(&dir, &mut rpg, &actors);
+        assert_eq!(query(&ctx, 201, 428, 0.0), None);
+        assert_eq!(query(&ctx, 201, 219, 0.0), None);
+        let planted = PlacedExplosive::from_weapon_esm(
+            &esm, Vec3::ZERO, PLAYER_REF_ID, 301, Some(2.0), Some(201),
+        );
+        let mut mine = planted.clone();
+        mine.attached_actor_ref_id = None;
+        mine.proximity_radius = 60.0;
+        let mut disarmed = planted.clone();
+        disarmed.armed = false;
+        disarmed.attached_actor_ref_id = Some(202);
+        dir.sample_planted_explosives(&[mine, disarmed, planted]);
+        actors[0].active_anim_group = Some(170); // BlockIdle
+        actors[1].active_anim_group = Some(7); // FastForward, not action 7
+        rpg.actor_anim_groups.insert(PLAYER_REF_ID, 26);
+        let ctx = sample(&dir, &mut rpg, &actors);
+        assert_eq!(query(&ctx, 201, 428, 1.0), Some(true));
+        assert_eq!(query(&ctx, 202, 428, 1.0), Some(false));
+        assert_eq!(query(&ctx, 203, 428, 0.0), None);
+        assert_eq!(query(&ctx, PLAYER_REF_ID, 428, 1.0), Some(false));
+        assert_eq!(query(&ctx, 201, 219, 7.0), Some(true));
+        assert_eq!(query(&ctx, 202, 219, 7.0), None);
+        assert_eq!(query(&ctx, PLAYER_REF_ID, 219, 2.0), Some(true));
+        dir.sample_planted_explosives(&[]);
+        actors[0].active_anim_group = Some(171); // BlockHit
+        actors[1].state = ActorAiState::Inactive;
+        rpg.actor_anim_groups.insert(202, 170);
+        rpg.actor_anim_groups.remove(&PLAYER_REF_ID);
+        let ctx = sample(&dir, &mut rpg, &actors);
+        assert_eq!(query(&ctx, 201, 428, 1.0), Some(false));
+        assert_eq!(query(&ctx, 202, 428, 0.0), None);
+        assert_eq!(query(&ctx, 201, 219, 7.0), Some(true));
+        assert_eq!(query(&ctx, 202, 219, 7.0), None);
+        assert_eq!(query(&ctx, PLAYER_REF_ID, 219, 2.0), None);
+    }
+
+    #[test]
+    fn ctda_radiation_requires_resolved_contact_and_ignores_accumulated_rads() {
+        use crate::director::ScriptDirector;
+        use crate::radiant::RadiantAiState;
+        use openbryo_formats::esm::{eval_condition, Condition, SpellEffectEntry, SpellRecord, WatrRecord};
+        let mut esm = ts::esm_with(Vec::new());
+        let mut scene = combat_scene(vec![ts::actor(201, Vec3::ZERO, None)]);
+        scene.water = Some(crate::scene::WaterPlane {
+            min_x: -20.0, max_x: 20.0, min_y: -20.0, max_y: 20.0, height: 20.0, water_id: Some(301),
+        });
+        esm.waters.insert(301, WatrRecord {
+            form_id: 301, edid: String::new(), full_name: String::new(), noise_tex: String::new(),
+            opacity: 100, flags: 0, material: 0, ambient_sound_id: None, actor_effect_id: Some(401),
+            variant_ids: [None; 3], damage_per_sec: 0, shallow_color: [0; 4], deep_color: [0; 4],
+            reflection_color: [0; 4], fog_near: 0.0, fog_far: 0.0,
+        });
+        let mut rpg = RpgState::default();
+        rpg.rads = 90.0;
+        let ai = RadiantAiState::new(&scene, &esm);
+        let mut actors = ActorRuntime::from_scene_actors(&scene.actors, &rpg);
+        let dir = ScriptDirector::new();
+        let mut sample = |esm: &EsmIndex, actors: &[ActorRuntime], pos| {
+            dir.refresh_world_snapshot(&scene, esm, &mut rpg, &ai, actors, pos, false);
+            rpg.build_condition_context(201, None, false, None)
+        };
+        let query = |ctx: &ConditionContext, run_on, comp_val| {
+            eval_condition(&Condition {
+                operator: 0, func_id: 503, param1: 0, param2: 0, comp_val, run_on, reference: 0,
+            }, ctx)
+        };
+        let ctx = sample(&esm, &actors, Vec3::ZERO);
+        assert_eq!(query(&ctx, 0, 0.0), None); // Missing XNAM spell.
+        assert_eq!(query(&ctx, 1, 90.0), None);
+        let effect = SpellEffectEntry { mgef_id: 501, magnitude: 6.0, area: 0, duration: 0, actor_value: 54 };
+        esm.spells.insert(401, SpellRecord {
+            form_id: 401, edid: String::new(), full_name: String::new(), effects: vec![
+                SpellEffectEntry { mgef_id: 502, actor_value: 73, magnitude: 200.0, ..effect }, effect,
+            ],
+        });
+        let ctx = sample(&esm, &actors, Vec3::ZERO);
+        assert_eq!(query(&ctx, 0, 6.0), Some(true));
+        assert_eq!(query(&ctx, 1, 90.0), Some(false));
+        assert_eq!(query(&ctx, 1, 6.0), Some(true));
+        actors[0].pos.z = 8.0; // Exactly at the contact threshold.
+        let ctx = sample(&esm, &actors, Vec3::X.scale(21.0));
+        assert_eq!(query(&ctx, 0, 0.0), None);
+        assert_eq!(query(&ctx, 1, 0.0), None);
+        esm.spells.get_mut(&401).unwrap().effects[1].magnitude = f32::NAN;
+        assert_eq!(query(&sample(&esm, &actors, Vec3::ZERO), 1, 0.0), None);
+        esm.spells.get_mut(&401).unwrap().effects.pop(); // Purified water.
+        assert_eq!(query(&sample(&esm, &actors, Vec3::ZERO), 1, 0.0), Some(true));
+        esm.spells.get_mut(&401).unwrap().effects.clear();
+        assert_eq!(query(&sample(&esm, &actors, Vec3::ZERO), 1, 0.0), None);
+        esm.spells.get_mut(&401).unwrap().effects.push(SpellEffectEntry { actor_value: -1, ..effect });
+        assert_eq!(query(&sample(&esm, &actors, Vec3::ZERO), 1, 0.0), None);
+        esm.spells.get_mut(&401).unwrap().effects.push(effect);
+        assert_eq!(query(&sample(&esm, &actors, Vec3::ZERO), 1, 6.0), Some(true));
+    }
+
+    #[test]
+    fn npc_hit_identifies_the_live_weapon_including_unequips() {
+        let mut esm = ts::esm_with(vec![ts::npc(1, &[], 0, false, Some(ts::WEAP_PISTOL))]);
+        let mut melee = ts::pistol();
+        melee.form_id = 501;
+        melee.anim_type = 1;
+        esm.weapons.insert(melee.form_id, melee);
+        let actors = [ts::actor(1, Vec3::ZERO, Some(ts::WEAP_PISTOL))];
+        let mut rpg = RpgState::default();
+        let mut rts = ActorRuntime::from_scene_actors(&actors, &rpg);
+        for weapon in [Some(501), None] {
+            rpg.actor_equipped.insert(1, weapon.into_iter().collect());
+            rts[0].combat_target = Some(PLAYER_REF_ID);
+            rts[0].attack_cooldown = 0.0;
+            let events = step_actors_ai_rpg(0.05, Vec3::Y.scale(36.0), 0.0, &actors, &mut rts,
+                &SpatialCollider::default(), true, Some(&esm), &mut rpg);
+            assert_eq!(events.player_hits.len(), 1);
+            assert_eq!(events.player_hits[0].weapon_id, weapon);
+        }
+    }
+
+    #[test]
     fn ctda_knockdown_uses_the_transformed_body_axes() {
         use crate::director::ScriptDirector;
         use crate::radiant::RadiantAiState;
@@ -8170,6 +8335,8 @@ mod tests {
         assert_eq!(rts[0].pos, Vec3::ZERO);
         assert!(events.tracers.iter().any(|t| t.shooter_idx == 0 && !t.hit_player));
         assert!(rts[1].hp < actors[1].max_hp);
+        let [hit] = events.npc_hits.as_slice() else { panic!("expected one companion hit") };
+        assert_eq!((hit.attacker_ref_id, hit.victim_ref_id, hit.weapon_id), (1, 2, Some(ts::WEAP_PISTOL)));
     }
 
     #[test]
@@ -8197,6 +8364,8 @@ mod tests {
             &mut rpg,
         );
         assert!(events.player_hits.is_empty());
+        assert_eq!(events.npc_hits.len(), 1);
+        assert_eq!(events.npc_hits[0].weapon_id, None);
         assert!(rts[1].hp < 80.0);
         assert_eq!(rts[2].hp, 80.0);
         assert_eq!(rts[1].combat_target, Some(1));

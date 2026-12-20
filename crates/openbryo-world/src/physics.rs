@@ -14,6 +14,8 @@ pub const WALKABLE_NORMAL_Z: f32 = 0.65;
 pub const SWIM_ENTER_DEPTH: f32 = 68.0;
 /// Submerged foot-to-surface depth (units) below which swimming mode exits (hysteresis).
 pub const SWIM_EXIT_DEPTH: f32 = 56.0;
+/// Foot depth at which contact damage and radiation begin.
+pub const WATER_CONTACT_DEPTH: f32 = 12.0;
 
 pub const PLAYER_RADIUS: f32 = 22.0;
 pub const PLAYER_STAND_HEIGHT: f32 = 120.0;

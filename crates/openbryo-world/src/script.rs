@@ -781,7 +781,7 @@ pub struct ScriptContext {
     pub event_param_base_id: Option<u32>,
     /// Triggering/activating actor FormID for `GetActionRef` / `IsActionRef`.
     pub action_ref_id: u32,
-    /// Owning container/actor FormID for item lifecycle blocks (`OnAdd`/`OnEquip`/`OnUnequip`/`OnDrop` -> `GetContainer`).
+    /// Owning container/actor for item lifecycle blocks and the weapon's own `OnHit`.
     pub container_ref_id: Option<u32>,
     /// Linked ref FormID for `GetLinkedRef`.
     pub linked_ref_id: Option<u32>,
@@ -4180,6 +4180,17 @@ fn exec_builtin_call(
             if q != 0 && q == ctx.action_ref_id { 1.0 } else { 0.0 }
         }
         FN_GET_SELF => ctx.self_ref_id as f64,
+        FN_GET_OWNER_LAST_TARGET => {
+            // The weapon's OnHit carries an exact reference. Combat targeting
+            // and older hits do not establish whom this weapon actually struck.
+            if ctx.block_filter != Some(BLOCK_ON_HIT) || effective_target != ctx.self_ref_id
+                || !esm.weapons.contains_key(&ctx.self_base_id)
+                || !ctx.container_ref_id.is_some_and(|id| id != 0 && id == ctx.action_ref_id)
+            {
+                return f64::NAN;
+            }
+            ctx.event_param_id.filter(|&id| id != 0).map_or(f64::NAN, f64::from)
+        }
         FN_GET_CONTAINER => ctx.container_ref_id.unwrap_or(0) as f64,
         FN_GET_LINKED_REF => ctx.linked_ref_id.unwrap_or(0) as f64,
         FN_GET_PARENT_REF => ctx.parent_ref_id.unwrap_or(0) as f64,
@@ -4961,22 +4972,20 @@ fn exec_builtin_call(
             }
         }
         FN_GET_ANIM_ACTION => {
-            let active = ctx
-                .playing_anims
-                .iter()
-                .find(|&&(id, _)| id == effective_target)
-                .map(|&(_, g)| g)
-                .or_else(|| rpg.actor_anim_groups.get(&effective_target).copied());
-            match active {
-                None => -1.0,
-                Some(g) => match g {
-                    12..=13 | 0 => 0.0,  // EquipWeapon
-                    14..=15 => 1.0,      // UnequipWeapon
-                    2 | 26..=50 => 2.0,  // Attack
-                    5 | 67..=76 => 9.0,  // Reload (GECK anim action 9)
-                    other => (other as f64).clamp(0.0, 15.0),
-                },
-            }
+            // Respect a PlayGroup/SkipAnim in this same execution. Once the
+            // scene is loaded, an old off-cell group cannot supply a live action.
+            let changed = report.play_anim_groups.iter().any(|&(id, _)| id == effective_target)
+                || report.skip_anim_refs.contains(&effective_target);
+            let active = if changed {
+                rpg.actor_anim_groups.get(&effective_target).copied()
+            } else if let Some(&(_, group)) = ctx.playing_anims.iter().find(|&&(id, _)| id == effective_target) {
+                Some(group)
+            } else if !rpg.world_snapshot.loaded {
+                rpg.actor_anim_groups.get(&effective_target).copied()
+            } else {
+                return activity.and_then(|a| a.anim_action).map_or(f64::NAN, f64::from);
+            };
+            active.and_then(crate::actors::anim_action_for_group).map_or(f64::NAN, f64::from)
         }
         FN_IS_LIMB_GONE => {
             let part = args.first().map(|a| a.as_i32()).unwrap_or(0);
@@ -5650,11 +5659,7 @@ fn grant_player_script_item(
 
 // Recognized queries for which no subsystem currently provides an answer. Keep these
 // visible in the static audit even though the VM knows how to consume the instruction.
-const UNAVAILABLE_QUERIES: [u16; 3] = [
-    FN_HAS_BEEN_EATEN,
-    FN_IS_PLAYER_GRABBED_REF,
-    FN_GET_OWNER_LAST_TARGET,
-];
+const UNAVAILABLE_QUERIES: [u16; 2] = [FN_HAS_BEEN_EATEN, FN_IS_PLAYER_GRABBED_REF];
 
 /// Static opcode dispatch coverage, including recognized but unavailable queries.
 /// See `ScdaCoverageAudit::unavailable_queries` for the latter.
@@ -6770,7 +6775,7 @@ mod tests {
         assert_eq!(eval(b" 0 == 1 ||"), Some(1.0));
         assert_eq!(eval(b" 2 + 0 &&"), Some(0.0));
         assert_eq!(report.unknown_opcodes, vec![0x1fff; 5]);
-        for op in UNAVAILABLE_QUERIES {
+        for op in UNAVAILABLE_QUERIES.into_iter().chain([FN_GET_OWNER_LAST_TARGET, FN_GET_ANIM_ACTION]) {
             let mut expr = query(op, &[]);
             expr.extend_from_slice(b" 0 ==");
             assert_eq!(eval_rpn(&expr, &[], &esm, &mut rpg, &ctx, &mut report, &mut 0), None);
@@ -6841,6 +6846,7 @@ mod tests {
             31,
             ActorActivity {
                 moving: Some(true),
+                anim_action: Some(7),
                 hit_location: Some(7),
                 friend_hits: 2,
                 last_idle: Some(44),
@@ -6885,6 +6891,7 @@ mod tests {
             (203, FN_GET_DESTROYED, 1.0),
             (108, FN_GET_WEAPON_ANIM_TYPE, 3.0),
             (101, FN_IS_WEAPON_OUT, 1.0),
+            (219, FN_GET_ANIM_ACTION, 7.0),
         ] {
             assert_eq!(ctda(id, 0, 0, 0, expected), Some(true), "CTDA {id}");
             assert_eq!(vm(&query(op, &[])), Some(f64::from(expected)), "SCDA {op:X}");
