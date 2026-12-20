@@ -14,9 +14,13 @@ import os
 from pathlib import Path
 import platform
 import re
+import struct
 import subprocess
 import sys
 import time
+import zlib
+
+from verify_cells import inspect as inspect_cells
 
 
 COMPONENTS = {
@@ -31,6 +35,11 @@ COMPONENTS = {
     'm11': 'M11 E2E Verification PASSED',
     'frontend': 'ALL 8 FRONT-END CHECKS PASSED',
     'phase-a': 'ALL 9 PHASE A CHECKS PASSED',
+    'm4': 'ALL M4 GAMEPLAY DEPTH CHECKS PASSED',
+    'phase-b': 'Phase B verification PASSED',
+    'ch1-complete': '7/7 Chapter 1 component checks PASSED',
+    'living-world': 'ALL 5 PR #12 LIVING WORLD CHECKS PASSED',
+    'engine-stage1': 'ALL GENERIC ENGINE STAGE 1 CHECKS PASSED',
 }
 ROUTES = ('ch1', 'goodsprings', 'powder', 'ncr', 'legion', 'house', 'yesman')
 
@@ -193,15 +202,19 @@ def validate_tape(path: Path, doc: dict) -> dict:
     return {'checkpoints': checkpoints, 'sha256': fingerprint(path)}
 
 
-def parse_sample(text: str, n: int) -> dict:
+def parse_sample(text: str, n: int | None) -> dict:
     lines = [line for line in text.splitlines() if line.startswith('FRAME_SAMPLE ')]
     require(len(lines) == 1, 'expected one completed frame benchmark')
     stats = {k: float(v) for k, v in (t.split('=', 1) for t in lines[0].split()[1:])}
     require(all(math.isfinite(v) and v >= 0 for v in stats.values()), 'invalid measurements')
-    require(stats['frames'] == n and stats['seconds'] > 0 and stats['fps'] > 0, 'incomplete sample')
+    require(stats['frames'].is_integer() and stats['frames'] > 0 and stats['warmup'] == 60
+            and (n is None or stats['frames'] == n) and stats['seconds'] > 0 and stats['fps'] > 0,
+            'incomplete sample')
+    require(abs(stats['frames'] / stats['fps'] - stats['seconds']) <= 0.001 + stats['seconds'] * 0.0051 / stats['fps'],
+            'inconsistent clock measurements')
     require(stats['p50_ms'] <= stats['p95_ms'] <= stats['p99_ms'] <= stats['max_ms'],
             'invalid frame time quantiles')
-    require(stats['over_50ms'] <= n, 'invalid stall count')
+    require(stats['over_50ms'].is_integer() and stats['over_50ms'] <= stats['frames'], 'invalid stall count')
     return stats
 
 
@@ -213,9 +226,13 @@ def main() -> int:
     p.add_argument('--group', choices=('components', 'routes', 'frames', 'all'), default='all')
     p.add_argument('--route', choices=ROUTES, action='append', help='limit controller checks')
     p.add_argument('--seed', type=int, default=42)
+    p.add_argument('--render-replay', action='store_true',
+                   help='render every replay frame and measure world swaps including cell changes')
     p.add_argument('--frames', type=int, default=3600)
     p.add_argument('--timeout', type=int, default=3600, help='wall time limit per process, seconds')
     p.add_argument('--tier', choices=('handheld', 'desktop'), default='handheld')
+    p.add_argument('--lang', choices=('auto', 'zh', 'en'), default='auto',
+                   help='interface language, independent of the game master translation')
     args = p.parse_args()
     binary, data, out = (x.expanduser().resolve() for x in (args.binary, args.data, args.out))
     if not binary.is_file() or not data.is_dir() or out == data or data in out.parents:
@@ -226,7 +243,7 @@ def main() -> int:
         p.error('use a new evidence directory for each run')
     out.mkdir(parents=True)
     report = {'binary_sha256': fingerprint(binary), 'host': platform.platform(),
-              'tier': args.tier, 'group': args.group, 'checks': {}, 'automated_pass': False}
+              'tier': args.tier, 'lang': args.lang, 'group': args.group, 'checks': {}, 'automated_pass': False}
     manifest = data / '.openbryo/pack.json'
     if manifest.is_file():
         fields = json.loads(manifest.read_text(encoding='utf-8'))
@@ -234,6 +251,13 @@ def main() -> int:
                           'voice_count', 'texture_count', 'mode', 'source_plugin')}
         report['pack']['manifest_sha256'] = fingerprint(manifest)
         report['pack']['cells'] = len(fields['cells'])
+        if args.group in ('all', 'components') and fields['version'] >= 25:
+            try:
+                check_result = {'pass': True, 'evidence': inspect_cells(data)}
+            except (OSError, ValueError, KeyError, TypeError, IndexError, struct.error, zlib.error) as e:
+                check_result = {'pass': False, 'reason': str(e)}
+            report['checks']['verify_cells'] = check_result
+            print('verify_cells', 'PASS' if check_result['pass'] else 'FAIL', check_result.get('reason', ''), flush=True)
     width, height = ('640', '480') if args.tier == 'handheld' else ('1280', '720')
 
     def save():
@@ -248,7 +272,7 @@ def main() -> int:
         profile.mkdir()
         env = dict(os.environ, GIZLET_SAVE_DIR=str(profile), TMPDIR=str(folder))
         cmd = [str(binary), '--data', str(data), '--save-dir', str(profile), '--tier', args.tier,
-               '--width', width, '--height', height, *flags]
+               '--width', width, '--height', height, '--lang', args.lang, *flags]
         log = folder / 'run.log'
         item = {'args': flags, 'pass': False, 'log': str(log.relative_to(out))}
         report['checks'][label] = item
@@ -259,6 +283,10 @@ def main() -> int:
                 r = subprocess.run(cmd, cwd=folder, stdin=subprocess.DEVNULL, stdout=f,
                                    stderr=subprocess.STDOUT, timeout=args.timeout, env=env)
             item['exit'] = r.returncode
+            if r.returncode != 0 and (folder / 'route.json').is_file():
+                failure = json.loads((folder / 'route.json').read_text(encoding='utf-8'))
+                item['failure'] = {k: failure.get(k) for k in
+                                   ('frame', 'result', 'reason', 'state_hash', 'campaign')}
             require(r.returncode == 0, f'engine exit {r.returncode}')
             item['evidence'] = validate(log.read_text(encoding='utf-8', errors='replace'))
             item['pass'] = True
@@ -295,6 +323,8 @@ def main() -> int:
                 flags = ['--autoplay', route, '--autoplay-seed', str(args.seed),
                          '--record' if mode == 'autoplay' else '--replay', str(tape),
                          '--autoplay-report', str(evidence)]
+                if mode == 'replay' and args.render_replay:
+                    flags += ['--autoplay-present', '1']
 
                 def verify_route(_text):
                     doc = json.loads(evidence.read_text(encoding='utf-8'))
@@ -303,6 +333,11 @@ def main() -> int:
                     if mode == 'replay':
                         require(recorded_sha == tape_info['sha256'], 'recording changed during replay')
                         validate_replay(original, doc)
+                    if mode == 'replay' and args.render_replay:
+                        sample = parse_sample(_text, None)
+                        require(0 < sample['frames'] <= doc['frame'] and sample.get('peak_rss_mib', 0) > 0,
+                                'missing rendered world frames or peak memory')
+                        tape_info['rendered_world'] = sample
                     return dict(tape=tape_info, **{k: doc[k] for k in ('route', 'frame', 'sim_t', 'fixed_dt',
                                 'state_hash', 'input_hash', 'seed', 'geckos', 'bottles', 'shots')})
 

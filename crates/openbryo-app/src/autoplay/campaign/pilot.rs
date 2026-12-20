@@ -28,8 +28,16 @@ pub(super) struct Pilot {
     delay: f32,
     waiting: f32,
     attempts: usize,
+    vats_wait: f32,
+    level_menu_attempts: u8,
+    bought_supplies: bool,
+    primm_leg: usize,
+    first_exit: Option<Vec3>,
+    returning_to_town: bool,
+    left_exit: bool,
+    primm_approach: Option<Vec<(u32, Vec3)>>,
     last_terminal: Option<(u32, u32, usize)>,
-    goal: Option<(u32, i32, u32)>,
+    pub(super) goal: Option<(u32, i32, u32)>,
 }
 
 fn row(current: usize, wanted: usize, accept: i32) -> InputFrame {
@@ -88,9 +96,16 @@ fn score(info: &DialogueInfo, view: &View<'_>, plan: &Plan, current: u32) -> Opt
     let mut other_route = false;
     let mut advances = false;
     for script in info.result_scripts.iter().chain(&info.end_scripts) {
-        if [FN_SHOW_BARTER_MENU, FN_SHOW_REPAIR_MENU]
-            .iter()
-            .any(|&op| scda_calls_function(&script.bytecode, op))
+        if [
+            FN_SHOW_BARTER_MENU,
+            FN_SHOW_REPAIR_MENU,
+            openbryo_world::script::FN_SHOW_CARAVAN_MENU,
+            openbryo_world::script::FN_SHOW_BLACKJACK_MENU_PARAMS,
+            openbryo_world::script::FN_SHOW_ROULETTE_MENU_PARAMS,
+            openbryo_world::script::FN_SHOW_SLOT_MACHINE_MENU_PARAMS,
+        ]
+        .iter()
+        .any(|&op| scda_calls_function(&script.bytecode, op))
         {
             return None;
         }
@@ -113,6 +128,13 @@ fn score(info: &DialogueInfo, view: &View<'_>, plan: &Plan, current: u32) -> Opt
                     || plan.battles.iter().any(|(_, battle)| *battle == id);
             } else if id == current {
                 advances = true;
+                if plan.route == Route::Goodsprings
+                    && op == FN_SET_OBJECTIVE_COMPLETED
+                    && number
+                        .is_some_and(|i| matches!(i, 20 | 30 | 40 | 45) && !active(view, id, i))
+                {
+                    reject = true;
+                }
                 // During the good branch collect help before telling Ringo to start.
                 if plan.route == Route::Goodsprings
                     && op == FN_SET_STAGE
@@ -154,11 +176,33 @@ fn conversation(
         return Ok(InputFrame::press(CONTROLLER_BUTTON_A));
     }
     let dialogue = view.esm.dialogue();
+    // Some versions of the dialogue overlay expose named linked INFOs even
+    // after a failed condition. A visible row alone cannot authorize a branch.
+    let mut ctx = view.rpg.build_condition_context_for_actor(
+        view.esm,
+        s.speaker_base_id,
+        s.speaker_race_id,
+        s.speaker_is_creature,
+        s.cell_form_id,
+    );
+    ctx.speaker_ref_id = s.speaker_ref_id;
+    let eligible = |i: &DialogueInfo| {
+        i.speaker_id.is_none_or(|id| id == s.speaker_base_id)
+            && eval_conditions_with_esm(&i.conditions, &ctx, view.esm)
+    };
     let target = objective(view, &view.esm.quests[&id]);
     // A completed objective often leaves the speaker at the top-level menu.
     // Prefer closing it once the next task points elsewhere, while still
     // allowing an immediate follow-up that advances the route.
-    let leave = target.is_some_and(|o| !o.target_refs.contains(&s.speaker_ref_id));
+    // Some targets force a greeting even when their quest is to fight them.
+    // Resolve that conversation using only displayed, eligible choices.
+    let combat_target = target.is_some_and(|o| {
+        matches!(
+            (plan.route, o.index),
+            (Route::Powder, 10 | 70) | (Route::Goodsprings, 70)
+        ) && o.target_refs.contains(&s.speaker_ref_id)
+    });
+    let leave = combat_target || target.is_some_and(|o| !o.target_refs.contains(&s.speaker_ref_id));
     let next = s
         .choices
         .iter()
@@ -168,7 +212,16 @@ fn conversation(
                 return Some((i, 100));
             }
             if c.is_goodbye {
-                return Some((i, if leave { 4 } else { 0 }));
+                return Some((
+                    i,
+                    if combat_target {
+                        90
+                    } else if leave {
+                        4
+                    } else {
+                        0
+                    },
+                ));
             }
             if c.is_barter_shortcut || c.skill_check.is_some_and(|k| !k.passed) {
                 return None;
@@ -181,13 +234,72 @@ fn conversation(
                 return None;
             }
             let info = c.info_idx.and_then(|index| dialogue.infos.get(index))?;
+            if !eligible(info) {
+                return None;
+            }
             let mut rank = score(info, view, plan, id)?;
+            if combat_target {
+                if info
+                    .result_scripts
+                    .iter()
+                    .chain(&info.end_scripts)
+                    .any(|script| {
+                        scda_calls_function(
+                            &script.bytecode,
+                            openbryo_world::script::FN_START_COMBAT,
+                        )
+                    })
+                {
+                    rank = 80;
+                } else if info.is_goodbye() {
+                    rank = 70;
+                } else if info.linked_topics.is_empty() {
+                    rank = 60;
+                }
+            }
             // Menus can lead to a second topic before any quest result is attached.
             for linked in &info.linked_topics {
                 for &index in dialogue.topic_infos.get(linked).into_iter().flatten() {
+                    if !eligible(&dialogue.infos[index]) {
+                        continue;
+                    }
                     if let Some(value) = score(&dialogue.infos[index], view, plan, id) {
                         rank = rank.max(value.saturating_sub(2));
                     }
+                }
+            }
+            // Some main-story topics are only learned in conversation
+            // (INFO::NAME), or have an intermediate linked reply. Follow
+            // these edges in the ESM, without acting on unoffered replies.
+            if !plan.route.local() && rank < 8 && !leave {
+                let mut seen = s.visited_dials.clone();
+                let mut frontier = vec![info];
+                for depth in 1..=4 {
+                    let mut next = Vec::new();
+                    for src in frontier {
+                        for &dial in src.linked_topics.iter().chain(&src.add_topics) {
+                            if !seen.insert(dial) {
+                                continue;
+                            }
+                            for &index in dialogue.topic_infos.get(&dial).into_iter().flatten() {
+                                let linked = &dialogue.infos[index];
+                                if !eligible(linked)
+                                    || (linked.is_say_once()
+                                        && view.rpg.said_infos.contains(&linked.form_id))
+                                {
+                                    continue;
+                                }
+                                if let Some(value) = score(linked, view, plan, id) {
+                                    rank = rank.max(value.saturating_sub(depth));
+                                    next.push(linked);
+                                }
+                            }
+                        }
+                    }
+                    if next.is_empty() || rank >= 8 {
+                        break;
+                    }
+                    frontier = next;
                 }
             }
             if c.skill_check.is_some() && rank >= 8 {
@@ -199,14 +311,25 @@ fn conversation(
         .map(|(i, _)| i)
         .ok_or_else(|| {
             format!(
-                "No eligible dialogue choice for {} in {}",
-                s.speaker_edid, view.esm.quests[&id].edid
+                "No eligible dialogue choice for {} in {} INFO={:?}, offered={:?}",
+                s.speaker_edid,
+                view.esm.quests[&id].edid,
+                s.current_info_id,
+                s.choices.iter().map(|c| c.info_form_id).collect::<Vec<_>>()
             )
         })?;
     if next == s.selected {
         println!(
-            "[route] speaker={} INFO={:?} choice={next}",
-            s.speaker_edid, s.choices[next].info_form_id
+            "[route] speaker={} INFO={:?} choice={next} topics={:?}",
+            s.speaker_edid,
+            s.choices[next].info_form_id,
+            s.choices
+                .iter()
+                .map(|c| dialogue
+                    .topics
+                    .get(&c.dial_id)
+                    .map_or("exit", |t| t.edid.as_str()))
+                .collect::<Vec<_>>()
         );
     }
     Ok(row(s.selected, next, CONTROLLER_BUTTON_A))
@@ -279,7 +402,7 @@ fn objective<'a>(v: &View<'a>, q: &'a QuestRecord) -> Option<&'a QuestObjective>
     q.objectives.iter().find(|o| o.index == index)
 }
 
-fn target(v: &View<'_>, id: u32, attack: bool, loot: bool) -> Option<(Goal, f32)> {
+pub(super) fn target(v: &View<'_>, id: u32, attack: bool, loot: bool) -> Option<(Goal, f32)> {
     let w = v.world?;
     let scene = &w.scene;
     let foot = w.player.foot_pos;
@@ -428,6 +551,36 @@ impl Pilot {
         dt: f32,
     ) -> Result<Option<InputFrame>, String> {
         if !proof.chapter {
+            if let Some(world) = v.world.filter(|w| !w.scene.is_interior) {
+                self.first_exit.get_or_insert(world.player.foot_pos);
+            }
+            // After all three wells, the authored alternative to starting the
+            // campfire tutorial sends the player back to Trudy. Her greeting
+            // completes the same VCG02 quest and opens the actual town scene.
+            if plan.route.local() {
+                if let Some(q) = v.esm.find_quest_by_edid("VCG02") {
+                    if v.rpg.completed_objectives.contains(&(q.form_id, 60))
+                        && !v.quest_done("VCG02")
+                    {
+                        if let AppOverlay::Dialogue(s) = v.overlay {
+                            if !s.has_more_pages() {
+                                if let Some(i) = s.choices.iter().position(|c| {
+                                    v.esm
+                                        .dialogue()
+                                        .topics
+                                        .get(&c.dial_id)
+                                        .is_some_and(|t| t.edid == "VCG02GSSunnySmilesTopic007")
+                                }) {
+                                    return Ok(Some(row(s.selected, i, CONTROLLER_BUTTON_A)));
+                                }
+                            }
+                        }
+                        if active(v, q.form_id, 70) && matches!(v.overlay, AppOverlay::None) {
+                            return self.world_input(v, q, dt);
+                        }
+                    }
+                }
+            }
             if let AppOverlay::CharGen(cg) = v.overlay {
                 if plan.route == Route::Goodsprings
                     && matches!(cg.hook_mode, Some(CharGenHookRequest::TagSkills { .. }))
@@ -456,7 +609,122 @@ impl Pilot {
             return Err("No world after chapter".into());
         };
         match v.overlay {
+            AppOverlay::Dialogue(s)
+                if !self.bought_supplies
+                    && v.esm.quests[&id].edid == "VMQ01"
+                    && active(v, id, 34)
+                    && !s.has_more_pages() =>
+            {
+                if let Some(i) = s.choices.iter().position(|c| {
+                    c.is_barter_shortcut
+                        || c.info_idx
+                            .and_then(|index| v.esm.dialogue().infos.get(index))
+                            .is_some_and(|info| {
+                                info.result_scripts
+                                    .iter()
+                                    .chain(&info.end_scripts)
+                                    .any(|rs| {
+                                        scda_calls_function(&rs.bytecode, FN_SHOW_BARTER_MENU)
+                                    })
+                            })
+                }) {
+                    return Ok(Some(row(s.selected, i, CONTROLLER_BUTTON_A)));
+                }
+                return conversation(v, plan, id, s).map(Some);
+            }
+            AppOverlay::Barter { session, .. } => {
+                let stock = session.merchant_stock(v.rpg);
+                if let Some(i) = stock.iter().position(|item| {
+                    openbryo_world::rpg::is_engine_stimpak(v.esm, item.form_id)
+                        && item.count > 0
+                        && session.buy_price(v.esm, v.rpg, item.form_id) <= v.rpg.caps
+                }) {
+                    return Ok(Some(row(session.merchant_selected, i, CONTROLLER_BUTTON_A)));
+                }
+                self.bought_supplies = true;
+                println!(
+                    "[route] supplies caps={} stimpaks={}",
+                    v.rpg.caps,
+                    v.rpg
+                        .inventory
+                        .iter()
+                        .filter(|item| openbryo_world::rpg::is_engine_stimpak(v.esm, item.form_id))
+                        .map(|i| i.count)
+                        .sum::<u32>()
+                );
+                return Ok(Some(InputFrame::press(CONTROLLER_BUTTON_B)));
+            }
             AppOverlay::Dialogue(s) => return conversation(v, plan, id, s).map(Some),
+            AppOverlay::PipBoy(pb) if !plan.route.local() && v.rpg.has_pending_level_up() => {
+                let button = if pb.tab == crate::PipBoyTab::Stats {
+                    CONTROLLER_BUTTON_A
+                } else {
+                    CONTROLLER_BUTTON_LEFTSHOULDER
+                };
+                return Ok(Some(InputFrame::press(button)));
+            }
+            AppOverlay::LevelUp(lu) if !plan.route.local() && lu.step == 1 => {
+                // Prefer a defensive perk if one of the eligible rows offers it.
+                let next = lu
+                    .esm_perks
+                    .iter()
+                    .position(|row| {
+                        v.esm
+                            .perks
+                            .get(&row.form_id)
+                            .is_some_and(|p| p.edid.eq_ignore_ascii_case("Toughness"))
+                    })
+                    .unwrap_or(0);
+                return Ok(Some(row(lu.perk_selected, next, CONTROLLER_BUTTON_A)));
+            }
+            AppOverlay::Vats { session, .. } => {
+                if session.executing {
+                    return Ok(Some(InputFrame::default()));
+                }
+                let Some((_, _, rid)) = self.goal else {
+                    return Err("Unsolicited targeting menu".into());
+                };
+                let selected = session.targets.iter().position(|&index| {
+                    w.runtimes
+                        .get(index)
+                        .is_some_and(|rt| rt.form_id == rid && rt.hostile && rt.is_alive_active())
+                });
+                let button = if let Some(target) = selected {
+                    if target != session.selected_target {
+                        CONTROLLER_BUTTON_DPAD_RIGHT
+                    } else if !session.queued.is_empty()
+                        && (session.remaining_ap(v.rpg) < session.ap_cost_per_shot
+                            || session.queued.len() >= 3
+                            || session.projected_damage_on_target(session.current_actor_idx())
+                                >= w.runtimes[session.current_actor_idx()].hp)
+                    {
+                        CONTROLLER_BUTTON_X
+                    } else {
+                        let parts = session.part_stats_with_esm(
+                            Some(v.esm),
+                            w.player.eye_pos(),
+                            &w.scene,
+                            &w.runtimes,
+                            v.rpg,
+                        );
+                        let (part, stat) = parts
+                            .iter()
+                            .enumerate()
+                            .max_by_key(|(_, p)| (p.hit_chance as f32 * p.projected_damage) as i32)
+                            .unwrap();
+                        if stat.hit_chance == 0
+                            || session.remaining_ap(v.rpg) < session.ap_cost_per_shot
+                        {
+                            CONTROLLER_BUTTON_B
+                        } else {
+                            return Ok(Some(row(session.selected_part, part, CONTROLLER_BUTTON_A)));
+                        }
+                    }
+                } else {
+                    CONTROLLER_BUTTON_B
+                };
+                return Ok(Some(InputFrame::press(button)));
+            }
             AppOverlay::Loot(loot) => {
                 let (rid, items) = match loot.source {
                     LootSource::Actor(i) => {
@@ -478,15 +746,24 @@ impl Pilot {
                 })));
             }
             AppOverlay::Terminal(term) if term.unlocked => {
-                let page = v.esm.terminals.get(&term.menu_id)
+                let page = v
+                    .esm
+                    .terminals
+                    .get(&term.menu_id)
                     .ok_or_else(|| format!("Unknown page at {}", term.terminal_name))?;
                 let entry = term.entry_indices.iter().position(|&index| {
-                    page.items.get(index).is_some_and(|m| !m.result_script.is_empty() || m.sub_menu_id.is_some())
+                    page.items
+                        .get(index)
+                        .is_some_and(|m| !m.result_script.is_empty() || m.sub_menu_id.is_some())
                 });
                 let Some(entry) = entry else {
                     return Err(format!("No actionable entry at {}", term.terminal_name));
                 };
-                let key = (term.terminal_ref_id, term.menu_id, term.entry_indices[entry]);
+                let key = (
+                    term.terminal_ref_id,
+                    term.menu_id,
+                    term.entry_indices[entry],
+                );
                 if self.last_terminal == Some(key) {
                     return Ok(Some(InputFrame::press(CONTROLLER_BUTTON_B)));
                 }
@@ -504,30 +781,156 @@ impl Pilot {
             AppOverlay::None => {}
             _ => return Ok(None),
         }
+        self.world_input(v, &v.esm.quests[&id], dt)
+    }
+
+    fn world_input(
+        &mut self,
+        v: &View<'_>,
+        q: &QuestRecord,
+        dt: f32,
+    ) -> Result<Option<InputFrame>, String> {
+        let Some(w) = v.world else {
+            return Ok(None);
+        };
+        let id = q.form_id;
         self.delay -= dt;
         if self.delay > 0.0 || v.dialogue_camera || w.director.player_controls.movement_disabled {
             return Ok(Some(InputFrame::default()));
         }
+        // Approach hostile rooms from stealth. Return to a standing posture
+        // for the deputy's dialogue once immediate threats are gone.
+        let eye = w.player.eye_pos();
+        let visible = |a: &openbryo_world::rpg::ActorRuntime| {
+            let aabb = a.world_aabb;
+            let mut aim = aabb.center();
+            aim.z += (aabb.max.z - aabb.min.z) * 0.12;
+            let ray = aim.sub(eye);
+            let direction = ray.normalize_or_z();
+            let reach = aabb
+                .intersects_ray(eye, direction, ray.length())
+                .unwrap_or(ray.length());
+            w.scene
+                .collider
+                .raycast_distance(eye, direction, reach)
+                .is_none()
+        };
+        let sneak = q.edid == "VMQ01"
+            && active(v, id, 34)
+            && w.scene.is_interior
+            && w.runtimes.iter().any(|a| {
+                a.hostile
+                    && a.is_alive_active()
+                    && dist(a.pos, w.player.foot_pos) < 1500.0
+                    && (visible(a)
+                        || !w.runtimes.iter().any(|rt| {
+                            rt.is_alive_active()
+                                && !rt.hostile
+                                && dist(rt.pos, w.player.foot_pos) < crate::ACTOR_INTERACT_REACH
+                        }))
+            });
         // A crouched interaction with a friendly NPC opens their pockets.
         // Leave the tutorial's sneak stance before approaching townspeople.
-        if w.player.crouching && !w.director.player_controls.sneaking_disabled {
+        if w.player.crouching != sneak && !w.director.player_controls.sneaking_disabled {
             return Ok(Some(InputFrame::press(CONTROLLER_BUTTON_LEFTSTICK)));
         }
-        let q = &v.esm.quests[&id];
+        self.vats_wait -= dt;
         let obj = objective(v, q);
         let threat = w
             .runtimes
             .iter()
-            .filter(|a| a.hostile && a.is_alive_active() && dist(a.pos, w.player.foot_pos) < 1000.)
+            .filter(|a| {
+                a.hostile
+                    && a.is_alive_active()
+                    && dist(a.pos, w.player.foot_pos) < if sneak { 1500. } else { 1000. }
+                    && (!sneak || visible(a))
+            })
             .min_by(|a, b| {
                 dist(a.pos, w.player.foot_pos).total_cmp(&dist(b.pos, w.player.foot_pos))
             })
             .map(|rt| (rt.form_id, Goal::Shoot(rt.world_aabb.center())));
-        let candidate = threat.or_else(|| {
+        if q.edid == "VMQ01"
+            && w.scene.is_interior
+            && threat.is_none()
+            && v.rpg.has_pending_level_up()
+            && !w.director.player_controls.pipboy_disabled
+        {
+            if self.level_menu_attempts > 6 {
+                return Err("Could not assign earned skill points via Pip-Boy".into());
+            }
+            self.level_menu_attempts += 1;
+            println!(
+                "[route] Pip-Boy level {} points={}",
+                v.rpg.level, v.rpg.pending_skill_points
+            );
+            return Ok(Some(InputFrame::press(CONTROLLER_BUTTON_B)));
+        }
+        // Approach the first checkpoint on the road side of Primm's walls.
+        // These are named landmarks in the player's data, used only for walking.
+        let road =
+            if q.edid == "VMQ01" && obj.is_some_and(|o| o.index == 30) && !w.scene.is_interior {
+                let legs = self.primm_approach.get_or_insert_with(|| {
+                    let mut legs = Vec::new();
+                    for edid in ["PrimmNCRTrooper1REF", "PrimmNCRDeputyRef1"] {
+                        if let Some(guard) = v
+                            .esm
+                            .persistent_actors
+                            .values()
+                            .find(|a| a.edid.eq_ignore_ascii_case(edid))
+                        {
+                            legs.push((guard.ref_id, Vec3::from_array(guard.home_pos)));
+                        }
+                    }
+                    if let Some(marker) = v.esm.find_map_marker_by_edid_or_name("PrimmMapMarker") {
+                        legs.push((marker.form_id, Vec3::from_array(marker.pos)));
+                    }
+                    legs
+                });
+                while legs
+                    .get(self.primm_leg)
+                    .is_some_and(|&(_, p)| dist(w.player.foot_pos, p) < 390.)
+                {
+                    self.primm_leg += 1;
+                }
+                legs.get(self.primm_leg)
+                    .map(|&(rid, p)| (rid, Goal::Reach(p)))
+            } else {
+                None
+            };
+        // After a second visit to the clinic, take the same walk out to the
+        // main road that worked on leaving the clinic during the tutorial.
+        // Only steer toward that route until clear of the entrance steps.
+        if q.edid == "VMS16"
+            && active(v, id, 50)
+            && v.rpg.completed_objectives.contains(&(id, 45))
+            && !self.left_exit
+            && !w.scene.is_interior
+        {
+            if let Some(origin) = self.first_exit {
+                let d = dist(origin, w.player.foot_pos);
+                if d < 160.0 {
+                    self.returning_to_town = true;
+                }
+                if d > 650.0 && self.returning_to_town {
+                    self.returning_to_town = false;
+                    self.left_exit = true;
+                }
+            }
+        }
+        let town_road = if self.returning_to_town {
+            v.esm
+                .find_quest_by_edid("VCG02")
+                .and_then(|q| q.objectives.iter().find(|o| o.index == 70))
+                .and_then(|o| o.target_refs.first())
+                .and_then(|&rid| target(v, rid, false, false).map(|(goal, _)| (rid, goal)))
+        } else {
+            None
+        };
+        let candidate = threat.or(town_road).or(road).or_else(|| {
             let o = obj?;
             let attack = matches!(
-                (plan.route, o.index),
-                (Route::Powder, 10 | 70) | (Route::Goodsprings, 70)
+                (q.edid.as_str(), o.index),
+                ("VMS16b", 10 | 70) | ("VMS16", 70)
             );
             let ctx = o
                 .target_conditions
@@ -585,8 +988,25 @@ impl Pilot {
             self.last_terminal = None;
             self.attempts = 0;
         }
+        self.nav.enable_detours();
         let mut pad = self.nav.approach(v, goal, dt)?;
         if matches!(goal, Goal::Shoot(_)) {
+            if q.edid == "VMQ01"
+                && self.primm_leg > 0
+                && self.vats_wait <= 0.0
+                && v.rpg.ap >= openbryo_world::gameplay::weapon_vats_ap_cost(v.esm, v.rpg)
+                && !v.rpg.weapon_holstered
+                && pad.lt > 0.35
+                && w.runtimes.iter().zip(&w.scene.actors).any(|(a, actor)| {
+                    a.form_id == rid
+                        && !actor.is_creature
+                        && a.hostile
+                        && dist(a.pos, w.player.foot_pos) < 980.0
+                })
+            {
+                self.vats_wait = 3.0;
+                return Ok(Some(InputFrame::press(CONTROLLER_BUTTON_RIGHTSHOULDER)));
+            }
             pad = self.combat.engage(v, pad, dt)?;
         }
         if pad.held(CONTROLLER_BUTTON_A) {

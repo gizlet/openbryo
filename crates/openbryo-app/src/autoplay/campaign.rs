@@ -86,6 +86,21 @@ fn active(view: &View<'_>, quest: u32, objective: i32) -> bool {
         && !view.rpg.completed_objectives.contains(&(quest, objective))
 }
 
+/// A displayed objective can point at someone in an unloaded interior.
+/// Use the same physical door path for the idle watchdog and the pilot, even
+/// during replay when the pilot is not generating inputs.
+pub(super) fn travel_goal(
+    view: &View<'_>,
+    q: &QuestRecord,
+    index: i32,
+) -> Option<super::nav::Goal> {
+    let objective = q.objectives.iter().find(|o| o.index == index)?;
+    objective
+        .target_refs
+        .iter()
+        .find_map(|&id| pilot::target(view, id, false, false).map(|(goal, _)| goal))
+}
+
 fn successful(view: &View<'_>, q: &QuestRecord) -> bool {
     q.stages.iter().any(|s| {
         s.flags & QUEST_STAGE_COMPLETE != 0
@@ -331,11 +346,21 @@ impl Campaign {
 
     /// Only validated route constants, matched narration topic IDs and observed
     /// numbers are interpolated. Missing evidence remains JSON null on failure.
-    pub(super) fn report(&self) -> String {
+    pub(super) fn report(&self, view: &View<'_>) -> String {
         let Some(plan) = &self.plan else {
             return "null".into();
         };
         let number = |n: Option<u64>| n.map_or_else(|| "null".into(), |value| value.to_string());
+        let pending = if self.evidence.chapter {
+            plan.quests.get(self.evidence.index).map(|&id| {
+                let quest = &view.esm.quests[&id];
+                let active: Vec<_> = quest.objectives.iter().filter(|o| active(view,id,o.index)).map(|o| o.index).collect();
+                let target = self.pilot.goal.filter(|(q,_,_)| *q == id).map_or_else(|| "null".into(), |(_,objective,rid)| {
+                    format!(r#"{{"objective":{objective},"ref_id":{rid}}}"#)
+                });
+                format!(r#"{{"edid":"{}","stage":{},"active_objectives":{active:?},"target":{target}}}"#, plan.route.quests()[self.evidence.index],view.rpg.quest_stage(id))
+            })
+        } else { None }.unwrap_or_else(|| "null".into());
         let ending = match &self.faction_line {
             Some((topic, faction, story)) => format!(
                 r#"{{"battle":"{}","story_state":{story},"topic":"{topic}","faction_frame":{faction},"conclusion_frame":{},"screen_frame":{}}}"#,
@@ -369,7 +394,7 @@ impl Campaign {
             .collect::<Vec<_>>()
             .join(",");
         format!(
-            r#"{{"complete":{},"checkpoint":"{}","quests":[{}],"battle_objectives":[{battle}],"ending":{ending},"town":{town}}}"#,
+            r#"{{"complete":{},"checkpoint":"{}","quests":[{}],"pending":{pending},"battle_objectives":[{battle}],"ending":{ending},"town":{town}}}"#,
             self.evidence.done,
             self.checkpoint(),
             self.checks.join(",")

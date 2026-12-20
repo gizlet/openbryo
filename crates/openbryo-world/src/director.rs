@@ -908,7 +908,7 @@ pub struct ScriptDirector {
     /// Active quest FormIDs whose `QUST::SCRI` `Begin GameMode` runs at 4 Hz.
     active_quest_ids: Vec<u32>,
     /// Actors currently tracked as in-combat to detect `OnStartCombat` / `OnCombatEnd` transitions.
-    in_combat_actors: HashSet<u32>,
+    in_combat_actors: HashMap<u32, (u32, Option<u32>)>,
     /// Internal recursion guard for script-triggered `Activate` / `EnterTrigger` / item lifecycle calls.
     activate_recursion_depth: u8,
     // Diagnostic telemetry
@@ -978,6 +978,7 @@ impl ScriptDirector {
                 return;
             }
             rt.pos = Vec3::from_array(pos);
+            rt.invalidate_observation();
             rt.yaw_rad = yaw_rad;
             rt.update_aabb_public(&scene.actors[i]);
             if is_dead {
@@ -1714,6 +1715,7 @@ impl ScriptDirector {
         player_pos: Vec3,
         hour: f32,
     ) -> DirectorTickOutput {
+        let (opponent, base) = self.in_combat_actors.remove(&actor_ref_id).unwrap_or((0, None));
         let mut out = DirectorTickOutput::default();
         if let Some(sid) = esm.resolve_object_script(actor_base_id) {
             if let Some(sc) = esm.scripts.get(&sid) {
@@ -1731,9 +1733,9 @@ impl ScriptDirector {
                     hour,
                     0.0,
                     Some(BLOCK_ON_COMBAT_END),
-                    Some(PLAYER_REF_ID),
-                    None,
-                    PLAYER_REF_ID,
+                    Some(opponent),
+                    base,
+                    opponent,
                     None,
                 );
                 let rep = ScriptVm::execute_script_record(sc, esm, rpg, ctx);
@@ -3324,25 +3326,32 @@ impl ScriptDirector {
         runtimes: &mut [ActorRuntime],
         out: &mut DirectorTickOutput,
     ) {
-        let mut now_in_combat: HashSet<u32> = HashSet::new();
-        let mut started: Vec<(u32, u32, [f32; 3])> = Vec::new();
-        let mut ended: Vec<(u32, u32)> = Vec::new();
-
+        let mut now_in_combat = HashMap::new();
+        let mut started = Vec::new();
+        let mut ended = Vec::new();
         for (a, rt) in scene.actors.iter().zip(runtimes.iter()) {
-            let active_combat = rt.is_alive_active()
-                && (rt.hostile || matches!(rt.state, ActorAiState::Chase | ActorAiState::Attack));
-            if active_combat {
-                now_in_combat.insert(a.form_id);
-                if !self.in_combat_actors.contains(&a.form_id) {
-                    started.push((a.form_id, a.base_id, rt.pos.to_array()));
+            // A faction can be hostile without the actor having engaged anyone.
+            // Only an acquired opponent gives OnStartCombat a valid event target.
+            let target = rt.combat_target.filter(|&other| rt.is_alive_active()
+                && rt.unconscious_timer <= 0.0 && other != 0 && other != a.form_id);
+            if let Some(opponent) = target {
+                let base = if opponent == PLAYER_REF_ID {
+                    Some(crate::polish::PLAYER_BASE_ID)
+                } else {
+                    scene.actors.iter().find(|a| a.form_id == opponent).map(|a| a.base_id)
+                        .or_else(|| rpg.world_actors.get(opponent).map(|p| p.base_id))
+                        .or_else(|| esm.persistent_actors.get(&opponent).map(|a| a.base_id))
+                };
+                now_in_combat.insert(a.form_id, (opponent, base));
+                if !self.in_combat_actors.contains_key(&a.form_id) {
+                    started.push((a.form_id, a.base_id, rt.pos.to_array(), opponent, base));
                 }
-            } else if self.in_combat_actors.contains(&a.form_id) {
+            } else if self.in_combat_actors.contains_key(&a.form_id) {
                 ended.push((a.form_id, a.base_id));
             }
         }
-        self.in_combat_actors = now_in_combat;
 
-        for (ref_id, base_id, pos) in started {
+        for (ref_id, base_id, pos, opponent, base) in started {
             if let Some(sid) = esm.resolve_object_script(base_id) {
                 if let Some(sc) = esm.scripts.get(&sid) {
                     let ctx = self.build_context(
@@ -3356,9 +3365,9 @@ impl ScriptDirector {
                         hour,
                         0.0,
                         Some(BLOCK_ON_START_COMBAT),
-                        Some(PLAYER_REF_ID),
-                        None,
-                        PLAYER_REF_ID,
+                        Some(opponent),
+                        base,
+                        opponent,
                         None,
                     );
                     let rep = ScriptVm::execute_script_record(sc, esm, rpg, ctx);
@@ -3386,6 +3395,7 @@ impl ScriptDirector {
             );
             out.merge(sub);
         }
+        self.in_combat_actors = now_in_combat;
     }
 
     fn refresh_active_quests(&mut self, esm: &EsmIndex, rpg: &RpgState) {
@@ -3502,7 +3512,7 @@ impl ScriptDirector {
                 && rt.unconscious_timer <= 0.0
                 && matches!(rt.state, ActorAiState::Attack | ActorAiState::Chase)
             {
-                if let Some(target) = rt.combat_target.or(rt.hostile.then_some(PLAYER_REF_ID)) {
+                if let Some(target) = rt.combat_target {
                     combat_refs.push((a.form_id, target));
                     alerted_refs.push(a.form_id);
                 }
@@ -5504,6 +5514,41 @@ mod tests {
                 &mut rpg, &mut radiant, &mut runtimes, Vec3::ZERO, 12.0);
             assert_eq!(rpg.quest_stage(qid), expected);
         }
+
+        // A filtered player combat block must ignore faction hostility and
+        // actual NPC-on-NPC combat. Ending a fight retains the last opponent.
+        let id = 0x0030_0205;
+        let filtered = |kind, target, stage| {
+            let mut script = make_block_script(id, kind, qid, stage);
+            script.refs.push(target);
+            script.bytecode[6..8].copy_from_slice(&11u16.to_le_bytes());
+            script.bytecode.splice(14..14, [1, 0, b'r', 2, 0]);
+            script
+        };
+        scene.actors.push(make_actor(900, 0x0030_0105, "Initiator", Vec3::ZERO));
+        scene.actors.push(make_actor(901, 902, "Opponent", Vec3::X));
+        let mut ai = RadiantAiState::new(&scene, &esm);
+        let mut live = ActorRuntime::from_scene_actors(&scene.actors, &rpg);
+        let mut combat = ScriptDirector::new();
+        let mut state = RpgState::new_game(&esm);
+        let mut run = |esm: &EsmIndex, target: Option<u32>| {
+            live[0].hostile = true;
+            live[0].state = if target.is_some() { ActorAiState::Attack } else { ActorAiState::Idle };
+            live[0].combat_target = target;
+            let mut out = DirectorTickOutput::default();
+            combat.step_combat_lifecycle(12.0, Vec3::ZERO, &scene, esm, &mut state,
+                &mut ai, &mut live, &mut out);
+            (out.blocks_executed, state.quest_stage(qid))
+        };
+        esm.scripts.insert(id, filtered(BLOCK_ON_START_COMBAT, PLAYER_REF_ID, 10));
+        assert_eq!(run(&esm, None), (0, 0));
+        assert_eq!(run(&esm, Some(901)), (0, 0));
+        esm.scripts.insert(id, filtered(BLOCK_ON_COMBAT_END, 902, 20));
+        assert_eq!(run(&esm, None), (1, 20));
+        esm.scripts.insert(id, filtered(BLOCK_ON_START_COMBAT, PLAYER_REF_ID, 30));
+        assert_eq!(run(&esm, Some(PLAYER_REF_ID)), (1, 30));
+        assert_eq!(run(&esm, Some(PLAYER_REF_ID)), (0, 30));
+        scene.actors.clear();
 
         // ScriptEffectStart -> Update -> Finish lifecycle!
         assert_eq!(dir.enqueue_script_effects_for_form(PLAYER_REF_ID, 7, 0x0030_0301, &esm, &mut rpg), 1);

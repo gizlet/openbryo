@@ -3807,16 +3807,11 @@ impl DialogueSession {
                     .then_with(|| a.2.cmp(&b.2))
             });
 
-            let chosen = candidates
-                .iter()
-                .find(|(running, _, _, info)| *running && eval_conditions_with_esm(&info.conditions, &ctx, esm))
-                .or_else(|| {
-                    candidates
-                        .iter()
-                        .find(|(_, _, _, info)| eval_conditions_with_esm(&info.conditions, &ctx, esm))
-                })
-                .or_else(|| candidates.first())
-                .map(|(_, _, _, info)| *info);
+            // Running quests are already sorted first. A named speaker does not
+            // make an unavailable or false condition eligible for a greeting.
+            let chosen = candidates.into_iter()
+                .find(|(_, _, _, info)| eval_conditions_with_esm(&info.conditions, &ctx, esm))
+                .map(|(_, _, _, info)| info);
 
             if let Some(info) = chosen {
                 for (i, r) in info.responses.iter().enumerate() {
@@ -4092,21 +4087,11 @@ impl DialogueSession {
             );
             cond_ctx.speaker_ref_id = self.speaker_ref_id;
 
-            let next_info = follow_ups
-                .iter()
-                .find_map(|&fid| {
-                    let info = db.infos.iter().find(|i| i.form_id == fid)?;
-                    if eval_conditions_with_esm(&info.conditions, &cond_ctx, esm) {
-                        Some(info)
-                    } else {
-                        None
-                    }
-                })
-                .or_else(|| {
-                    follow_ups
-                        .first()
-                        .and_then(|&fid| db.infos.iter().find(|i| i.form_id == fid))
-                });
+            let next_info = follow_ups.iter().find_map(|&fid| {
+                let info = db.infos.iter().find(|i| i.form_id == fid)?;
+                (!(info.is_say_once() && rpg.said_infos.contains(&fid))
+                    && eval_conditions_with_esm(&info.conditions, &cond_ctx, esm)).then_some(info)
+            });
 
             if let Some(info) = next_info {
                 let info_clone = info.clone();
@@ -4151,6 +4136,18 @@ impl DialogueSession {
         let db = esm.dialogue();
         if let Some(idx) = choice.info_idx {
             if let Some(info_ref) = db.infos.get(idx) {
+                // A script can update a quest or inventory while a choice is on
+                // screen. Do not execute a stale option or award its skill XP.
+                let mut ctx = rpg.build_condition_context_for_actor(esm, self.speaker_base_id,
+                    self.speaker_race_id, self.speaker_is_creature, self.cell_form_id);
+                ctx.speaker_ref_id = self.speaker_ref_id;
+                if choice.info_form_id != Some(info_ref.form_id)
+                    || (info_ref.is_say_once() && rpg.said_infos.contains(&info_ref.form_id))
+                    || !eval_conditions_with_esm(&info_ref.conditions, &ctx, esm)
+                {
+                    self.rebuild_choices(esm, rpg);
+                    return DialogueSelectOutcome::default();
+                }
                 let info = info_ref.clone();
                 let mut combined = self.flush_end_scripts(esm, rpg, current_hour);
                 self.visited_dials.insert(choice.dial_id);
@@ -4254,7 +4251,7 @@ impl DialogueSession {
 
         // Helper to resolve the best matching INFO for a topic & current speaker
         let pick_info_for_topic =
-            |dial_id: u32, strict_ctda: bool| -> Option<(usize, u32, String, Option<DialogueSkillCheck>)> {
+            |dial_id: u32| -> Option<(usize, u32, String, Option<DialogueSkillCheck>)> {
                 let topic = db.topics.get(&dial_id)?;
                 if topic.dialogue_type != 0 || topic.form_id < 0x100 {
                     return None;
@@ -4265,7 +4262,8 @@ impl DialogueSession {
                     return None;
                 }
                 let info_list = db.topic_infos.get(&dial_id)?;
-                let mut best: Option<(i32, usize, u32, String, Option<DialogueSkillCheck>)> = None;
+                // INFO order is significant. A later generic reply is often also
+                // the TCFU continuation of an earlier conditional reward.
                 for &idx in info_list {
                     let info = &db.infos[idx];
                     if info.is_say_once() && rpg.said_infos.contains(&info.form_id) {
@@ -4275,11 +4273,8 @@ impl DialogueSession {
                         if spk != self.speaker_base_id {
                             continue;
                         }
-                    } else if !strict_ctda {
-                        continue;
                     }
-                    let ok = eval_conditions_with_esm(&info.conditions, &ctx, esm);
-                    if strict_ctda && !ok {
+                    if !eval_conditions_with_esm(&info.conditions, &ctx, esm) {
                         continue;
                     }
                     let prompt = info
@@ -4312,22 +4307,9 @@ impl DialogueSession {
                     } else {
                         prompt
                     };
-                    let mut score = if ok { 100 } else { 0 };
-                    if let Some(cond) = extract_skill_check(&info.conditions) {
-                        let cur = rpg.actor_value(cond.av_index).unwrap_or(15);
-                        let player_passes = cur >= cond.threshold;
-                        if cond.is_pass_branch == player_passes {
-                            score += 45;
-                        } else {
-                            score -= 35;
-                        }
-                    }
-                    score -= (info.conditions.len() as i32) * 3;
-                    if best.as_ref().map(|(bs, _, _, _, _)| score > *bs).unwrap_or(true) {
-                        best = Some((score, idx, info.form_id, prompt, sc));
-                    }
+                    return Some((idx, info.form_id, prompt, sc));
                 }
-                best.map(|(_, idx, fid, p, sc)| (idx, fid, p, sc))
+                None
             };
 
         // 3. Linked follow-up topics (`TCLT`) from the current response first!
@@ -4335,8 +4317,7 @@ impl DialogueSession {
         //    present ONLY those authentic linked choices (exact Bethesda behavior!).
         if !self.current_linked.is_empty() {
             for &dial_id in &self.current_linked {
-                if let Some((info_idx, info_fid, prompt, sc)) = pick_info_for_topic(dial_id, true)
-                    .or_else(|| pick_info_for_topic(dial_id, false))
+                if let Some((info_idx, info_fid, prompt, sc)) = pick_info_for_topic(dial_id)
                 {
                     let key = prompt.to_ascii_lowercase();
                     if seen_prompts.insert(key) {
@@ -4409,7 +4390,7 @@ impl DialogueSession {
                 if choices.len() >= 5 {
                     break;
                 }
-                if let Some((info_idx, info_fid, prompt, sc)) = pick_info_for_topic(dial_id, true) {
+                if let Some((info_idx, info_fid, prompt, sc)) = pick_info_for_topic(dial_id) {
                     let key = prompt.to_ascii_lowercase();
                     if seen_prompts.insert(key) {
                         if let Some(s) = sc {
@@ -4435,6 +4416,9 @@ impl DialogueSession {
             for &idx in indices {
                 let info = &db.infos[idx];
                 if info.is_say_once() && rpg.said_infos.contains(&info.form_id) {
+                    continue;
+                }
+                if !eval_conditions_with_esm(&info.conditions, &ctx, esm) {
                     continue;
                 }
                 let Some(cond) = extract_skill_check(&info.conditions) else {
@@ -5125,6 +5109,11 @@ impl ActorRuntime {
         self.observation.is_some()
     }
 
+    /// A cached perception sample is valid only for the previous observer and target poses.
+    pub fn invalidate_observation(&mut self) {
+        self.observation = None;
+    }
+
     pub fn is_alive_active(&self) -> bool {
         !matches!(self.state, ActorAiState::Dead | ActorAiState::Inactive) && self.hp > 0.0
     }
@@ -5660,6 +5649,9 @@ struct Combatant {
     yaw: f32,
     active: bool,
     target: Option<u32>,
+    /// An explicit order or direct retaliation can recruit allies. A temporary
+    /// target copied from another helper must not create a self-sustaining alarm.
+    direct_target: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -5721,6 +5713,7 @@ pub fn step_actors_ai_rpg(
         active: rt.is_alive_active() && rt.unconscious_timer <= 0.0
             && !rpg.companions.get(actor.form_id).is_some_and(|c| c.is_unconscious()),
         target: rt.combat_target,
+        direct_target: !rt.automatic_target || rt.last_target != rt.combat_target,
     }).collect();
     let n = snap.len();
     let by_ref: HashMap<_, _> = snap.iter().enumerate().map(|(i, s)| (s.id, i)).collect();
@@ -5820,6 +5813,10 @@ pub fn step_actors_ai_rpg(
                 if let Some(enemy) = ally.target {
                     if k != i && ally.active && ally.pos.sub(rt.pos).length_sq() <= detect_max * detect_max
                         && env.assists(i, k)
+                        // Only an independent reason to fight may propagate. Two
+                        // helpers otherwise keep renewing each other's temporary
+                        // player target after the original opponent is gone.
+                        && (enemy != PLAYER_REF_ID || ally.direct_target || env.attacks_player(k))
                     {
                         assisted.insert(enemy);
                     }
@@ -6857,6 +6854,78 @@ mod tests {
     use super::*;
 
     #[test]
+    fn named_speaker_cannot_offer_or_accept_a_gated_linked_topic_early() {
+        use openbryo_formats::esm::{Condition, DialogueDatabase, DialogueTopic, CTDA_GET_OBJECTIVE_DISPLAYED};
+        let mut db = DialogueDatabase::default();
+        let speaker = 41;
+        for (id, name) in [(700, "GREETING"), (701, "Request")] {
+            db.topics.insert(id, DialogueTopic {
+                form_id: id, edid: name.into(), full_name: name.into(), dialogue_type: 0, flags: 0,
+            });
+        }
+        let gate = Condition {
+            operator: 0, comp_val: 1.0, func_id: CTDA_GET_OBJECTIVE_DISPLAYED,
+            param1: 777, param2: 10, run_on: 0, reference: 0,
+        };
+        let mut greeting = DialogueInfo {
+            form_id: 710, dial_id: 700, quest_id: 0, flags: 0, prev_info_id: None,
+            prompt_override: None, responses: vec!["Welcome".into()], response_numbers: vec![1],
+            response_sound_id: None, conditions: vec![], linked_topics: vec![701],
+            follow_up_infos: vec![], add_topics: vec![], speaker_id: Some(speaker),
+            result_scripts: vec![], end_scripts: vec![],
+        };
+        db.infos.push(greeting.clone());
+        greeting.dial_id = 701;
+        greeting.form_id = 711;
+        greeting.conditions.push(gate);
+        greeting.linked_topics.clear();
+        greeting.follow_up_infos.push(712);
+        db.infos.push(greeting.clone());
+        greeting.form_id = 712;
+        greeting.conditions.clear();
+        greeting.follow_up_infos.clear();
+        db.infos.push(greeting);
+        db.speaker_infos.insert(speaker, vec![0, 1, 2]);
+        db.topic_infos.insert(700, vec![0]);
+        db.topic_infos.insert(701, vec![1, 2]);
+        let esm = EsmIndex::from_parts(
+            Default::default(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(),
+            HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(),
+            HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(),
+            HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(),
+            HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(),
+            vec![], vec![], HashMap::new(), None, Some(db),
+        );
+        let mut rpg = RpgState::default();
+        let mut dlg = DialogueSession::start(&esm, &rpg, speaker, "Test", None, false, None);
+        assert_eq!(dlg.current_info_id, Some(710));
+        let available = |s: &DialogueSession| s.choices.iter().position(|c| c.info_form_id == Some(711));
+        assert_eq!(available(&dlg), None);
+        assert_eq!(dlg.choices[0].info_form_id, Some(712));
+        rpg.displayed_objectives.insert((777, 10));
+        dlg.rebuild_choices(&esm, &rpg);
+        dlg.selected = available(&dlg).expect("visible after the objective starts");
+        rpg.displayed_objectives.clear();
+        dlg.choose_selected_with_scripts(&esm, &mut rpg, 8.0);
+        assert_eq!(dlg.current_info_id, Some(710));
+        assert_eq!(available(&dlg), None);
+        assert!(!dlg.visited_dials.contains(&701));
+        let mut enabled = dlg.clone();
+        let mut eligible = rpg.clone();
+        eligible.displayed_objectives.insert((777, 10));
+        enabled.rebuild_choices(&esm, &eligible);
+        enabled.choose_selected_with_scripts(&esm, &mut eligible, 8.0);
+        assert_eq!(enabled.current_info_id, Some(711));
+        enabled.choose_selected_with_scripts(&esm, &mut eligible, 8.0);
+        assert_eq!(enabled.current_info_id, Some(712));
+        dlg.current_linked.clear();
+        dlg.current_follow_ups.push(711);
+        dlg.rebuild_choices(&esm, &rpg);
+        assert!(dlg.choose_selected_with_scripts(&esm, &mut rpg, 8.0).closed);
+        assert_eq!(dlg.current_info_id, Some(710));
+    }
+
+    #[test]
     fn fnv_dt_damage_formula_respects_floor_and_headshot_multiplier() {
         // Normal hit: 16 dmg vs 6 DT = 10
         assert!((compute_damage(16.0, 6.0, false) - 10.0).abs() < 1e-4);
@@ -7812,6 +7881,39 @@ mod tests {
         }
         assert_eq!(rts[0].last_known_pos, Vec3::ZERO);
         assert_eq!(rts[0].combat_target, None);
+    }
+
+    #[test]
+    fn helpers_do_not_relay_an_inherited_player_target_forever() {
+        // A and C share no allegiance. B belongs to both of their groups.
+        let esm = ts::esm_with(vec![
+            ts::npc(1, &[101], 0, false, None),
+            ts::npc(2, &[101, 102], 0, false, None),
+            ts::npc(3, &[102], 0, false, None),
+        ]);
+        let actors: Vec<_> = (1..=3).map(|id| {
+            ts::actor(id, Vec3::X.scale(id as f32 * 90.0), None)
+        }).collect();
+        let mut rpg = RpgState::default();
+        let mut rts = ActorRuntime::from_scene_actors(&actors, &rpg);
+        let mut tick = |rts: &mut [ActorRuntime]| {
+            step_actors_ai_rpg(
+                1.0 / 30.0, Vec3::Y.scale(550.0), 0.0, &actors, rts,
+                &SpatialCollider::default(), true, Some(&esm), &mut rpg,
+            );
+        };
+        rts[2].combat_target = Some(PLAYER_REF_ID);
+        for _ in 0..3 { tick(&mut rts); }
+        assert_eq!(rts[1].combat_target, Some(PLAYER_REF_ID), "B helps C");
+        assert_eq!(rts[0].combat_target, None, "A is not C's ally");
+        rts[2].state = ActorAiState::Dead;
+        tick(&mut rts);
+        assert_eq!(rts[1].combat_target, None);
+        assert!(!rts[0].hostile && !rts[1].hostile);
+        // A still responds to a direct attack or order given to B.
+        rts[1].combat_target = Some(PLAYER_REF_ID);
+        tick(&mut rts);
+        assert_eq!(rts[0].combat_target, Some(PLAYER_REF_ID));
     }
 
     #[test]

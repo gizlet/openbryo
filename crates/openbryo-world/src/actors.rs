@@ -1,6 +1,7 @@
 //! Character (`ACHR`/`NPC_`) and Creature (`ACRE`/`CREA`) assembly with CPU skeleton skinning.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use openbryo_formats::bsa::Vfs;
 use openbryo_formats::esm::{
@@ -1124,10 +1125,20 @@ fn creature_kf_matches_kind(low: &str, kind: ActorAnimKind) -> bool {
     }
 }
 
+/// Shared source for one animation. A pack may keep only the indexed file
+/// range until the first attempted sample, while raw clips are already decoded.
+pub trait ClipSource: Send + Sync {
+    fn clip(&self) -> Option<&KfClip>;
+}
+
+impl ClipSource for KfClip {
+    fn clip(&self) -> Option<&KfClip> { Some(self) }
+}
+
 /// Runtime `.kf` clip cache backed by either pre-baked `.obanim` clips or raw VFS `.kf` files.
 #[derive(Default)]
 pub struct AnimLibrary {
-    clips: HashMap<String, Option<KfClip>>,
+    clips: HashMap<String, Option<Arc<dyn ClipSource>>>,
 }
 
 impl AnimLibrary {
@@ -1136,7 +1147,11 @@ impl AnimLibrary {
     }
 
     pub fn insert_prebaked(&mut self, vfs_path: String, clip: KfClip) {
-        self.clips.insert(normalize_vfs_path(&vfs_path), Some(clip));
+        self.insert_source(vfs_path, Arc::new(clip));
+    }
+
+    pub fn insert_source(&mut self, path: String, clip: Arc<dyn ClipSource>) {
+        self.clips.insert(normalize_vfs_path(&path), Some(clip));
     }
 
     pub fn clip_count(&self) -> usize {
@@ -1144,7 +1159,7 @@ impl AnimLibrary {
     }
 
     pub fn peek_by_key(&self, key: &str) -> Option<&KfClip> {
-        self.clips.get(key).and_then(|o| o.as_ref())
+        self.clips.get(key)?.as_ref()?.clip()
     }
 
     /// Look up or lazily load a `.kf` clip by exact VFS path. Returns normalized key if loaded.
@@ -1152,9 +1167,9 @@ impl AnimLibrary {
         let key = normalize_vfs_path(vfs_path);
         if !self.clips.contains_key(&key) {
             let loaded = vfs.read(&key).ok().and_then(|bytes| parse_kf(&bytes).ok());
-            self.clips.insert(key.clone(), loaded);
+            self.clips.insert(key.clone(), loaded.map(|clip| Arc::new(clip) as Arc<dyn ClipSource>));
         }
-        if self.clips.get(&key).and_then(|o| o.as_ref()).is_some() {
+        if self.peek_by_key(&key).is_some() {
             Some(key)
         } else {
             None
@@ -1163,7 +1178,7 @@ impl AnimLibrary {
 
     pub fn get_by_key(&mut self, vfs_path: &str, vfs: &Vfs) -> Option<&KfClip> {
         let key = self.ensure_key(vfs_path, vfs)?;
-        self.clips.get(&key).and_then(|o| o.as_ref())
+        self.peek_by_key(&key)
     }
 
     /// Resolve and cache the best matching `.kf` clip key for `actor` and `kind`, consulting
@@ -1230,8 +1245,8 @@ impl AnimLibrary {
                 if let Some(found) = self
                     .clips
                     .iter()
-                    .find(|(k, v)| v.is_some() && k.starts_with(&dir) && creature_kf_matches_kind(&k[dir.len()..], kind))
-                    .map(|(k, _)| k.clone())
+                    .filter(|(k, v)| v.is_some() && k.starts_with(&dir) && creature_kf_matches_kind(&k[dir.len()..], kind))
+                    .map(|(k, _)| k).min().cloned()
                 {
                     return Some(found);
                 }
@@ -1253,7 +1268,7 @@ impl AnimLibrary {
         vfs: &Vfs,
     ) -> Option<&KfClip> {
         let key = self.resolve_for_actor_key(actor, kind, None, vfs)?;
-        self.clips.get(&key).and_then(|o| o.as_ref())
+        self.peek_by_key(&key)
     }
 }
 

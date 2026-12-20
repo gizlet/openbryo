@@ -100,6 +100,9 @@ pub(super) fn objective(v: &View<'_>) -> Option<Goal> {
         if active(40) || active(60) {
             return actor(20).map(Goal::Actor);
         }
+        if active(70) {
+            return super::campaign::travel_goal(v, q, 70);
+        }
         if active(50) {
             if let Some((_, rt)) = s
                 .actors

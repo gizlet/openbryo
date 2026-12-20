@@ -3,6 +3,8 @@
 //! `Look`/`StopLook` continuous gaze tracking, `evp`/`AddScriptPackage` overrides, and ambient
 //! `HELLO` voice barks.
 
+mod detour;
+
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -353,6 +355,7 @@ struct RadiantActorState {
     active_pack_type: u8,
     path: Vec<Vec3>,
     path_idx: usize,
+    detour_len: usize,
     goal_pos: Option<Vec3>,
     repath_timer: f32,
     pause_timer: f32,
@@ -390,6 +393,7 @@ impl RadiantActorState {
             active_pack_type: PACK_TYPE_SANDBOX,
             path: Vec::new(),
             path_idx: 0,
+            detour_len: 0,
             goal_pos: None,
             repath_timer: 0.0,
             pause_timer: stagger,
@@ -459,6 +463,7 @@ impl RadiantActorState {
     fn clear_path(&mut self) {
         self.path.clear();
         self.path_idx = 0;
+        self.detour_len = 0;
         self.goal_pos = None;
         self.stuck_timer = 0.0;
     }
@@ -1811,14 +1816,21 @@ impl RadiantAiState {
             .goal_pos
             .map(|g| horiz_dist(g, goal) > 48.0)
             .unwrap_or(true);
-        if !goal_changed && st.path_idx < st.path.len() && st.repath_timer > 0.0 {
+        if !goal_changed && st.path_idx < st.path.len()
+            && (st.repath_timer > 0.0 || st.path_idx < st.detour_len)
+        {
             return;
         }
 
         st.goal_pos = Some(goal);
         st.repath_timer = 1.25;
-        st.stuck_timer = 0.0;
-        st.last_progress_pos = start;
+        st.detour_len = 0;
+        // The periodic refresh interval is shorter than the stall timeout. A
+        // refresh of the same goal is not evidence that the actor has moved.
+        if goal_changed {
+            st.stuck_timer = 0.0;
+            st.last_progress_pos = start;
+        }
 
         // A failed A* query on an existing mesh means disconnected or blocked.
         st.path = if self.navmesh.is_empty() {
@@ -1839,7 +1851,9 @@ impl RadiantAiState {
         collider: &SpatialCollider,
     ) {
         let st = &mut self.actors[actor_idx];
-        while st.path_idx < st.path.len() && horiz_dist(rt.pos, st.path[st.path_idx]) <= 24.0 {
+        while st.path_idx < st.path.len() {
+            let tolerance = if st.path_idx < st.detour_len { 2.0 } else { 24.0 };
+            if horiz_dist(rt.pos, st.path[st.path_idx]) > tolerance { break; }
             st.path_idx += 1;
         }
         if st.path_idx >= st.path.len() {
@@ -1894,16 +1908,28 @@ impl RadiantAiState {
         };
         rt.update_aabb_public(actor);
 
-        // Stuck detection: if an NPC can't make >= 12u progress in 1.8s, pause and re-pick cleanly.
+        // The NAVM funnel models a point. If a capsule cannot round a corner,
+        // seek a short walkable detour, keeping the original goal and speed.
         if horiz_dist(rt.pos, st.last_progress_pos) >= 12.0 {
             st.last_progress_pos = rt.pos;
             st.stuck_timer = 0.0;
         } else {
             st.stuck_timer += dt;
             if st.stuck_timer > 1.8 {
-                st.clear_path();
-                st.pause_timer = 2.0;
-                rt.state = ActorAiState::Idle;
+                if let Some((mut local, skip)) = detour::around(
+                    rt.pos, &st.path[st.path_idx..], cap_r, cap_h, &self.navmesh, collider,
+                ) {
+                    st.detour_len = local.len();
+                    local.extend_from_slice(&st.path[st.path_idx + skip..]);
+                    st.path = local;
+                    st.path_idx = 0;
+                    st.stuck_timer = 0.0;
+                    st.last_progress_pos = rt.pos;
+                } else {
+                    st.clear_path();
+                    st.pause_timer = 2.0;
+                    rt.state = ActorAiState::Idle;
+                }
             }
         }
     }
@@ -2349,6 +2375,39 @@ mod tests {
     }
 
     #[test]
+    fn save_during_travel_captures_partial_moves_without_changing_the_live_registry() {
+        use crate::save::SaveData;
+        use openbryo_formats::esm::{DoorOwner, PersistentActorMeta};
+        let mut esm = crate::portal::make_two_interior_esm();
+        for (owner, cell, x) in [
+            (DoorOwner::Interior { cell_idx: 0 }, esm.interior_cells[0].form_id, 100.0),
+            (DoorOwner::World { world_idx: 0 }, esm.worlds[0].cells[0].form_id, -72000.0),
+        ] {
+            let pos = Vec3::new(x, 20.0, 0.0);
+            let actor = make_test_actor(221, 222, "Walker", "Walker", pos);
+            esm.persistent_actors.insert(221, PersistentActorMeta {
+                ref_id: 221, base_id: 222, is_creature: false, edid: actor.edid.clone(),
+                home_owner: owner, home_pos: pos.to_array(), home_rot_z: 0.0,
+            });
+            let mut scene = make_test_scene("local", vec![actor], vec![]);
+            scene.cell_form_id = Some(cell);
+            scene.is_interior = matches!(owner, DoorOwner::Interior { .. });
+            let rpg = RpgState::default();
+            let mut live = ActorRuntime::from_scene_actors(&scene.actors, &rpg);
+            live[0].pos.y += 37.5;
+            live[0].yaw_rad = 0.75;
+            live[0].hp = 68.0;
+            let saved = SaveData::from_runtime("local", "", [0.0; 3], 0.0, 0.0, true, 9.0, &rpg)
+                .with_live_actors(&scene, &live, &esm);
+            assert!(rpg.world_actors.is_empty());
+            let loaded = SaveData::from_json(&saved.to_json()).unwrap().into_rpg_state(&esm);
+            let snapshot = loaded.world_actors.get(221).unwrap();
+            assert_eq!(snapshot.pos, live[0].pos.to_array());
+            assert_eq!((snapshot.yaw_rad, snapshot.hp, snapshot.cell_id), (0.75, 68.0, cell));
+        }
+    }
+
+    #[test]
     fn script_moves_unloaded_actor_and_waits_for_enable_before_adding_live_slot() {
         use crate::director::ScriptDirector;
         use crate::portal::{materialize_script_arrivals, ActorTemplateCache};
@@ -2439,6 +2498,40 @@ mod tests {
         assert_eq!(scene.actors[0].transform.translation.y, 10.0);
         assert_eq!(scene.actors[1].transform.translation.y, 20.0);
         assert_eq!(reconcile_scene_actors(&mut scene, &esm, &rpg, &mut templates, None, build), (0, 0));
+    }
+
+    #[test]
+    fn walkers_detour_around_live_obstacles_without_passing_through_closed_walls() {
+        let start = Vec3::new(180.0, 400.0, 0.0);
+        let goal = Vec3::new(660.0, 400.0, 0.0);
+        for (bottom, top, sealed) in [(300.0, 500.0, false), (-100.0, 900.0, true)] {
+            let actor = make_test_actor(51, 52, "Walker", "Walker", start);
+            let mut scene = make_test_scene("room", vec![actor], vec![]);
+            let wall = |y, z| Vec3::new(380.0, y, z);
+            scene.collider.add_triangle(wall(bottom, 0.0), wall(top, 0.0), wall(top, 200.0));
+            scene.collider.add_triangle(wall(bottom, 0.0), wall(top, 200.0), wall(bottom, 200.0));
+            let mut ai = RadiantAiState::new_with_portal_graph(&scene, None);
+            let mut live = ActorRuntime::from_scene_actors(&scene.actors, &RpgState::default());
+            let mut detoured = false;
+            let mut arrived = false;
+            for _ in 0..450 {
+                let prev = live[0].pos;
+                arrived = ai.step_travel_or_escort(
+                    0, 1.0/30.0, goal, false, start, 120.0, 36.0,
+                    &scene.actors[0], &mut live[0], &scene.collider,
+                );
+                let p = live[0].pos;
+                assert!(horiz_dist(prev, p) <= 4.01, "teleported {prev:?} -> {p:?}");
+                assert!((p.x - 380.0).abs() >= 21.9 || p.y < bottom || p.y > top);
+                detoured |= ai.actors[0].detour_len > 0;
+                if arrived {break;}
+            }
+            if sealed {
+                assert!(!arrived && live[0].pos.x < 380.0);
+            } else {
+                assert!(detoured && arrived, "did not get around the obstacle at {:?}", live[0].pos);
+            }
+        }
     }
 
     #[test]
