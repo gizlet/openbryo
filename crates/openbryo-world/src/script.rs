@@ -904,7 +904,7 @@ pub struct ScriptExecReport {
     pub music_requests: Vec<(u32, String)>,
     pub messages: Vec<String>,
     pub warning_messages: Vec<String>,
-    /// Message and calling reference. The director routes terminal replies to the same placement.
+    /// Message and calling reference. Only that placement or quest can consume the reply.
     pub queued_messages: Vec<(u32, u32)>,
     /// Every ForceTerminalBack leaves one page. Calls can be repeated in one script.
     pub terminal_back_steps: usize,
