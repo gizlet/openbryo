@@ -2239,7 +2239,7 @@ mod tests {
         use crate::portal::{reconcile_scene_actors, ActorTemplateCache};
         use crate::terrain::TerrainHeightMap;
         use openbryo_formats::esm::{DoorOwner, PersistentActorMeta};
-        let mut esm = crate::portal::tests::make_two_interior_esm();
+        let mut esm = crate::portal::make_two_interior_esm();
         let mut rpg = RpgState::default();
         let mut scene = make_test_scene("outside", vec![], vec![]);
         scene.is_interior = false;
@@ -2268,7 +2268,7 @@ mod tests {
 
     #[test]
     fn travel_near_current_location_stays_at_the_package_start_position() {
-        let mut esm = crate::portal::tests::make_two_interior_esm();
+        let mut esm = crate::portal::make_two_interior_esm();
         let mut scene = make_test_scene("room", vec![], vec![]);
         let origin = Vec3::new(100.0, 100.0, 0.0);
         scene.actors.push(make_test_actor(51, 52, "Guard", "Guard", origin));
