@@ -321,6 +321,8 @@ def main() -> int:
             # after opening its manifest and running the synthetic checks.
             if suite == 'm7' and manifest.is_file() and not (data / fields['source_plugin']).is_file():
                 marker = f"[PASS] Packed schema v{fields['version']} opened cleanly"
+            if suite == 'm9b' and manifest.is_file():
+                marker = 'Milestone M9b packed checks PASSED'
             def verify_component(text):
                 require(marker in text, f'missing completion marker {marker}')
                 if suite == 'm7':
