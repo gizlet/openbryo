@@ -3567,7 +3567,7 @@ fn eval_condition_inner(
         CTDA_GET_FRIEND_HIT => activity?.friend_hits as f32,
         CTDA_IS_COMBAT_TARGET => flag(cond.param1 != 0 && subj_state?.combat_target == cond.param1),
         CTDA_GET_CURRENT_AI_PROCEDURE => subj_state?.ai_procedure(
-            ctx.talking_refs.contains(&subj_ref) || ctx.world.talking.contains(&subj_ref),
+            ctx.talking_refs.is_talking(subj_ref) || ctx.world.talking.is_talking(subj_ref),
             activity,
         )? as f32,
         CTDA_IS_IDLE_PLAYING => flag(activity?.idle_playing),
@@ -4269,7 +4269,7 @@ fn eval_condition_inner(
             if installed { 1.0 } else { 0.0 }
         }
         CTDA_IS_TALKING => {
-            if ctx.talking_refs.contains(&subj_ref) {
+            if ctx.talking_refs.is_talking(subj_ref) {
                 1.0
             } else {
                 0.0
@@ -4296,7 +4296,8 @@ fn eval_condition_inner(
                 .talking_refs
                 .iter()
                 .any(|&r| ctx.script_locals.get(&(r, 0xFF2A)).is_some_and(|&v| v as u32 == subj_ref));
-            flag(idx.talking_activators.contains_key(&subj_base) || proxy)
+            flag(idx.talking_activators.contains_key(&subj_base) || proxy
+                || ctx.talking_refs.proxy_speech.is_some_and(|(_, actor)| actor == subj_ref))
         }
         CTDA_GET_HAS_NOTE => {
             if ctx.player_notes.contains(&cond.param1) {
@@ -7990,6 +7991,9 @@ impl EsmIndex {
     /// Resolve the `VTYP` Voice Type EDID (e.g. `"MaleUniqueDocMitchell"`, `"RobotVictor"`)
     /// for an `NPC_` or `CREA` base FormID, following up to 3 `TPLT` template hops.
     pub fn resolve_actor_voice_type(&self, base_id: u32, is_creature: bool) -> Option<&str> {
+        if let Some(tact) = self.talking_activators.get(&base_id) {
+            return self.voice_types.get(&tact.voice_type_id?).map(String::as_str);
+        }
         let mut cur = base_id;
         for _ in 0..4 {
             if is_creature {

@@ -2358,19 +2358,22 @@ pub(crate) fn try_build_activator(
     aabb: Aabb,
 ) -> Option<ActivatorInstance> {
     let base = esm.base_objects.get(&refr.base_id)?;
-    let is_radio = base.is_radio_object();
-    if &base.sig != b"ACTI" && !is_radio {
+    // TACT includes intercoms and PA speakers. Even an unnamed device may be
+    // activated by a script and needs its reference, base and world position.
+    let talking = &base.sig == b"TACT";
+    if &base.sig != b"ACTI" && !talking {
         return None;
     }
+    let is_radio = base.is_radio_object();
     let name = base.full_name.trim();
-    if name.is_empty() && !is_radio {
+    if name.is_empty() && !is_radio && !talking {
         return None;
     }
     // Trigger volumes have primitive bounds and trigger events, not a name convention.
     if try_extract_trigger_volume(esm, refr).is_some() {
         return None;
     }
-    let display = if name.is_empty() { "Radio" } else { name };
+    let display = if name.is_empty() && is_radio { "Radio" } else { name };
     Some(ActivatorInstance {
         form_id: refr.form_id,
         base_id: refr.base_id,

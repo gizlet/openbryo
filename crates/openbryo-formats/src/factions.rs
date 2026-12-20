@@ -29,13 +29,22 @@ pub const REACTION_FRIEND: u8 = 3;
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SceneActivity {
     pub speakers: HashSet<u32>,
+    /// (placed talking activator, actor reference) while a proxy dialogue is open.
+    pub proxy_speech: Option<(u32, u32)>,
     /// Shared across dialogue candidates. None until the director samples the scene.
     pub frame: Option<std::sync::Arc<ConditionFrame>>,
 }
 
 impl FromIterator<u32> for SceneActivity {
     fn from_iter<I: IntoIterator<Item = u32>>(iter: I) -> Self {
-        Self { speakers: iter.into_iter().collect(), frame: None }
+        Self { speakers: iter.into_iter().collect(), ..Default::default() }
+    }
+}
+
+impl SceneActivity {
+    pub fn is_talking(&self, reference: u32) -> bool {
+        self.speakers.contains(&reference)
+            || self.proxy_speech.is_some_and(|(device, actor)| device == reference || actor == reference)
     }
 }
 

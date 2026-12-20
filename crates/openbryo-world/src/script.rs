@@ -2864,7 +2864,7 @@ fn exec_builtin_call(
         }
         FN_GET_CURRENT_AI_PROCEDURE => {
             let talking = ctx.talking_refs.contains(&effective_target)
-                || rpg.world_snapshot.talking.contains(&effective_target);
+                || rpg.world_snapshot.talking.is_talking(effective_target);
             state.and_then(|s| s.ai_procedure(talking, activity)).map_or(f64::NAN, f64::from)
         }
         FN_PLAY_IDLE => {
@@ -3037,7 +3037,7 @@ fn exec_builtin_call(
             0.0
         }
         FN_IS_TALKING => {
-            if ctx.talking_refs.contains(&effective_target) {
+            if ctx.talking_refs.contains(&effective_target) || rpg.world_snapshot.talking.is_talking(effective_target) {
                 1.0
             } else {
                 0.0
@@ -4676,8 +4676,8 @@ fn exec_builtin_call(
             0.0
         }
         FN_SET_TALKING_ACTIVATOR_ACTOR => {
-            let aid = args.first().map(|a| a.as_u32()).unwrap_or(0);
-            rpg.script_locals.insert((effective_target, 0xFF2A), aid as f32);
+            let actor = args.first().map(|a| a.as_u32()).unwrap_or(0);
+            rpg.set_talking_activator_actor(effective_target, actor);
             0.0
         }
         FN_SET_IN_CHARGEN => {
