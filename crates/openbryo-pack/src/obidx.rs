@@ -1848,6 +1848,12 @@ pub fn encode_esm_index(esm: &EsmIndex) -> Vec<u8> {
     //     `ACHR::XMRC` merchant chests.
     write_m12_extension(&mut w, esm);
 
+    // Preserve both known values of RACE child status. Absent means unknown.
+    w.write_u32(esm.race_is_child.len() as u32);
+    for id in sorted_keys(&esm.race_is_child) {
+        w.write_u32(id);
+        w.write_u8(u8::from(esm.race_is_child[&id]));
+    }
     w.into_bytes()
 }
 
@@ -5188,7 +5194,7 @@ pub fn decode_esm_index(bytes: &[u8], fallback_esm_path: PathBuf) -> Result<EsmI
         merchant_containers = ext.merchant_containers;
     }
 
-    Ok(EsmIndex::from_parts(
+    let mut esm = EsmIndex::from_parts(
         fallback_esm_path,
         base_objects,
         sounds,
@@ -5294,7 +5300,21 @@ pub fn decode_esm_index(bytes: &[u8], fallback_esm_path: PathBuf) -> Result<EsmI
     .with_acoustic_spaces(acoustic_spaces)
     .with_anim_objects(anim_objects)
     .with_ingredients(ingredients)
-    .with_merchant_containers(merchant_containers))
+    .with_merchant_containers(merchant_containers);
+    if version >= 33 {
+        let count = r.read_u32()? as usize;
+        if count > r.remaining() / 5 {
+            return Err(FormatError::InvalidData("truncated RACE flags".into()));
+        }
+        for _ in 0..count {
+            let id = r.read_u32()?;
+            let child = r.read_u8()?;
+            if child > 1 || esm.race_is_child.insert(id, child != 0).is_some() {
+                return Err(FormatError::InvalidData("invalid RACE flags".into()));
+            }
+        }
+    }
+    Ok(esm)
 }
 
 const FACEGEN_QUANT_SCALE: f32 = 1024.0;
@@ -7489,6 +7509,7 @@ mod tests {
             },
         );
         esm.merchant_containers.insert(0x0010_DD03, (0x0010_DD04, 0x0010_DD05));
+        esm.race_is_child.extend([(203, true), (204, false)]);
 
         let bytes = encode_esm_index(&esm);
         assert!(PACK_SCHEMA_VERSION >= 32);
@@ -7498,6 +7519,8 @@ mod tests {
         assert_eq!(s.special, [6, 5, 4, 3, 7, 5, 8]);
         assert_eq!(s.skills[1], 64);
         assert_eq!((s.barter_gold, s.karma, s.confidence, s.assistance), (300, -500.0, 3, 2));
+        assert_eq!(dec.race_is_child, esm.race_is_child);
+        assert!(decode_esm_index(&bytes[..bytes.len() - 1], PathBuf::new()).is_err());
         assert_eq!(dec.weapons[&0x0010_DD02].combat, combat);
         assert_eq!(dec.weapons[&0x0010_DD02].combat.projectile_count, 7);
         assert_eq!(dec.merchant_containers.get(&0x0010_DD03), Some(&(0x0010_DD04, 0x0010_DD05)));

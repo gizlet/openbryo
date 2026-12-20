@@ -303,7 +303,7 @@ pub fn run_test_phase_b(
         let dir = c.sub(eye).normalize_or_z();
         match fire_hitscan_shot_ex(eye, dir, 25.0, 500.0, false, &gs_scene, &mut gs_runtimes, &mut rpg) {
             ShotOutcome::Bottle { bottle_ref_id, .. } => {
-                let base = b.scripted_base(esm).ok_or("Missing scripted target base form")?;
+                let base = b.script_base(esm).ok_or("Missing scripted target base form")?;
                 let out = director.on_hit(bottle_ref_id, base, openbryo_world::script::PLAYER_REF_ID,
                     weapon, &gs_scene, esm, &mut rpg, &mut radiant, &mut gs_runtimes, eye, 12.0);
                 if bottle_ref_id != b.form_id || out.blocks_executed == 0 {

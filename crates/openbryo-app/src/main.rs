@@ -9630,6 +9630,7 @@ fn main() {
                 active_radio_station_id,
             } = active_world.as_mut().unwrap();
 
+        director.first_person = Some(!*third_person);
         // Smooth scene cross-fade countdown
         if scene_fade_timer > 0.0 {
             scene_fade_timer = (scene_fade_timer - dt).max(0.0);
@@ -12405,6 +12406,7 @@ fn main() {
                     let (ev, done) =
                         session.step_execution(dt, &esm, scene, runtimes, &mut rpg);
                     if let Some(shot) = ev {
+                        director.set_vats_shot(&mut rpg, Some(&shot), runtimes, player.foot_pos);
                         let (pfx, edid) = rpg
                             .equipped_weapon
                             .and_then(|id| esm.weapons.get(&id))
@@ -12521,11 +12523,12 @@ fn main() {
                                 trigger_autosave = true;
                             }
                             if let Some(act) = scene.actors.get(shot.actor_idx) {
-                                let _ = director.on_hit(
+                                let _ = director.on_hit_with_limb(
                                     act.form_id,
                                     act.base_id,
                                     openbryo_world::script::PLAYER_REF_ID,
                                     rpg.equipped_weapon,
+                                    Some(shot.part.to_limb()),
                                     scene,
                                     &esm,
                                     &mut rpg,
@@ -12577,6 +12580,7 @@ fn main() {
                         }
                     }
                     if done {
+                        director.set_vats_shot(&mut rpg, None, runtimes, player.foot_pos);
                         close_overlay = true;
                     }
                 } else {
@@ -15081,6 +15085,7 @@ fn main() {
             let mut interaction_events = DirectorTickOutput::default();
             if toggle_third_person {
                 *third_person = !*third_person;
+                director.first_person = Some(!*third_person);
                 toast_msg = Some((
                     if *third_person {
                         lang.pick("Camera: 3rd Person", "视角：第三人称").into()
@@ -15854,11 +15859,12 @@ fn main() {
                                     trigger_autosave = true;
                                 }
                                 if let Some(act) = scene.actors.get(hit.actor_idx) {
-                                    let dir_hit = director.on_hit(
+                                    let dir_hit = director.on_hit_with_limb(
                                         act.form_id,
                                         act.base_id,
                                         openbryo_world::script::PLAYER_REF_ID,
                                         rpg.equipped_weapon,
+                                        Some(hit.limb),
                                         scene,
                                         &esm,
                                         &mut rpg,
@@ -18349,6 +18355,16 @@ fn main() {
                 // Limb resolved geometrically from the NPC shot's ray vs the player capsule.
                 let hit_limb = ph.limb;
                 let (taken, newly_crippled) = rpg.apply_weapon_hit(&esm, ph.damage, hit_limb, ph.limb_mult);
+                if let Some(attacker) = scene.actors.get(ph.attacker_idx) {
+                    let hit = director.on_hit_with_limb(
+                        PLAYER_REF_ID, openbryo_world::polish::PLAYER_BASE_ID,
+                        attacker.form_id, attacker.equipped_weapon_id, Some(hit_limb),
+                        scene, &esm, &mut rpg, radiant, runtimes, player.foot_pos, hour,
+                    );
+                    for rb in hit.reputation_banners {
+                        reputation_banner = Some((rb, now + 4.5));
+                    }
+                }
                 if taken > 0.0 {
                     damage_flash = 1.0;
                     if newly_crippled {

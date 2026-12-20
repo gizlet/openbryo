@@ -2009,11 +2009,13 @@ pub fn pick_ambient_hello_bark(
                 continue;
             }
 
-            // Evaluate `CTDA` conditions; reject any explicit false.
+            // Resolve the authored AND/OR chain first, including unavailable terms.
+            if !eval_conditions_with_esm(&info.conditions, &cond_ctx, esm) {
+                continue;
+            }
             let mut matched_id = info.speaker_id == Some(actor.base_id);
             let mut matched_voice = false;
             let mut matched_faction = false;
-            let mut rejected = false;
 
             if let Some(spk) = info.speaker_id {
                 if spk != actor.base_id {
@@ -2021,23 +2023,18 @@ pub fn pick_ambient_hello_bark(
                 }
             }
 
-        for cond in &info.conditions {
-                match openbryo_formats::esm::eval_condition_with_esm(cond, &cond_ctx, esm) {
-                    Some(false) => {
-                        rejected = true;
-                        break;
-                    }
-                    Some(true) => match cond.func_id {
-                        72 => matched_id = true,
-                        427 => matched_voice = true,
-                        71 => matched_faction = true,
-                        _ => {}
-                    },
-                    None => {}
+            for cond in &info.conditions {
+                if !matches!(cond.func_id, 72 | 427 | 71)
+                    || openbryo_formats::esm::eval_condition_with_esm(cond, &cond_ctx, esm) != Some(true)
+                {
+                    continue;
                 }
-            }
-            if rejected {
-                continue;
+                match cond.func_id {
+                    72 => matched_id = true,
+                    427 => matched_voice = true,
+                    71 => matched_faction = true,
+                    _ => {}
+                }
             }
 
             let resp_num = info.response_numbers.first().copied().unwrap_or(1);
