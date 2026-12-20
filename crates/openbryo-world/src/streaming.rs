@@ -220,6 +220,10 @@ pub struct CellChunk {
     pub extra_water_planes: Vec<WaterPlane>,
     pub terrain_heights: Option<Vec<f32>>,
     pub batches: Vec<MeshBatch>,
+    /// Initially hidden placements already enabled by the caller's live state.
+    /// A chunk keeps triangles without a collision index, so preserve this
+    /// small exception list until the window builds its single collider.
+    pub enabled_script_refs: Vec<u32>,
     /// Tagged collider triangles `(verts, havok_material, refr_form_id)`.
     pub collider_tris: Vec<([Vec3; 3], u8, u32)>,
     pub point_lights: Vec<PointLight>,
@@ -252,7 +256,9 @@ impl CellChunk {
     /// Convert a pre-baked 1×1 exterior `.obcell` `Scene` into a streamable `CellChunk`.
     pub fn from_tile_scene(grid: (i32, i32), mut scene: Scene) -> Self {
         let collider = std::mem::take(&mut scene.collider);
-        Self::from_tile_parts(grid, scene, collider.terrain(), collider.raw_triangles())
+        let mut chunk = Self::from_tile_parts(grid, scene, collider.terrain(), collider.raw_triangles());
+        chunk.capture_script_visibility(|id| !collider.is_ref_disabled(id));
+        chunk
     }
 
     /// Streamed tiles keep source triangles until the active window is assembled.
@@ -279,6 +285,7 @@ impl CellChunk {
             extra_water_planes: scene.extra_water_planes,
             terrain_heights,
             batches: scene.batches,
+            enabled_script_refs: Vec::new(),
             collider_tris,
             point_lights: scene.point_lights,
             doors: scene.doors,
@@ -306,6 +313,17 @@ impl CellChunk {
         }
     }
 
+    pub fn capture_script_visibility(&mut self, is_enabled: impl Fn(u32) -> bool) {
+        self.enabled_script_refs.clear();
+        for batch in &self.batches {
+            let id = batch.material.visibility_ref;
+            if id != 0 && !self.enabled_script_refs.contains(&id) && is_enabled(id) {
+                self.enabled_script_refs.push(id);
+            }
+        }
+        self.enabled_script_refs.sort_unstable();
+    }
+
     /// Approximate CPU RAM footprint (bytes) of this cached 1×1 exterior tile.
     pub fn approx_bytes(&self) -> usize {
         let batch_bytes = |b: &MeshBatch| -> usize {
@@ -314,7 +332,7 @@ impl CellChunk {
                 + b.texture_path.as_ref().map(|s| s.len()).unwrap_or(0)
                 + 96
         };
-        let mut total = 512usize + self.label.len();
+        let mut total = 512usize + self.label.len() + self.enabled_script_refs.capacity() * 4;
         if let Some(h) = &self.terrain_heights {
             total += h.len() * 4;
         }
@@ -1192,6 +1210,7 @@ impl WorldStreamer {
             extra_water_planes,
             terrain_heights,
             batches,
+            enabled_script_refs: Vec::new(),
             collider_tris,
             point_lights,
             doors,
@@ -1309,7 +1328,8 @@ impl WorldStreamer {
             for batch in &ch.batches {
                 if batch.material.visibility_ref != 0 {
                     if seen_actis.contains(&batch.material.visibility_ref) { continue; }
-                    collider.set_ref_disabled(batch.material.visibility_ref, true);
+                    let id = batch.material.visibility_ref;
+                    collider.set_ref_disabled(id, !ch.enabled_script_refs.contains(&id));
                 }
                 batches.push(batch.clone());
             }
@@ -1549,6 +1569,7 @@ mod tests {
                 max_draw_dist: 0.0,
                 material: crate::MaterialProps::default(),
             }],
+            enabled_script_refs: Vec::new(),
             collider_tris: Vec::new(),
             point_lights: Vec::new(),
             doors: Vec::new(),

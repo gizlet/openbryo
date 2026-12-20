@@ -2046,7 +2046,13 @@ fn decode_cell(
     };
     if let CellRead::Chunk(grid) = mode {
         let chunk = match chunk_collision {
-            Some((terrain, tris)) => CellChunk::from_tile_parts(grid, scene, &terrain, &tris),
+            Some((terrain, tris)) => {
+                let mut chunk = CellChunk::from_tile_parts(grid, scene, &terrain, &tris);
+                if let Some(pred) = is_enabled {
+                    chunk.capture_script_visibility(pred);
+                }
+                chunk
+            }
             None => CellChunk::from_tile_scene(grid, scene),
         };
         return Ok(DecodedCell::Chunk(Box::new(chunk)));
@@ -4176,21 +4182,23 @@ mod tests {
         assert!(off.collider.is_ref_disabled(device) && off.collider.is_ref_disabled(linked));
         let on = decode_scene_with_statics_filtered(&bytes, Some(&pack), |id| id == linked).unwrap();
         assert!(on.collider.is_ref_disabled(device) && !on.collider.is_ref_disabled(linked));
-    for enabled in [0, device, linked] {
-        let visible = |id| id == enabled;
-        let full = decode_scene_with_statics_filtered(&bytes, Some(&pack), visible).unwrap();
-        let expected = CellChunk::from_tile_scene((0, 0), full);
-        let chunk = decode_chunk(&bytes, Some(&pack), &visible, (0, 0)).unwrap();
-        assert_eq!(chunk.collider_tris, expected.collider_tris);
-        assert_eq!(chunk.markers[0].linked_ref_id, Some(linked));
-        let refs = |c: &CellChunk| {
-            c.batches
-                .iter()
-                .map(|b| (b.material.visibility_ref, b.indices.len(), b.vertices.len()))
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(refs(&chunk), refs(&expected));
-    }
+        for enabled in [0, device, linked] {
+            let visible = |id| id == enabled;
+            let full = decode_scene_with_statics_filtered(&bytes, Some(&pack), visible).unwrap();
+            let expected = CellChunk::from_tile_scene((0, 0), full);
+            let chunk = decode_chunk(&bytes, Some(&pack), &visible, (0, 0)).unwrap();
+            assert_eq!(chunk.collider_tris, expected.collider_tris);
+            assert_eq!(chunk.enabled_script_refs, expected.enabled_script_refs);
+            assert_eq!(chunk.enabled_script_refs, if enabled == 0 { vec![] } else { vec![enabled] });
+            assert_eq!(chunk.markers[0].linked_ref_id, Some(linked));
+            let refs = |c: &CellChunk| {
+                c.batches
+                    .iter()
+                    .map(|b| (b.material.visibility_ref, b.indices.len(), b.vertices.len()))
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(refs(&chunk), refs(&expected));
+        }
 
         let _ = fs::remove_file(&obstm_path);
     }

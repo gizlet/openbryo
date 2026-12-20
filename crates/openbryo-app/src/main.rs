@@ -1026,6 +1026,10 @@ fn prepare_streamed_scene(
         |id, base| packed.and_then(|p| p.find_actor_instance_in_packed_cells(esm, id, base)),
     );
     apply_esm_plugin_names_to_scene(scene, esm);
+    // A cached tile may have been decoded before an intervening Enable or Disable.
+    if let Some(state) = rpg {
+        sync_collider_disabled_refs(scene, esm, state);
+    }
 }
 
 pub(crate) fn load_scene_any(
