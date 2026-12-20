@@ -89,6 +89,13 @@ impl Nav {
         let p = &w.player;
         let s = &w.scene;
         let foot = p.foot_pos;
+        let enemy = if let Goal::Shoot(pos) = goal {
+            w.runtimes
+                .iter()
+                .find(|rt| rt.is_alive_active() && rt.world_aabb.center() == pos)
+        } else {
+            None
+        };
         let (target, reach) = match goal {
             Goal::Door(i) => (s.doors[i].aabb.center(), crate::DOOR_INTERACT_REACH - 30.0),
             Goal::WorldItem(i) => (
@@ -121,7 +128,17 @@ impl Nav {
             ),
             Goal::Reach(pos) => (pos, 22.0),
             Goal::Follow(i) => (w.runtimes[i].pos, 150.0),
-            Goal::Shoot(pos) => (pos, 400.0),
+            Goal::Shoot(pos) => {
+                if let Some(rt) = enemy {
+                    let a = rt.world_aabb;
+                    (
+                        Vec3::new(pos.x, pos.y, pos.z + 0.12 * (a.max.z - a.min.z)),
+                        crate::ACTOR_AIM_REACH,
+                    )
+                } else {
+                    (pos, 400.0)
+                }
+            }
         };
         let mut pad = InputFrame::default();
         let distance = dist(foot, target);
@@ -138,28 +155,49 @@ impl Nav {
                     let delta = target.sub(eye);
                     let length = delta.length();
                     let dir = delta.normalize_or_z();
-                    let blocked = s
-                        .collider
-                        .raycast_distance(eye, dir, (length - 5.0).max(0.0))
-                        .is_some()
-                        || w.runtimes.iter().any(|rt| {
-                            rt.is_alive_active()
-                                && dist(rt.world_aabb.center(), target) > 1.0
-                                && rt
-                                    .world_aabb
-                                    .expanded(4.0)
-                                    .intersects_ray(eye, dir, length)
-                                    .is_some()
-                        });
-                    if !blocked {
+                    let clear = |dir: Vec3, range: f32| {
+                        s.collider.raycast_distance(eye, dir, range).is_none()
+                            && !w.runtimes.iter().any(|rt| {
+                                rt.is_alive_active()
+                                    && Some(rt.form_id) != enemy.map(|a| a.form_id)
+                                    && rt
+                                        .world_aabb
+                                        .expanded(4.0)
+                                        .intersects_ray(eye, dir, range)
+                                        .is_some()
+                            })
+                    };
+                    let center_range = enemy
+                        .and_then(|rt| rt.world_aabb.intersects_ray(eye, dir, length))
+                        .unwrap_or((length - 5.0).max(0.0));
+                    if clear(dir, center_range) {
                         self.anchor = None;
                         pad.lt = 1.0;
-                        if yaw.abs() < 0.5 && pitch.abs() < 0.5 {
+                        let lined_up = if let Some(rt) = enemy {
+                            let forward = camera_from_player(p, s, 70.0).forward();
+                            rt.world_aabb
+                                .intersects_ray(eye, forward, reach + 100.0)
+                                .is_some_and(|range| clear(forward, range))
+                        } else {
+                            yaw.abs() < 0.5 && pitch.abs() < 0.5
+                        };
+                        if lined_up {
                             pad.rt = 1.0;
+                        }
+                        if enemy.is_some() && distance < 390.0 && yaw.abs() < 60.0 {
+                            // Keep melee attackers in front and avoid backing off a ledge.
+                            let yaw = p.yaw_deg.to_radians();
+                            let probe = foot.sub(Vec3::new(yaw.sin(), yaw.cos(), 0.0).scale(45.0));
+                            if s.collider
+                                .ground_height_below(probe.x, probe.y, foot.z + 35.0, 95.0)
+                                .is_some()
+                            {
+                                pad.ly = 0.8;
+                            }
                         }
                         return Ok(pad);
                     }
-                    close = distance < 100.0;
+                    close = distance < 225.0;
                 }
                 _ => {
                     if yaw.abs() > 3.0 || pitch.abs() > 3.0 {

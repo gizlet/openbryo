@@ -2298,7 +2298,9 @@ mod tests {
         terrain.insert(-18, 0, vec![0.0; 33 * 33]);
         scene.collider.set_terrain(terrain);
         let mut templates = ActorTemplateCache::new();
-        for (id, y) in [(51, 10.0), (52, 20.0), (53, 6100.0)] {
+        esm.initially_disabled_refs.insert(83);
+        esm.enable_parents.insert(54, (83, false));
+        for (id, y) in [(51, 10.0), (52, 20.0), (53, 6100.0), (54, 30.0)] {
             esm.initially_disabled_refs.insert(id);
             esm.persistent_actors.insert(id, PersistentActorMeta {
                 ref_id: id, base_id: 80, is_creature: false, edid: String::new(),
@@ -2308,9 +2310,9 @@ mod tests {
         }
         let build = |id, base| Some(make_test_actor(id, base, "Wanderer", "Wanderer", Vec3::ZERO));
         assert_eq!(reconcile_scene_actors(&mut scene, &esm, &rpg, &mut templates, None, build), (0, 0));
-        rpg.enabled_refs.extend([53, 52, 51]);
-        assert_eq!(reconcile_scene_actors(&mut scene, &esm, &rpg, &mut templates, None, build), (0, 2));
-        assert_eq!(scene.actors.iter().map(|a| a.form_id).collect::<Vec<_>>(), vec![51, 52]);
+        rpg.enabled_refs.extend([53, 52, 51, 83]);
+        assert_eq!(reconcile_scene_actors(&mut scene, &esm, &rpg, &mut templates, None, build), (0, 3));
+        assert_eq!(scene.actors.iter().map(|a| a.form_id).collect::<Vec<_>>(), vec![51, 52, 54]);
         assert_eq!(scene.actors[0].transform.translation.y, 10.0);
         assert_eq!(scene.actors[1].transform.translation.y, 20.0);
         assert_eq!(reconcile_scene_actors(&mut scene, &esm, &rpg, &mut templates, None, build), (0, 0));

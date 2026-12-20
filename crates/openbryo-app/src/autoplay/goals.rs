@@ -106,10 +106,14 @@ pub(super) fn objective(v: &View<'_>) -> Option<Goal> {
                 .iter()
                 .zip(&w.runtimes)
                 .filter(|(a, rt)| {
+                    // Follow the active quest's locations and identify the opponents
+                    // whose death scripts report back to this quest.
                     a.is_creature
-                        && rt.hostile
                         && rt.is_alive_active()
-                        && dist(rt.pos, p.foot_pos) < 950.0
+                        && v.esm
+                            .resolve_object_script(a.base_id)
+                            .and_then(|sid| v.esm.scripts.get(&sid))
+                            .is_some_and(|sc| sc.refs.contains(&q.form_id))
                 })
                 .min_by(|(_, a), (_, b)| {
                     dist(a.pos, p.foot_pos).total_cmp(&dist(b.pos, p.foot_pos))
