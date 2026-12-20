@@ -86,6 +86,21 @@ fn active(view: &View<'_>, quest: u32, objective: i32) -> bool {
         && !view.rpg.completed_objectives.contains(&(quest, objective))
 }
 
+/// A displayed objective can point at someone in an unloaded interior.
+/// Use the same physical door path for the idle watchdog and the pilot, even
+/// during replay when the pilot is not generating inputs.
+pub(super) fn travel_goal(
+    view: &View<'_>,
+    q: &QuestRecord,
+    index: i32,
+) -> Option<super::nav::Goal> {
+    let objective = q.objectives.iter().find(|o| o.index == index)?;
+    objective
+        .target_refs
+        .iter()
+        .find_map(|&id| pilot::target(view, id, false, false).map(|(goal, _)| goal))
+}
+
 fn successful(view: &View<'_>, q: &QuestRecord) -> bool {
     q.stages.iter().any(|s| {
         s.flags & QUEST_STAGE_COMPLETE != 0

@@ -279,7 +279,7 @@ fn objective<'a>(v: &View<'a>, q: &'a QuestRecord) -> Option<&'a QuestObjective>
     q.objectives.iter().find(|o| o.index == index)
 }
 
-fn target(v: &View<'_>, id: u32, attack: bool, loot: bool) -> Option<(Goal, f32)> {
+pub(super) fn target(v: &View<'_>, id: u32, attack: bool, loot: bool) -> Option<(Goal, f32)> {
     let w = v.world?;
     let scene = &w.scene;
     let foot = w.player.foot_pos;
