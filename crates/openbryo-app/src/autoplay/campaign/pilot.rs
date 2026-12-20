@@ -19,6 +19,7 @@ mod lucky38;
 mod nellis;
 mod regulators;
 mod republic;
+mod takeover;
 mod travel;
 mod warning;
 mod weather;
@@ -171,6 +172,9 @@ impl Pilot {
         if let Some(pad) = weather::prompt(v, &v.esm.quests[&id], self.goal)? {
             return Ok(Some(pad));
         }
+        if let Some(pad) = self.control_room_input(v, &v.esm.quests[&id])? {
+            return Ok(Some(pad));
+        }
         if let AppOverlay::PipBoy(pb) = v.overlay {
             if let Some(pad) = self.returns.menu(v, pb) {
                 return Ok(Some(pad));
@@ -243,9 +247,12 @@ impl Pilot {
             }
             AppOverlay::Dialogue(s) => return conversation(v, plan, id, s).map(Some),
             AppOverlay::MessageBox(m)
-                if matches!(v.esm.quests[&id].edid.as_str(), "VMQHouse1" | "VMQHouse3") =>
+                if matches!(
+                    v.esm.quests[&id].edid.as_str(),
+                    "VMQHouse1" | "VMQHouse3" | "VMQYesMan01" | "VMQ02" | "VMQ05"
+                ) =>
             {
-                if let Some((_, _, actor)) = self.goal {
+                if let Some((_, _, actor)) = self.goal.filter(|(qid, _, _)| *qid == id) {
                     return lucky38::prompt(v, actor, m);
                 }
                 return Ok(None);
@@ -865,11 +872,9 @@ impl Pilot {
     // pressed reference independently, even when two blocked doors alternate.
     // XTEL travel can retain the same QSTA through many cells.
     fn blocked_interaction(&mut self, rid: u32, goal: Goal) -> Option<u32> {
-        let actual = self
-            .nav
-            .intermediate_door
-            .take()
-            .or_else(|| (!matches!(goal, Goal::Door(_))).then_some(rid))?;
+        let actual = self.nav.intermediate_door.take().or_else(|| {
+            (!matches!(goal, Goal::Door(_)) || lucky38::lift_door(rid)).then_some(rid)
+        })?;
         let attempts = self.attempts.entry(actual).or_default();
         *attempts += 1;
         (*attempts > 4).then_some(actual)
@@ -889,6 +894,22 @@ fn opening_room_doors_does_not_consume_console_attempts() {
         assert_eq!(pilot.blocked_interaction(console, goal), None);
     }
     assert_eq!(pilot.blocked_interaction(console, goal), Some(console));
+}
+
+#[test]
+fn a_scripted_lift_must_respond_even_when_it_also_has_a_portal() {
+    let mut pilot = Pilot::default();
+    for _ in 0..4 {
+        assert_eq!(
+            pilot.blocked_interaction(lucky38::CASINO_LIFT, Goal::Door(1)),
+            None
+        );
+    }
+    assert_eq!(
+        pilot.blocked_interaction(lucky38::CASINO_LIFT, Goal::Door(1)),
+        Some(lucky38::CASINO_LIFT)
+    );
+    assert_eq!(pilot.blocked_interaction(51, Goal::Door(1)), None);
 }
 
 #[test]
@@ -1026,6 +1047,7 @@ pub(super) fn check_route_metadata(esm: &crate::EsmIndex) {
     // separately in the continuous integration tests.
     dialogue::check_persuasion(esm);
     lucky38::check(esm);
+    takeover::check(esm);
     debrief::check(esm);
     fort::check(esm);
     nellis::check(esm);

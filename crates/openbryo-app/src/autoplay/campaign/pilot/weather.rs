@@ -5,6 +5,7 @@ use openbryo_formats::esm::QuestRecord;
 use openbryo_gfx::sdl::CONTROLLER_BUTTON_A;
 
 mod defenses;
+pub(super) use defenses::play_words;
 
 const HOUSE_TWO: u32 = 0x147886;
 const ARMY: u32 = 0x16a161;

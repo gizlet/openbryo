@@ -458,6 +458,9 @@ impl Pilot {
         if let Some(waypoint) = super::regulators::goal(v, q)? {
             return Ok(Some(waypoint));
         }
+        if let Some(waypoint) = super::takeover::goal(v, q, obj.map_or(-1, |o| o.index))? {
+            return Ok(Some(waypoint));
+        }
         if matches!(q.edid.as_str(), "VMQHouse1" | "VMQHouse3") {
             if let Some(waypoint) = super::lucky38::house_goal(v, obj.map_or(-1, |o| o.index))? {
                 return Ok(Some(waypoint));
@@ -466,8 +469,8 @@ impl Pilot {
         if let Some(waypoint) = self.nellis.goal(v, q)? {
             return Ok(Some(waypoint));
         }
-        if let Some(waypoint) = self.republic.goal(v, q, obj)? {
-            return Ok(Some(waypoint));
+        if let Some((rid, goal)) = self.republic.goal(v, q, obj)? {
+            return Ok(strip_gate(v, goal).or(Some((rid, goal))));
         }
         if let Some((rid, goal)) = super::kings::goal(v, q, obj) {
             return Ok(strip_gate(v, goal).or(Some((rid, goal))));
