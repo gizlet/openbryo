@@ -3960,7 +3960,8 @@ impl DialogueSession {
         }
     }
 
-    fn condition_context(&self, esm: &EsmIndex, rpg: &RpgState) -> ConditionContext {
+    /// Read-only eligibility context for the current speaker, including an active TACT proxy.
+    pub fn condition_context(&self, esm: &EsmIndex, rpg: &RpgState) -> ConditionContext {
         let mut ctx = rpg.build_condition_context_for_actor(esm, self.speaker_base_id,
             self.speaker_race_id, self.speaker_is_creature, self.cell_form_id);
         ctx.speaker_ref_id = self.speaker_ref_id;
