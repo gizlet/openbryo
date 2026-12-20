@@ -2051,6 +2051,9 @@ impl ScriptDirector {
         player_pos: Vec3,
         hour: f32,
     ) -> DirectorTickOutput {
+        // Direct loads (including save restoration) have no departure scene.
+        // Portal transfers marked this already, before their first PACK query.
+        rpg.begin_player_space_entry();
         self.player_running = None;
         self.player_swimming = None;
         self.raining = None;
@@ -2297,6 +2300,11 @@ impl ScriptDirector {
             // informational tutorial `ShowMessage`) so it cannot block future modals forever.
             if btn_at_tick_start.is_some() && self.last_button_pressed == btn_at_tick_start {
                 self.last_button_pressed = None;
+            }
+            // GameMode runs at 4 Hz. Clearing on a render frame instead would
+            // lose transitions between ticks or expose them to only one script.
+            if rpg.world_snapshot.player_entering_space {
+                std::sync::Arc::make_mut(&mut rpg.world_snapshot).player_entering_space = false;
             }
         }
 
@@ -5865,6 +5873,108 @@ mod tests {
         let mut payload = vec![kind, slot, 0, expression.len() as u8, 0];
         payload.extend(expression);
         statement(0x15, &payload)
+    }
+
+    #[test]
+    fn space_entry_reaches_onload_quests_and_references_until_one_game_mode_dispatch() {
+        use crate::script::FN_IS_PLAYER_MOVING_INTO_NEW_SPACE;
+        use openbryo_formats::esm::{BaseObject, QuestRecord};
+        let (mut esm, mut scene) = empty_test_world();
+        let term = test_terminal(201);
+        esm.base_objects.insert(term.base_id, BaseObject {
+            form_id: term.base_id, sig: *b"TERM", edid: String::new(), full_name: String::new(),
+            desc: String::new(), model: None, alt_textures: Vec::new(), open_sound_id: None,
+            close_sound_id: None, script_id: Some(301), furn_marker_flags: 0,
+        });
+        scene.terminals.push(term);
+        esm.quests.insert(401, QuestRecord {
+            form_id: 401, edid: String::new(), full_name: String::new(), flags: 1, priority: 0,
+            script_id: Some(301), stages: Vec::new(), objectives: Vec::new(),
+        });
+        let query = |slot| assign_call(b's', slot, FN_IS_PLAYER_MOVING_INTO_NEW_SPACE, &[]);
+        let bytecode = [event_block(BLOCK_ON_LOAD, &[], &query(1)), event_block(BLOCK_GAME_MODE, &[], &query(2))].concat();
+        esm.scripts.insert(301, ScriptRecord {
+            form_id: 301, edid: String::new(), script_type: 0, ref_count: 0,
+            compiled_size: bytecode.len() as u32, var_count: 2, bytecode, vars: vec![], refs: vec![],
+        });
+        let mut rpg = RpgState::default();
+        let mut ai = RadiantAiState::default();
+        let mut director = ScriptDirector::new();
+        // A direct load has no previous world sample or departing followers.
+        assert_eq!(rpg.world_snapshot.player_moving_into_new_space(), None);
+        director.on_enter_cell(&scene, &esm, &mut rpg, &mut ai, &mut [], Vec3::ZERO, 12.0);
+        assert_eq!(rpg.script_locals[&(201, 1)], 1.0);
+        director.step(0.05, 12.0, Vec3::ZERO, &scene, &esm, &mut rpg, &mut ai, &mut []);
+        let pending = rpg.world_snapshot.clone();
+        assert_eq!(pending.player_moving_into_new_space(), Some(true));
+        assert!(!rpg.script_locals.contains_key(&(401, 2)));
+        director.step(0.20, 12.0, Vec3::ZERO, &scene, &esm, &mut rpg, &mut ai, &mut []);
+        assert_eq!(rpg.script_locals[&(201, 2)], 1.0);
+        assert_eq!(rpg.script_locals[&(401, 2)], 1.0);
+        assert_eq!(rpg.world_snapshot.player_moving_into_new_space(), Some(false));
+        assert_eq!(pending.player_moving_into_new_space(), Some(true));
+        director.step(0.25, 12.0, Vec3::ZERO, &scene, &esm, &mut rpg, &mut ai, &mut []);
+        assert_eq!(rpg.script_locals[&(201, 2)], 0.0);
+        assert_eq!(rpg.script_locals[&(401, 2)], 0.0);
+    }
+
+    #[test]
+    fn travel_pack_distinguishes_loaded_portals_from_walking_and_unsampled_state() {
+        use crate::portal::{transfer_followers_through_portal, ActorTemplateCache};
+        use openbryo_formats::esm::{
+            Condition, PackageRecord, PackageTarget, CTDA_IS_PLAYER_MOVING_INTO_NEW_SPACE, PACK_TYPE_FOLLOW,
+        };
+        let (mut esm, mut scene) = empty_test_world();
+        let mut npc = crate::combat::test_support::npc(501, &[], 0, false, None);
+        npc.packages = vec![601, 602, 603];
+        esm.npcs.insert(501, npc);
+        for (id, value) in [(601, Some(1.0)), (602, Some(0.0)), (603, None)] {
+            let conditions = value.into_iter().map(|comp_val| Condition {
+                operator: 0, func_id: CTDA_IS_PLAYER_MOVING_INTO_NEW_SPACE,
+                param1: 0, param2: 0, comp_val, run_on: 0, reference: 0,
+            }).collect();
+            esm.packages.insert(id, PackageRecord {
+                form_id: id, edid: String::new(), package_type: PACK_TYPE_FOLLOW, flags: 0,
+                schedule: Default::default(), location: None, conditions,
+                target: (id == 601).then_some(PackageTarget {
+                    target_type: 0, target_id: PLAYER_REF_ID, count_or_dist: 0,
+                }),
+                on_begin_script: None, on_end_script: None, on_change_script: None,
+            });
+        }
+        let mut rpg = RpgState::default();
+        scene.is_interior = false;
+        scene.actors.push(make_actor(201, 501, "Observer", Vec3::ZERO));
+        let actors = ActorRuntime::from_scene_actors(&scene.actors, &rpg);
+        let ai = RadiantAiState::new(&scene, &esm);
+        let selected = |rpg: &RpgState, scene: &Scene| {
+            ai.select_active_package(0, 12.0, &scene.actors[0], scene, &esm, rpg).unwrap().form_id
+        };
+        assert_eq!(selected(&rpg, &scene), 603); // missing state cannot pass == 0
+        let mut director = ScriptDirector::new();
+        for (id, x) in [(11, 4095.0), (12, 4097.0)] {
+            // Exterior streaming replaces the tile and samples the new position
+            // without invoking an explicit load or transferring followers.
+            scene.cell_form_id = Some(id);
+            director.refresh_world_snapshot(&scene, &esm, &mut rpg, &ai, &actors, Vec3::X.scale(x), false);
+            assert_eq!(selected(&rpg, &scene), 602);
+        }
+        // A door or fast-travel destination is already loaded before the first
+        // package is resolved, including travel within one exterior worldspace.
+        for interior in [false, true] {
+            let (_, mut dest) = empty_test_world();
+            dest.is_interior = interior;
+            dest.cell_form_id = Some(13);
+            let moved = transfer_followers_through_portal(
+                &scene, &actors, &ai, &dest, Vec3::ZERO, 0.0, &esm, &mut rpg, &mut ActorTemplateCache::new(),
+            );
+            assert_eq!(moved, vec![201]);
+            assert_eq!(selected(&rpg, &scene), 601);
+            let mut dest_ai = RadiantAiState::default();
+            director.on_enter_cell(&dest, &esm, &mut rpg, &mut dest_ai, &mut [], Vec3::ZERO, 12.0);
+            director.step(0.25, 12.0, Vec3::ZERO, &dest, &esm, &mut rpg, &mut dest_ai, &mut []);
+            assert_eq!(selected(&rpg, &scene), 602);
+        }
     }
 
     #[test]

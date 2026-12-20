@@ -3213,6 +3213,13 @@ impl RpgState {
         }
     }
 
+    /// Call after destination loading succeeds, before departure/arrival packages.
+    /// A same-world fast travel is an entry too. Walking over an exterior grid
+    /// seam, waiting, and local position changes never call this method.
+    pub(crate) fn begin_player_space_entry(&mut self) {
+        std::sync::Arc::make_mut(&mut self.world_snapshot).player_entering_space = true;
+    }
+
     /// Publish an actual action before its scripts and effect conditions are evaluated.
     pub(crate) fn record_item_use(&mut self, actor: u32, base: u32, activated: bool) {
         if actor == 0 || base == 0 {

@@ -2712,6 +2712,9 @@ pub struct WorldSnapshot {
     pub player_pos: [f32; 3],
     pub player_sneaking: bool,
     pub player_in_combat: bool,
+    /// A committed load is visible to OnLoad, package selection and the first
+    /// GameMode dispatch, even when the new scene hasn't been sampled yet.
+    pub player_entering_space: bool,
     /// Speaking references plus their per-frame activity shared with condition contexts.
     pub talking: crate::factions::SceneActivity,
     /// `true` once built from a loaded scene (vs. the empty default).
@@ -2723,6 +2726,12 @@ pub struct WorldSnapshot {
 }
 
 impl WorldSnapshot {
+    /// A loaded scene, including a combat-only snapshot, is a known idle state
+    /// unless a transition is pending. A default snapshot has no observation.
+    pub fn player_moving_into_new_space(&self) -> Option<bool> {
+        (self.loaded || self.player_entering_space).then_some(self.player_entering_space)
+    }
+
     pub fn condition_frame(&self) -> Option<&crate::factions::ConditionFrame> {
         self.talking.frame.as_deref()
     }
@@ -2809,6 +2818,7 @@ pub const CTDA_GET_IN_CELL_PARAM: u16 = 230;
 pub const CTDA_GET_RESTRAINED: u16 = 244;
 pub const CTDA_GET_FRIEND_HIT: u16 = 288;
 pub const CTDA_IS_ESSENTIAL: u16 = 354;
+pub const CTDA_IS_PLAYER_MOVING_INTO_NEW_SPACE: u16 = 358;
 pub const CTDA_IS_CHILD: u16 = 365;
 pub const CTDA_GET_HIT_LOCATION: u16 = 391;
 pub const CTDA_IS_PC_1ST_PERSON: u16 = 392;
@@ -3489,6 +3499,7 @@ fn eval_condition_inner(
             }
             total?
         }
+        CTDA_IS_PLAYER_MOVING_INTO_NEW_SPACE => flag(ctx.world.player_moving_into_new_space()?),
         CTDA_IS_RAINING => flag(frame?.raining?),
         CTDA_IS_SWIMMING => flag(activity?.swimming?),
         CTDA_IS_RUNNING => flag(activity?.running?),

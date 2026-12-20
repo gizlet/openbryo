@@ -5052,6 +5052,8 @@ fn exec_builtin_call(
             let dlc_id = args.first().map(|a| a.as_u32()).unwrap_or(0);
             if esm.is_dlc_installed(dlc_id) { 1.0 } else { 0.0 }
         }
+        FN_IS_PLAYER_MOVING_INTO_NEW_SPACE => rpg.world_snapshot.player_moving_into_new_space()
+            .map_or(f64::NAN, |active| f64::from(u8::from(active))),
         FN_GET_FRIEND_HIT => activity.map_or(f64::NAN, |a| f64::from(a.friend_hits)),
         op if UNAVAILABLE_QUERIES.contains(&op) => f64::NAN,
         FN_SET_HARDCORE => {
@@ -5696,9 +5698,8 @@ fn grant_player_script_item(
 
 // Recognized queries for which no subsystem currently provides an answer. Keep these
 // visible in the static audit even though the VM knows how to consume the instruction.
-const UNAVAILABLE_QUERIES: [u16; 4] = [
+const UNAVAILABLE_QUERIES: [u16; 3] = [
     FN_HAS_BEEN_EATEN,
-    FN_IS_PLAYER_MOVING_INTO_NEW_SPACE,
     FN_IS_PLAYER_GRABBED_REF,
     FN_GET_OWNER_LAST_TARGET,
 ];
@@ -6659,6 +6660,29 @@ mod tests {
         rpg.script_locals.insert((ctx.owner_id, 1), 8.0);
         exec_set_stmt(&stmt, None, &[], &esm, &mut rpg, &ctx, &mut report, &mut 0);
         assert_eq!(rpg.script_locals[&(ctx.owner_id, 1)], 8.0);
+    }
+
+    #[test]
+    fn space_entry_query_preserves_missing_and_loaded_combat_only_states() {
+        use openbryo_formats::esm::{eval_condition, Condition};
+        let esm = empty_esm();
+        let mut rpg = RpgState::default();
+        let mut report = ScriptExecReport::default();
+        let mut expr = query(0x1166, &[]);
+        expr.extend_from_slice(b" 0 ==");
+        let idle = Condition { func_id: 358, operator: 0, comp_val: 0.0, param1: 0, param2: 0, run_on: 0, reference: 0 };
+        for (loaded, entering, expected) in [(false, false, None), (true, false, Some(true)), (true, true, Some(false))] {
+            let world = std::sync::Arc::make_mut(&mut rpg.world_snapshot);
+            world.loaded = loaded;
+            world.player_entering_space = entering;
+            assert!(world.condition_frame().is_none());
+            let ctx = rpg.build_condition_context(0, None, false, None);
+            assert_eq!(eval_condition(&idle, &ctx), expected);
+            let value = eval_rpn(&expr, &[], &esm, &mut rpg, &ScriptContext::default(), &mut report, &mut 0);
+            assert_eq!(value, expected.map(|v| f64::from(u8::from(v))));
+        }
+        assert!(report.unknown_opcodes.is_empty());
+        assert!(!UNAVAILABLE_QUERIES.contains(&0x1166));
     }
 
     #[test]
