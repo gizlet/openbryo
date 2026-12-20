@@ -6,6 +6,11 @@ use openbryo_formats::esm::{QuestObjective, QuestRecord};
 const KING: u32 = 0x0010_d8e0;
 const PACER: u32 = 0x0010_e0ce;
 const STAGE_DOOR: u32 = 0x0011_14bc;
+const HSU: u32 = 0x000e_ea78;
+const CAMP_GATE: u32 = 0x0012_87f5;
+const CAMP_EXIT: u32 = 0x0012_87f8;
+const TERMINAL: u32 = 0x0012_7eb8;
+const TERMINAL_EXIT: u32 = 0x000f_e977;
 pub(super) const ADMISSION: u32 = 50;
 
 fn needs_admission(v: &View<'_>) -> bool {
@@ -26,17 +31,37 @@ pub(super) fn goal(
     o: Option<&QuestObjective>,
 ) -> Option<(u32, Goal)> {
     let o = o?;
-    if q.edid != "VMS29" || o.index != 10 || !active(v, q.form_id, 10) {
+    if q.edid != "VMS29" || !active(v, q.form_id, o.index) {
         return None;
     }
-    let candidates = v
-        .rpg
-        .eligible_quest_targets(v.esm, o, v.world?.scene.cell_form_id);
+    let w = v.world?;
+    let candidates = v.rpg.eligible_quest_targets(v.esm, o, w.scene.cell_form_id);
+    let approach = |id| target(v, id, false, false).map(|(g, _)| (id, g));
+    // The direct portal between the wasteland and the terminal is on the
+    // elevated monorail platform. Enter through the courtyard at street level.
+    if o.index == 51 && candidates.contains(&HSU) && !w.scene.is_interior {
+        return match w.world_edid.as_str() {
+            "WastelandNV" => approach(CAMP_GATE),
+            "WastelandNVmini" => approach(TERMINAL),
+            _ => None,
+        };
+    }
+    if o.index == 70 && candidates.contains(&KING) {
+        if w.scene.doors.iter().any(|d| d.form_id == TERMINAL_EXIT) {
+            return approach(TERMINAL_EXIT);
+        }
+        if !w.scene.is_interior && w.world_edid == "WastelandNVmini" {
+            return approach(CAMP_EXIT);
+        }
+    }
+    if o.index != 10 {
+        return None;
+    }
     if needs_admission(v) && candidates.contains(&PACER) {
-        return target(v, PACER, false, false).map(|(g, _)| (PACER, g));
+        return approach(PACER);
     }
     if candidates.contains(&KING) {
-        return target(v, KING, false, false).map(|(g, _)| (KING, g));
+        return approach(KING);
     }
     None
 }
@@ -75,7 +100,7 @@ pub(super) fn check(esm: &crate::EsmIndex) {
         (10, KING),
         (10, PACER),
         (41, 0x116840),
-        (51, 0xeea78),
+        (51, HSU),
         (70, KING),
         (90, 0x116840),
     ] {
@@ -83,6 +108,14 @@ pub(super) fn check(esm: &crate::EsmIndex) {
             .objectives
             .iter()
             .any(|o| o.index == index && o.target_refs.contains(&actor)));
+    }
+    for (entry, exit) in [(CAMP_GATE, CAMP_EXIT), (TERMINAL, TERMINAL_EXIT)] {
+        for (from, to) in [(entry, exit), (exit, entry)] {
+            assert!(esm
+                .door_portals
+                .iter()
+                .any(|p| p.door_ref_id == from && p.dest_door_ref_id == to));
+        }
     }
     let info = |id| db.infos.iter().find(|i| i.form_id == id).unwrap();
     for (opening, choice) in [
