@@ -3993,9 +3993,9 @@ impl ScriptDirector {
                 runtimes[idx].hp = 0.0;
                 runtimes[idx].hostile = false;
                 runtimes[idx].death_anim_time = 2.0;
-                rpg.dead_actors.insert(actor_ref);
-                rpg.dead_ref_bases.insert(actor_ref, scene.actors[idx].base_id);
-                let _ = rpg.ensure_actor_loot_initialized(&scene.actors[idx]);
+                let actor = &scene.actors[idx];
+                rpg.record_actor_death(Some(esm), actor_ref, actor.base_id, Some(actor));
+                let _ = rpg.ensure_actor_loot_initialized(actor);
                 runtimes[idx].update_aabb_public(&scene.actors[idx]);
             }
         }

@@ -5254,8 +5254,9 @@ fn exec_builtin_call(
                 .map(|a| a.as_i32().clamp(1, 2) as u8)
                 .unwrap_or(1);
             if effective_target != 0 && effective_target != PLAYER_REF_ID {
+                let base = state.map(|actor| actor.base_id).unwrap_or(target_base_id);
                 rpg.ash_piles.insert(effective_target, kind);
-                rpg.dead_actors.insert(effective_target);
+                rpg.record_actor_death(Some(esm), effective_target, base, None);
                 report.ash_piles.push((effective_target, kind));
             }
             0.0

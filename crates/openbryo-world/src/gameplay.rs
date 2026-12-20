@@ -2309,6 +2309,18 @@ pub fn step_explosives(
     runtimes: &mut [ActorRuntime],
     rpg: &mut RpgState,
 ) -> ExplosiveStepEvents {
+    step_explosives_with_esm(None, dt, explosives, scene, actors, runtimes, rpg)
+}
+
+pub fn step_explosives_with_esm(
+    esm: Option<&EsmIndex>,
+    dt: f32,
+    explosives: &mut Vec<ActiveExplosive>,
+    scene: &Scene,
+    actors: &[ActorInstance],
+    runtimes: &mut [ActorRuntime],
+    rpg: &mut RpgState,
+) -> ExplosiveStepEvents {
     let dt = dt.clamp(0.0001, 0.05);
     let mut events = ExplosiveStepEvents::default();
     let mut i = 0;
@@ -2436,7 +2448,8 @@ pub fn step_explosives(
         }
 
         if should_detonate {
-            let det = detonate_dynamite_ex(
+            let det = detonate_dynamite_with_esm(
+                esm,
                 d.pos,
                 d.radius,
                 d.base_damage,
@@ -2465,6 +2478,18 @@ pub fn detonate_active_explosives_for_owner(
     runtimes: &mut [ActorRuntime],
     rpg: &mut RpgState,
 ) -> Vec<DynamiteDetonation> {
+    detonate_active_explosives_for_owner_with_esm(None, owner_ref_id, explosives, scene, actors, runtimes, rpg)
+}
+
+pub fn detonate_active_explosives_for_owner_with_esm(
+    esm: Option<&EsmIndex>,
+    owner_ref_id: u32,
+    explosives: &mut Vec<ActiveExplosive>,
+    scene: &Scene,
+    actors: &[ActorInstance],
+    runtimes: &mut [ActorRuntime],
+    rpg: &mut RpgState,
+) -> Vec<DynamiteDetonation> {
     let mut out = Vec::new();
     let mut i = 0;
     while i < explosives.len() {
@@ -2474,7 +2499,8 @@ pub fn detonate_active_explosives_for_owner(
         );
         if is_detonatable && (owner_ref_id == 0 || explosives[i].owner_ref_id == owner_ref_id) {
             let d = explosives.swap_remove(i);
-            out.push(detonate_dynamite_ex(
+            out.push(detonate_dynamite_with_esm(
+                esm,
                 d.pos,
                 d.radius,
                 d.base_damage,
@@ -2539,6 +2565,24 @@ pub fn detonate_dynamite_ex(
     runtimes: &mut [ActorRuntime],
     rpg: &mut RpgState,
 ) -> DynamiteDetonation {
+    detonate_dynamite_with_esm(
+        None, blast_pos, radius, base_damage, blast_force, owner_ref_id, scene, actors, runtimes, rpg,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn detonate_dynamite_with_esm(
+    esm: Option<&EsmIndex>,
+    blast_pos: Vec3,
+    radius: f32,
+    base_damage: f32,
+    blast_force: f32,
+    owner_ref_id: u32,
+    scene: &Scene,
+    actors: &[ActorInstance],
+    runtimes: &mut [ActorRuntime],
+    rpg: &mut RpgState,
+) -> DynamiteDetonation {
     rpg.push_noise_event(blast_pos, owner_ref_id, 100.0, 4.0);
     let mut hits = Vec::new();
     let mut xp_awarded = 0u32;
@@ -2569,7 +2613,7 @@ pub fn detonate_dynamite_ex(
         rt.apply_knockback(away, (blast_force * falloff).max(4.0));
         let mut killed = false;
         if rt.hp <= 0.0 {
-            match crate::combat::apply_lethal(None, rpg, actor, rt, crate::script::PLAYER_REF_ID) {
+            match crate::combat::apply_lethal(esm, rpg, actor, rt, crate::script::PLAYER_REF_ID) {
                 crate::combat::LethalOutcome::Killed(ev) => {
                     killed = true;
                     xp_awarded = xp_awarded.saturating_add(ev.xp_awarded);

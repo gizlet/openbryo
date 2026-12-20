@@ -3108,6 +3108,47 @@ impl RpgState {
         }
     }
 
+    /// Roll INAM once at the live-to-dead edge, before OnDeath or a save can
+    /// observe the corpse. A previous pickpocket/script edit owns the carried
+    /// inventory even if that inventory is now empty. Opening the body never
+    /// rolls a new list, including after a chance-none result or save reload.
+    pub(crate) fn record_actor_death(
+        &mut self,
+        esm: Option<&EsmIndex>,
+        reference: u32,
+        base: u32,
+        actor: Option<&ActorInstance>,
+    ) {
+        if base != 0 {
+            self.dead_ref_bases.insert(reference, base);
+        }
+        if !self.dead_actors.insert(reference) {
+            return;
+        }
+        let Some(esm) = esm else { return };
+        let level = self.level.max(1);
+        let Some(list) = esm.actor_death_item(base, level, reference) else { return };
+        // An independent stream keeps item selection from changing combat rolls.
+        let seed = self.combat_rng_seed();
+        let mut rng = seed as u32 ^ (seed >> 32) as u32 ^ reference.wrapping_mul(0x9E37_79B1) ^ list;
+        let mut drops = Vec::new();
+        esm.roll_leveled_items(list, 1, level, &mut rng, &mut drops);
+        let inventory = if let Some(actor) = actor {
+            self.ensure_actor_loot_initialized(actor)
+        } else if let Some(items) = self.ref_inventory_mut(esm, reference) {
+            items
+        } else {
+            return;
+        };
+        for (form_id, count) in drops {
+            if let Some(stack) = inventory.iter_mut().find(|item| item.form_id == form_id) {
+                stack.count = stack.count.saturating_add(count);
+            } else {
+                inventory.push(InventoryItem::new(form_id, count));
+            }
+        }
+    }
+
     pub fn ensure_actor_loot_initialized(&mut self, actor: &ActorInstance) -> &mut Vec<InventoryItem> {
         self.actor_loot.entry(actor.form_id).or_insert_with(|| {
             actor
@@ -3409,10 +3450,8 @@ impl RpgState {
         }
         let mut rng = ref_id.wrapping_mul(0x9E37_79B1) | 1;
         let lvl = self.level.max(1);
-        if let Some(base) = esm
-            .persistent_actors
-            .get(&ref_id)
-            .map(|m| m.base_id)
+        if let Some(base) = self.dead_ref_bases.get(&ref_id).copied()
+            .or_else(|| esm.persistent_actors.get(&ref_id).map(|m| m.base_id))
             .or_else(|| self.spawned_refs.get(&ref_id).copied())
         {
             let raw: Vec<(u32, i32)> = esm
@@ -7722,6 +7761,40 @@ mod tests {
         rpg.actor_dispositions.insert(201, 77);
         assert_eq!(query(&rpg, &esm, 76, PLAYER_REF_ID, 0, 77.0), Some(true));
         assert_eq!(query(&rpg, &esm, 76, 303, 0, 77.0), None);
+    }
+
+    #[test]
+    fn explosion_death_loot_is_available_before_on_death_and_not_repeated_by_dispatch() {
+        use crate::director::ScriptDirector;
+        use crate::gameplay::detonate_dynamite_with_esm;
+        use crate::radiant::RadiantAiState;
+        use openbryo_formats::esm::LeveledItemRecord;
+        let mut esm = ts::esm_with(vec![ts::npc(501, &[], 0, false, None)]);
+        esm.actor_death_items.insert(501, 601);
+        esm.leveled_items.insert(601, LeveledItemRecord {
+            form_id: 601, entries: vec![ts::WEAP_PISTOL], entry_levels: vec![1],
+            entry_counts: vec![2], flags: 0, chance_none: 0,
+        });
+        let mut actor = ts::actor(201, Vec3::ZERO, None);
+        actor.base_id = 501;
+        actor.loot_items = vec![(ts::WEAP_PISTOL, 1)];
+        let scene = combat_scene(vec![actor]);
+        let mut rpg = RpgState::default();
+        let mut ai = RadiantAiState::new(&scene, &esm);
+        let mut live = ActorRuntime::from_scene_actors(&scene.actors, &rpg);
+        let mut director = ScriptDirector::new();
+        assert_eq!(rpg.ensure_actor_loot_initialized(&scene.actors[0])[0].count, 1);
+        detonate_dynamite_with_esm(
+            Some(&esm), live[0].world_aabb.center(), 100.0, 500.0, 4.0,
+            PLAYER_REF_ID, &scene, &scene.actors, &mut live, &mut rpg,
+        );
+        assert_eq!(rpg.pending_deaths.len(), 1);
+        assert_eq!(rpg.ref_item_count(&esm, 201, ts::WEAP_PISTOL), 3);
+        for expected in [1, 0] {
+            let out = director.dispatch_pending_deaths(&scene, &esm, &mut rpg, &mut ai, &mut live, Vec3::ZERO, 12.0);
+            assert_eq!(out.deaths.len(), expected);
+            assert_eq!(rpg.ref_item_count(&esm, 201, ts::WEAP_PISTOL), 3);
+        }
     }
 
     #[test]
