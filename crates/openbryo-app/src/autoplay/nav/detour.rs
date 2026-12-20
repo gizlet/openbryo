@@ -109,6 +109,36 @@ fn search(
     path
 }
 
+/// A refreshed tile graph can start at a seam already behind the player.
+/// Rejoin the nearby forward segment after a detour. Limit the search to
+/// the next few corners to avoid cutting straight across a winding route.
+pub(super) fn rejoin(foot: Vec3, path: &[Vec3]) -> usize {
+    let Some(&first) = path.first() else { return 0 };
+    let mut best = dist(foot, first);
+    let mut index = 0;
+    for (i, pair) in path.windows(2).take(3).enumerate() {
+        let [a, b] = [pair[0], pair[1]];
+        let ab = b.sub(a);
+        let ap = foot.sub(a);
+        let xy = ab.x * ab.x + ab.y * ab.y;
+        if xy < 1.0 {
+            continue;
+        }
+        let t = (ap.x * ab.x + ap.y * ab.y) / xy;
+        if !(0.0..=1.0).contains(&t) {
+            continue;
+        }
+        let projection = a.add(ab.scale(t));
+        let side = dist(foot, projection);
+        if side < 160.0 && (foot.z - projection.z).abs() < PLAYER_STAND_HEIGHT && side + 64.0 < best
+        {
+            best = side;
+            index = i + 1;
+        }
+    }
+    index
+}
+
 pub(super) fn around(scene: &SpatialCollider, start: Vec3, goal: Vec3) -> Vec<Vec3> {
     search(start, goal, |from, x, y| probe(scene, from, x, y))
 }
@@ -116,6 +146,19 @@ pub(super) fn around(scene: &SpatialCollider, start: Vec3, goal: Vec3) -> Vec<Ve
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejoin_keeps_moving_past_an_already_crossed_navmesh_seam() {
+        let path = [
+            Vec3::new(0., 0., 0.),
+            Vec3::new(80., 0., 0.),
+            Vec3::new(80., -3000., 0.),
+        ];
+        assert_eq!(rejoin(Vec3::new(-15., -512., -96.), &path), 2);
+        assert_eq!(rejoin(Vec3::new(80., -512., -400.), &path), 0);
+        assert_eq!(rejoin(Vec3::new(-15., 190., 0.), &path), 0);
+        assert_eq!(rejoin(Vec3::ZERO, &[]), 0);
+    }
 
     #[test]
     fn steers_around_a_barrier_and_stops_at_a_sealed_one() {

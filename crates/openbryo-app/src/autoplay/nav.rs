@@ -237,7 +237,11 @@ impl Nav {
         self.age += dt;
         if self.age > 1.25 || self.planned.is_none_or(|g| dist(g, target) > 48.0) {
             self.path = self.graph.find_path(foot, target);
-            self.index = 0;
+            self.index = if self.detours && !s.is_interior && self.recoveries > 0 {
+                detour::rejoin(foot, &self.path)
+            } else {
+                0
+            };
             self.planned = Some(target);
             self.age = 0.0;
             self.repaths += 1;
