@@ -891,6 +891,7 @@ fn opening_quest(esm: &EsmIndex) -> Option<&openbryo_formats::esm::QuestRecord> 
 }
 
 pub(crate) mod destruction;
+mod object_hit;
 mod trespass;
 
 #[derive(Clone, Debug, Default)]

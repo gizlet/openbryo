@@ -31,6 +31,16 @@ pub const PLAYER_RUN_THRESHOLD: f32 = 190.0;
 pub const PLAYER_SPRINT_MULT: f32 = 1.6;
 pub const PLAYER_CROUCH_MULT: f32 = 0.55;
 
+/// Nearest solid surface. Unowned geometry and LAND have no placed reference.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SurfaceHit {
+    pub point: Vec3,
+    pub normal: Vec3,
+    pub distance: f32,
+    pub material: u8,
+    pub reference: Option<u32>,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct ColliderTri {
     pub v0: Vec3,
@@ -628,12 +638,20 @@ impl SpatialCollider {
         dir: Vec3,
         max_dist: f32,
     ) -> Option<(Vec3, Vec3, f32, u8)> {
+        self.raycast_surface(origin, dir, max_dist)
+            .map(|hit| (hit.point, hit.normal, hit.distance, hit.material))
+    }
+
+    /// Keep the owning reference from the winning triangle. The same hit is
+    /// used for visibility, script events, trajectory termination and effects.
+    pub fn raycast_surface(&self, origin: Vec3, dir: Vec3, max_dist: f32) -> Option<SurfaceHit> {
         if !max_dist.is_finite() || max_dist <= 0.0 {
             return None;
         }
         let mut best = max_dist;
         let mut best_normal = Vec3::Z;
         let mut best_mat = 0u8;
+        let mut best_ref = 0;
         let mut hit_any = false;
         let mut seen = SeenTris::new();
 
@@ -696,6 +714,7 @@ impl SpatialCollider {
                                 tri.normal
                             };
                             best_mat = tri.havok_material;
+                            best_ref = tri.refr_form_id;
                             hit_any = true;
                         }
                     }
@@ -731,6 +750,7 @@ impl SpatialCollider {
                         tri.normal
                     };
                     best_mat = tri.havok_material;
+                    best_ref = tri.refr_form_id;
                     hit_any = true;
                 }
             }
@@ -768,6 +788,7 @@ impl SpatialCollider {
                             let tn = self.terrain.sample_normal(hp.x, hp.y).unwrap_or(Vec3::Z);
                             best_normal = if tn.dot(dir) > 0.0 { tn.scale(-1.0) } else { tn };
                             best_mat = 2;
+                            best_ref = 0;
                             hit_any = true;
                         }
                         break;
@@ -783,7 +804,10 @@ impl SpatialCollider {
 
         if hit_any {
             let n = best_normal.normalize_or_z();
-            Some((origin.add(dir.scale(best)), n, best, best_mat))
+            Some(SurfaceHit {
+                point: origin.add(dir.scale(best)), normal: n, distance: best, material: best_mat,
+                reference: (best_ref != 0).then_some(best_ref),
+            })
         } else {
             None
         }
@@ -2068,6 +2092,25 @@ mod tests {
 
         let miss = raycast_aabbs(Vec3::new(0.0, 0.0, 100.0), Vec3::X, 180.0, &aabbs, 6.0);
         assert!(miss.is_none());
+    }
+
+    #[test]
+    fn projectile_surface_keeps_only_the_nearest_enabled_owner() {
+        let mut col = SpatialCollider::default();
+        let origin = Vec3::new(100., 100., 80.);
+        for (owner, material, z, size) in [(52, 7, 5., 200.), (53, 9, 15., 10000.)] {
+            col.add_triangle_tagged(Vec3::new(0., 0., z), Vec3::new(size, 0., z),
+                Vec3::new(0., size * 2., z), material, owner);
+        }
+        assert_eq!(col.large_triangle_count(), 1);
+        let hit = |c: &SpatialCollider| c.raycast_surface(origin, Vec3::Z.scale(-1.), 100.).unwrap();
+        assert_eq!((hit(&col).reference, hit(&col).material), (Some(53), 9));
+        assert!(col.raycast_surface(origin, Vec3::Z.scale(-1.), 60.).is_none());
+        col.set_ref_disabled(53, true);
+        assert_eq!((hit(&col).reference, hit(&col).material), (Some(52), 7));
+        col.terrain.insert(0, 0, vec![40.; 33 * 33]);
+        assert_eq!((hit(&col).reference, hit(&col).material), (None, 2));
+        assert!((hit(&col).distance - 40.).abs() < 0.2);
     }
 
     #[test]

@@ -2047,9 +2047,20 @@ pub struct ProjectileActorHit {
     pub killed: bool,
 }
 
+/// One direct impact on a named collision surface. Damage and shooter refer
+/// to the projectile at launch, even when the player has switched weapons.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ObjectHit {
+    pub reference: u32,
+    pub attacker: u32,
+    pub weapon: Option<u32>,
+    pub damage: f32,
+}
+
 #[derive(Clone, Debug)]
 pub struct ProjectileImpactEvent {
     pub pos: Vec3,
+    pub object_hit: Option<ObjectHit>,
     pub color: [f32; 3],
     pub exploded: bool,
     pub explosion_radius: f32,
@@ -2147,11 +2158,12 @@ pub fn step_active_projectiles(
         let step_len = step_vec.length().min((p.max_range - p.traveled).max(0.0));
         let mut hit_pos: Option<Vec3> = None;
         let mut direct_actor: Option<(usize, f32)> = None;
+        let mut direct_reference = None;
 
         if step_len > 1e-4 {
             let dir = step_vec.normalize_or_z();
-            let wall_t = scene.collider.raycast_distance(p.pos, dir, step_len);
-            let limit = wall_t.unwrap_or(step_len);
+            let surface = scene.collider.raycast_surface(p.pos, dir, step_len);
+            let limit = surface.map_or(step_len, |hit| hit.distance);
 
             // Check actors along the segment
             for (aidx, rt) in runtimes.iter().enumerate() {
@@ -2167,8 +2179,9 @@ pub fn step_active_projectiles(
 
             if let Some((_, at)) = direct_actor {
                 hit_pos = Some(p.pos.add(dir.scale(at)));
-            } else if let Some(wt) = wall_t {
-                hit_pos = Some(p.pos.add(dir.scale(wt)));
+            } else if let Some(hit) = surface {
+                hit_pos = Some(hit.point);
+                direct_reference = hit.reference;
             } else {
                 let next = p.pos.add(dir.scale(step_len));
                 if let Some(tz) = scene.collider.terrain().sample(next.x, next.y) {
@@ -2186,7 +2199,15 @@ pub fn step_active_projectiles(
 
         if let Some(imp_pos) = hit_pos {
             let proj = projectiles.swap_remove(i);
-            let ev = resolve_projectile_impact(&proj, imp_pos, direct_actor.map(|(a, _)| a), esm, scene, actors, runtimes, rpg);
+            let mut ev = resolve_projectile_impact(&proj, imp_pos, direct_actor.map(|(a, _)| a), esm, scene, actors, runtimes, rpg);
+            ev.object_hit = direct_reference.and_then(|reference| {
+                let attacker = if proj.from_player {
+                    crate::script::PLAYER_REF_ID
+                } else {
+                    actors.get(proj.shooter_idx?)?.form_id
+                };
+                Some(ObjectHit { reference, attacker, weapon: proj.weapon_id, damage: proj.base_damage })
+            });
             impacts.push(ev);
         } else if p.traveled >= p.max_range {
             projectiles.swap_remove(i);
@@ -2275,6 +2296,7 @@ fn resolve_projectile_impact(
         }
         return ProjectileImpactEvent {
             pos: imp_pos,
+            object_hit: None,
             color: proj.color,
             exploded: true,
             explosion_radius: rad,
@@ -2322,6 +2344,7 @@ fn resolve_projectile_impact(
 
     ProjectileImpactEvent {
         pos: imp_pos,
+        object_hit: None,
         color: proj.color,
         exploded: false,
         explosion_radius: 0.0,
@@ -3105,6 +3128,37 @@ mod tests {
         }
         assert!(exploded, "PROJ/EXPL must impact & splash raider");
         assert!(runtimes[0].hp < 80.0);
+
+        // A direct surface impact must remember the launch weapon, even if
+        // the weapon slot changed before the projectile reached the wall.
+        let mut scene = scene;
+        scene.collider.add_triangle_tagged(
+            Vec3::new(-125., 100., 10.), Vec3::new(125., 100., 10.),
+            Vec3::new(0., 100., 190.), 8, 0x5001,
+        );
+        let origin = Vec3::new(0., 0., 80.);
+        let mut projectile = spawn_projectile_from_esm(&esm, &esm.projectiles[&0x4001],
+            Some(0x7001), origin, Vec3::Y, 35., false, true, None);
+        projectile.vel = Vec3::Y.scale(2400.);
+        projectile.gravity = 0.;
+        projectile.explosion_radius = 0.;
+        let mut active = vec![projectile];
+        rpg.equipped_weapon = None;
+        let hp = runtimes[0].hp;
+        let impact = step_active_projectiles(0.05, &mut active, &esm, &scene, &scene.actors, &mut runtimes, &mut rpg);
+        assert_eq!(impact.len(), 1);
+        assert!(active.is_empty() && impact[0].hits.is_empty());
+        assert_eq!(impact[0].object_hit, Some(ObjectHit {
+            reference: 0x5001, attacker: crate::script::PLAYER_REF_ID, weapon: Some(0x7001), damage: 35.,
+        }));
+        let shot = crate::rpg::fire_hitscan_shot_with_esm(origin, Vec3::Y, 35., 600., false,
+            Some(&esm), &scene, &mut runtimes, &mut rpg);
+        let crate::rpg::ShotOutcome::Miss { surface: Some(hit), damage, .. } = shot else {
+            panic!("the wall must intercept a hitscan shot before it reaches the actor");
+        };
+        assert_eq!(hit.reference, Some(0x5001));
+        assert!((damage - 35.).abs() < 0.001);
+        assert_eq!(runtimes[0].hp, hp);
 
         // WeatherEngine blending & ForceWeather / ReleaseWeatherOverride
         let mut we = WeatherEngine::from_esm(&esm);
