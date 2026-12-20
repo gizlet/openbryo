@@ -903,7 +903,7 @@ impl Pilot {
                 {
                     Some(rid)
                 }
-                ("VMQ02", Some(15 | 25 | 55 | 60), _)
+                ("VMQ02", Some(15 | 25 | 55 | 60 | 75), _)
                     if !w.scene.is_interior
                         && matches!(
                             w.world_edid.as_str(),
