@@ -290,6 +290,7 @@ dependencies = [
  "game-kit-pack",
  "openbryo-formats",
  "openbryo-world",
+ "zlib-rs",
 ]
 
 [[package]]

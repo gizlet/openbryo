@@ -30,7 +30,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use flate2::write::ZlibEncoder;
-use flate2::{Compression, Decompress, FlushDecompress};
+use flate2::Compression;
 
 use openbryo_formats::math::{Aabb, Vec3};
 use openbryo_formats::{FormatError, Result};
@@ -567,10 +567,9 @@ impl StaticMeshPack {
         read_exact_at(&self.file, meta.offset, &mut comp)?;
 
         let uncomp_len = meta.uncompressed_len as usize;
-        let mut raw = Vec::with_capacity(uncomp_len);
-        let mut dec = Decompress::new(true);
-        dec.decompress_vec(&comp, &mut raw, FlushDecompress::Finish)
-            .map_err(|e| FormatError::InvalidData(format!(".obstm mesh {mesh_id} inflate failed: {e}")))?;
+        let raw = crate::inflate::inflate_exact(&comp, uncomp_len).ok_or_else(|| {
+            FormatError::InvalidData(format!(".obstm mesh {mesh_id} inflate failed or length mismatch"))
+        })?;
 
         let mut r = BinReader::new(&raw);
         let aabb = r.read_aabb()?;
