@@ -13,6 +13,19 @@ const TERMINAL: u32 = 0x0012_7eb8;
 const TERMINAL_EXIT: u32 = 0x000f_e977;
 pub(super) const ADMISSION: u32 = 50;
 
+// Keep a record of changing targets after Pacer leaves the Kings. Include
+// the singer, NCR captain, two nearby Kings and Rex alongside both speakers.
+const PARTICIPANTS: [u32; 7] = [
+    KING, PACER, 0x1558d0, 0x1207aa, 0x11849a, 0x11a4da, 0x10d8df,
+];
+
+#[derive(Clone, Copy, PartialEq)]
+struct Combatant {
+    hp: i32,
+    target: Option<u32>,
+    killer: Option<u32>,
+}
+
 // Quest 10 stays visible alongside its later diplomatic objectives. Observe
 // the actual assignment, door state and package dialogue on play and replay.
 #[derive(PartialEq)]
@@ -22,7 +35,7 @@ pub(super) struct Observation {
     door: Option<(bool, bool)>,
     dialogue: Option<(u32, u32)>,
     argument: Option<(u32, u8)>,
-    crossfire: [(u32, Option<(i32, Option<u32>)>); 4],
+    crossfire: [Option<Combatant>; PARTICIPANTS.len()],
 }
 
 impl super::Pilot {
@@ -54,16 +67,16 @@ impl super::Pilot {
             .as_ref()
             .filter(|line| line.started && line.topic_id == 0x0015_63e9)
             .map(|line| (line.info_form_id, line.response_num));
-        let crossfire = [KING, PACER, 0x0015_58d0, 0x0012_07aa].map(|who| {
-            let state = door
-                .filter(|_| matches!(assignment, Some(70 | 75 | 90)))
-                .and_then(|_| {
-                    w.runtimes
-                        .iter()
-                        .find(|rt| rt.form_id == who)
-                        .map(|rt| (rt.hp.ceil() as i32, rt.combat_target))
-                });
-            (who, state)
+        let crossfire = PARTICIPANTS.map(|who| {
+            if door.is_none() || !matches!(assignment, Some(70 | 75 | 90)) {
+                return None;
+            }
+            let rt = w.runtimes.iter().find(|rt| rt.form_id == who)?;
+            Some(Combatant {
+                hp: rt.hp.ceil() as i32,
+                target: rt.combat_target,
+                killer: v.rpg.actor_killers.get(&who).copied(),
+            })
         });
         let sample = Observation {
             crossfire,
@@ -75,11 +88,16 @@ impl super::Pilot {
         };
         if self.kings.as_ref() != Some(&sample) {
             println!("[kings] f={frame} assignment={assignment:?} caps={} door(locked,open)={door:?} speaker/info={dialogue:X?} argument={argument:X?}",sample.caps);
-            if crossfire.iter().any(|(_, state)| state.is_some()) {
-                for (id, state) in crossfire {
-                    if let Some((hp, target)) = state {
-                        println!("[crossfire] f={frame} actor={id:08X} hp={hp} target={target:X?} killer={:X?}", v.rpg.actor_killers.get(&id));
-                    }
+            for (i, id) in PARTICIPANTS.into_iter().enumerate() {
+                if self
+                    .kings
+                    .as_ref()
+                    .is_some_and(|old| old.crossfire[i] == crossfire[i])
+                {
+                    continue;
+                }
+                if let Some(Combatant { hp, target, killer }) = crossfire[i] {
+                    println!("[crossfire] f={frame} actor={id:08X} hp={hp} target={target:X?} killer={killer:X?}");
                 }
             }
             self.kings = Some(sample);

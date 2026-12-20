@@ -300,6 +300,8 @@ impl Campaign {
             let boomer_mission = q.edid == "VMS23" || pilot::recruiting(view, q);
             if boomer_mission {
                 self.pilot.observe_lake(view, frame, previous)?;
+            } else if q.edid == "VMQHouse4" {
+                self.pilot.observe_omertas(view, frame)?;
             } else if q.edid == "VMS29" {
                 self.pilot.observe_kings(view, q, frame);
             } else if matches!(q.edid.as_str(), "VMQTops" | "VMQ05") {
