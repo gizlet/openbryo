@@ -92,6 +92,25 @@ class AcceptanceTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 read_destruction_index(bad)
 
+    def test_temporary_destruction_requires_a_distinct_owner_and_damageable_base(self):
+        def table(rows, hp=50, flags=5, count=None):
+            header = struct.pack('<8sIIiBB', b'OBDST02\0', 1, 51, hp, 1, 1)
+            stage = struct.pack('<BBBBiIIiBI', 45, 0, 1, flags, 10, 0, 0, 0, 0, 0)
+            placements = struct.pack('<5I', 1, 123, 51, 0, len(rows) if count is None else count)
+            return header + stage + placements + b''.join(struct.pack('<III', *r) for r in rows) + bytes(4)
+
+        rows = [(101, 51, 901), (103, 51, 901)]
+        good = table(rows)
+        self.assertEqual(read_destruction_index(good), 1)
+        for bad in (table([]), table(rows[::-1]), table(rows[:1] * 2), table(rows, hp=0),
+                    table(rows, flags=8), table(rows, count=0xffffffff), good[:-1], good + b'x',
+                    good.replace(b'OBDST02', b'OBDST01'), good.replace(b'OBDST02', b'OBDST03')):
+            with self.assertRaises(ValueError):
+                read_destruction_index(bad)
+        for row in ((0, 51, 901), (123, 51, 901), (51, 51, 901), (101, 52, 901), (101, 51, 0)):
+            with self.assertRaises(ValueError):
+                read_destruction_index(table([row]))
+
     def test_campaign_preflight_rejects_missing_and_empty_tables(self):
         tables = dict.fromkeys(('door_bases.bin', 'patrol.bin', 'package_dialogue.bin',
                                 'shared_infos.bin', 'destruction.bin'), 5)

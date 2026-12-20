@@ -20,6 +20,7 @@ pub(crate) fn damage(
         || !rpg.is_ref_enabled(esm, id)
         || rpg.picked_up_refs.contains(&id)
         || esm.destruction_refs.get(&id).is_some_and(|r| r.base_id != base)
+        || esm.destruction_statics.get(&id).is_some_and(|r| r.base_id != base)
     {
         return None;
     }
@@ -31,10 +32,11 @@ pub(crate) fn damage(
         || applied >= profile.health as f32
         || old as usize >= profile.stages.len()
         || previous.is_some_and(|s| s.flags & DestructionStage::DISABLE != 0)
+        // Destroy blocks further hits. Multiple later rows can still have
+        // self-damage without repeating the original Destroy flag.
         || (rpg.destroyed_refs.contains(&id)
-            && !(internal
-                && previous
-                    .is_some_and(|s| s.flags & DestructionStage::DESTROY != 0 && s.self_damage_per_second > 0)))
+            && !(internal && previous.is_some_and(|s| s.self_damage_per_second > 0)
+                && profile.stages[..old as usize].iter().any(|s| s.flags & DestructionStage::DESTROY != 0)))
     {
         return None;
     }
@@ -68,7 +70,10 @@ pub(crate) fn damage(
 
 /// A saved id alone is not evidence that the reference is currently loaded.
 pub(super) fn loaded_base(id: u32, scene: &Scene, esm: &EsmIndex, runtimes: &[ActorRuntime]) -> Option<u32> {
-    scene
+    if id == 0 {
+        return None;
+    }
+    let typed = scene
         .activators
         .iter()
         .find(|a| a.form_id == id)
@@ -91,15 +96,29 @@ pub(super) fn loaded_base(id: u32, scene: &Scene, esm: &EsmIndex, runtimes: &[Ac
                 .zip(runtimes)
                 .find(|(a, rt)| a.form_id == id && rt.is_alive_active())
                 .map(|(a, _)| a.base_id)
-        })
-        .or_else(|| {
-            scene
-                .markers
-                .iter()
-                .find(|a| a.form_id == id)
-                .and_then(|_| esm.destruction_refs.get(&id))
-                .map(|a| a.base_id)
-        })
+        });
+    if let Some(base) = typed {
+        // Reject stale or conflicting bindings before even an OnHit handler.
+        return (base != 0 && !esm.destruction_statics.contains_key(&id)
+            && !esm.destruction_refs.get(&id).is_some_and(|r| r.base_id != base)).then_some(base);
+    }
+
+    // A marker, a saved stage or an entry in an index is insufficient proof
+    // of residency. Streaming can expose several exterior CELLs in one WRLD.
+    let (base, owner) = if let Some(row) = esm.destruction_statics.get(&id) {
+        esm.destruction_static_model(id, row.base_id)?;
+        esm.destruction_profile(row.base_id)?;
+        (row.base_id, PortalNode::from_cell_id(esm, row.cell_id)?)
+    } else {
+        let row = esm.destruction_refs.get(&id)?;
+        (row.base_id, PortalNode::from_owner(esm, *esm.door_owners.get(&id)?)?)
+    };
+    if matches!(owner, PortalNode::InteriorCell(_)) != scene.is_interior
+        || PortalNode::from_cell_id(esm, scene.cell_form_id?)? != owner
+    {
+        return None;
+    }
+    scene.collider.has_tagged_triangles(id).then_some(base)
 }
 
 impl ScriptDirector {
@@ -126,17 +145,19 @@ impl ScriptDirector {
             .iter()
             .filter_map(|(&id, &(_, stage))| {
                 let idx = stage.checked_sub(1)? as usize;
-                let placed = esm.destruction_refs.get(&id);
-                if let Some(r) = placed {
+                let placed = esm.destruction_refs.get(&id).map(|r| r.base_id)
+                    .or_else(|| esm.destruction_statics.get(&id).map(|r| r.base_id));
+                if let Some(base) = placed {
                     // Avoid rescanning a scene for finished and inert saved objects.
-                    let p = esm.destruction_profile(r.base_id)?;
+                    let p = esm.destruction_profile(base)?;
                     if idx + 1 >= p.stages.len() || p.stages[idx].self_damage_per_second == 0 { return None; }
                 }
-                let base = loaded_base(id, scene, esm, runtimes).or_else(|| {
-                    // Persistent movable statics need not be interactive entries.
-                    let r = placed?;
-                    scene.collider.raw_triangles().iter().any(|t| t.refr_form_id == id).then_some(r.base_id)
-                })?;
+                // Destroy can remove collision while the authored burn continues.
+                if !rpg.is_ref_enabled(esm, id) || rpg.picked_up_refs.contains(&id)
+                    || (scene.collider.is_ref_disabled(id) && !rpg.destroyed_refs.contains(&id)) {
+                    return None;
+                }
+                let base = loaded_base(id, scene, esm, runtimes)?;
                 let profile = esm.destruction_profile(base)?;
                 let rate = profile.stages.get(idx)?.self_damage_per_second;
                 (rate > 0 && idx + 1 < profile.stages.len()).then_some((id, base, stage, rate))

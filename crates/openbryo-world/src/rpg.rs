@@ -3647,13 +3647,13 @@ impl DialogueSession {
         session.current_info_id.map(|_| session)
     }
 
-    /// An explicit PKDD topic has no generic greeting fallback. The normal
-    /// INFO hooks only run after the queued offer is accepted by the host.
+    /// Preview a queued opener without running its INFO. Only an ordinary
+    /// GREETING request uses the speaker index. Explicit topics never fall back.
     pub(crate) fn package_topic(
-        esm: &EsmIndex, rpg: &RpgState, actor: &ActorInstance, cell: Option<u32>, topic: u32,
+        esm: &EsmIndex, rpg: &RpgState, actor: &ActorInstance, cell: Option<u32>, topic: Option<u32>,
     ) -> Option<Self> {
         let session = Self::start_inner(esm, rpg, actor.form_id, actor.base_id, &actor.name,
-            actor.race_id, actor.is_creature, cell, None, Some(topic));
+            actor.race_id, actor.is_creature, cell, None, topic);
         session.current_info_id.map(|_| session)
     }
 
@@ -3776,7 +3776,7 @@ impl DialogueSession {
             for (rank, &idx) in indices.iter().enumerate() {
                 let info = &db.infos[idx];
                 let (topic, order) = if let Some(id) = requested_topic {
-                    if !db.topics.contains_key(&id) || info.speaker_id.is_some_and(|base| base != speaker_base_id) {
+                    if !db.topics.contains_key(&id) || !info.allows_speaker(speaker_base_id) {
                         continue;
                     }
                     (id, rank)
@@ -4157,6 +4157,7 @@ impl DialogueSession {
                 // screen. Do not execute a stale option or award its skill XP.
                 let ctx = self.condition_context(esm, rpg);
                 if choice.info_form_id != Some(info_ref.form_id)
+                    || !info_ref.allows_speaker(self.speaker_base_id)
                     || (info_ref.is_say_once() && rpg.said_infos.contains(&info_ref.form_id))
                     || !info_ref.conditions_pass(&ctx, esm)
                 {
@@ -4269,12 +4270,7 @@ impl DialogueSession {
                     if info.is_say_once() && rpg.said_infos.contains(&info.form_id) {
                         continue;
                     }
-                    if let Some(spk) = info.speaker_id {
-                        if spk != self.speaker_base_id {
-                            continue;
-                        }
-                    }
-                    if !info.conditions_pass(&ctx, esm) {
+                    if !info.allows_speaker(self.speaker_base_id) || !info.conditions_pass(&ctx, esm) {
                         continue;
                     }
                     let prompt = info

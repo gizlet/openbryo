@@ -111,6 +111,23 @@ pub(super) fn check(esm: &crate::EsmIndex) {
     }
     let db = esm.dialogue();
     let offer = db.infos.iter().find(|i| i.form_id == 0x1588d3).unwrap();
+    // The mobile speaker is the second of two GetIsID alternatives, with
+    // a separate world-state guard that must remain in force for both.
+    let rpg = openbryo_world::rpg::RpgState::new_game(esm);
+    assert_eq!(offer.speaker_id, Some(0x16a21d));
+    for base in [0x16a21d, 0x1164f9, 0x121fef] {
+        let valid = base != 0x121fef;
+        assert_eq!(offer.allows_speaker(base), valid);
+        let mut ctx = rpg.build_condition_context_for_actor(esm, base, None, true, Some(0x10e429));
+        ctx.speaker_ref_id = 0x1164fa;
+        assert_eq!(offer.conditions_pass(&ctx, esm), valid);
+    }
+    let mut stricter = offer.clone();
+    stricter.conditions[0].operator &= !1;
+    let ctx = rpg.build_condition_context_for_actor(esm, 0x1164f9, None, true, Some(0x10e429));
+    assert!(!stricter.conditions_pass(&ctx, esm));
+    stricter.conditions[1].run_on = 1;
+    assert!(!stricter.allows_speaker(0x1164f9));
     assert!(db
         .infos
         .iter()

@@ -938,7 +938,7 @@ pub struct ScriptDirector {
     pub pending_recipe_menus: VecDeque<u32>,
     /// Queued ForceGreet actor FormIDs (`StartConversation Player` / `PACK_TYPE_DIALOGUE`).
     pub pending_force_greets: VecDeque<u32>,
-    /// Only explicit PKDD player conversations carry a package identity.
+    /// Explicit PKDD conversations and script-granted player greetings await acceptance.
     greet_packages: HashMap<u32, u32>,
     /// Button index clicked on the most recent `MESG` modal (consumed by `GetButtonPressed`).
     pub last_button_pressed: Option<i32>,
@@ -1157,16 +1157,21 @@ impl ScriptDirector {
         if rt.form_id != id || !rt.is_alive_active() || rt.hostile || !rpg.is_ref_enabled(esm, id) { return None; }
         let (session, rep) = if let Some(pack_id) = requested {
             let pack = radiant.select_active_package(idx, hour, actor, scene, esm, rpg)?;
-            if pack.form_id != pack_id || rt.unconscious_timer > 0.0
-                || !radiant.at_dialogue_location(pack, rt.pos, scene, esm, rpg, runtimes) { return None; }
+            if pack.form_id != pack_id || rt.unconscious_timer > 0.0 { return None; }
             let target = pack.target.filter(|t| t.target_type == 0 && t.target_id == PLAYER_REF_ID)?;
-            let distance = player_pos.sub(rt.pos).length();
-            if !distance.is_finite() || distance > crate::radiant::dialogue_range(target.count_or_dist) {
-                return None;
-            }
-            let data = esm.package_dialogues.get(&pack_id)?;
-            let session = DialogueSession::package_topic(esm, rpg, actor, scene.cell_form_id, data.topic?)?;
-            if !radiant.accept_package_dialogue(idx, pack_id) { return None; }
+            let data = esm.package_dialogues.get(&pack_id).filter(|d| !d.say_to)?;
+            let topic = crate::radiant::specific_topic(esm, data.topic);
+            let delta = player_pos.sub(rt.pos);
+            let (distance, range) = if topic.is_some() {
+                if !radiant.at_dialogue_location(pack, rt.pos, scene, esm, rpg, runtimes) { return None; }
+                (delta.length(), crate::radiant::dialogue_range(target.count_or_dist))
+            } else {
+                if !radiant.is_override(idx, id, pack_id, rpg) { return None; }
+                (delta.x.hypot(delta.y), crate::radiant::greeting_range(target.count_or_dist))
+            };
+            if !distance.is_finite() || distance > range { return None; }
+            let session = DialogueSession::package_topic(esm, rpg, actor, scene.cell_form_id, topic)?;
+            if !radiant.accept_package_dialogue(idx, id, pack_id, rpg) { return None; }
             session.begin_greeting(esm, rpg, hour)
         } else {
             DialogueSession::start_interactive(esm, rpg, id, actor.base_id, &actor.name, actor.race_id,
@@ -1606,12 +1611,13 @@ impl ScriptDirector {
                 else { continue };
             let Some(pack) = radiant.select_active_package(i, hour, actor, scene, esm, rpg)
                 .filter(|p| p.form_id == event.pack_id) else { continue };
-            if !rpg.is_ref_enabled(esm, id) || !radiant.at_dialogue_location(pack, rt.pos, scene, esm, rpg, runtimes) {
-                continue;
-            }
+            if !rpg.is_ref_enabled(esm, id) { continue; }
             let Some(data) = esm.package_dialogues.get(&event.pack_id) else { continue };
-            let Some(topic) = data.topic else { continue };
             let Some(target) = pack.target.filter(|t| t.target_type == 0) else { continue };
+            let topic = crate::radiant::specific_topic(esm, data.topic);
+            if data.say_to || topic.is_some() {
+                if !radiant.at_dialogue_location(pack, rt.pos, scene, esm, rpg, runtimes) { continue; }
+            } else if !radiant.is_override(i, id, event.pack_id, rpg) { continue; }
             if target.target_id == PLAYER_REF_ID && !data.say_to {
                 if !self.pending_force_greets.contains(&id)
                     && DialogueSession::package_topic(esm, rpg, actor, scene.cell_form_id, topic).is_some() {
@@ -1621,12 +1627,13 @@ impl ScriptDirector {
                 }
                 continue;
             }
+            let Some(topic) = data.topic else { continue };
             let request = SayRequest {
                 kind: if data.say_to { SayKind::SayTo } else { SayKind::StartConversation },
                 speaker_ref_id: id, target_ref_id: Some(target.target_id), topic_id: topic,
             };
             if let Some(line) = resolve_scene_line(&request, scene, esm, rpg) {
-                if radiant.accept_package_dialogue(i, pack.form_id) {
+                if radiant.accept_package_dialogue(i, id, pack.form_id, rpg) {
                     self.scene_queue.push_back(line);
                     out.merge(self.on_package_lifecycle(id, actor.base_id, pack.form_id, PackageLifecycleKind::Done,
                         scene, esm, rpg, radiant, runtimes, player_pos, hour));
@@ -2113,6 +2120,10 @@ impl ScriptDirector {
         player_pos: Vec3,
         hour: f32,
     ) -> DirectorTickOutput {
+        if esm.destruction_statics.contains_key(&ref_id) && (scene.collider.is_ref_disabled(ref_id)
+            || destruction::loaded_base(ref_id, scene, esm, runtimes) != Some(base_id)) {
+            return DirectorTickOutput::default();
+        }
         let Some(stage) = destruction::damage(esm, rpg, ref_id, base_id, damage, false) else {
             return DirectorTickOutput::default();
         };
@@ -4147,6 +4158,11 @@ impl ScriptDirector {
             rpg.known_topics.insert(tid);
         }
         for (actor_ref, pkg_opt) in rep.script_packages {
+            // An outstanding offer belongs to the old invocation, even when a
+            // script assigns the very same package again before the UI opens.
+            if self.greet_packages.remove(&actor_ref).is_some() {
+                self.pending_force_greets.retain(|&id| id != actor_ref);
+            }
             if let Some(idx) = scene.actors.iter().position(|a| a.form_id == actor_ref) {
                 radiant.set_override_package(idx, pkg_opt);
             }
@@ -4806,12 +4822,7 @@ fn resolve_scene_line(
             if i.is_say_once() && rpg.said_infos.contains(&i.form_id) {
                 return false;
             }
-            if let Some(spk) = i.speaker_id {
-                if spk != speaker_base_id {
-                    return false;
-                }
-            }
-            i.conditions_pass(&cond_ctx, esm)
+            i.allows_speaker(speaker_base_id) && i.conditions_pass(&cond_ctx, esm)
         })?;
 
     // Preserve record order and non-contiguous response numbers. A stage direction may
@@ -6368,6 +6379,113 @@ mod tests {
     }
 
     #[test]
+    fn destructive_geometry_needs_owner_and_live_triangles_for_impacts_and_timers() {
+        use crate::layer3::ObjectHit;
+        use crate::script::{FN_CLEAR_DESTRUCTION, FN_DAMAGE_OBJECT};
+        use openbryo_formats::esm::{BaseObject, CellMeta, DestructionPlacement, DestructionProfile,
+            DestructionStage, DestructionStatic, DoorOwner, FurnitureKind};
+        let (mut esm, mut scene) = empty_test_world();
+        esm.interior_cells.push(CellMeta {
+            form_id: 1, edid: "Room".into(), full_name: String::new(), is_interior: true, flags: 1,
+            water_height: None, grid: None, lighting: None, world_form_id: None, child_grup: None,
+            overlay_child_grups: vec![], owner_id: None, owner_rank: None, music_type_id: None,
+            lighting_template_id: None, inherit_flags: 0, water_id: None, region_ids: vec![],
+            image_space_id: None, encounter_zone_id: None, acoustic_space_id: None, ref_count: 1,
+        });
+        esm.base_objects.insert(101, BaseObject {
+            form_id: 101, sig: *b"MSTT", edid: String::new(), full_name: String::new(), desc: String::new(),
+            model: Some("fixture.nif".into()), alt_textures: vec![], open_sound_id: None, close_sound_id: None,
+            script_id: None, furn_marker_flags: 0,
+        });
+        esm.destruction.insert(101, DestructionProfile { health: 10, flags: 0, stages: vec![
+            DestructionStage { health_percent: 90, self_damage_per_second: 2, ..Default::default() },
+            DestructionStage { index: 1, flags: DestructionStage::DESTROY, ..Default::default() },
+        ] });
+        let row = DestructionStatic { base_id: 101, cell_id: 1 };
+        esm.destruction_statics.insert(201, row);
+        esm.destruction_refs.insert(202, DestructionPlacement { base_id: 101, linked_ref_id: None });
+        esm.door_owners.insert(202, DoorOwner::Interior { cell_idx: 0 });
+        let mut second = esm.interior_cells[0].clone();
+        second.form_id = 2;
+        esm.interior_cells.push(second);
+        let mut dir = ScriptDirector::new();
+        let mut ai = RadiantAiState::new(&scene, &esm);
+        let mut rpg = RpgState::default();
+        let hit = |id, dir: &mut ScriptDirector, scene: &Scene, esm: &EsmIndex, rpg: &mut RpgState, ai: &mut RadiantAiState| {
+            let event = ObjectHit { reference: id, attacker: PLAYER_REF_ID, damage: 1.0, weapon: None };
+            dir.on_object_hit(event, scene, esm, rpg, ai, &mut [], Vec3::ZERO, 12.0)
+        };
+        let tick = |dir: &mut ScriptDirector, scene: &Scene, esm: &EsmIndex, rpg: &mut RpgState, ai: &mut RadiantAiState| {
+            dir.step_destruction(0.25, 12.0, Vec3::ZERO, scene, esm, rpg, ai, &mut [], &mut DirectorTickOutput::default())
+        };
+        for id in [201, 202] {
+            scene.markers.push(crate::scene::SceneMarker {
+                form_id: id, edid: String::new(), pos: Vec3::ZERO, rot_z: 0.0, is_furniture: false,
+                furniture_kind: FurnitureKind::Other, linked_ref_id: None, patrol_idle_secs: None, is_patrol_point: false,
+            });
+            hit(id, &mut dir, &scene, &esm, &mut rpg, &mut ai);
+            assert!(!rpg.destruction_stages.contains_key(&id));
+            scene.collider.add_triangle_tagged(Vec3::ZERO, Vec3::X, Vec3::Y, 0, id);
+            for cell in [None, Some(2)] {
+                scene.cell_form_id = cell;
+                hit(id, &mut dir, &scene, &esm, &mut rpg, &mut ai);
+                assert!(!rpg.destruction_stages.contains_key(&id));
+            }
+            scene.cell_form_id = Some(1);
+            hit(id, &mut dir, &scene, &esm, &mut rpg, &mut ai);
+            assert_eq!(rpg.destruction_stages[&id], (1.0, 1));
+            scene.collider.set_ref_disabled(id, true);
+            tick(&mut dir, &scene, &esm, &mut rpg, &mut ai);
+            scene.collider.set_ref_disabled(id, false);
+            scene.cell_form_id = Some(2);
+            tick(&mut dir, &scene, &esm, &mut rpg, &mut ai);
+            scene.cell_form_id = Some(1);
+            let collider = std::mem::take(&mut scene.collider);
+            tick(&mut dir, &scene, &esm, &mut rpg, &mut ai);
+            assert_eq!(rpg.destruction_stages[&id], (1.0, 1));
+            scene.collider = collider;
+            tick(&mut dir, &scene, &esm, &mut rpg, &mut ai);
+            assert_eq!(rpg.destruction_stages[&id], (1.5, 1));
+        }
+        let before = rpg.destruction_stages[&201];
+        let ctx = ScriptContext { self_ref_id: 201, self_base_id: 101, ..Default::default() };
+        for code in [statement(FN_DAMAGE_OBJECT, &[1,0,b'n',10,0,0,0]), statement(FN_CLEAR_DESTRUCTION, &[])] {
+            ScriptVm::execute(&code, &[], &esm, &mut rpg, &ctx);
+            assert_eq!(rpg.destruction_stages[&201], before);
+        }
+        esm.base_objects.get_mut(&101).unwrap().sig = *b"STAT";
+        hit(201, &mut dir, &scene, &esm, &mut rpg, &mut ai);
+        esm.base_objects.get_mut(&101).unwrap().sig = *b"MSTT";
+        esm.base_objects.get_mut(&101).unwrap().script_id = Some(400);
+        hit(201, &mut dir, &scene, &esm, &mut rpg, &mut ai);
+        tick(&mut dir, &scene, &esm, &mut rpg, &mut ai);
+        assert_eq!(rpg.destruction_stages[&201], before);
+    }
+
+    #[test]
+    fn destruction_continues_across_multiple_burning_rows_after_a_destroy_cap() {
+        use openbryo_formats::esm::{DestructionProfile, DestructionStage};
+        let (mut esm, _) = empty_test_world();
+        let mut rpg = RpgState::default();
+        let rows = [(92, 0, 1), (65, 5, 1), (40, 1, 1), (0, 1, 0)];
+        let stages = rows.into_iter().enumerate().map(|(index, (health_percent, flags, self_damage_per_second))| {
+            DestructionStage { index: index as u8, health_percent, flags, self_damage_per_second, ..Default::default() }
+        }).collect();
+        esm.destruction.insert(101, DestructionProfile { health: 200, flags: 0, stages });
+        let apply = |rpg: &mut RpgState, amount, internal| destruction::damage(&esm, rpg, 201, 101, amount, internal);
+        assert_eq!(apply(&mut rpg, 200.0, false), Some(2));
+        assert!(rpg.destroyed_refs.contains(&201));
+        assert_eq!(apply(&mut rpg, 200.0, false), None);
+        assert_eq!(rpg.destruction_stages[&201], (70.0, 2));
+        assert_eq!(apply(&mut rpg, 50.0, true), Some(3));
+        assert_eq!(apply(&mut rpg, 200.0, false), None);
+        assert_eq!(rpg.destruction_stages[&201], (120.0, 3));
+        assert_eq!(apply(&mut rpg, 80.0, true), Some(4));
+        assert_eq!(apply(&mut rpg, 80.0, true), None);
+        assert_eq!(rpg.destruction_stages[&201], (200.0, 4));
+    }
+
+    #[test]
     fn destruction_is_per_reference_and_skips_missing_inert_and_invalid_targets() {
         use crate::script::{FN_CLEAR_DESTRUCTION, FN_DAMAGE_OBJECT, FN_GET_DESTRUCTION_STAGE};
         use openbryo_formats::esm::{DestructionPlacement, DestructionProfile, DestructionStage};
@@ -6429,6 +6547,106 @@ mod tests {
         let absent = ScriptContext { self_ref_id: 302, self_base_id: base + 1, ..ctx };
         ScriptVm::execute(&observe, &[], &esm, &mut rpg, &absent);
         assert_eq!(rpg.script_locals[&(id, 2)], 1.0, "missing profile must not assign zero");
+    }
+
+    #[test]
+    fn scripted_dialogue_consumes_one_grant_and_preserves_info_and_done_replacements() {
+        use crate::radiant::{script_package, SCRIPT_PACKAGE_SLOT};
+        use crate::script::{FN_ADD_SCRIPT_PACKAGE, FN_GET_IS_CURRENT_PACKAGE};
+        use openbryo_formats::esm::{PackageDialogue, PackageRecord, PackageTarget, PACK_TYPE_DIALOGUE};
+        // Concrete topics, null openers and ordinary GREETING use the same
+        // completion lifetime. Both callback paths can re-grant the same ID.
+        for (topic, info_grant, done_grant) in [
+            (Some(501), None, None), (Some(500), None, None), (None, None, None),
+            (Some(501), Some(301), None), (Some(501), Some(302), None),
+            (Some(501), None, Some(301)), (Some(501), None, Some(302)),
+        ] {
+            let (_, mut scene) = empty_test_world();
+            scene.actors.push(make_actor(101, 201, "Speaker", Vec3::ZERO));
+            let mut db = DialogueDatabase::default();
+            let args = [1, 0, b'r', 1, 0];
+            let grant = |id| CompiledScript { bytecode: statement(FN_ADD_SCRIPT_PACKAGE, &args), refs: vec![id] };
+            let dial = topic.unwrap_or(500);
+            let name = if dial == 500 { "GREETING" } else { "Offer" };
+            db.topics.insert(dial, DialogueTopic { form_id: dial, edid: name.into(), full_name: name.into(),
+                dialogue_type: 0, flags: 0 });
+            db.topic_infos.insert(dial, vec![0]);
+            db.speaker_infos.insert(201, vec![0]);
+            db.infos.push(DialogueInfo {
+                form_id: 601, dial_id: dial, quest_id: 0, flags: 0, prev_info_id: None, prompt_override: None,
+                responses: vec!["Offer".into()], response_numbers: vec![1], response_sound_id: None,
+                conditions: vec![], linked_topics: vec![], follow_up_infos: vec![], add_topics: vec![],
+                speaker_id: Some(201), result_scripts: info_grant.map(grant).into_iter().collect(), end_scripts: vec![],
+            });
+            let mut esm = crate::rpg::test_dialogue_esm(db);
+            let mut npc = crate::combat::test_support::npc(201, &[], 0, false, None);
+            npc.script_id = Some(602);
+            esm.npcs.insert(201, npc);
+            let command = if done_grant.is_some() { FN_ADD_SCRIPT_PACKAGE } else { FN_GET_IS_CURRENT_PACKAGE };
+            let bytecode = event_block(BLOCK_ON_PACKAGE_DONE, &args, &statement(command, &[1, 0, b'r', 2, 0]));
+            esm.scripts.insert(602, ScriptRecord {
+                form_id: 602, edid: String::new(), script_type: 0, ref_count: 2, compiled_size: bytecode.len() as u32,
+                var_count: 0, bytecode, vars: vec![], refs: vec![301, done_grant.unwrap_or(301)],
+            });
+            for id in [301, 302] {
+                esm.packages.insert(id, PackageRecord {
+                    form_id: id, edid: String::new(), package_type: PACK_TYPE_DIALOGUE, flags: 0x1004,
+                    location: None, schedule: Default::default(), conditions: vec![],
+                    target: Some(PackageTarget { target_type: 0, target_id: PLAYER_REF_ID, count_or_dist: 180 }),
+                    on_begin_script: None, on_change_script: None,
+                    on_end_script: Some(CompiledScript { bytecode: statement(FN_GET_IS_CURRENT_PACKAGE, &args), refs: vec![id] }),
+                });
+                esm.package_dialogues.insert(id, PackageDialogue { fov: 0.0, topic, flags: 0, say_to: false });
+            }
+            let mut rpg = RpgState::default();
+            rpg.world_actors.record(ActorWorldPlacement {
+                actor_ref_id: 101, base_id: 201, is_creature: false, edid: String::new(), cell_id: 1,
+                cell_name: "Test".into(), world_edid: String::new(), pos: [0.0; 3], yaw_rad: 0.0,
+                active_pack_id: None, is_following_player: false, is_dead: false, hp: 100.0,
+            });
+            let mut actors = ActorRuntime::from_scene_actors(&scene.actors, &rpg);
+            let mut dir = ScriptDirector::new();
+            let mut ai = RadiantAiState::new(&scene, &esm);
+            let pos = Vec3::X.scale(100.0);
+            let tick = |ai: &mut RadiantAiState, dir: &mut ScriptDirector, rpg: &mut RpgState, live: &mut [ActorRuntime]| {
+                let ev = ai.step(0.05, 12.0, pos, true, None, &scene, &esm, rpg, live);
+                dir.apply_radiant_events(&ev, &scene, &esm, rpg, ai, live, pos, 12.0);
+                ev
+            };
+            let ctx = ScriptContext { self_ref_id: 101, self_base_id: 201, owner_id: 101, ..Default::default() };
+            for attempt in 0..2 {
+                let report = ScriptVm::execute_compiled(&grant(301), &esm, &mut rpg, &ctx);
+                dir.ingest_external_report(report, &scene, &esm, &mut rpg, &mut ai, &mut actors, pos, 12.0);
+                assert!(dir.pending_force_greets.is_empty(), "replacing a queued invocation cancels its prompt");
+                tick(&mut ai, &mut dir, &mut rpg, &mut actors);
+                assert_eq!(dir.pending_force_greets.len(), 1);
+                assert_eq!(script_package(&rpg, 101), Some(301));
+                if attempt == 1 {
+                    let far = pos.scale(4.0);
+                    assert!(dir.take_force_greet_dialogue(&scene, &esm, &mut rpg, &mut ai, &mut actors, far, 12.0).is_none());
+                    assert_eq!(ai.override_package(0), Some(301));
+                    tick(&mut ai, &mut dir, &mut rpg, &mut actors);
+                }
+            }
+            assert!(!dir.block_type_counts.contains_key(&BLOCK_ON_PACKAGE_DONE));
+            let (_, session, _) = dir.take_force_greet_dialogue(&scene, &esm, &mut rpg, &mut ai, &mut actors, pos, 12.0).unwrap();
+            assert_eq!(session.current_info_id, Some(601));
+            assert_eq!(dir.block_type_counts[&BLOCK_ON_PACKAGE_DONE], 1);
+            let expected = done_grant.or(info_grant);
+            assert_eq!(script_package(&rpg, 101), expected);
+            assert_eq!(rpg.world_actors.get(101).unwrap().active_pack_id, expected);
+            assert_eq!(ai.override_package(0), expected);
+            let ev = tick(&mut ai, &mut dir, &mut rpg, &mut actors);
+            assert_eq!(ev.package_scripts.len(), 1, "retiring a package runs POEA once");
+            assert_eq!(ai.actor_snapshot(0).unwrap().active_pack_id, expected);
+            assert_eq!(dir.block_type_counts[&BLOCK_ON_PACKAGE_DONE], 1, "End aliases Done");
+            assert_eq!(dir.pending_force_greets.len(), usize::from(expected.is_some()));
+            assert!(rpg.said_infos.is_empty());
+            assert_eq!(rpg.script_locals.contains_key(&(101, SCRIPT_PACKAGE_SLOT)), expected.is_some());
+            if expected.is_some() {
+                assert!(dir.take_force_greet_dialogue(&scene, &esm, &mut rpg, &mut ai, &mut actors, pos, 12.0).is_some());
+            }
+        }
     }
 
     #[test]
@@ -6517,9 +6735,9 @@ mod tests {
         assert_eq!(session.current_voice_line(), Some((0, 501, 601, 3)));
         assert_eq!(rpg.script_locals[&(101, RESTRAINED_SLOT)], 1.0);
         assert!(rpg.said_infos.contains(&601) && !rpg.said_infos.contains(&600));
-        assert!(DialogueSession::package_topic(&esm, &rpg, &scene.actors[0], None, 501).is_none());
+        assert!(DialogueSession::package_topic(&esm, &rpg, &scene.actors[0], None, Some(501)).is_none());
         rpg.said_infos.clear();
-        assert!(DialogueSession::package_topic(&esm, &rpg, &scene.actors[1], None, 501).is_none());
+        assert!(DialogueSession::package_topic(&esm, &rpg, &scene.actors[1], None, Some(501)).is_none());
         for (package, kind, id) in [(302, SayKind::SayTo, 102), (303, SayKind::StartConversation, 102),
             (304, SayKind::SayTo, PLAYER_REF_ID)] {
             ai.set_override_package(0, Some(package));

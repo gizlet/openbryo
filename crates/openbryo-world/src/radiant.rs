@@ -57,8 +57,10 @@ fn schedule_matches(pack: &PackageRecord, actor: u32, hour: f32, esm: &EsmIndex,
         && (schedule.date == 0 || schedule.date as i32 == date.day)
 }
 
+pub(crate) const SCRIPT_PACKAGE_SLOT: u16 = 0xFF10;
+
 pub(crate) fn script_package(rpg: &RpgState, actor: u32) -> Option<u32> {
-    rpg.script_locals.get(&(actor, 0xFF10)).map(|&id| id as u32).filter(|&id| id != 0)
+    rpg.script_locals.get(&(actor, SCRIPT_PACKAGE_SLOT)).map(|&id| id as u32).filter(|&id| id != 0)
 }
 
 /// Live actors and offscreen waits use the same ordered, inherited PKID stack.
@@ -269,6 +271,15 @@ pub(crate) fn dialogue_range(distance: i32) -> f32 {
     if distance > 0 { distance as f32 } else { 220.0 }
 }
 
+pub(crate) fn greeting_range(distance: i32) -> f32 {
+    if distance > 60 { (distance as f32).clamp(130.0, 280.0) } else { 220.0 }
+}
+
+/// A missing explicit DIAL stays explicit and cannot fall back to GREETING.
+pub(crate) fn specific_topic(esm: &EsmIndex, topic: Option<u32>) -> Option<u32> {
+    topic.filter(|id| esm.dialogue().topics.get(id).is_none_or(|t| !t.edid.eq_ignore_ascii_case("GREETING")))
+}
+
 /// Generic ForceGreet event emitted by `PACK_TYPE_DIALOGUE` once an NPC reaches talk range.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ForceGreetEvent {
@@ -391,6 +402,8 @@ struct RadiantActorState {
     was_near_player: bool,
     forcegreet_done: bool,
     pack_done_emitted: bool,
+    /// An INFO or OnPackageDone callback may deliberately grant the same ID again.
+    restart_dialogue: bool,
     rng_state: u64,
     total_distance_moved: f32,
 }
@@ -428,6 +441,7 @@ impl RadiantActorState {
             was_near_player: false,
             forcegreet_done: false,
             pack_done_emitted: false,
+            restart_dialogue: false,
             rng_state: seed.max(1),
             total_distance_moved: 0.0,
         }
@@ -564,6 +578,8 @@ impl RadiantAiState {
     pub fn set_override_package(&mut self, actor_idx: usize, pack_id: Option<u32>) {
         if let Some(st) = self.actors.get_mut(actor_idx) {
             if st.override_pack_id != pack_id {
+                st.restart_dialogue = st.active_pack_type == PACK_TYPE_DIALOGUE && st.pack_done_emitted
+                    && pack_id.is_some() && pack_id == st.active_pack_id;
                 st.override_pack_id = pack_id;
                 st.clear_path();
                 st.pause_timer = 0.0;
@@ -806,7 +822,8 @@ impl RadiantAiState {
                     )
                 };
 
-            if self.actors[i].active_pack_id != pack_id || self.actors[i].active_pack_type != pack_type {
+            let restart = std::mem::take(&mut self.actors[i].restart_dialogue);
+            if restart || self.actors[i].active_pack_id != pack_id || self.actors[i].active_pack_type != pack_type {
                 // Emit `POEA` (OnEnd) + `OnPackageEnd`/`OnPackageChange` for previous package
                 // and `POBA` (OnBegin) + `OnPackageStart` for new package!
                 if let Some(old_pid) = self.actors[i].active_pack_id {
@@ -821,13 +838,15 @@ impl RadiantAiState {
                             });
                         }
                     }
-                    events.package_lifecycle.push(PackageLifecycleEvent {
-                        actor_ref_id: actor.form_id,
-                        actor_base_id: actor.base_id,
-                        pack_id: old_pid,
-                        kind: PackageLifecycleKind::End,
-                    });
+                    // A completed package has already dispatched SCDA block 0x10.
+                    // End and Done are aliases. POEA above is a separate script.
                     if !self.actors[i].pack_done_emitted {
+                        events.package_lifecycle.push(PackageLifecycleEvent {
+                            actor_ref_id: actor.form_id,
+                            actor_base_id: actor.base_id,
+                            pack_id: old_pid,
+                            kind: PackageLifecycleKind::End,
+                        });
                         events.package_lifecycle.push(PackageLifecycleEvent {
                             actor_ref_id: actor.form_id,
                             actor_base_id: actor.base_id,
@@ -939,13 +958,10 @@ impl RadiantAiState {
                 }
             }
 
-            // Preserve ordinary greetings (including old indexes with no PKDD).
-            // Only a specific topic or an explicit Say To needs a new dispatch.
+            // Ordinary greetings retain their existing approach and range.
             let dialogue = chosen_pack.filter(|p| p.package_type == PACK_TYPE_DIALOGUE)
                 .and_then(|p| Some((p, *esm.package_dialogues.get(&p.form_id)?)))
-                .filter(|(_, d)| d.say_to || d.topic.is_some_and(|id| {
-                    esm.dialogue().topics.get(&id).is_none_or(|t| !t.edid.eq_ignore_ascii_case("GREETING"))
-                }));
+                .filter(|(_, d)| d.say_to || specific_topic(esm, d.topic).is_some());
             match pack_type {
                 PACK_TYPE_PATROL => {
                     if let Some(pack) = chosen_pack {
@@ -1046,14 +1062,9 @@ impl RadiantAiState {
                     }
                     // Generic Bethesda ForceGreet (`PACK_TYPE_DIALOGUE`): walk to the player/marker
                     // and emit `ForceGreetEvent` once within talk radius!
-                    let greet_range = if target_dist > 60 {
-                        (target_dist as f32).clamp(130.0, 280.0)
-                    } else {
-                        220.0
-                    };
+                    let greet_range = greeting_range(target_dist);
                     if !self.actors[i].forcegreet_done {
                         if dist_to_player <= greet_range {
-                            self.actors[i].forcegreet_done = true;
                             self.actors[i].clear_path();
                             rt.state = ActorAiState::Idle;
                             let yaw = actor_facing_yaw_rad(
@@ -1063,11 +1074,17 @@ impl RadiantAiState {
                             );
                             rt.yaw_rad = slerp_yaw_rad(rt.yaw_rad, yaw, dt * 6.0);
                             if let Some(pid) = pack_id {
-                                events.force_greets.push(ForceGreetEvent {
-                                    actor_idx: i,
-                                    actor_form_id: actor.form_id,
-                                    pack_id: pid,
-                                });
+                                let event = ForceGreetEvent { actor_idx: i, actor_form_id: actor.form_id, pack_id: pid };
+                                // Scripted greetings also wait for a valid INFO and an
+                                // available menu. Scheduled PKID and legacy packs keep
+                                // their ordinary ForceGreet behavior.
+                                if target_ref_id == Some(PLAYER_REF_ID) && esm.package_dialogues.contains_key(&pid)
+                                    && self.is_override(i, actor.form_id, pid, rpg) {
+                                    events.dialogue_packages.push(event);
+                                    continue;
+                                }
+                                self.actors[i].forcegreet_done = true;
+                                events.force_greets.push(event);
                                 if !self.actors[i].pack_done_emitted {
                                     self.actors[i].pack_done_emitted = true;
                                     events.package_lifecycle.push(PackageLifecycleEvent {
@@ -1276,6 +1293,10 @@ impl RadiantAiState {
 
     pub(crate) fn override_package(&self, index: usize) -> Option<u32> {
         self.actors.get(index)?.override_pack_id
+    }
+
+    pub(crate) fn is_override(&self, index: usize, id: u32, pack: u32, rpg: &RpgState) -> bool {
+        self.override_package(index).or_else(|| script_package(rpg, id)) == Some(pack)
     }
 
     pub(crate) fn select_active_package<'a>(
@@ -1506,11 +1527,27 @@ impl RadiantAiState {
 
     /// An interactive package can wait behind another prompt. Only its original
     /// actor, still in the same package, may accept or retry it.
-    pub(crate) fn accept_package_dialogue(&mut self, index: usize, pack_id: u32) -> bool {
+    pub(crate) fn accept_package_dialogue(
+        &mut self, index: usize, actor: u32, pack_id: u32, rpg: &mut RpgState,
+    ) -> bool {
         let Some(st) = self.actors.get_mut(index) else { return false };
         if st.active_pack_id != Some(pack_id) || st.pack_done_emitted { return false; }
         st.forcegreet_done = true;
         st.pack_done_emitted = true;
+
+        // AddScriptPackage owns one invocation. A streaming rebuild forgets the
+        // two flags above but can restore the override from either saved copy.
+        // Release each matching copy before INFO and Done scripts run, so a new
+        // grant survives. Let the next selection emit the usual End/Start events.
+        if st.override_pack_id == Some(pack_id) {
+            st.override_pack_id = None;
+        }
+        if script_package(rpg, actor) == Some(pack_id) {
+            rpg.script_locals.remove(&(actor, SCRIPT_PACKAGE_SLOT));
+        }
+        if let Some(placed) = rpg.world_actors.placements.get_mut(&actor) {
+            if placed.active_pack_id == Some(pack_id) { placed.active_pack_id = None; }
+        }
         true
     }
 
@@ -2145,15 +2182,12 @@ pub fn pick_ambient_hello_bark(
             if !info.conditions_pass(&cond_ctx, esm) {
                 continue;
             }
-            let mut matched_id = info.speaker_id == Some(actor.base_id);
+            if !info.allows_speaker(actor.base_id) {
+                continue;
+            }
+            let mut matched_id = info.speaker_id.is_some();
             let mut matched_voice = false;
             let mut matched_faction = false;
-
-            if let Some(spk) = info.speaker_id {
-                if spk != actor.base_id {
-                    continue;
-                }
-            }
 
             let quest_conditions = esm.quests.get(&info.quest_id).into_iter().flat_map(|q| &q.conditions);
             for cond in info.conditions.iter().chain(quest_conditions) {

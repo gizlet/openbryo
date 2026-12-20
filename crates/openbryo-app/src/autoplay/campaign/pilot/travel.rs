@@ -23,8 +23,27 @@ const ECHO: u32 = 0x1132cb;
 const COVE: u32 = 0x12b3c7;
 const COVE_ROAD: &[(u32, f32, f32)] = &[
     (HIGHWAYMAN, 0., 0.),
-    (HIGHWAYMAN, 730., -1710.),
-    (SNYDER, -3120., -1070.),
+    // Climb north of the wreck onto the saddle between the geckos and
+    // both bighorner herds. Stay on the eastern ridge past the scrub,
+    // then turn down the wash toward Snyder Prospector Camp.
+    (HIGHWAYMAN, 1216., 944.),
+    (HIGHWAYMAN, 1824., 976.),
+    (HIGHWAYMAN, 2080., 1148.),
+    (HIGHWAYMAN, 2272., 2832.),
+    (HIGHWAYMAN, 2784., 3792.),
+    (HIGHWAYMAN, 6880., 4432.),
+    (HIGHWAYMAN, 8416., 3920.),
+    (HIGHWAYMAN, 9184., 3792.),
+    (HIGHWAYMAN, 10336., 2256.),
+    (HIGHWAYMAN, 10336., 336.),
+    (HIGHWAYMAN, 9952., -48.),
+    (HIGHWAYMAN, 9568., -176.),
+    (SNYDER, 2256., 1744.),
+    (SNYDER, 1872., -48.),
+    (SNYDER, 400., -112.),
+    (SNYDER, 720., -3120.),
+    (SNYDER, 1104., -3504.),
+    (SNYDER, 1424., -5296.),
     (SNYDER, 2130., -5810.),
     (MINES, 1870., 4560.),
     // Stay above the cliff on the north side, then turn downhill at the
@@ -45,9 +64,12 @@ const COVE_ROAD: &[(u32, f32, f32)] = &[
 ];
 
 pub(super) fn canyon_bend(leg: usize) -> bool {
-    COVE_ROAD
-        .get(leg)
-        .is_some_and(|&(id, dx, _)| (id == MINES && dx > 1870.) || id == ECHO)
+    COVE_ROAD.get(leg).is_some_and(|&(id, dx, _)| match id {
+        HIGHWAYMAN => dx != 0.,
+        SNYDER | ECHO => true,
+        MINES => dx > 1870.,
+        _ => false,
+    })
 }
 
 fn cove_road(v: &View<'_>, leg: &mut usize) -> Result<Option<(u32, Goal)>, String> {
@@ -172,7 +194,9 @@ pub(super) fn objective<'a>(v: &View<'a>, q: &'a QuestRecord) -> Option<&'a Ques
         "VMQ01" => &[60, 50, 45, 40, 36, 34, 30, 20],
         "VMQTops" => &[43, 40, 60, 65, 20, 10, 5],
         "VMS29" => &[90, 75, 70, 51, 50, 41, 40, 10],
-        "VMQYesMan01" => &[15, 10, 50, 60, 70],
+        // The chip can unlock the return conversation while the takeover
+        // marker is still live. Follow the offered conversation first.
+        "VMQYesMan01" => &[15, 10, 36, 50, 60, 70],
         "VMQHouse1" => &[12, 20, 25, 26, 27],
         "VHDLegionBattle" => &[41, 40, 30, 20, 10],
         "vHDBattleController" => &[45, 10],
@@ -414,6 +438,16 @@ impl Pilot {
     ) -> Result<Option<(u32, Goal)>, String> {
         let Some(w) = v.world else { return Ok(None) };
         let id = q.form_id;
+        if self.custody.waiting(v) {
+            // The normal marker watchdog also bounds the equipment handoff.
+            return Ok(Some((
+                super::debrief::STRIP_GATE,
+                Goal::Reach(w.player.foot_pos),
+            )));
+        }
+        if let Some(waypoint) = super::debrief::goal(v, q)? {
+            return Ok(Some(waypoint));
+        }
         if let Some(waypoint) = self.visit.goal(v, q)? {
             return Ok(Some(waypoint));
         }

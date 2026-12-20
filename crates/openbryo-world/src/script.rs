@@ -2781,7 +2781,7 @@ fn exec_builtin_call(
         FN_ADD_SCRIPT_PACKAGE => {
             if let Some(pkg_id) = args.first().map(|a| a.as_u32()) {
                 if pkg_id != 0 {
-                    rpg.script_locals.insert((effective_target, 0xFF10), pkg_id as f32);
+                    rpg.script_locals.insert((effective_target, crate::radiant::SCRIPT_PACKAGE_SLOT), pkg_id as f32);
                     if let Some(pl) = rpg.world_actors.placements.get_mut(&effective_target) {
                         pl.active_pack_id = Some(pkg_id);
                     }
@@ -2791,7 +2791,7 @@ fn exec_builtin_call(
             0.0
         }
         FN_REMOVE_SCRIPT_PACKAGE => {
-            rpg.script_locals.remove(&(effective_target, 0xFF10));
+            rpg.script_locals.remove(&(effective_target, crate::radiant::SCRIPT_PACKAGE_SLOT));
             if let Some(pl) = rpg.world_actors.placements.get_mut(&effective_target) {
                 pl.active_pack_id = None;
             }
@@ -2811,7 +2811,7 @@ fn exec_builtin_call(
                 .get(&effective_target)
                 .map(|s| s.current_package)
                 .filter(|&p| p != 0)
-                .or_else(|| rpg.script_locals.get(&(effective_target, 0xFF10)).map(|&v| v as u32))
+                .or_else(|| rpg.script_locals.get(&(effective_target, crate::radiant::SCRIPT_PACKAGE_SLOT)).map(|&v| v as u32))
                 .unwrap_or(0);
             if pkg_id != 0 && active == pkg_id { 1.0 } else { 0.0 }
         }
@@ -2822,7 +2822,7 @@ fn exec_builtin_call(
                 .get(&effective_target)
                 .map(|s| s.current_package)
                 .filter(|&p| p != 0)
-                .or_else(|| rpg.script_locals.get(&(effective_target, 0xFF10)).map(|&v| v as u32))
+                .or_else(|| rpg.script_locals.get(&(effective_target, crate::radiant::SCRIPT_PACKAGE_SLOT)).map(|&v| v as u32))
                 .unwrap_or(0);
             if pkg_id == 0 {
                 -1.0
@@ -4044,6 +4044,8 @@ fn exec_builtin_call(
             0.0
         }
         FN_DAMAGE_OBJECT => {
+            // A script has no proof of a temporary static's loaded collision.
+            if esm.destruction_statics.contains_key(&effective_target) { return 0.0; }
             let Some(amount) = args.first().map(|v| v.as_f32()) else { return 0.0 };
             let base = esm.destruction_refs.get(&effective_target).map(|r| r.base_id)
                 .or_else(|| rpg.spawned_refs.get(&effective_target).copied())
@@ -4068,6 +4070,7 @@ fn exec_builtin_call(
             if esm.destruction_profile(base).is_some() { 0.0 } else { f64::NAN }
         }
         FN_CLEAR_DESTRUCTION => {
+            if esm.destruction_statics.contains_key(&effective_target) { return 0.0; }
             let base = esm.destruction_refs.get(&effective_target).map_or(target_base_id, |r| r.base_id);
             if let Some((_, stage)) = rpg.destruction_stages.remove(&effective_target) {
                 if stage.checked_sub(1).and_then(|i| esm.destruction_profile(base)?.stages.get(i as usize))

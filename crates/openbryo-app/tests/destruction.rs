@@ -106,3 +106,79 @@ fn vault_destruction_profiles_and_scripts_match_the_source() {
     exercise(&raw, &load_scene(&vfs, &raw, "WastelandNV", &target, 1).unwrap());
     exercise(&idx, &pack.try_load_scene("WastelandNV", &target).unwrap().unwrap());
 }
+
+/// Cars in the temporary child group need an exact triangle tag in both raw
+/// scene assembly and packed instancing. StreetCleaner01 keeps burning past
+/// its Destroy cap, including a later stage without a repeated Destroy flag.
+#[test]
+#[ignore = "requires OPENBRYO_SOURCE_DATA and OPENBRYO_DATA with OBDST02"]
+fn temporary_vehicles_take_surface_damage_and_burn_only_while_loaded() {
+    use openbryo_world::{
+        layer3::ObjectHit,
+        rpg::{fire_hitscan_shot_with_esm, ShotOutcome},
+        script::PLAYER_REF_ID,
+    };
+    let source = env::var_os("OPENBRYO_SOURCE_DATA").unwrap();
+    let data = env::var_os("OPENBRYO_DATA").unwrap();
+    let vfs = Vfs::open(Path::new(&source)).unwrap();
+    let raw = EsmIndex::open(vfs.find_plugin("FalloutNV.esm").unwrap()).unwrap();
+    let pack = PackedDataset::try_open(data).unwrap().unwrap();
+    let idx = pack.load_esm_index().unwrap();
+    assert_eq!(raw.destruction_statics, idx.destruction_statics);
+    for (id, base, cell, grid, health, shot_damage) in [
+        (0xff4fa, 0x14e78, 0xdac7d, (-6, 9), 325, 40.0),
+        (0x157c91, 0x20058, 0xdde3b, (8, 4), 200, 200.0),
+    ] {
+        let target = CellTarget::Grid(grid.0, grid.1);
+        for (esm, mut scene) in [
+            (&raw, load_scene(&vfs, &raw, "WastelandNV", &target, 0).unwrap()),
+            (&idx, pack.try_load_scene("WastelandNV", &target).unwrap().unwrap()),
+        ] {
+            let row = esm.destruction_statics[&id];
+            assert_eq!((row.base_id, row.cell_id), (base, cell));
+            assert_eq!(scene.cell_form_id, Some(row.cell_id));
+            assert!(!esm.destruction_refs.contains_key(&id));
+            assert_eq!(esm.destruction_profile(row.base_id).unwrap().health, health);
+            let mut rpg = RpgState::default();
+            let mut dir = ScriptDirector::new();
+            let mut ai = RadiantAiState::new(&scene, esm);
+            let mut actors = ActorRuntime::from_scene_actors_with_esm(&scene.actors, esm, &rpg);
+            let (origin, direction) = scene.collider.raw_triangles().iter()
+                .filter(|t| t.refr_form_id == id)
+                .find_map(|tri| {
+                    let center = tri.v0.add(tri.v1).add(tri.v2).scale(1.0 / 3.0);
+                    let origin = center.add(tri.normal.scale(100.0));
+                    let direction = tri.normal.scale(-1.0);
+                    let surface = scene.collider.raycast_surface(origin, direction, 130.0)?;
+                    (surface.reference == Some(id)).then_some((origin, direction))
+                }).expect("no actual vehicle collision");
+            let shot = fire_hitscan_shot_with_esm(origin, direction, shot_damage, 130.0, false, Some(esm),
+                &scene, &mut actors, &mut rpg);
+            let ShotOutcome::Miss { surface: Some(surface), damage, .. } = shot else { panic!("{shot:?}") };
+            let hit = ObjectHit { reference: surface.reference.unwrap(), attacker: PLAYER_REF_ID, weapon: None, damage };
+            assert_eq!(hit.reference, id);
+            let out = dir.on_object_hit(hit, &scene, esm, &mut rpg, &mut ai, &mut actors, origin, 12.0);
+            assert_eq!(out.blocks_executed, 0);
+            let initial = rpg.destruction_stages[&id];
+            assert_eq!(initial, if id == 0xff4fa { (40.0, 2) } else { (70.0, 2) });
+            let geometry = std::mem::take(&mut scene.collider);
+            dir.step(0.25, 12.0, origin, &scene, esm, &mut rpg, &mut ai, &mut actors);
+            assert_eq!(rpg.destruction_stages[&id], initial);
+            scene.collider = geometry;
+            if id == 0xff4fa {
+                dir.step(0.25, 12.0, origin, &scene, esm, &mut rpg, &mut ai, &mut actors);
+                assert_eq!(rpg.destruction_stages[&id], (40.5, 2));
+            } else {
+                assert!(rpg.destroyed_refs.contains(&id));
+                scene.collider.set_ref_disabled(id, true);
+                for (ticks, expected) in [(200, (120.0, 3)), (320, (200.0, 4)), (1, (200.0, 4))] {
+                    for _ in 0..ticks {
+                        dir.step(0.25, 12.0, origin, &scene, esm, &mut rpg, &mut ai, &mut actors);
+                    }
+                    assert_eq!(rpg.destruction_stages[&id], expected);
+                }
+            }
+            println!("Vehicle {id:08X} {initial:?} -> {:?} with no damage while unloaded", rpg.destruction_stages[&id]);
+        }
+    }
+}

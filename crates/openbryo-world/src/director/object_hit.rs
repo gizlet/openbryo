@@ -33,18 +33,7 @@ impl ScriptDirector {
         }
         // The ray identified a placement, not a particular mesh. Placements
         // with the same base can own independent stages and script variables.
-        let base = super::destruction::loaded_base(id, scene, esm, actors).or_else(|| {
-            // Instanced static geometry need not have an interactive entry.
-            // Only accept a persistent base if this scene has its triangles.
-            let placed = esm.destruction_refs.get(&id)?;
-            scene
-                .collider
-                .raw_triangles()
-                .iter()
-                .any(|tri| tri.refr_form_id == id)
-                .then_some(placed.base_id)
-        });
-        let Some(base) = base else {
+        let Some(base) = super::destruction::loaded_base(id, scene, esm, actors) else {
             return DirectorTickOutput::default();
         };
         let mut out = self.on_hit(

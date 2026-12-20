@@ -83,7 +83,8 @@ def read_dialogue_table(data, packages):
 
 
 def read_destruction_index(data):
-    check(20 <= len(data) <= 16 * 1024 * 1024 and data[:8] == b'OBDST01\0',
+    version = data[:8]
+    check(20 <= len(data) <= 16 * 1024 * 1024 and version in (b'OBDST01\0', b'OBDST02\0'),
           'invalid destruction table header')
     end = len(data) - 4  # CRC binds the table to base record types and scripts in OBIDX.
     pos = 8
@@ -98,6 +99,7 @@ def read_destruction_index(data):
         return struct.unpack('<I', take(4))[0]
 
     bases = set()
+    damageable = set()
     previous = 0
     for _ in range(number()):
         base, hp, _, stages = struct.unpack('<IiBB', take(10))
@@ -105,8 +107,10 @@ def read_destruction_index(data):
         previous = base
         bases.add(base)
         health = 101
+        supported = hp > 0 and stages > 0
         for index in range(stages):
-            percent, slot, _, _, rate, _, _, debris = struct.unpack('<BBBBiIIi', take(20))
+            percent, slot, _, flags, rate, _, _, debris = struct.unpack('<BBBBiIIi', take(20))
+            supported = supported and flags & ~7 == 0
             check(percent < health and slot == index and rate >= 0 and debris >= 0,
                   'invalid destruction stage')
             health = percent
@@ -115,11 +119,25 @@ def read_destruction_index(data):
             if present:
                 take(number())
             take(number())
+        if supported:
+            damageable.add(base)
     previous = 0
+    persistent = set()
     for _ in range(number()):
         ref, base, _ = struct.unpack('<III', take(12))
         check(ref > previous and base in bases, 'invalid destruction placement')
+        persistent.add(ref)
         previous = ref
+    if version == b'OBDST02\0':
+        count = number()
+        check(1 <= count <= 131072 and count * 12 == end - pos, 'invalid temporary placement count')
+        # The runtime also binds the unique CELL, world/grid and model to OBIDX.
+        # Some source cells belong to worlds omitted from the installed tile set.
+        previous = 0
+        for ref, base, cell in struct.iter_unpack('<III', take(count * 12)):
+            check(ref > previous and ref not in persistent and ref not in bases
+                  and base in damageable and cell != 0, 'invalid temporary destruction placement')
+            previous = ref
     check(pos == end, 'extra destruction data')
     return len(bases)
 
