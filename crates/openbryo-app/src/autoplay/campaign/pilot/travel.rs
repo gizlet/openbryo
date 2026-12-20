@@ -314,6 +314,11 @@ impl Pilot {
     ) -> Result<Option<(u32, Goal)>, String> {
         let Some(w) = v.world else { return Ok(None) };
         let id = q.form_id;
+        if q.edid == "VMQHouse1" {
+            if let Some(waypoint) = super::lucky38::goal(v, obj.map_or(-1, |o| o.index))? {
+                return Ok(Some(waypoint));
+            }
+        }
         if let Some(waypoint) = self.nellis.goal(v, q)? {
             return Ok(Some(waypoint));
         }
