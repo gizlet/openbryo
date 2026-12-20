@@ -5,14 +5,14 @@ use openbryo_formats::esm::{QuestObjective, QuestRecord};
 
 const CITY: u32 = travel::BOULDER[2];
 const DELTA: u32 = 0x0011_24b4;
-const DAM: u32 = 0x0013_5e60;
+const DAM: u32 = 0x0013_5e5f;
 const DECK: u32 = 0x0013_155f;
 const RETURN_ROAD: u32 = 0x000f_3775;
 const KHANS: u32 = 0x0013_d90d;
 const REGIS: u32 = 0x0014_0e73;
 
-// Offsets from Boulder City, Ranger Station Delta and the dam approach
-// marker. Only steer toward these points, including on the narrow bridge.
+// Offsets from the map markers for Boulder City, Ranger Station Delta
+// and Hoover Dam. Steer along the road, including on the narrow bridge.
 const BENDS: &[(u32, f32, f32)] = &[
     (CITY, 3166., -815.),
     (CITY, 4670., -1199.),
@@ -24,12 +24,12 @@ const BENDS: &[(u32, f32, f32)] = &[
     (DELTA, -1638., 4741.),
     (DELTA, -678., 5189.),
     (DELTA, 826., 7909.),
-    (DAM, -1632., -4968.),
-    (DAM, -1600., -4840.),
-    (DAM, -1664., -4328.),
-    (DAM, -1536., -2536.),
-    (DAM, -1376., -2184.),
-    (DAM, -96., -552.),
+    (DAM, -10936., -9424.),
+    (DAM, -10904., -9296.),
+    (DAM, -10968., -8784.),
+    (DAM, -10840., -6992.),
+    (DAM, -10680., -6640.),
+    (DAM, -9400., -5008.),
 ];
 
 pub(super) fn on_road(q: &QuestRecord, id: u32) -> bool {
@@ -39,7 +39,6 @@ pub(super) fn on_road(q: &QuestRecord, id: u32) -> bool {
 fn landmark(esm: &crate::EsmIndex, id: u32) -> Result<Vec3, String> {
     esm.find_map_marker_by_id(id)
         .map(|m| m.pos)
-        .or_else(|| esm.persistent_positions.get(&id).copied())
         .map(Vec3::from_array)
         .ok_or_else(|| format!("Missing dam road landmark {id:08X}"))
 }
