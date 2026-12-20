@@ -5,6 +5,9 @@ mod goals;
 pub mod input;
 mod invariants;
 mod nav;
+mod progress;
+mod report;
+mod tape;
 mod ui;
 use crate::{ActiveWorld, AppOverlay, CliArgs, EsmIndex, RpgState, RuntimeDiagTracker};
 use input::{InputFrame, InputHub};
@@ -18,12 +21,29 @@ pub(crate) struct Options {
     pub timeout: Option<f64>,
     pub present: u64,
     pub report: Option<PathBuf>,
+    pub record: Option<PathBuf>,
+    pub replay: Option<PathBuf>,
 }
 
-pub(crate) fn prepare(args: &mut CliArgs) -> Result<(), String> {
+pub(crate) fn prepare(args: &mut CliArgs) -> Result<Option<Driver>, String> {
     let opts = &args.autoplay;
-    if !opts.ch1 {
-        return Ok(());
+    if !opts.ch1 && opts.replay.is_none() {
+        if opts.record.is_some()
+            || opts.seed.is_some()
+            || opts.timeout.is_some()
+            || opts.report.is_some()
+            || opts.step.is_some()
+            || opts.present > 0
+        {
+            return Err("input test flags require --autoplay ch1 or --replay".into());
+        }
+        return Ok(None);
+    }
+    if opts.replay.is_some() && opts.record.is_some() {
+        return Err("Cannot record and replay at once".into());
+    }
+    if opts.report.is_some() && (opts.report == opts.record || opts.report == opts.replay) {
+        return Err("Report and input paths must differ".into());
     }
     if args.is_cli_only()
         || args.screenshot.is_some()
@@ -45,6 +65,15 @@ pub(crate) fn prepare(args: &mut CliArgs) -> Result<(), String> {
     {
         return Err("invalid fixed step (0.0001..=0.05) or timeout".into());
     }
+    if opts.replay.is_none() {
+        args.autoplay.step.get_or_insert(1.0 / 30.0);
+        args.autoplay.seed.get_or_insert(0x5EED_0042_D1CE_0001);
+    }
+    let tape = tape::Tape::open(args)?;
+    let step = args.autoplay.step.ok_or("Missing replay dt")?;
+    if !(0.0001..=0.05).contains(&step) {
+        return Err("Invalid replay step".into());
+    }
     args.title_screen = true;
     args.enable_audio = false;
     let root = args.save_dir.take().unwrap_or_else(std::env::temp_dir);
@@ -58,7 +87,10 @@ pub(crate) fn prepare(args: &mut CliArgs) -> Result<(), String> {
         .map_err(|e| format!("isolating autoplay saves: {e}"))?;
     args.save_path = Some(dir.join("quick.json"));
     args.save_dir = Some(dir);
-    Ok(())
+    Ok(Some(Driver {
+        tape,
+        ..Driver::default()
+    }))
 }
 
 pub(crate) struct View<'a> {
@@ -98,8 +130,11 @@ impl View<'_> {
 #[derive(Default)]
 pub(crate) struct Driver {
     frame: u64,
+    tape: tape::Tape,
+    history: std::collections::VecDeque<(u64, InputFrame)>,
     ui: ui::Menus,
     nav: nav::Nav,
+    progress: progress::Progress,
     combat: combat::Combat,
     watch: invariants::Watch,
     delay: f32,
@@ -114,7 +149,7 @@ impl Driver {
         config: &Options,
         input: &mut InputHub,
         view: View<'_>,
-    ) -> Result<bool, String> {
+    ) -> Result<Option<bool>, String> {
         let dt = config.step.unwrap_or(1.0 / 30.0);
         let elapsed = dt * self.frame as f64;
         let tag = RuntimeDiagTracker::overlay_tag(view.overlay);
@@ -122,66 +157,167 @@ impl Driver {
             self.last_overlay = tag;
             println!("[play] f={} t={elapsed:.2} {}", self.frame, view.snapshot());
         }
+        self.tape.verify(self.frame, &view)?;
+        self.watch.check(&view, self.previous, dt as f32)?;
+        let chapter_done = self
+            .progress
+            .observe(&view, self.previous, self.frame, elapsed)?;
+        if chapter_done {
+            if self.tape.length.is_some_and(|n| n != self.frame)
+                || self.tape.outcome.is_some_and(|c| c != 0)
+            {
+                return Err("Replay completion differs from recording".into());
+            }
+            return Ok(None);
+        }
         if elapsed >= config.timeout.unwrap_or(2400.0) {
             return Err("Timeout".into());
         }
-        self.watch.check(&view, self.previous, dt as f32)?;
-        self.delay -= dt as f32;
-        let next = if self.previous.buttons != 0 {
-            InputFrame::default()
-        } else if !matches!(view.overlay, AppOverlay::None) {
-            self.ui.select(&view)?
-        } else if view.wakeup {
-            InputFrame::press(crate::CONTROLLER_BUTTON_A)
-        } else if self.delay > 0.0 || view.dialogue_camera {
-            InputFrame::default()
-        } else if let Some(w) = view.world {
-            let goal = goals::objective(&view);
-            if goal != self.last_goal {
-                println!("[goal] f={} {goal:?} {}", self.frame, view.snapshot());
-                self.last_goal = goal;
+        if self.tape.length == Some(self.frame) {
+            return Err(if self.tape.outcome == Some(2) {
+                "Timeout at end of recording"
+            } else {
+                "Replay ended before completion"
             }
-            if w.director.player_controls.movement_disabled {
+            .into());
+        }
+        let next = if self.tape.length.is_some() {
+            self.tape.take(self.frame + 1)
+        } else {
+            self.decide(&view, dt as f32)?
+        };
+        self.tape.record(self.frame + 1, next)?;
+        self.frame += 1;
+        self.previous = next;
+        if self.history.len() == 300 {
+            self.history.pop_front();
+        }
+        self.history.push_back((self.frame, next));
+        input.set_frame(next);
+        input.sim_time = Some(self.frame as f64 * dt);
+        Ok(Some(config.present > 0 && self.frame % config.present == 0))
+    }
+
+    fn decide(&mut self, view: &View<'_>, dt: f32) -> Result<InputFrame, String> {
+        let elapsed = self.frame as f64 * dt as f64;
+        if self.frame % 150 == 0 && view.stage("VCG02") > 0 {
+            if let (Some(w), Some(q)) = (view.world, view.esm.find_quest_by_edid("VCG02")) {
+                let active: Vec<_> = q
+                    .objectives
+                    .iter()
+                    .filter(|o| {
+                        view.rpg
+                            .displayed_objectives
+                            .contains(&(q.form_id, o.index))
+                            && !view
+                                .rpg
+                                .completed_objectives
+                                .contains(&(q.form_id, o.index))
+                    })
+                    .map(|o| (o.index, &o.target_refs))
+                    .collect();
+                let vars: Vec<_> = q
+                    .script_id
+                    .and_then(|id| view.esm.scripts.get(&id))
+                    .into_iter()
+                    .flat_map(|s| s.vars.iter())
+                    .filter_map(|x| {
+                        view.rpg
+                            .script_locals
+                            .get(&(q.form_id, x.index as u16))
+                            .map(|v| (&x.name, *v))
+                    })
+                    .collect();
+                println!(
+                    "[tutorial] t={elapsed} {active:?} {vars:?} targets={} hp={} ammo={:?}",
+                    w.scene.target_bottles.len(),
+                    view.rpg.hp,
+                    view.rpg.equipped_weapon_ammo_status(view.esm)
+                );
+            }
+        }
+        self.delay -= dt as f32;
+        let next =
+            if self.previous.buttons != 0 {
                 InputFrame::default()
-            } else if w.player.is_seated {
-                if view.rpg.char_created {
-                    InputFrame::press(crate::CONTROLLER_BUTTON_A)
+            } else if !matches!(view.overlay, AppOverlay::None) {
+                self.ui.select(&view)?
+            } else if view.wakeup {
+                InputFrame::press(crate::CONTROLLER_BUTTON_A)
+            } else if self.delay > 0.0 || view.dialogue_camera {
+                InputFrame::default()
+            } else if let Some(w) = view.world {
+                let goal = goals::objective(&view);
+                if goal != self.last_goal {
+                    println!("[goal] f={} {goal:?} {}", self.frame, view.snapshot());
+                    self.last_goal = goal;
+                    if !w.scene.is_interior && view.stage("VCG02") >= 10 {
+                        for b in &w.scene.target_bottles {
+                            println!(
+                                "[bottle] {} {:?} enabled={} destroyed={}",
+                                b.form_id,
+                                b.aabb.center(),
+                                view.rpg.is_ref_enabled(view.esm, b.form_id),
+                                view.rpg.destroyed_refs.contains(&b.form_id)
+                            );
+                        }
+                        for t in w.scene.triggers.iter().filter(|t| {
+                            t.base_edid.starts_with("VCG02") || t.edid.starts_with("VCG02")
+                        }) {
+                            println!(
+                                "[trigger] {} {} {:?} {:?}",
+                                t.edid, t.base_edid, t.pos, t.half_extents
+                            );
+                        }
+                    }
+                    if w.scene.is_interior {
+                        for (i, d) in w.scene.doors.iter().enumerate() {
+                            println!(
+                                "[door {i}] {} {:?} {:?} lock={:?}",
+                                d.name, d.aabb, d.dest_target, d.lock
+                            );
+                        }
+                    }
+                    for (i, a) in w
+                        .scene
+                        .actors
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, a)| a.edid.to_ascii_lowercase().contains("sunny"))
+                    {
+                        println!(
+                            "[actor {i}] {} {:?} {:?}",
+                            a.edid,
+                            w.runtimes[i].pos,
+                            w.radiant.actor_snapshot(i)
+                        );
+                    }
+                }
+                if w.director.player_controls.movement_disabled {
+                    InputFrame::default()
+                } else if w.player.is_seated {
+                    if view.rpg.char_created {
+                        InputFrame::press(crate::CONTROLLER_BUTTON_A)
+                    } else {
+                        InputFrame::default()
+                    }
+                } else if let Some(goal) = goal {
+                    let pad = self.nav.approach(&view, goal, dt as f32)?;
+                    let pad = if matches!(goal, nav::Goal::Shoot(_)) {
+                        self.combat.engage(&view, pad, dt as f32)?
+                    } else {
+                        pad
+                    };
+                    if pad.held(crate::CONTROLLER_BUTTON_A) {
+                        self.delay = 0.65;
+                    }
+                    pad
                 } else {
                     InputFrame::default()
                 }
-            } else if let Some(goal) = goal {
-                let pad = self.nav.approach(&view, goal, dt as f32)?;
-                let pad = if matches!(goal, nav::Goal::Shoot(_)) {
-                    self.combat.engage(&view, pad, dt as f32)?
-                } else {
-                    pad
-                };
-                if pad.held(crate::CONTROLLER_BUTTON_A) {
-                    self.delay = 0.65;
-                }
-                pad
             } else {
-                InputFrame::default()
-            }
-        } else {
-            return Err("No active world or menu".into());
-        };
-        self.frame += 1;
-        self.previous = next;
-        input.set_frame(next);
-        input.sim_time = Some(self.frame as f64 * dt);
-        Ok(config.present > 0 && self.frame % config.present == 0)
-    }
-    pub(crate) fn fail(&self, reason: &str, view: View<'_>) -> i32 {
-        eprintln!(
-            "[autoplay] FAIL f={} {reason} {}",
-            self.frame,
-            view.snapshot()
-        );
-        if reason == "Timeout" {
-            2
-        } else {
-            1
-        }
+                return Err("No active world or menu".into());
+            };
+        Ok(next)
     }
 }

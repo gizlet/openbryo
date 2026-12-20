@@ -141,6 +141,14 @@ impl Menus {
                 }
                 button
             }
+            AppOverlay::LevelUp(lu) if lu.step == 0 && lu.points_remaining > 0 => {
+                let desired = (0..Skill::COUNT)
+                    .map(|i| (Skill::Guns as usize + i) % Skill::COUNT)
+                    .find(|&i| lu.base_skills[i] as u16 + (lu.added_skills[i] as u16) < 100)
+                    .ok_or("No eligible level-up skill")?;
+                select_row(lu.skill_selected, desired, CONTROLLER_BUTTON_DPAD_RIGHT)
+            }
+            AppOverlay::LevelUp(_) => CONTROLLER_BUTTON_A,
             AppOverlay::PipBoy(_) | AppOverlay::Pause(_) => CONTROLLER_BUTTON_B,
             other => {
                 return Err(format!(
