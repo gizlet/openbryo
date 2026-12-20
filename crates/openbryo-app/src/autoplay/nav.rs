@@ -106,6 +106,27 @@ impl Nav {
         goal: Goal,
         dt: f32,
     ) -> Result<InputFrame, String> {
+        self.steer(view, goal, dt, true)
+    }
+
+    /// A surveyed bend is itself the next waypoint. Do not let a long NAVM
+    /// edge skip it. The normal collision detours and stall guards still apply.
+    pub(super) fn follow_bend(
+        &mut self,
+        view: &View<'_>,
+        point: Vec3,
+        dt: f32,
+    ) -> Result<InputFrame, String> {
+        self.steer(view, Goal::Reach(point), dt, false)
+    }
+
+    fn steer(
+        &mut self,
+        view: &View<'_>,
+        goal: Goal,
+        dt: f32,
+        find_path: bool,
+    ) -> Result<InputFrame, String> {
         let w = view.world.ok_or("Missing world")?;
         let p = &w.player;
         let s = &w.scene;
@@ -304,7 +325,11 @@ impl Nav {
             }
         }
         self.age += dt;
-        if self.age > 1.25 || self.planned.is_none_or(|g| dist(g, target) > 48.0) {
+        if !find_path {
+            self.path.clear();
+            self.planned = None;
+            self.index = 0;
+        } else if self.age > 1.25 || self.planned.is_none_or(|g| dist(g, target) > 48.0) {
             self.path = self.graph.find_path(foot, target);
             self.index = if self.detours && !s.is_interior && self.recoveries > 0 {
                 let previous = self

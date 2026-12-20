@@ -723,9 +723,14 @@ impl Pilot {
                 return Ok(Some(pad));
             }
         }
-        let mut pad = match lake_input {
-            Some(pad) => pad,
-            None => self.nav.approach(v, goal, dt)?,
+        let mut pad = match (lake_input, goal) {
+            (Some(pad), _) => pad,
+            (None, Goal::Reach(point))
+                if fort_bound && travelling && travel::canyon_bend(self.cove_leg) =>
+            {
+                self.nav.follow_bend(v, point, dt)?
+            }
+            _ => self.nav.approach(v, goal, dt)?,
         };
         if matches!(goal, Goal::Shoot(_)) {
             // Town raids and street ambushes can exhaust the player in a few

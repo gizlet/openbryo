@@ -21,18 +21,34 @@ const SNYDER: u32 = 0x1549d3;
 const MINES: u32 = 0x154cf0;
 const ECHO: u32 = 0x1132cb;
 const COVE: u32 = 0x12b3c7;
-const COVE_ROAD: [(u32, f32, f32); 10] = [
+const COVE_ROAD: &[(u32, f32, f32)] = &[
     (HIGHWAYMAN, 0., 0.),
     (HIGHWAYMAN, 730., -1710.),
     (SNYDER, -3120., -1070.),
     (SNYDER, 2130., -5810.),
     (MINES, 1870., 4560.),
-    (MINES, 4820., 340.),
-    (MINES, 6220., -690.),
-    (ECHO, 210., -8680.),
+    // Stay above the cliff on the north side, then turn downhill at the
+    // gap between the rocks. The NAVM edge to Echo enters a closed ledge.
+    (MINES, 2256., 3600.),
+    (MINES, 4144., 1872.),
+    (MINES, 4912., 1904.),
+    (MINES, 6320., 2320.),
+    (MINES, 6608., 2224.),
+    (MINES, 7184., 1776.),
+    (MINES, 7632., 880.),
+    (MINES, 7792., 624.),
+    (MINES, 8432., -112.),
+    (MINES, 9584., -112.),
+    (ECHO, 81., -8684.),
     (COVE, -2200., 9360.),
     (COVE, 0., 0.),
 ];
+
+pub(super) fn canyon_bend(leg: usize) -> bool {
+    COVE_ROAD
+        .get(leg)
+        .is_some_and(|&(id, dx, _)| (id == MINES && dx > 1870.) || id == ECHO)
+}
 
 fn cove_road(v: &View<'_>, leg: &mut usize) -> Result<Option<(u32, Goal)>, String> {
     let foot = v
@@ -46,7 +62,7 @@ fn cove_road(v: &View<'_>, leg: &mut usize) -> Result<Option<(u32, Goal)>, Strin
             .find_map_marker_by_id(id)
             .ok_or_else(|| format!("Missing southern road marker {id:08X}"))?;
         let bend = Vec3::new(marker.pos[0] + dx, marker.pos[1] + dy, foot.z);
-        if dist(foot, bend) > 320. {
+        if dist(foot, bend) > if canyon_bend(*leg) { 72. } else { 320. } {
             return Ok(Some((id, Goal::Reach(bend))));
         }
         println!(
@@ -805,7 +821,7 @@ fn strip_gate(v: &View<'_>, goal: Goal) -> Option<(u32, Goal)> {
 
 #[cfg(test)]
 pub(super) fn check_strip_gates(esm: &crate::EsmIndex) {
-    for (marker, _, _) in COVE_ROAD {
+    for &(marker, _, _) in COVE_ROAD {
         assert!(
             esm.find_map_marker_by_id(marker).is_some(),
             "missing road marker {marker:08x}"
