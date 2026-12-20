@@ -502,6 +502,38 @@ impl ScriptRecord {
         })
     }
 
+    /// An OnLoad block establishing activation state on a placed device.
+    /// Only a literal SCRO target is identifiable before the script executes.
+    pub fn gates_activation_on_load(&self, loaded: impl Fn(u32) -> bool) -> bool {
+        self.directed_commands().any(|(event, id, op, args)| {
+            event == Some(0x15) && op == 0x10CC && args.len() >= 2 && loaded(id)
+        })
+    }
+
+    /// Some XPRM owners are scene scripts. They place an actor on load and
+    /// continue in GameMode, independently of the player entering their bounds.
+    /// Leave their quest conditions to the VM and inspect only literal operands.
+    pub fn stages_actor_on_load(&self, placed: impl Fn(u32, u32) -> bool) -> bool {
+        let mut game_mode = false;
+        for (op, _, args) in scda_statements(&self.bytecode) {
+            if op != 0x10 { continue; }
+            if args.len() < 6 { return false; }
+            match u16::from_le_bytes([args[0], args[1]]) {
+                0 => game_mode = true,
+                0x15 => (),
+                _ => return false,
+            }
+        }
+        game_mode && self.directed_commands().any(|(event, actor, op, args)| {
+            if event != Some(0x15) || op != 0x109e || args.len() != 5
+                || !args.starts_with(&[1, 0, b'r']) { return false; }
+            let slot = u16::from_le_bytes([args[3], args[4]]);
+            slot.checked_sub(1).and_then(|n| self.refs.get(n as usize)).is_some_and(|&dest| {
+                dest != 0 && dest & 0xffff_0000 != SCRV_REF_TAG && placed(actor, dest)
+            })
+        })
+    }
+
     /// A script which both enables and selects a group on a persistent object
     /// needs that object's geometry even if its pivot is outside this tile.
     fn controls_model(&self, reference: u32) -> bool {
@@ -5905,6 +5937,10 @@ pub struct PersistentActorMeta {
 pub struct PlacedRef {
     pub form_id: u32,
     pub edid: String,
+    /// Localized REFR `XATO` action for this placement only.
+    pub activation_prompt: Option<Box<str>>,
+    /// XAPD bit 0 permits activation only through an activate parent.
+    pub parent_activate_only: bool,
     pub base_id: u32,
     pub pos: [f32; 3],
     pub rot: [f32; 3],
@@ -20281,6 +20317,8 @@ fn parse_refr(
     remapper: Option<&FormIdRemapper>,
 ) -> Option<PlacedRef> {
     let mut edid = String::new();
+    let mut activation_prompt = None;
+    let mut parent_activate_only = false;
     let mut base_id = None;
     let mut pos_rot = None;
     let mut scale = 1.0f32;
@@ -20303,6 +20341,11 @@ fn parse_refr(
     for (sig, data) in SubrecordIter::new(body) {
         match &sig {
             b"EDID" => edid = read_cstr(data),
+            b"XATO" => {
+                let action = read_cstr(data);
+                activation_prompt = (!action.trim().is_empty()).then(|| Box::from(action.trim()));
+            }
+            b"XAPD" => parent_activate_only = data.first().is_some_and(|flags| flags & 1 != 0),
             b"NAME" if data.len() >= 4 => {
                 base_id = Some(remap_opt_id(u32_le(&data[0..4]), remapper));
             }
@@ -20434,6 +20477,8 @@ fn parse_refr(
     Some(PlacedRef {
         form_id,
         edid,
+        activation_prompt,
+        parent_activate_only,
         base_id,
         pos,
         rot,
@@ -23746,6 +23791,22 @@ mod tests {
         out.extend_from_slice(&(data.len() as u16).to_le_bytes());
         out.extend_from_slice(data);
         out
+    }
+
+    #[test]
+    fn activation_prompt_is_placement_local_and_not_an_editor_id() {
+        let parse = |id, action: &[u8], flags| {
+            let body = [sub(b"EDID", b"OnlyAnEditorName\0"), sub(b"NAME", &91u32.to_le_bytes()),
+                sub(b"XAPD", &[flags]), sub(b"XATO", action), sub(b"DATA", &[0; 24])].concat();
+            parse_refr(id, false, &body, None).unwrap()
+        };
+        let named = parse(1, b"  Call attendant  \0", 0);
+        let blank = parse(2, b"   \0", 0);
+        let parent = parse(3, b"Hidden\0", 1);
+        assert_eq!(named.base_id, blank.base_id);
+        assert_eq!(named.activation_prompt.as_deref(), Some("Call attendant"));
+        assert_eq!(blank.activation_prompt, None);
+        assert!(!named.parent_activate_only && parent.parent_activate_only);
     }
 
     fn rec(sig: &[u8; 4], flags: u32, form_id: u32, body: &[u8]) -> Vec<u8> {

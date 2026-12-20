@@ -5228,7 +5228,13 @@ fn build_hud_state(
         }
         LookHit::Activator(i) => {
             let act = &scene.activators[i];
-            let label = if act.is_vigor_tester(esm) {
+            // A placement override is a complete action, such as "Call".
+            // Avoid prefixing another verb on an already localized action.
+            let override_label = !act.is_radio() && esm.base_objects.get(&act.base_id)
+                .is_some_and(|base| base.full_name.trim() != act.name);
+            let label = if override_label {
+                format!("[A/E] {}", act.name)
+            } else if act.is_vigor_tester(esm) {
                 lang.pick(
                     "[A/E] Use Vit-o-matic Vigor Tester",
                     "[A/E] 使用 活力测试机 (S.P.E.C.I.A.L.)",
@@ -20149,6 +20155,8 @@ mod autoplay_guard_tests;
 mod door_state_tests;
 #[cfg(test)]
 mod valley_gate_tests;
+#[cfg(test)]
+mod activation_tests;
 #[cfg(test)]
 mod placed_note_tests;
 #[cfg(test)]
