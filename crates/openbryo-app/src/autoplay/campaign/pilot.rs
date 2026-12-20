@@ -463,7 +463,7 @@ impl Pilot {
                 ("VMQ01", Some(40 | 50)) | ("VMQTops", Some(10))
             );
         self.last_meal -= dt;
-        if travelling
+        if (travelling || q.edid == "VMQTops")
             && v.rpg.hp < v.rpg.max_hp * 0.75
             && self.last_meal <= 0.
             && !w.director.player_controls.pipboy_disabled
@@ -557,9 +557,9 @@ impl Pilot {
         }
         let mut pad = self.nav.approach(v, goal, dt)?;
         if matches!(goal, Goal::Shoot(_)) {
-            // In a town firefight spend earned AP when taking sustained damage.
-            // The targeting menu still has to offer this opponent and a viable shot.
-            let under_fire = matches!(q.edid.as_str(), "VMS16" | "VMS16b")
+            // Town raids and street ambushes can exhaust the player in a few
+            // seconds. Spend earned AP only for an offered, viable shot.
+            let under_fire = matches!(q.edid.as_str(), "VMS16" | "VMS16b" | "VMQTops")
                 && v.rpg.hp < v.rpg.max_hp * 0.8
                 && v.rpg
                     .equipped_weapon_ammo_status(v.esm)
