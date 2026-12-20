@@ -260,6 +260,30 @@ impl Campaign {
         if let Some(&id) = plan.quests.get(e.index) {
             let q = &view.esm.quests[&id];
             let completed = done(id);
+            if q.edid == "VMQTops" && r.quest_stage(id) == 20 && frame % 150 == 0 {
+                if let Some(trigger) = w
+                    .scene
+                    .triggers
+                    .iter()
+                    .find(|t| t.edid == "VTopsAmbushTriggerREF")
+                {
+                    let script = view.esm.scripts.get(&trigger.script_id);
+                    let local = |name| {
+                        script
+                            .and_then(|s| s.find_var_index(name))
+                            .and_then(|i| r.script_locals.get(&(trigger.form_id, i)))
+                            .copied()
+                    };
+                    let flag = |name| {
+                        variable(view.esm, id, name)
+                            .ok()
+                            .and_then(|k| r.script_locals.get(&k))
+                            .copied()
+                    };
+                    println!("[route] suite f={frame} running={:?} timer={:?} ambush={:?} lift_disabled={:?}",
+                        local("bRunTimer"), local("fTimer"), flag("BennyAmbush"), flag("bElevatorDisabled"));
+                }
+            }
             let objective = q
                 .objectives
                 .iter()
