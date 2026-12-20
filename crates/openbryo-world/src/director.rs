@@ -937,8 +937,8 @@ pub struct ScriptDirector {
     pub player_controls: PlayerControlFlags,
     /// Active BGM track requested by `PlayMusic`.
     pub current_music_track: Option<String>,
-    /// Active `SwapTexture` overrides keyed by target `REFR` FormID (`(node_name, texture_path)`).
-    pub active_swap_textures: HashMap<u32, (String, String)>,
+    /// Effective diffuse path for each placed reference and named NIF surface.
+    pub active_swap_textures: HashMap<crate::TextureTarget, String>,
     /// Active `WRLD` FormID of the currently loaded exterior scene (`None` indoors).
     current_worldspace_id: Option<u32>,
     /// Active quest FormIDs whose `QUST::SCRI` `Begin GameMode` runs at 4 Hz.
@@ -3825,8 +3825,12 @@ impl ScriptDirector {
             out.force_greet_refs.push(fg_ref);
         }
         for sw in rep.swap_textures {
-            self.active_swap_textures
-                .insert(sw.target_ref_id, (sw.node_name.clone(), sw.texture_path.clone()));
+            if let Some(path) = crate::script::swap_texture_path(&sw.texture_path) {
+                self.active_swap_textures.insert(crate::TextureTarget {
+                    reference: sw.target_ref_id,
+                    node: sw.node_name.to_ascii_lowercase(),
+                }, path);
+            }
             out.swap_textures.push(sw);
         }
         for tid in rep.added_topics {
@@ -6142,6 +6146,37 @@ mod tests {
             director.step(0.25, 12.0, Vec3::ZERO, &dest, &esm, &mut rpg, &mut dest_ai, &mut []);
             assert_eq!(selected(&rpg, &scene), 602);
         }
+    }
+
+    #[test]
+    fn swap_texture_applies_the_last_command_for_each_reference_and_node() {
+        use crate::script::FN_SWAP_TEXTURE;
+        let (esm, scene) = empty_test_world();
+        let mut rpg = RpgState::default();
+        let mut ai = RadiantAiState::default();
+        let mut dir = ScriptDirector::new();
+        let swap = |index, node: &str, name: &str| {
+            let mut payload = vec![3, 0, b'r', index, 0];
+            for text in [node, name] {
+                payload.extend_from_slice(&(text.len() as u16).to_le_bytes());
+                payload.extend_from_slice(text.as_bytes());
+            }
+            statement(FN_SWAP_TEXTURE, &payload)
+        };
+        let code = [
+            swap(1, "Pane:0", "one"), swap(1, "Pane:1", "two"),
+            swap(2, "Pane:0", "three"), swap(1, "PANE:0", "Interface/Next"),
+        ].concat();
+        let report = ScriptVm::execute(&code, &[321, 322], &esm, &mut rpg, &ScriptContext::default());
+        let out = dir.ingest_external_report(report, &scene, &esm, &mut rpg, &mut ai,
+            &mut [], Vec3::ZERO, 12.0);
+        assert_eq!(out.swap_textures.len(), 4);
+        let path = |reference, node: &str| dir.active_swap_textures[&crate::TextureTarget {
+            reference, node: node.into(),
+        }].as_str();
+        assert_eq!(path(321, "pane:0"), r"textures\interface\next.dds");
+        assert_eq!(path(321, "pane:1"), r"textures\two.dds");
+        assert_eq!(path(322, "pane:0"), r"textures\three.dds");
     }
 
     #[test]
