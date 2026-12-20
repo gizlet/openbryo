@@ -290,7 +290,10 @@ impl Road {
                 return Ok(None);
             }
             if self.west.is_none() && dist(w.player.foot_pos, landmark(v.esm, CAMP)?) > 2200. {
-                return Ok(approach(CAMP));
+                // Use the street-level approach from Freeside. The map
+                // landmark itself is a bend on the outbound west road, so
+                // using it as a distant target would disable street routing.
+                return Ok(approach(super::kings::CAMP_GATE));
             }
         }
         if self.assignment != Some(o.index) {
@@ -565,6 +568,20 @@ pub(super) fn check(esm: &crate::EsmIndex) {
     }
     assert!(esm.persistent_actors.contains_key(&REGIS));
     let side = esm.find_quest_by_edid("VMS45").unwrap();
+    let independent = esm.find_quest_by_edid("VMQYesMan02").unwrap();
+    assert!(!on_road(independent, super::kings::CAMP_GATE));
+    assert!(on_road(independent, CAMP));
+    let gate = esm
+        .door_portals
+        .iter()
+        .find(|p| p.door_ref_id == super::kings::CAMP_GATE)
+        .unwrap();
+    assert!(
+        dist(
+            Vec3::from_array(gate.source_pos),
+            landmark(esm, CAMP).unwrap()
+        ) < 2200.
+    );
     for (reply, objective) in [(0x14466f, 30), (0x144662, 40), (0x144ea0, 50)] {
         let info = db.infos.iter().find(|i| i.form_id == reply).unwrap();
         let mut completes = false;
