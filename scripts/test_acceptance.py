@@ -7,8 +7,9 @@ import unittest
 import zlib
 from unittest.mock import Mock, patch
 
-from acceptance import autosave_state, parse_sample, validate_replay, validate_report, validate_tape
-from verify_cells import archive_headers, read_door_index, read_global_index, validate_cell
+from acceptance import autosave_state, faction_data, parse_sample, validate_replay, validate_report, validate_tape
+from verify_cells import (archive_headers, read_dialogue_table, read_door_index, read_global_index,
+                          read_patrol_index, validate_cell)
 
 
 class AcceptanceTests(unittest.TestCase):
@@ -51,6 +52,47 @@ class AcceptanceTests(unittest.TestCase):
                     make(1, 2, 1, 4), make(0, 2, 1, 3), make(1, 3, 2, 0)):
             with self.assertRaises(ValueError):
                 read_door_index(bad)
+
+    def test_patrol_actions_need_complete_scripts_and_references(self):
+        header = struct.pack('<8sIIBIIII', b'OBPAT01\0', 1, 42, 0, 1, 63, 64, 1)
+        script = struct.pack('<4I', 64, 0, 0, 3) + b'abc' + struct.pack('<II', 1, 14)
+        crc = bytes(4)
+        good = header + script + crc
+        self.assertEqual(read_patrol_index(good), 1)
+        for bad in [good[:i] for i in range(len(good))] + [good + b'?', header + bytes(16) + crc,
+                    header + script[:-8] + struct.pack('<I', 2**32-1) + crc,
+                    good[:16] + b'\x02' + good[17:]]:
+            with self.assertRaises(ValueError):
+                read_patrol_index(bad)
+
+    def test_dialogue_tables_keep_signed_positions_and_check_flags(self):
+        def make(magic, rows):
+            return struct.pack('<8sI', magic, len(rows)) + b''.join(rows) + bytes(4)
+        package = lambda fov, flag: struct.pack('<IfIII', 7, fov, 2, 0, flag)
+        groups = [struct.pack('<IIIi', 7, 9, 42, -1), struct.pack('<IIIi', 7, 9, 43, 2)]
+        share = make(b'OBINF01\0', groups)
+        self.assertEqual(read_dialogue_table(share, False), 2)
+        self.assertEqual(read_dialogue_table(make(b'OBPKD01\0', [package(70, 1)]), True), 1)
+        for bad in [[package(float('nan'), 0)], [package(361, 0)], [package(0, 2)], [package(90, 0)]*2]:
+            with self.assertRaises(ValueError):
+                read_dialogue_table(make(b'OBPKD01\0', bad), True)
+        for bad in [share[:-1], share + b'?', make(b'OBINF01\0', [bytes(16)])]:
+            with self.assertRaises(ValueError):
+                read_dialogue_table(bad, False)
+
+    def test_campaign_preflight_rejects_missing_and_empty_tables(self):
+        tables = dict.fromkeys(('door_bases.bin', 'patrol.bin', 'package_dialogue.bin', 'shared_infos.bin'), 5)
+        with patch('acceptance.campaign_tables', return_value=tables), patch('acceptance.fingerprint', return_value='sum'):
+            from pathlib import Path
+            self.assertEqual(faction_data(Path('.'), 35)['shared_infos.bin']['count'], 5)
+            with self.assertRaises(ValueError):
+                faction_data(Path('.'), 34)
+            for name in tables:
+                for value in (None, 0):
+                    tables[name] = value
+                    with self.assertRaisesRegex(ValueError, name):
+                        faction_data(Path('.'), 35)
+                tables[name] = 5
 
     def test_cell_index_checks_independent_actor_stream_and_identity(self):
         record = struct.pack('<II', 17, 19) + b'geometry'

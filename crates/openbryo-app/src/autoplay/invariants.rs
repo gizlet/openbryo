@@ -18,6 +18,19 @@ pub(super) fn available_topic(
     })
 }
 
+// A shared INFO retains its original DIAL for voice playback. The chosen
+// topic must actually contain that same indexed record, including on replay.
+pub(super) fn topic_member(esm: &crate::EsmIndex, topic: u32, idx: usize, id: Option<u32>) -> bool {
+    let db = esm.dialogue();
+    db.topic_infos
+        .get(&topic)
+        .is_some_and(|rows| rows.contains(&idx))
+        && db
+            .infos
+            .get(idx)
+            .is_some_and(|info| Some(info.form_id) == id)
+}
+
 // Check the pre-input menu in replay as well as generated play. Page turns,
 // continuations, goodbyes and built-in merchant services have no player DIAL.
 pub(super) fn check_answer(
@@ -46,15 +59,14 @@ pub(super) fn check_answer(
             let ctx = s.condition_context(view.esm, view.rpg);
             let db = view.esm.dialogue();
             if !db.infos.get(idx).is_some_and(|info| {
-                Some(info.form_id) == c.info_form_id
-                    && info.dial_id == c.dial_id
+                topic_member(view.esm, c.dial_id, idx, c.info_form_id)
                     && info.speaker_id.is_none_or(|base| base == s.speaker_base_id)
                     && !(info.is_say_once() && view.rpg.said_infos.contains(&info.form_id))
                     && info.conditions_pass(&ctx, view.esm)
             }) {
                 return Err(format!(
-                    "Ineligible dialogue reply {:?} for {}",
-                    c.info_form_id, s.speaker_edid
+                    "Ineligible dialogue reply {:08X?} in {:08X} for {}",
+                    c.info_form_id, c.dial_id, s.speaker_edid
                 ));
             }
         }
