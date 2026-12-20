@@ -21,7 +21,7 @@ use openbryo_world::gameplay::{
 use openbryo_world::physics::{MoveInput, PlayerController, PLAYER_STAND_EYE};
 use openbryo_world::rpg::{ActorAiState, ActorRuntime};
 use openbryo_world::save::{resolve_save_path, SaveData};
-use openbryo_world::scene::{load_scene_cached, CellTarget, NifCache, Scene};
+use openbryo_world::scene::{CellTarget, NifCache, Scene};
 use openbryo_world::script::{ScriptContext, ScriptVm, BLOCK_GAME_MODE};
 use openbryo_world::streaming::{world_pos_to_grid, WorldStreamer};
 use openbryo_world::terrain::CELL_SIZE;
@@ -35,16 +35,45 @@ fn load_scene_any(
     radius: i32,
     nif_cache: &mut NifCache,
 ) -> Result<Scene, String> {
-    if let Some(pack) = packed {
-        if let Some(sc) = pack
-            .try_load_scene(world_edid, target)
-            .map_err(|e| format!("packed scene load error: {e}"))?
-        {
-            return Ok(sc);
+    crate::load_scene_any(packed, vfs, esm, world_edid, target, radius, nif_cache)
+        .map_err(|e| format!("scene load error: {e}"))
+}
+
+/// Select a walkable crossing on the intended seam. Terrain samples alone can
+/// put the capsule inside a building. Check continuous floor and space along
+/// the approach, then let the ordinary controller and streamer prove the walk.
+fn seam_start(scene: &Scene, east: bool) -> Result<PlayerController, String> {
+    use openbryo_world::physics::{PLAYER_RADIUS, PLAYER_STAND_HEIGHT, PLAYER_STEP_HEIGHT};
+    let col = &scene.collider;
+    let (gx, gy) = if east { (-18, 0) } else { (-17, 0) };
+    let start = (1..32).find_map(|lane| {
+        let lateral = CELL_SIZE * lane as f32 / 32.0;
+        let edge_x = (gx + 1) as f32 * CELL_SIZE;
+        let edge_y = gy as f32 * CELL_SIZE;
+        let point = |distance: f32| {
+            let (x, y) = if east { (edge_x + distance, edge_y + lateral) }
+                else { (gx as f32 * CELL_SIZE + lateral, edge_y - distance) };
+            Some(Vec3::new(x, y, col.terrain().sample(x, y)?))
+        };
+        let mut previous = point(-220.0)?;
+        for i in 0..=32 {
+            let p = point(-220.0 + i as f32 * 16.0)?;
+            if (p.z - previous.z).abs() > 10.0 || col.ceiling_height_above_capsule(
+                p.x, p.y, PLAYER_RADIUS, p.z + 8.0, PLAYER_STAND_HEIGHT,
+            ).is_some_and(|z| z < p.z + PLAYER_STAND_HEIGHT) {
+                return None;
+            }
+            let resolved = col.resolve_capsule_horizontal(p, PLAYER_RADIUS, PLAYER_STAND_HEIGHT, PLAYER_STEP_HEIGHT);
+            if (resolved.x - p.x).abs().max((resolved.y - p.y).abs()) > 0.5 { return None; }
+            previous = p;
         }
+        point(-220.0)
+    }).ok_or_else(|| format!("no walkable boundary lane around {gx},{gy}"))?;
+    let player = PlayerController::spawn_grounded(start, if east { 90.0 } else { 180.0 }, 0.0, true, true, col);
+    if world_pos_to_grid(player.foot_pos.x, player.foot_pos.y) != (gx, gy) || !player.grounded {
+        return Err(format!("invalid seam approach at {:?}", player.foot_pos));
     }
-    load_scene_cached(vfs, esm, world_edid, target, radius, nif_cache)
-        .map_err(|e| format!("raw scene load error: {e}"))
+    Ok(player)
 }
 
 pub fn run_test_m4(
@@ -629,23 +658,7 @@ pub fn run_test_m4(
         let mut ext_runtimes = ActorRuntime::from_scene_actors(&ext_scene.actors, &rpg);
 
         // Place grounded player near East boundary of (-18, 0) and walk East into (-17, 0)
-        let east_border_x = -17.0 * CELL_SIZE; // -69632.0
-        let start_x = east_border_x - 220.0;
-        let start_y = 1800.0;
-        let start_z = ext_scene
-            .collider
-            .terrain()
-            .sample(start_x, start_y)
-            .ok_or("missing terrain sample near Goodsprings East border")?;
-
-        let mut player = PlayerController::spawn_grounded(
-            Vec3::new(start_x, start_y, start_z),
-            90.0, // +X East
-            0.0,
-            true,
-            true,
-            &ext_scene.collider,
-        );
+        let mut player = seam_start(&ext_scene, true)?;
         let mut shifted_east = None;
         for _ in 0..240 {
             player.step(
@@ -685,7 +698,7 @@ pub fn run_test_m4(
                 break;
             }
         }
-        let upd_e = shifted_east.ok_or("walking East did not trigger streaming into (-17, 0)")?;
+        let upd_e = shifted_east.ok_or_else(|| format!("No eastward shift into (-17,0), stopped at {:?}", player.foot_pos))?;
         if upd_e.new_center != (-17, 0)
             || upd_e.loaded_cells.len() != 3
             || upd_e.unloaded_cells.len() != 3
@@ -698,21 +711,7 @@ pub fn run_test_m4(
         }
 
         // Now walk South from (-17, 0) across y=0 into (-17, -1)!
-        let south_x = player.foot_pos.x;
-        let south_start_y = 220.0;
-        let south_z = ext_scene
-            .collider
-            .terrain()
-            .sample(south_x, south_start_y)
-            .ok_or("missing terrain sample near (-17, 0) South border")?;
-        player = PlayerController::spawn_grounded(
-            Vec3::new(south_x, south_start_y, south_z),
-            180.0, // -Y South
-            0.0,
-            true,
-            true,
-            &ext_scene.collider,
-        );
+        player = seam_start(&ext_scene, false)?;
         let mut shifted_south = None;
         for _ in 0..240 {
             player.step(
@@ -784,22 +783,7 @@ pub fn run_test_m4(
             1,
             &mut nif_cache,
         )?;
-        let east_border_x = -17.0 * CELL_SIZE;
-        let sx = east_border_x - 160.0;
-        let sy = 1600.0;
-        let sz = gs_scene
-            .collider
-            .terrain()
-            .sample(sx, sy)
-            .ok_or("packed Goodsprings missing terrain near East seam")?;
-        let mut p = PlayerController::spawn_grounded(
-            Vec3::new(sx, sy, sz),
-            90.0,
-            0.0,
-            true,
-            true,
-            &gs_scene.collider,
-        );
+        let mut p = seam_start(&gs_scene, true)?;
         for _ in 0..180 {
             p.step(
                 1.0 / 60.0,

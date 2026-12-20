@@ -35,6 +35,11 @@ COMPONENTS = {
     'm11': 'M11 E2E Verification PASSED',
     'frontend': 'ALL 8 FRONT-END CHECKS PASSED',
     'phase-a': 'ALL 9 PHASE A CHECKS PASSED',
+    'm4': 'ALL M4 GAMEPLAY DEPTH CHECKS PASSED',
+    'phase-b': 'Phase B verification PASSED',
+    'ch1-complete': '7/7 Chapter 1 component checks PASSED',
+    'living-world': 'ALL 5 PR #12 LIVING WORLD CHECKS PASSED',
+    'engine-stage1': 'ALL GENERIC ENGINE STAGE 1 CHECKS PASSED',
 }
 ROUTES = ('ch1', 'goodsprings', 'powder', 'ncr', 'legion', 'house', 'yesman')
 
@@ -226,6 +231,8 @@ def main() -> int:
     p.add_argument('--frames', type=int, default=3600)
     p.add_argument('--timeout', type=int, default=3600, help='wall time limit per process, seconds')
     p.add_argument('--tier', choices=('handheld', 'desktop'), default='handheld')
+    p.add_argument('--lang', choices=('auto', 'zh', 'en'), default='auto',
+                   help='interface language, independent of the game master translation')
     args = p.parse_args()
     binary, data, out = (x.expanduser().resolve() for x in (args.binary, args.data, args.out))
     if not binary.is_file() or not data.is_dir() or out == data or data in out.parents:
@@ -236,7 +243,7 @@ def main() -> int:
         p.error('use a new evidence directory for each run')
     out.mkdir(parents=True)
     report = {'binary_sha256': fingerprint(binary), 'host': platform.platform(),
-              'tier': args.tier, 'group': args.group, 'checks': {}, 'automated_pass': False}
+              'tier': args.tier, 'lang': args.lang, 'group': args.group, 'checks': {}, 'automated_pass': False}
     manifest = data / '.openbryo/pack.json'
     if manifest.is_file():
         fields = json.loads(manifest.read_text(encoding='utf-8'))
@@ -265,7 +272,7 @@ def main() -> int:
         profile.mkdir()
         env = dict(os.environ, GIZLET_SAVE_DIR=str(profile), TMPDIR=str(folder))
         cmd = [str(binary), '--data', str(data), '--save-dir', str(profile), '--tier', args.tier,
-               '--width', width, '--height', height, *flags]
+               '--width', width, '--height', height, '--lang', args.lang, *flags]
         log = folder / 'run.log'
         item = {'args': flags, 'pass': False, 'log': str(log.relative_to(out))}
         report['checks'][label] = item
@@ -276,6 +283,10 @@ def main() -> int:
                 r = subprocess.run(cmd, cwd=folder, stdin=subprocess.DEVNULL, stdout=f,
                                    stderr=subprocess.STDOUT, timeout=args.timeout, env=env)
             item['exit'] = r.returncode
+            if r.returncode != 0 and (folder / 'route.json').is_file():
+                failure = json.loads((folder / 'route.json').read_text(encoding='utf-8'))
+                item['failure'] = {k: failure.get(k) for k in
+                                   ('frame', 'result', 'reason', 'state_hash', 'campaign')}
             require(r.returncode == 0, f'engine exit {r.returncode}')
             item['evidence'] = validate(log.read_text(encoding='utf-8', errors='replace'))
             item['pass'] = True

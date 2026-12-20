@@ -53,7 +53,16 @@ pub(crate) fn prepare_raid(
     let quest = esm.find_quest_by_edid("VMS16").ok_or("missing raid quest")?;
     // The five defender transfers only run for the recruited branch. Reuse
     // the dialogue result scripts from the controller run to build this fixture.
-    for (id, speaker) in [(0x0015_f8b6, sunny), (0x0010_4e74, sunny), (0x0010_b966, sunny), (0x0015_d4eb, trudy)] {
+    for (id, speaker) in [
+        (0x0015_f8b6, sunny), (0x0010_4e74, sunny), (0x0010_b966, sunny),
+        (0x0015_d4eb, trudy), (0x0010_5cc5, sunny),
+    ] {
+        if id == 0x0010_5cc5 {
+            let before_battle = cheats::debug_run_quest_stage(esm, rpg, "VMS16", 65)
+                .ok_or("missing pre-battle stage")?;
+            director.ingest_external_report(before_battle, gs_scene, esm, rpg, &mut radiant,
+                gs_runtimes, Vec3::ZERO, 12.0);
+        }
         let info = esm.dialogue().infos.iter().find(|i| i.form_id == id)
             .ok_or_else(|| format!("missing encounter INFO {id:08x}"))?;
         if speaker.form_id == trudy.form_id && !rpg.displayed_objectives.contains(&(quest.form_id, 20)) {
@@ -517,28 +526,27 @@ pub fn run_test_phase_b(
         .position(|a| a.edid.eq_ignore_ascii_case("GSJoeCobb"))
         .ok_or("Joe Cobb missing in Goodsprings raid")?;
     let joe_pos = gs_runtimes[joe_idx].pos;
-    // Far behind Joe Cobb -> [HIDDEN]
-    let far_stealth_foot = joe_pos.add(Vec3::new(0.0, 950.0, 0.0));
-    let st_far = compute_stealth_state(
-        true,
-        far_stealth_foot,
-        far_stealth_foot.add(Vec3::new(0.0, 0.0, 68.0)),
-        rpg.skill(Skill::Sneak),
-        &gs_scene.actors,
-        &gs_runtimes,
-        &gs_scene.collider,
-    );
-    // Right in front of Joe Cobb -> [DANGER]
-    let close_foot = joe_pos.add(Vec3::new(0.0, 95.0, 0.0));
-    let st_close = compute_stealth_state(
-        true,
-        close_foot,
-        close_foot.add(Vec3::new(0.0, 0.0, 68.0)),
-        15,
-        &gs_scene.actors,
-        &gs_runtimes,
-        &gs_scene.collider,
-    );
+    // Sample one observer from behind and in front of his actual pose.
+    // Recompute perception at each sample instead of reusing what he saw at
+    // the previous tick's player position. Other raiders face different ways.
+    let mut observer = gs_runtimes[joe_idx].clone();
+    observer.invalidate_observation();
+    let (fx, fy) = openbryo_world::radiant::actor_forward_xy(observer.yaw_rad, false);
+    let forward = Vec3::new(fx, fy, 0.0);
+    let probe = |distance: f32, skill| {
+        let pos = joe_pos.add(forward.scale(distance));
+        compute_stealth_state(true, pos,
+            pos.add(Vec3::new(0.0, 0.0, openbryo_world::physics::PLAYER_CROUCH_EYE)), skill,
+            std::slice::from_ref(&gs_scene.actors[joe_idx]), std::slice::from_ref(&observer),
+            &gs_scene.collider)
+    };
+    let st_far = probe(-950.0, rpg.skill(Skill::Sneak));
+    let st_close = probe(95.0, 15);
+    let party_far = compute_stealth_state(true, far_away, far_away.add(Vec3::Z.scale(64.0)),
+        rpg.skill(Skill::Sneak), &gs_scene.actors, &gs_runtimes, &gs_scene.collider);
+    if party_far != StealthState::Hidden {
+        return Err(format!("out-of-range hostile group still detected the player: {party_far:?}"));
+    }
     if st_far != StealthState::Hidden || st_close != StealthState::Danger {
         return Err(format!(
             "stealth detection mismatch: far={st_far:?} (expected Hidden), close={st_close:?} (expected Danger)"
@@ -589,7 +597,16 @@ pub fn run_test_phase_b(
     let mut raider_tracers = 0usize;
     let player_battle_pos = Vec3::new(-68690.0, 3230.0, 8400.0);
     let (raiders, allies) = cheats::debug_combat_sides(esm, &rpg, &gs_scene.actors, &gs_runtimes);
-    for _ in 0..90 {
+    // Give the two groups time to follow their actual travel packages and
+    // acquire targets through the live collider. Stop at the first exchange.
+    let mut radiant = openbryo_world::radiant::RadiantAiState::new(&gs_scene, esm);
+    for _ in 0..1200 {
+        let events = radiant.step(0.05, 12.0, player_battle_pos, true, None, &gs_scene,
+            esm, &rpg, &mut gs_runtimes);
+        director.apply_radiant_events(&events, &gs_scene, esm, &mut rpg, &mut radiant,
+            &mut gs_runtimes, player_battle_pos, 12.0);
+        director.step(0.05, 12.0, player_battle_pos, &gs_scene, esm, &mut rpg,
+            &mut radiant, &mut gs_runtimes);
         let pdt = rpg.player_dt(esm);
         let ev = openbryo_world::rpg::step_actors_ai_rpg(
             0.05,
@@ -609,8 +626,14 @@ pub fn run_test_phase_b(
                 raider_tracers += 1;
             }
         }
+        if ally_tracers > 0 && raider_tracers > 0 { break; }
     }
     if ally_tracers == 0 || raider_tracers == 0 {
+        for &i in raiders.iter().chain(&allies) {
+            let rt = &gs_runtimes[i];
+            eprintln!("side actor {:08x} state={:?} hp={} weapon={:?} pos={:?} target={:?}",
+                rt.form_id, rt.state, rt.hp, gs_scene.actors[i].equipped_weapon_id, rt.pos, rt.combat_target);
+        }
         return Err(format!(
             "ranged gunfire AI did not emit tracers for both sides: ally={ally_tracers}, raider={raider_tracers}"
         ));
@@ -645,19 +668,32 @@ pub fn run_test_phase_b(
         return Err("thrown Dynamite failed to hit any Powder Gangers with AOE splash".into());
     }
 
-    // Finish surviving raiders with real player hitscan shots (no forged deaths).
+    // Exercise a real unobstructed firing ray for each target. Animals and
+    // architecture can move into the originally assumed direction during AI ticks.
     for &i in &raiders {
         for _ in 0..16 {
             if !gs_runtimes[i].is_alive_active() {
                 break;
             }
             let target = gs_runtimes[i].world_aabb.center();
-            let origin = target.add(Vec3::new(0.0, 95.0, 12.0));
+            let origin = (0..16).map(|j| {
+                let (x, y) = (std::f32::consts::TAU * j as f32 / 16.0).sin_cos();
+                target.add(Vec3::new(95.0 * x, 95.0 * y, 12.0))
+            }).find(|&p| openbryo_world::combat::has_los(&gs_scene.collider, p, target)
+                && gs_runtimes.iter().enumerate().all(|(j, other)| {
+                    let ray = target.sub(p);
+                    j == i || !other.is_alive_active() || other.world_aabb
+                        .intersects_ray(p, ray.normalize_or_z(), ray.length()).is_none()
+                }))
+                .ok_or_else(|| format!("no clear firing position on {:08x}", gs_scene.actors[i].form_id))?;
             let dir = target.sub(origin).normalize_or_z();
-            let _ = fire_hitscan_shot_ex(origin, dir, 38.0, 400.0, false, &gs_scene, &mut gs_runtimes, &mut rpg);
+            match fire_hitscan_shot_ex(origin, dir, 38.0, 400.0, false, &gs_scene, &mut gs_runtimes, &mut rpg) {
+                ShotOutcome::Actor(hit) if hit.actor_idx == i => {}
+                other => return Err(format!("wrong hit on {:08x}: {other:?}", gs_scene.actors[i].form_id)),
+            }
         }
     }
-    let raiders_dead = raiders.iter().filter(|&&i| !gs_runtimes[i].is_alive_active()).count();
+    let raiders_dead = raiders.iter().filter(|&&i| rpg.dead_actors.contains(&gs_scene.actors[i].form_id)).count();
     if raiders.is_empty() || raiders_dead < raiders.len() {
         return Err(format!(
             "Ghost Town Gunfight incomplete: {raiders_dead}/{} hostile actors dead",
