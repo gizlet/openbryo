@@ -266,8 +266,15 @@ pub(super) fn conversation(
                 let edid = topic.map_or("", |t| t.edid.as_str());
                 rank = rank.max(match edid {
                     super::GREETER_TOPIC if view.rpg.skill(crate::Skill::Science) >= 80 => 12,
-                    "SwankBennyBetrayalSpeech" => 11,
-                    "VMQTopsVMQTopsSwankTopic015" | "VMQTopsVMQTopsSwankTopic018" => 14,
+                    // The top-level list can also contain a skill reply from
+                    // later in this chain. Ask the question before using it.
+                    "SwankBennyBetrayalSpeech" => 18,
+                    "VMQTopsVMQTopsSwankTopic015" | "VMQTopsVMQTopsSwankTopic018" => {
+                        if !s.current_linked.contains(&c.dial_id) {
+                            return None;
+                        }
+                        14
+                    }
                     "VMQTopsVMQTopsSwankTopic011" => 12,
                     "VDialogueBennyBennyTopic012"
                         if s.talking_activator_ref.is_some()
