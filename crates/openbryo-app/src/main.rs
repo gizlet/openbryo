@@ -16136,8 +16136,13 @@ fn main() {
                 ));
             }
 
-            if interact_pressed && !wakeup_active {
-                if let Some((id, base)) = pre_hit.activation_target(scene, &esm) {
+            // A script may defer the native portal action until a later tick.
+            // Use the normal key, lock, follower and loading path exactly once.
+            let requested_door = director.take_player_door(scene, &esm, &rpg);
+            if (interact_pressed || requested_door.is_some()) && !wakeup_active {
+                if let Some(index) = requested_door {
+                    pre_hit = LookHit::Door(index);
+                } else if let Some((id, base)) = pre_hit.activation_target(scene, &esm) {
                     let event = director.on_activate(id, base, PLAYER_REF_ID, scene, &esm,
                         &mut rpg, radiant, runtimes, player.foot_pos, hour);
                     if event.activation_consumed || !rpg.is_ref_enabled(&esm, id)

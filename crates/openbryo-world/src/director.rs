@@ -956,6 +956,8 @@ pub struct ScriptDirector {
     /// Placed reference or quest that issued the active MESG. Multiple
     /// references can share a script and poll GetButtonPressed every tick.
     message_source: Option<u32>,
+    /// Player portal action requested by a script, identified by both ends of the link.
+    pending_player_door: Option<(u32, u32)>,
     /// A delayed script Activate can request a terminal after a modal closes.
     pub pending_terminal: Option<u32>,
     /// Device awaiting the dialogue menu, independent of the remote actor's cell.
@@ -2347,6 +2349,7 @@ impl ScriptDirector {
         for id in self.object_groups.keys() { rpg.actor_anim_groups.remove(id); }
         self.object_groups.clear();
         self.loaded_script_triggers.clear();
+        self.pending_player_door = None;
         self.pending_talking_activator = None;
         self.in_combat_actors.clear();
         self.stop_trespass(PLAYER_REF_ID, rpg);
@@ -3119,6 +3122,20 @@ impl ScriptDirector {
         if rpg.talking_activator_actor(device).is_some() || esm.dialogue().speaker_infos.contains_key(&base) {
             self.pending_talking_activator = Some(device);
         }
+    }
+
+    /// Return the requested live portal once. A script may have changed the
+    /// enabled state or the scene since it requested the native action.
+    /// The caller still applies the usual lock and key checks.
+    pub fn take_player_door(&mut self, scene: &Scene, esm: &EsmIndex, rpg: &RpgState) -> Option<usize> {
+        let (source, destination) = self.pending_player_door.take()?;
+        if !rpg.is_ref_enabled(esm, source) || rpg.destroyed_refs.contains(&source) {
+            return None;
+        }
+        let mut doors = scene.doors.iter().enumerate().filter(|(_, d)| d.form_id == source);
+        let (index, door) = doors.next()?;
+        (doors.next().is_none() && door.dest_door_ref_id == destination && door.dest_target.is_some())
+            .then_some(index)
     }
 
     /// Revalidate the physical device when the menu becomes available. The actor
@@ -4719,6 +4736,30 @@ impl ScriptDirector {
         if self.activate_recursion_depth < 3 {
             self.activate_recursion_depth += 1;
             for (target_ref, activator_ref, scripted) in rep.activate_requests {
+                // A bare ref.Activate from a later quest tick requests the
+                // native portal action. Repeating OnActivate would restart the
+                // timer. Only the explicit scripted form calls that block.
+                let mut portals = scene.doors.iter().filter(|d| d.form_id == target_ref);
+                if let Some(door) = portals.next() {
+                    if activator_ref != PLAYER_REF_ID || portals.next().is_some()
+                        || door.dest_target.is_none() || door.dest_door_ref_id == 0
+                        || !rpg.is_ref_enabled(esm, target_ref) || rpg.destroyed_refs.contains(&target_ref)
+                    {
+                        continue;
+                    }
+                    if scripted {
+                        let Some(base) = door.activation_base(esm) else { continue };
+                        let sub = self.on_activate(target_ref, base, activator_ref, scene, esm,
+                            rpg, radiant, runtimes, player_pos, hour);
+                        let consumed = sub.activation_consumed;
+                        out.merge(sub);
+                        if consumed { continue; }
+                    }
+                    if out.player_teleport.is_none() {
+                        self.pending_player_door.get_or_insert((target_ref, door.dest_door_ref_id));
+                    }
+                    continue;
+                }
                 let terminal = scene.terminals.iter().find(|t| t.form_id == target_ref);
                 if let Some(term) = terminal {
                     if !rpg.is_ref_enabled(esm, target_ref) || rpg.destroyed_refs.contains(&target_ref) {
@@ -7852,6 +7893,67 @@ mod tests {
         state.equipped_weapon = None;
         assert!(dir.commit_player_attack(remote, &scene, &esm, &mut state, &mut ai, &mut [], Vec3::ZERO, 12.0).is_none());
         assert_eq!(dir.block_type_counts[&BLOCK_ON_FIRE], 3);
+    }
+
+    #[test]
+    fn deferred_portal_activation_is_player_only_and_revalidated_once() {
+        use crate::scene::DoorInstance;
+        use openbryo_formats::esm::BaseObject;
+        let (mut esm, mut scene) = empty_test_world();
+        esm.door_bases.insert(101, 11);
+        esm.base_objects.insert(11, BaseObject {
+            form_id: 11, sig: *b"DOOR", edid: String::new(), full_name: String::new(),
+            desc: String::new(), model: None, alt_textures: vec![], open_sound_id: None,
+            close_sound_id: None, script_id: Some(21), furn_marker_flags: 0,
+        });
+        let bytes = event_block(BLOCK_ON_ACTIVATE, &[],
+            &assign_call(b's', 1, crate::script::FN_GET_SELF, &[]));
+        esm.scripts.insert(21, ScriptRecord {
+            form_id: 21, edid: String::new(), script_type: 0, ref_count: 0,
+            compiled_size: bytes.len() as u32, var_count: 1, bytecode: bytes, vars: vec![], refs: vec![],
+        });
+        let door = DoorInstance {
+            form_id: 101, name: String::new(), pos: Vec3::ZERO, aabb: Aabb::EMPTY,
+            dest_door_ref_id: 102, dest_pos: Vec3::ZERO, dest_rot: [0.; 3],
+            dest_target: Some(DoorCellTarget::Interior { edid: "Room".into() }),
+            dest_cell_name: String::new(), open_sound_path: None, lock: None, owner_id: None,
+        };
+        scene.doors.push(door.clone());
+        let mut state = RpgState::default();
+        let mut ai = RadiantAiState::default();
+        let mut dir = ScriptDirector::new();
+        let mut request = |dir: &mut ScriptDirector, scene: &Scene, state: &mut RpgState, actor, scripted| {
+            let mut report = ScriptExecReport::default();
+            report.activate_requests.push((101, actor, scripted));
+            dir.ingest_external_report(report, scene, &esm, state, &mut ai, &mut [], Vec3::ZERO, 12.);
+        };
+        request(&mut dir, &scene, &mut state, 333, false);
+        assert!(dir.take_player_door(&scene, &esm, &state).is_none());
+        for _ in 0..2 { request(&mut dir, &scene, &mut state, PLAYER_REF_ID, false); }
+        assert_eq!(dir.take_player_door(&scene, &esm, &state), Some(0));
+        assert!(dir.take_player_door(&scene, &esm, &state).is_none());
+        assert!(!state.script_locals.contains_key(&(101, 1)));
+        request(&mut dir, &scene, &mut state, PLAYER_REF_ID, true);
+        assert_eq!(state.script_locals[&(101, 1)], 101.);
+        assert!(dir.take_player_door(&scene, &esm, &state).is_none());
+        request(&mut dir, &scene, &mut state, PLAYER_REF_ID, false);
+        state.disabled_refs.insert(101);
+        assert!(dir.take_player_door(&scene, &esm, &state).is_none());
+        state.disabled_refs.clear();
+        state.destroyed_refs.insert(101);
+        request(&mut dir, &scene, &mut state, PLAYER_REF_ID, false);
+        state.destroyed_refs.clear();
+        assert!(dir.take_player_door(&scene, &esm, &state).is_none());
+        request(&mut dir, &scene, &mut state, PLAYER_REF_ID, false);
+        scene.doors[0].dest_door_ref_id = 103;
+        assert!(dir.take_player_door(&scene, &esm, &state).is_none());
+        scene.doors.push(door);
+        request(&mut dir, &scene, &mut state, PLAYER_REF_ID, false);
+        scene.doors.pop();
+        assert!(dir.take_player_door(&scene, &esm, &state).is_none());
+        request(&mut dir, &scene, &mut state, PLAYER_REF_ID, false);
+        dir.on_enter_cell(&scene, &esm, &mut state, &mut ai, &mut [], Vec3::ZERO, 12.);
+        assert!(dir.take_player_door(&scene, &esm, &state).is_none());
     }
 
     #[test]

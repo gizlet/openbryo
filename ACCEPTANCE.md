@@ -140,6 +140,8 @@ OPENBRYO_SOURCE_DATA="$DATA" OPENBRYO_LOCALIZED_ESM="$TRANSLATED_MASTER" OPENBRY
   cargo test --locked --release -p openbryo-app --test control_room_reports both_reports -- --ignored --nocapture
 ```
 
+For the timed Ultra-Luxe exit, use a casino-floor save before the greeter takes the player’s weapons. Run `OPENBRYO_DATA="$DATA" OPENBRYO_ULTRA_LUXE_SAVE="$CASINO_SAVE" cargo test --locked -p openbryo-app --test delayed_portal -- --ignored --nocapture` on raw and packed data. The component checks the surrender script, locker return, original timer and a single native portal request. Verify the physical crossing and next autosave separately during the controller run.
+
 For the next Legion assignment, use a save earned after reporting Pearl’s pledge and before talking to either Ultra-Luxe leader. Run `OPENBRYO_DATA="$DATA" OPENBRYO_WHITE_GLOVE_SAVE="$STRIP_SAVE" cargo test --locked -p openbryo-app --test control_room_reports white_glove -- --ignored --nocapture` on the raw game and again with the translated installation. This checks the refusal through both leaders, the return conversation, and the key from Caesar’s follow-up.
 
 Use the Independent save from the first entry to Gomorrah with Side Bets objective 60 active, before the entrance guard greets the player. Run `OPENBRYO_DATA="$DATA" OPENBRYO_SIDE_BETS_SAVE="$GOMORRAH_ENTRY" cargo test --locked -p openbryo-app --test side_bets_contact -- --ignored --nocapture` against raw data and the translated installation. This isolates the greeting, save round trip and original quest script. Talking to the receptionist alone must leave 60 open. Talking to the guard must make the report available after the next quest update.
