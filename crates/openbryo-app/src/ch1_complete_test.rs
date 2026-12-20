@@ -269,7 +269,7 @@ pub fn run_test_ch1_complete(
         .find(|d| d.dest_target.is_some())
         .ok_or("GSDocMitchellHouse has no XTEL exit door")?;
     let dest_target = front_door.dest_target.as_ref().unwrap();
-    let gs_scene = if let Some(pack) = packed {
+    let mut gs_scene = if let Some(pack) = packed {
         let target = match dest_target {
             openbryo_world::scene::DoorCellTarget::Interior { edid } => {
                 CellTarget::Name(edid.clone())
@@ -527,9 +527,9 @@ pub fn run_test_ch1_complete(
     // -------------------------------------------------------------------------
     // STEP 7: Ghost Town Gunfight via the real VMS16 stage 70 script (SetEnemy/SetAlly/Enable):
     // -------------------------------------------------------------------------
-    let _ = cheats::debug_run_quest_stage(esm, &mut rpg, "VMS16", 70);
     let mut raid_runtimes = ActorRuntime::from_scene_actors(&gs_scene.actors, &rpg);
-    openbryo_world::rpg::sync_actor_list_enable_states(&gs_scene.actors, esm, &rpg, &mut raid_runtimes);
+    crate::phase_b_test::prepare_raid(packed, vfs, esm, &mut rpg,
+        &saloon_scene, &mut gs_scene, &mut raid_runtimes)?;
     let (attackers, _allies) = cheats::debug_combat_sides(esm, &rpg, &gs_scene.actors, &raid_runtimes);
     if attackers.len() < 4 {
         return Err(format!(

@@ -237,7 +237,7 @@ pub fn run_test_m4(
         rep_night.instructions_executed,
         chet_barter_triggered,
         rpg.hp,
-        caps_before_heal - rpg.caps,
+        caps_before_heal - caps_before_trudy,
         rpg.xp - xp_before,
         rpg.caps - caps_before_trudy,
     );
@@ -250,23 +250,25 @@ pub fn run_test_m4(
         pack.populate_anim_library(&mut anim_lib);
     }
 
-    let src_scene = load_scene_any(
-        packed,
-        vfs,
-        esm,
-        world,
-        &CellTarget::Grid(-16, -5),
-        1,
-        &mut nif_cache,
-    )?;
-    let gecko_idx = src_scene
-        .actors
-        .iter()
-        .position(|a| {
-            openbryo_world::identity::is_gecko(&a.edid, a.base_id, &a.name)
-                && esm.actor_base_profile(a.base_id).is_some_and(|p| p.aggression >= 1)
-        })
-        .ok_or("Young Gecko missing in GoodspringsSource (-16,-5)")?;
+    // Exercise the actual tutorial target at its placed tile. Old offline cells
+    // may omit initially disabled actors, so use the runtime's arrival path.
+    let quest = esm.find_quest_by_edid("VCG02").ok_or("Missing tutorial quest")?;
+    let target_ref = *quest.objectives.iter().find(|o| o.index == 30)
+        .and_then(|o| o.target_refs.first()).ok_or("Missing first-well target")?;
+    let home = esm.persistent_actors.get(&target_ref).ok_or("Missing first-well placement")?;
+    let (gx, gy) = world_pos_to_grid(home.home_pos[0], home.home_pos[1]);
+    let mut src_scene = load_scene_any(packed, vfs, esm, world, &CellTarget::Grid(gx, gy), 1, &mut nif_cache)?;
+    let enable = openbryo_world::script::run_quest_stage(esm, &mut rpg, quest.form_id, 25);
+    if !enable.enabled_refs.contains(&target_ref) || !rpg.is_ref_enabled(esm, target_ref) {
+        return Err("Target practice did not enable the first-well actor".into());
+    }
+    let mut templates = openbryo_world::portal::ActorTemplateCache::new();
+    openbryo_world::portal::reconcile_scene_actors(&mut src_scene, esm, &rpg, &mut templates,
+        if packed.is_none() { Some(vfs) } else { None },
+        |id, base| packed.and_then(|p| p.find_actor_instance_in_packed_cells(esm, id, base)));
+    let gecko_idx = src_scene.actors.iter().position(|a| a.form_id == target_ref && a.is_creature
+        && a.base_id == home.base_id && openbryo_world::identity::is_gecko(&a.edid, a.base_id, &a.name))
+        .ok_or_else(|| format!("No matching first-well creature at ({gx},{gy})"))?;
     let gecko_actor = &src_scene.actors[gecko_idx];
 
     let check_actor_kf = |actor: &openbryo_world::actors::ActorInstance,
@@ -345,6 +347,10 @@ pub fn run_test_m4(
     // 3. V.A.T.S. (GoodspringsSource Young Gecko targeting, AP queue, slow-mo kill)
     // ------------------------------------------------------------------------
     let mut runtimes = ActorRuntime::from_scene_actors(&src_scene.actors, &rpg);
+    openbryo_world::rpg::sync_actor_enable_states(&src_scene, esm, &rpg, &mut runtimes);
+    if !runtimes[gecko_idx].is_alive_active() {
+        return Err("The first-well target is not active".into());
+    }
     let gpos = runtimes[gecko_idx].pos;
     let cam_pos = Vec3::new(gpos.x - 180.0, gpos.y, gpos.z + PLAYER_STAND_EYE);
     let cam_fwd = runtimes[gecko_idx].world_aabb.center().sub(cam_pos).normalize_or_z();
@@ -357,20 +363,20 @@ pub fn run_test_m4(
     if let Some(pos) = vats.targets.iter().position(|&i| i == gecko_idx) {
         vats.selected_target = pos;
     }
-    let parts = vats.part_stats(cam_pos, &src_scene, &runtimes, &rpg);
+    let parts = vats.part_stats_with_esm(Some(esm), cam_pos, &src_scene, &runtimes, &rpg);
     if parts.len() != 5 || parts[0].hit_chance < 5 || parts[1].hit_chance > 95 {
         return Err(format!("invalid V.A.T.S. part stats: {parts:?}"));
     }
 
     // Queue HEAD + TORSO + TORSO shots spending AP
     vats.selected_part = 0; // HEAD
-    vats.queue_selected(cam_pos, &src_scene, &runtimes, &rpg)
+    vats.queue_selected_with_esm(Some(esm), cam_pos, &src_scene, &runtimes, &rpg)
         .map_err(|e| format!("VATS HEAD queue failed: {e}"))?;
     vats.selected_part = 1; // TORSO
-    vats.queue_selected(cam_pos, &src_scene, &runtimes, &rpg)
+    vats.queue_selected_with_esm(Some(esm), cam_pos, &src_scene, &runtimes, &rpg)
         .map_err(|e| format!("VATS TORSO queue failed: {e}"))?;
-    let _ = vats.queue_selected(cam_pos, &src_scene, &runtimes, &rpg);
-    let _ = vats.queue_selected(cam_pos, &src_scene, &runtimes, &rpg);
+    let _ = vats.queue_selected_with_esm(Some(esm), cam_pos, &src_scene, &runtimes, &rpg);
+    let _ = vats.queue_selected_with_esm(Some(esm), cam_pos, &src_scene, &runtimes, &rpg);
 
     let queued_n = vats.queued.len();
     let committed_ap = vats.committed_ap();
@@ -407,7 +413,7 @@ pub fn run_test_m4(
                 v2.selected_target = pos;
             }
             v2.selected_part = 1; // High-hit% TORSO
-            while v2.queue_selected(cam_pos, &src_scene, &runtimes, &rpg).is_ok() {}
+            while v2.queue_selected_with_esm(Some(esm), cam_pos, &src_scene, &runtimes, &rpg).is_ok() {}
             v2.start_execution();
             for _ in 0..120 {
                 let (ev, done) =

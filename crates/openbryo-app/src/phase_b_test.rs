@@ -33,6 +33,47 @@ use openbryo_world::rpg::{
 use openbryo_world::save::{resolve_save_path, SaveData};
 use openbryo_world::scene::{CellTarget, NifCache, Scene};
 
+/// Component setup for combat, separate from the controller-only Goodsprings route.
+pub(crate) fn prepare_raid(
+    packed: Option<&PackedDataset>, vfs: &Vfs, esm: &EsmIndex, rpg: &mut openbryo_world::rpg::RpgState,
+    saloon_scene: &Scene, gs_scene: &mut Scene, gs_runtimes: &mut Vec<ActorRuntime>,
+) -> Result<(), String> {
+    let sunny = saloon_scene.actors.iter().find(|a|
+        openbryo_world::identity::is_sunny_smiles(&a.edid, a.base_id, &a.name)
+    ).ok_or("missing speaker for encounter fixture")?;
+    let mut director = openbryo_world::director::ScriptDirector::new();
+    let mut radiant = openbryo_world::radiant::RadiantAiState::new(gs_scene, esm);
+    // This component setup has no prior saloon encounter. Run the authored INFO
+    // that enables the actors, then consume all stage script movement requests.
+    let enable_info = esm.dialogue().infos.iter().find(|i| i.form_id == 0x0015_f8b6)
+        .ok_or("missing saloon encounter INFO")?;
+    let mut templates = openbryo_world::portal::ActorTemplateCache::new();
+    templates.absorb_scene(saloon_scene);
+    for script in enable_info.result_scripts.iter().chain(&enable_info.end_scripts) {
+        let report = openbryo_world::script::ScriptVm::execute_compiled(script, esm, rpg,
+            &openbryo_world::script::ScriptContext {
+                owner_id: enable_info.form_id, self_ref_id: sunny.form_id, self_base_id: sunny.base_id,
+                ..Default::default()
+            });
+        director.ingest_external_report(report, gs_scene, esm, rpg, &mut radiant,
+            gs_runtimes, Vec3::ZERO, 12.0);
+    }
+    let raid = cheats::debug_run_quest_stage(esm, rpg, "VMS16", 70)
+        .ok_or("missing VMS16 raid stage")?;
+    if raid.moved_refs.len() < 6 {
+        return Err(format!("missing raid placement instructions: {:?}", raid.moved_refs));
+    }
+    director.ingest_external_report(raid, gs_scene, esm, rpg, &mut radiant,
+        gs_runtimes, Vec3::ZERO, 12.0);
+    openbryo_world::portal::materialize_script_arrivals(
+        gs_scene, esm, rpg, &mut templates, if packed.is_none() { Some(vfs) } else { None },
+        |ref_id, base_id| packed.and_then(|p| p.find_actor_instance_in_packed_cells(esm, ref_id, base_id)),
+        gs_runtimes, &mut radiant,
+    );
+    openbryo_world::rpg::sync_actor_enable_states(gs_scene, esm, rpg, gs_runtimes);
+    Ok(())
+}
+
 fn load_scene_any(
     packed: Option<&PackedDataset>,
     vfs: &Vfs,
@@ -438,34 +479,7 @@ pub fn run_test_phase_b(
     rpg.skill_points_spent[Skill::Sneak.index()] = 65;
 
     // M13: townsfolk recruitment is earned through VMS16 dialogue; legacy flags retired in M12.
-    // This component setup has no prior saloon encounter. Run the authored INFO
-    // that enables the actors, then consume all stage script movement requests.
-    let enable_info = esm.dialogue().infos.iter().find(|i| i.form_id == 0x0015_f8b6)
-        .ok_or("missing saloon encounter INFO")?;
-    let mut templates = openbryo_world::portal::ActorTemplateCache::new();
-    templates.absorb_scene(&saloon_scene);
-    for script in enable_info.result_scripts.iter().chain(&enable_info.end_scripts) {
-        let report = openbryo_world::script::ScriptVm::execute_compiled(script, esm, &mut rpg,
-            &openbryo_world::script::ScriptContext {
-                owner_id: enable_info.form_id, self_ref_id: sunny.form_id, self_base_id: sunny.base_id,
-                ..Default::default()
-            });
-        director.ingest_external_report(report, &gs_scene, esm, &mut rpg, &mut radiant,
-            &mut gs_runtimes, Vec3::ZERO, 12.0);
-    }
-    let raid = cheats::debug_run_quest_stage(esm, &mut rpg, "VMS16", 70)
-        .ok_or("missing VMS16 raid stage")?;
-    if raid.moved_refs.len() < 6 {
-        return Err(format!("missing raid placement instructions: {:?}", raid.moved_refs));
-    }
-    director.ingest_external_report(raid, &gs_scene, esm, &mut rpg, &mut radiant,
-        &mut gs_runtimes, Vec3::ZERO, 12.0);
-    openbryo_world::portal::materialize_script_arrivals(
-        &mut gs_scene, esm, &rpg, &mut templates, if packed.is_none() { Some(vfs) } else { None },
-        |ref_id, base_id| packed.and_then(|p| p.find_actor_instance_in_packed_cells(esm, ref_id, base_id)),
-        &mut gs_runtimes, &mut radiant,
-    );
-    openbryo_world::rpg::sync_actor_enable_states(&gs_scene, esm, &rpg, &mut gs_runtimes);
+    prepare_raid(packed, vfs, esm, &mut rpg, &saloon_scene, &mut gs_scene, &mut gs_runtimes)?;
     println!(
         "[PASS 6/9] Ringo dialogue fixture, forced VMS16 stage 70 (recruitment untested)"
     );
