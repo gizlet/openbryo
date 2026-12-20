@@ -69,7 +69,7 @@ impl BoneTrack {
 }
 
 /// Decoded `.kf` skeletal animation clip ready for real-time bone sampling.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct KfClip {
     pub name: String,
     pub duration: f32,

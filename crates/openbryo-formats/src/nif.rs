@@ -1,5 +1,7 @@
 //! Pure-Rust NIF v20.2.0.7 (user_version=11, user_version_2=34) scene-graph and geometry parser.
 
+pub mod motion;
+
 use std::collections::HashMap;
 
 use crate::kf::{BoneSample, KfClip};
@@ -282,6 +284,8 @@ pub struct NifAddonNode {
 
 #[derive(Clone, Debug)]
 pub struct NifFile {
+    /// Loaded on demand for rigid, script-controlled placements.
+    pub motion: Option<motion::ModelMotion>,
     pub meshes: Vec<NifMesh>,
     pub prn_bone: Option<String>,
     /// Optional weapon iron-sight alignment anchor (`##SightingNode`) in NIF root local space.
@@ -1821,6 +1825,7 @@ pub fn parse_nif_with_skeleton(
     }
 
     Ok(NifFile {
+        motion: None,
         meshes,
         prn_bone,
         sighting_node,
@@ -1958,7 +1963,7 @@ pub fn parse_nif_door_parts(data: &[u8]) -> Result<NifDoorModel> {
     })
 }
 
-fn door_sample_to_local(sample: BoneSample, base: Transform) -> Transform {
+fn sample_to_local(sample: BoneSample, base: Transform) -> Transform {
     Transform {
         translation: sample.translation.unwrap_or(base.translation),
         rotation: sample.rotation.map(Quat::to_mat3).unwrap_or(base.rotation),
@@ -2221,8 +2226,8 @@ impl<'a> NifContext<'a> {
                 } else {
                     node.header.transform
                 };
-                let closed_local = door_sample_to_local(track.sample(0.0), base_local);
-                let open_local = door_sample_to_local(track.sample(open_clip.duration), base_local);
+                let closed_local = sample_to_local(track.sample(0.0), base_local);
+                let open_local = sample_to_local(track.sample(open_clip.duration), base_local);
                 if door_transforms_differ(&closed_local, &open_local) {
                     let mut part_visited = vec![false; self.block_slices.len()];
                     let mut part_meshes = Vec::new();
@@ -2304,8 +2309,8 @@ impl<'a> NifContext<'a> {
                 } else {
                     geom.header.transform
                 };
-                let closed_local = door_sample_to_local(track.sample(0.0), base_local);
-                let open_local = door_sample_to_local(track.sample(open_clip.duration), base_local);
+                let closed_local = sample_to_local(track.sample(0.0), base_local);
+                let open_local = sample_to_local(track.sample(open_clip.duration), base_local);
                 if door_transforms_differ(&closed_local, &open_local) {
                     let mut part_visited = vec![false; self.block_slices.len()];
                     let mut part_meshes = Vec::new();

@@ -445,13 +445,23 @@ impl ScriptRecord {
     /// Only an unqualified Enable in GameMode can start this initially disabled
     /// placement. A dotted command (including a local SCRV) enables another ref.
     pub fn self_enables_in_game_mode(&self) -> bool {
-        let mut game_mode = false;
+        self.calls_on_self(0, 0x1021)
+    }
+
+    /// An object's own OnLoad sets its initial animation and GameMode
+    /// subsequently advances it. A command addressing another ref is excluded.
+    pub fn has_model_groups(&self) -> bool {
+        self.calls_on_self(0x15, 0x1013) && self.calls_on_self(0, 0x1013)
+    }
+
+    fn calls_on_self(&self, event: u16, command: u16) -> bool {
+        let mut inside = false;
         let mut qualified = false;
         for (op, _, args) in scda_statements(&self.bytecode) {
             match op {
-                0x0010 => game_mode = args.len() >= 6 && args.starts_with(&[0, 0]),
-                0x0011 => game_mode = false,
-                0x1021 if game_mode && !qualified => return true,
+                0x0010 => inside = args.len() >= 6 && args.starts_with(&event.to_le_bytes()),
+                0x0011 => inside = false,
+                _ if inside && !qualified && op == command => return true,
                 _ => {}
             }
             qualified = op == 0x001C;
@@ -459,21 +469,54 @@ impl ScriptRecord {
         false
     }
 
-    /// Static, explicitly scripted `ref.Activate actor 1` destinations. Variable
-    /// targets are resolved at run time and cannot identify a missing placement.
+    /// Only literal SCRO operands can identify a placement before execution.
+    fn directed_commands(&self) -> impl Iterator<Item = (Option<u16>, u32, u16, &[u8])> {
+        let mut target = None;
+        let mut event = None;
+        scda_statements(&self.bytecode).filter_map(move |(op, word, args)| {
+            if op == 0x0010 {
+                event = (args.len() >= 6).then(|| u16::from_le_bytes([args[0], args[1]]));
+            } else if op == 0x0011 {
+                event = None;
+            }
+            if op == 0x001C {
+                target = word.checked_sub(1).and_then(|i| self.refs.get(i as usize)).copied()
+                    .filter(|&id| id != 0 && id & 0xffff_0000 != SCRV_REF_TAG);
+                None
+            } else {
+                target.take().map(|id| (event, id, op, args))
+            }
+        })
+    }
+
+    /// A loaded trigger can initialize a controlled model before entering it.
+    pub fn selects_model_on_load(&self, reference: u32) -> bool {
+        self.refs.contains(&reference) && self.directed_commands().any(|(event, id, op, args)| {
+            event == Some(0x15) && id == reference && op == 0x1013 && args.len() >= 4
+        })
+    }
+
+    /// A script which both enables and selects a group on a persistent object
+    /// needs that object's geometry even if its pivot is outside this tile.
+    fn controls_model(&self, reference: u32) -> bool {
+        if !self.refs.contains(&reference) { return false; }
+        let (mut enable, mut play) = (false, false);
+        for (_, id, op, args) in self.directed_commands() {
+            if id == reference {
+                enable |= op == 0x1021;
+                play |= op == 0x1013 && args.len() >= 4;
+            }
+        }
+        enable && play
+    }
+
     fn collect_scripted_activations(&self, dest: &mut HashSet<u32>) {
-        let mut slot = None;
-        for (op, word, args) in scda_statements(&self.bytecode) {
+        for (_, id, op, args) in self.directed_commands() {
             if op == 0x100D && args.len() == 10 && args.starts_with(&[2, 0, b'r'])
                 && args[5] == b'n' && u32_le(&args[6..10]) != 0
             {
-                if let Some(&id) = slot.and_then(|i: usize| self.refs.get(i)) {
-                    if id != 0 && id & 0xffff_0000 != SCRV_REF_TAG {
-                        dest.insert(id);
-                    }
-                }
+                dest.insert(id);
             }
-            slot = (op == 0x001C && word > 0).then(|| word as usize - 1);
         }
     }
 
@@ -9380,6 +9423,26 @@ impl EsmIndex {
             parse_cell_children_buf(&buf, &self.scripted_disabled_refs, &mut out, None, remapper)?;
         }
         Ok(out)
+    }
+
+    /// Attach persistent PlayGroup objects to the tile holding their controlling
+    /// placement, without moving either reference or crossing worldspaces.
+    pub fn include_controlled_models(&self, refs: &mut Vec<PlacedRef>) -> usize {
+        let n = refs.len();
+        for (&id, target) in &self.scripted_disabled_refs {
+            if !self.resolve_object_script(target.base_id).and_then(|s| self.scripts.get(&s))
+                .is_some_and(ScriptRecord::has_model_groups) { continue; }
+            let Some(owner @ DoorOwner::World { .. }) = self.door_owners.get(&id) else { continue };
+            if refs.iter().any(|r| r.form_id == id) { continue; }
+            if refs[..n].iter().any(|r| {
+                self.door_owners.get(&r.form_id) == Some(owner)
+                    && self.resolve_object_script(r.base_id).and_then(|s| self.scripts.get(&s))
+                        .is_some_and(|script| script.controls_model(id))
+            }) {
+                refs.push(target.clone());
+            }
+        }
+        refs.len() - n
     }
 
     /// Load persistent `REFR`s, `ACHR`/`ACRE` actors, and `PGRE` mines for a worldspace within XY bounds
@@ -19704,9 +19767,11 @@ fn retain_scripted_placements(
     let mut kept = HashSet::new();
     for (&id, r) in refs.iter() {
         let Some(base) = bases.get(&r.base_id) else { continue };
-        if &base.sig != b"ACTI" || base.full_name.trim().is_empty() || base.model.is_none() { continue; }
+        if &base.sig != b"ACTI" || base.model.is_none() { continue; }
         let Some(script) = base.script_id.and_then(|sid| scripts.get(&sid)) else { continue };
-        if script.self_enables_in_game_mode() || forced.contains(&id) {
+        let device = !base.full_name.trim().is_empty()
+            && (script.self_enables_in_game_mode() || forced.contains(&id));
+        if device || (script.has_model_groups() && scripts.values().any(|s| s.controls_model(id))) {
             kept.insert(id);
             if let Some(link) = r.linked_ref_id.and_then(|target| refs.get(&target)) {
                 if bases.get(&link.base_id).is_some_and(|b| &b.sig == b"STAT") {
@@ -19716,6 +19781,7 @@ fn retain_scripted_placements(
         }
     }
     refs.retain(|id, _| kept.contains(id));
+    refs.shrink_to_fit();
 }
 
 fn parse_cell_children_buf(
@@ -23896,6 +23962,8 @@ mod tests {
             reference(104, 12, vec![]), // explicitly native Activate
             reference(105, 13, vec![]), // same STAT base as 102, unrelated
             reference(106, 11, sub(b"XESP", &107u32.to_le_bytes())),
+            reference(108, 14, vec![]), // explicitly targeted model
+            reference(109, 14, vec![]), // same model and script, never targeted
         ].concat();
         let acti = |id: u32, script: u32| rec(b"ACTI", 0, id, &[
             sub(b"FULL", b"Gate\0"), sub(b"MODL", b"gate.nif\0"), sub(b"SCRI", &script.to_le_bytes()),
@@ -23904,6 +23972,9 @@ mod tests {
         let enable = [0x21, 0x10, 2, 0, 0, 0];
         let end = [0x11, 0, 0, 0];
         let self_enable = [&game_mode[..], &enable, &end].concat();
+        let on_load = [0x10, 0, 6, 0, 0x15, 0, 12, 0, 0, 0];
+        let play = [0x13, 0x10, 4, 0, 1, 0, 3, 0];
+        let motion = [&on_load[..], &play, &end, &game_mode, &play, &end].concat();
         // OP_REF prefixes an Enable on another object. A payload containing
         // Enable bytes and a self Enable outside GameMode must also be ignored.
         let other = [&game_mode[..], &[0x1c, 0, 1, 0], &enable, &[0x15, 0, 6, 0], &enable,
@@ -23912,7 +23983,11 @@ mod tests {
             b'n', flag, 0, 0, 0];
         let scripts = [
             rec(b"SCPT", 0, 21, &sub(b"SCDA", &self_enable)),
-            rec(b"SCPT", 0, 22, &sub(b"SCDA", &other)),
+            rec(b"SCPT", 0, 22, &[
+                sub(b"SCDA", &[&other[..], &on_load, &[0x1c, 0, 1, 0], &play, &end].concat()),
+                sub(b"SCRO", &108u32.to_le_bytes()),
+            ].concat()),
+            rec(b"SCPT", 0, 24, &sub(b"SCDA", &motion)),
             rec(b"SCPT", 0, 23, &[
                 sub(b"SCDA", &[activate(1, 1), activate(2, 0)].concat()),
                 sub(b"SCRO", &103u32.to_le_bytes()), sub(b"SCRO", &104u32.to_le_bytes()),
@@ -23928,22 +24003,32 @@ mod tests {
         ].concat();
         let bytes = [
             rec(b"TES4", 0, 0, &[]), grup(b"SCPT", 0, &scripts),
-            grup(b"ACTI", 0, &[acti(11, 21), acti(12, 22)].concat()),
+            grup(b"ACTI", 0, &[acti(11, 21), acti(12, 22), rec(b"ACTI", 0, 14, &[
+                sub(b"MODL", b"test.nif\0"), sub(b"SCRI", &24u32.to_le_bytes()),
+            ].concat())].concat()),
             grup(b"STAT", 0, &rec(b"STAT", 0, 13, &sub(b"MODL", b"block.nif\0"))),
             grup(b"WRLD", 0, &world),
         ].concat();
         let tmp = std::env::temp_dir().join(format!("ob_disabled_{}.esm", std::process::id()));
         std::fs::write(&tmp, bytes).unwrap();
-        let esm = EsmIndex::open_at_path(&tmp).unwrap();
+        let mut esm = EsmIndex::open_at_path(&tmp).unwrap();
         assert!(esm.scripts[&21].self_enables_in_game_mode());
         assert!(!esm.scripts[&22].self_enables_in_game_mode());
         let selected: HashSet<_> = esm.scripted_disabled_refs.keys().copied().collect();
-        assert_eq!(selected, HashSet::from([101, 102, 103]));
+        assert_eq!(selected, HashSet::from([101, 102, 103, 108]));
         let refs = esm.load_persistent_refrs_in_bounds(&esm.worlds[0], -1., 1., -1., 1.).unwrap();
-        assert_eq!(refs.iter().map(|r| r.form_id).collect::<Vec<_>>(), [101, 102, 103, 106]);
+        assert_eq!(refs.iter().map(|r| r.form_id).collect::<Vec<_>>(), [101, 102, 103, 106, 108]);
         assert_eq!(refs[0].linked_ref_id, Some(102));
         assert_eq!(refs[3].enable_parent_id, Some(107));
         assert!(refs.iter().all(|r| r.initially_disabled));
+        let mut remote = vec![refs[2].clone()];
+        assert_eq!(esm.include_controlled_models(&mut remote), 1);
+        assert_eq!(remote[1].form_id, 108);
+        assert_eq!(remote[1].pos, refs[4].pos);
+        assert_eq!(esm.include_controlled_models(&mut remote), 0);
+        remote.pop();
+        esm.door_owners.insert(108, DoorOwner::World { world_idx: 1 });
+        assert_eq!(esm.include_controlled_models(&mut remote), 0);
         std::fs::remove_file(tmp).unwrap();
     }
 

@@ -527,6 +527,7 @@ pub fn run_test_m10a(
     let mut cell_test_scene = doc_scene.clone();
     let mat_test = MaterialProps {
         visibility_ref: 0,
+        motion: None,
         texture_target: None,
         normal_map: Some("textures\\architecture\\strip\\neon_n.dds".into()),
         glow_map: Some("textures\\architecture\\strip\\neon_g.dds".into()),

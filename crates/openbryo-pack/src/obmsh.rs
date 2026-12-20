@@ -186,6 +186,7 @@ mod tests {
 
         let mat = MaterialProps {
             visibility_ref: 0,
+            motion: None,
             texture_target: None,
             normal_map: Some("textures\\weapons\\1handpistol\\9mmpistol_n.dds".into()),
             glow_map: None,

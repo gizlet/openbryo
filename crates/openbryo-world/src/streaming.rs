@@ -1038,6 +1038,7 @@ impl WorldStreamer {
             }
         }
 
+        persistent_refrs += esm.include_controlled_models(&mut all_refrs);
         let refrs_total = all_refrs.len();
         let needed_paths = collect_unique_nif_paths(esm, &all_refrs);
         let nifs_failed = nif_cache.preload_parallel(vfs, &needed_paths);
@@ -1294,13 +1295,18 @@ impl WorldStreamer {
                     extra_water_planes.push(wp);
                 }
             }
+            // A remotely controlled model can be present in both its own tile
+            // and its controller's tile. Keep every batch from the first copy.
             for batch in &ch.batches {
                 if batch.material.visibility_ref != 0 {
+                    if seen_actis.contains(&batch.material.visibility_ref) { continue; }
                     collider.set_ref_disabled(batch.material.visibility_ref, true);
                 }
                 batches.push(batch.clone());
             }
+            let overlap = ch.activators.iter().any(|a| seen_actis.contains(&a.form_id));
             for &([v0, v1, v2], mat, rid) in &ch.collider_tris {
+                if overlap && rid != 0 && seen_actis.contains(&rid) { continue; }
                 collider.add_triangle_tagged(v0, v1, v2, mat, rid);
             }
             point_lights.extend(ch.point_lights.iter().copied());
@@ -1589,9 +1595,8 @@ mod tests {
         assert_eq!(world_pos_to_grid(-73729.0, -1.0), (-19, -1));
     }
 
-    #[test]
-    fn streaming_memory_budget_evicts_tiles_across_18_steps_and_stays_under_256_mib() {
-        let esm = EsmIndex::from_parts(
+    fn test_esm() -> EsmIndex {
+        EsmIndex::from_parts(
             std::path::PathBuf::new(),
             HashMap::new(),
             HashMap::new(),
@@ -1621,7 +1626,35 @@ mod tests {
             HashMap::new(),
             None,
             None,
-        );
+        )
+    }
+
+    #[test]
+    fn controlled_model_keeps_one_complete_copy_across_overlapping_tiles() {
+        let (_, scene) = WorldStreamer::open_with_tile_loader(
+            &test_esm(), "Test", 0, 0, 1, &mut NifCache::new(), 0, |x, y| {
+                if !matches!((x, y), (0, 0) | (1, -1)) { return Ok(None); }
+                let mut chunk = synthetic_chunk(x, y, 3);
+                chunk.activators.push(ActivatorInstance {
+                    form_id: 42, base_id: 11, edid: String::new(), name: String::new(),
+                    pos: Vec3::ZERO, aabb: Aabb::EMPTY, is_radio: false, radio_starts_on: false,
+                });
+                let mut part = chunk.batches[0].clone();
+                part.material.visibility_ref = 42;
+                chunk.batches.extend([part.clone(), part]);
+                chunk.collider_tris.push(([Vec3::ZERO, Vec3::X, Vec3::Y], 0, 42));
+                Ok(Some(chunk))
+            },
+        ).unwrap();
+        assert_eq!(scene.activators.len(), 1);
+        assert_eq!(scene.batches.len(), 4); // two ordinary batches and two controlled parts
+        assert_eq!(scene.collider.triangle_count(), 1);
+        assert!(scene.collider.is_ref_disabled(42));
+    }
+
+    #[test]
+    fn streaming_memory_budget_evicts_tiles_across_18_steps_and_stays_under_256_mib() {
+        let esm = test_esm();
         let mut nif_cache = NifCache::new();
         let sim_gpu_vram = 48 * 1024 * 1024; // Simulated 48 MiB GPU texture cache
         let (mut streamer, initial_scene) = WorldStreamer::open_with_tile_loader(

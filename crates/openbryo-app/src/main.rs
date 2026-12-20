@@ -19628,6 +19628,7 @@ fn main() {
             if !present { continue; }
             let profiling = measure_route || args.bench_frames != 0;
             let draw_start = profiling.then(Instant::now);
+            renderer.sync_object_groups(&director.object_groups);
             renderer.sync_script_textures(&director.active_swap_textures, &vfs, tex_pack,
                 args.max_tex, args.compact_tex);
             let fstats = renderer.render(&camera, dw, dh, &params);
