@@ -2445,7 +2445,9 @@ impl<'a> NifContext<'a> {
                 if (geom.header.flags & NODE_FLAG_HIDDEN) != 0
                     || is_editor_marker(&geom.header.name)
                     || should_skip_pipboy_part(&geom.header.name, options.pipboy_equipped)
-                    || (options.skip_gore_caps && is_gore_or_helper_mesh(&geom.header.name))
+                    || (options.skip_gore_caps && is_gore_or_helper_mesh(
+                        &geom.header.name, skeleton.is_some() || geom.skin_idx >= 0,
+                    ))
                 {
                     return;
                 }
@@ -3989,7 +3991,7 @@ fn is_editor_marker(name: &str) -> bool {
         || lower == "collision"
 }
 
-fn is_gore_or_helper_mesh(name: &str) -> bool {
+fn is_gore_or_helper_mesh(name: &str, actor_part: bool) -> bool {
     if name.is_empty() {
         return false;
     }
@@ -3999,7 +4001,8 @@ fn is_gore_or_helper_mesh(name: &str) -> bool {
         || lower.contains("limbcap")
         || lower.contains("meatneck")
         || lower.contains("meathead")
-        || lower.starts_with("##")
+        // On a static NIF, ## can be a visible surface addressed by SwapTexture.
+        || (actor_part && lower.starts_with("##"))
 }
 
 fn is_creature_head_bone(name_lower: &str) -> bool {
@@ -5036,6 +5039,11 @@ mod tests {
         assert_eq!(parsed.meshes.len(), 1);
         let m = &parsed.meshes[0];
         assert_eq!(m.node_name, "WallQuad");
+        let mut screen = nif.clone();
+        let offset = screen.windows(8).position(|bytes| bytes == b"WallQuad").unwrap();
+        screen[offset..offset + 8].copy_from_slice(b"##Test:0");
+        assert_eq!(parse_nif(&screen).unwrap().meshes[0].node_name, "##Test:0");
+        assert!(is_gore_or_helper_mesh("##Test:0", true));
         assert_eq!(m.indices, vec![0, 1, 2, 1, 3, 2]);
         assert_eq!(m.positions[0], Vec3::new(10.0, 20.0, 30.0));
         assert_eq!(
