@@ -19,7 +19,7 @@ BIN="${CARGO_TARGET_DIR:-target}/release/openbryo"
 python3 -B scripts/verify_cells.py "$RUNS/packed"
 ```
 
-For a translated master, supply `--esm` with its path at pack time. A zero voice budget selects all matched voices up to the writer's 1.5 GiB limit. Record the actual written counts, missing and undecodable assets and any truncated archives. A larger texture limit cannot restore detail absent from the input. Verify movies and DLC separately with the relevant source files.
+For a translated master, supply `--esm` with its path at pack time. Use `--lang zh` or `--lang en` on the acceptance runner to choose the interface language independently of the master. A zero voice budget selects all matched voices up to the writer's 1.5 GiB limit. Record the actual written counts, missing and undecodable assets and any truncated archives. A larger texture limit cannot restore detail absent from the input. Verify movies and DLC separately with the relevant source files.
 
 The v33 writer records target base IDs, terminal result operands, menu and message conditions, race flags and actor seek directories. v13–32 remain readable. A legacy pack can lack script operands, weapon values or initially disabled models. Rebuild from source for full script and combat checks. Use a runtime that supports the new pack before switching cards. Retain the previous data and saves for rollback.
 
