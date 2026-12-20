@@ -324,6 +324,9 @@ pub(super) fn return_marker(v: &View<'_>, id: u32, goal: Goal) -> Option<u32> {
 
 pub(super) fn priority(topic: &str) -> u8 {
     match topic {
+        // If Regis offers to explain an already accepted assignment, take
+        // the offered dismissal instead of requesting the briefing again.
+        "VMS45VRRCRegisTopic015" => 18,
         "VFreeformHooverDamVHDColonelMooreTopic002"
         | "VFreeformHooverDamVHDColonelMooreTopic004"
         | "VFreeformHooverDamVHDColonelMooreTopic009"
@@ -365,8 +368,8 @@ pub(super) fn check(esm: &crate::EsmIndex) {
     }
     let db = esm.dialogue();
     for id in [
-        0x136dc7, 0x136dd0, 0x136db6, 0x144666, 0x144653, 0x14465e, 0x14465f, 0x144668, 0x144661,
-        0x144ea0, 0x14466b, 0x14466f, 0x14464d, 0x14464f, 0x144662, 0x144ea7, 0x14464c,
+        0x136dc7, 0x136dd0, 0x136db6, 0x144660, 0x144666, 0x144653, 0x14465e, 0x14465f, 0x144668,
+        0x144661, 0x144ea0, 0x14466b, 0x14466f, 0x14464d, 0x14464f, 0x144662, 0x144ea7, 0x14464c,
     ] {
         let reply = db.infos.iter().find(|i| i.form_id == id).unwrap();
         let topic = &db.topics[&reply.dial_id];
