@@ -3,6 +3,7 @@
 use super::{active, dist, target, travel, Goal, Vec3, View};
 use openbryo_formats::esm::{QuestObjective, QuestRecord};
 
+mod omertas;
 mod visits;
 use visits::{GOODSPRINGS, MEMORIAL};
 
@@ -223,19 +224,26 @@ impl Road {
                 v.rpg.equipped_weapon_ammo_status(v.esm)
             );
         }
-        let westbound = khans;
         let eastbound = matches!(
             o.index,
             10 | 25 | 26 | 35 | 36 | 45 | 55 | 56 | 65 | 66 | 70
         );
-        if westbound {
-            // Retrace the elevator and observation deck from the upstairs
-            // offices before heading west to discuss the Legion alliance.
+        if khans || matches!(o.index, 27 | 30 | 40 | 50) {
+            // Leave through the upper office door, elevator and observation
+            // deck. The distant assignments have no local QSTA in the offices.
             for id in [0x0013_3175, 0x0013_0de1, 0x0013_151a] {
                 if w.scene.doors.iter().any(|d| d.form_id == id) {
                     return Ok(approach(id));
                 }
             }
+        }
+        if o.index == 27 && !w.scene.is_interior && w.world_edid == "WastelandNV" {
+            // The map marker outside the Strip was visited on the way to the
+            // Tops. The active quest itself points to the Freeside entrance.
+            return Ok(approach(super::debrief::STRIP_GATE));
+        }
+        if o.index == 30 {
+            return omertas::goal(v);
         }
         if eastbound && w.scene.doors.iter().any(|d| d.form_id == CABIN_EXIT) {
             return Ok(approach(CABIN_EXIT));
@@ -243,7 +251,7 @@ impl Road {
         if w.scene.is_interior || w.world_edid != "WastelandNV" {
             return if khans { self.persuasion(v) } else { Ok(None) };
         }
-        let (route, state, start, label) = if westbound {
+        let (route, state, start, label) = if khans {
             (WEST_ROAD, &mut self.west, CAMP, "Red Rock")
         } else if eastbound && eligible.contains(&DECK) {
             (DAM_ROAD, &mut self.dam, CITY, "dam")
@@ -357,6 +365,7 @@ pub(super) fn return_marker(v: &View<'_>, id: u32, goal: Goal) -> Option<u32> {
         return None;
     }
     match (id, goal) {
+        (super::debrief::STRIP_GATE, _) => Some(id),
         (DECK, Goal::Reach(pos)) if dist(w.player.foot_pos, pos) > 22000. => Some(CITY),
         (MELISSA, Goal::Reach(_)) if w.player.foot_pos.y > 50000. => Some(GOODSPRINGS),
         (PAPA, Goal::Reach(_)) if w.player.foot_pos.x > 0. => Some(CAMP),
@@ -367,9 +376,6 @@ pub(super) fn return_marker(v: &View<'_>, id: u32, goal: Goal) -> Option<u32> {
 
 pub(super) fn priority(topic: &str) -> u8 {
     match topic {
-        // If Regis offers to explain an already accepted assignment, take
-        // the offered dismissal instead of requesting the briefing again.
-        "VMS45VRRCRegisTopic015" => 18,
         "VFreeformHooverDamVHDColonelMooreTopic002"
         | "VFreeformHooverDamVHDColonelMooreTopic004"
         | "VFreeformHooverDamVHDColonelMooreTopic009"
@@ -390,13 +396,14 @@ pub(super) fn priority(topic: &str) -> u8 {
         | "VMS45QJMelissaTopic001"
         | "VMS45VRRCPapaKhanTopic003"
         | "VMS45VRRCPapaKhanTopic004" => 15,
-        _ => 0,
+        _ => omertas::priority(topic),
     }
 }
 
 #[cfg(test)]
 pub(super) fn check(esm: &crate::EsmIndex) {
-    for id in [GOODSPRINGS, MEMORIAL] {
+    omertas::check(esm);
+    for id in [GOODSPRINGS, MEMORIAL, super::debrief::STRIP_GATE] {
         landmark(esm, id).unwrap();
     }
     for &(id, _, _) in DAM_ROAD.iter().chain(WEST_ROAD) {
@@ -411,7 +418,7 @@ pub(super) fn check(esm: &crate::EsmIndex) {
     }
     let db = esm.dialogue();
     for id in [
-        0x136dc7, 0x136dd0, 0x136db6, 0x144660, 0x144666, 0x144653, 0x14465e, 0x14465f, 0x144668,
+        0x136dc7, 0x136dd0, 0x136db6, 0x1374a4, 0x144666, 0x144653, 0x14465e, 0x14465f, 0x144668,
         0x144661, 0x144ea0, 0x14466b, 0x14466f, 0x14464d, 0x14464f, 0x144662, 0x144ea7, 0x14464c,
     ] {
         let reply = db.infos.iter().find(|i| i.form_id == id).unwrap();
