@@ -3919,8 +3919,7 @@ fn exec_builtin_call(
         FN_SET_OPEN_STATE => {
             let open = args.first().map(|a| a.as_i32()).unwrap_or(0);
             // GECK `GetOpenState`: `1` = open, `3` = closed. The app animates the real door.
-            rpg.script_locals
-                .insert((effective_target, 0xFF01), if open != 0 { 1.0 } else { 3.0 });
+            rpg.remember_open_state(effective_target, open != 0);
             report.open_state_requests.push((effective_target, open != 0));
             0.0
         }
@@ -3929,8 +3928,10 @@ fn exec_builtin_call(
             .open_states
             .get(&effective_target)
             .map(|&v| v as f64)
-            .or_else(|| rpg.script_locals.get(&(effective_target, 0xFF01)).map(|&v| v as f64))
-            .unwrap_or(3.0),
+            .unwrap_or_else(|| match rpg.remembered_open_state(effective_target) {
+                Some(true) => 1.0,
+                _ => 3.0,
+            }),
         FN_MOVE_TO => {
             if let Some(dest) = args.first().map(|a| a.as_u32()) {
                 if dest != 0 {

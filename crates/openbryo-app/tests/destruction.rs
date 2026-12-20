@@ -20,6 +20,20 @@ fn count(esm: &EsmIndex, rpg: &RpgState) -> f32 {
     get_quest_var(esm, rpg, 0x129d14, "RegulatorsDestroyed").unwrap()
 }
 
+// Three authored objectives point to the same regulators in different orders.
+// The compass and the controller must agree on each placement, including the
+// first lookup after restoring a save before the next physics step.
+fn check_markers(esm: &EsmIndex, rpg: &RpgState, scene: &Scene, destroyed: usize) {
+    for (name, index) in [("VMQ02", 5), ("VMQ02", 6), ("VMQ04", 10)] {
+        let quest = esm.find_quest_by_edid(name).unwrap();
+        let obj = quest.objectives.iter().find(|o| o.index == index).unwrap();
+        let expected: Vec<_> = obj.target_refs.iter().copied()
+            .filter(|id| REGS[destroyed..].iter().any(|(r, _)| id == r)).collect();
+        assert_eq!(expected.len(), REGS.len() - destroyed);
+        assert_eq!(rpg.eligible_quest_targets(esm, obj, scene.cell_form_id), expected, "{name} {index}");
+    }
+}
+
 fn exercise(esm: &EsmIndex, scene: &Scene) {
     let p = esm.destruction_profile(BASE).unwrap();
     assert_eq!(p.health, 50);
@@ -33,6 +47,7 @@ fn exercise(esm: &EsmIndex, scene: &Scene) {
     let pos = scene.activators.iter().find(|a| a.form_id == REGS[0].0).unwrap().pos;
     dir.on_enter_cell(scene, esm, &mut rpg, &mut ai, &mut live, pos, 12.0);
     assert_eq!(count(esm, &rpg), 0.0);
+    check_markers(esm, &rpg, scene, 0);
     for (i, (id, link)) in REGS.into_iter().enumerate() {
         assert_eq!(esm.destruction_refs[&id].base_id, BASE);
         assert_eq!(esm.destruction_refs[&id].linked_ref_id, Some(link));
@@ -42,6 +57,7 @@ fn exercise(esm: &EsmIndex, scene: &Scene) {
             for (amount, loss, stage) in [(2.0, 2.0, 0), (0.5, 2.5, 1), (7.5, 10.0, 2)] {
                 dir.on_destruction_damage(id, BASE, amount, scene, esm, &mut rpg, &mut ai, &mut live, pos, 12.0);
                 assert_eq!(rpg.destruction_stages[&id], (loss, stage));
+                check_markers(esm, &rpg, scene, 0);
                 assert_eq!(count(esm, &rpg), 0.0);
             }
             let save = SaveData::from_runtime(
@@ -73,6 +89,10 @@ fn exercise(esm: &EsmIndex, scene: &Scene) {
             }
         }
         assert_eq!(rpg.destruction_stages[&id], (27.5, 3));
+        check_markers(esm, &rpg, scene, i + 1);
+        let save = SaveData::from_runtime("SecuritronVault", "WastelandNV", pos.to_array(), 0., 0., true, 12., &rpg);
+        let restored = SaveData::from_json(&save.to_json()).unwrap().into_rpg_state(esm);
+        check_markers(esm, &restored, scene, i + 1);
         assert_eq!(rpg.script_ref_locals[&(id, 6)], id);
         assert_eq!(rpg.script_ref_locals[&(id, 2)], link);
         assert_eq!(rpg.script_locals[&(id, 7 + i as u16)], 1.0);
@@ -86,6 +106,7 @@ fn exercise(esm: &EsmIndex, scene: &Scene) {
             dir.step(0.25, 12.0, pos, scene, esm, &mut rpg, &mut ai, &mut live);
         }
         assert_eq!(rpg.destruction_stages[&id], (50.0, 4));
+        check_markers(esm, &rpg, scene, i + 1);
         assert_eq!(dir.block_type_counts[&BLOCK_ON_DESTRUCTION_STAGE_CHANGE], before + 1);
         assert_eq!(count(esm, &rpg), (i + 1) as f32);
     }

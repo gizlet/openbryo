@@ -934,7 +934,12 @@ fn print_usage() {
     );
 }
 
-fn apply_esm_plugin_names_to_scene(scene: &mut Scene, esm: &EsmIndex) {
+/// All scene sources, including cached and packed cells, start from the
+/// authored geometry. Restore placed leaves once, before spawn and OnLoad.
+fn prepare_loaded_scene(scene: &mut Scene, esm: &EsmIndex, rpg: Option<&RpgState>) {
+    if let Some(state) = rpg {
+        scene.restore_swing_doors(esm, state);
+    }
     if let Some(cell) = esm.find_interior_cell(&scene.name) {
         if !cell.full_name.trim().is_empty() {
             scene.display_name = cell.full_name.clone();
@@ -1025,7 +1030,7 @@ fn prepare_streamed_scene(
         packed.is_none().then_some(vfs),
         |id, base| packed.and_then(|p| p.find_actor_instance_in_packed_cells(esm, id, base)),
     );
-    apply_esm_plugin_names_to_scene(scene, esm);
+    prepare_loaded_scene(scene, esm, rpg);
     // A cached tile may have been decoded before an intervening Enable or Disable.
     if let Some(state) = rpg {
         sync_collider_disabled_refs(scene, esm, state);
@@ -1088,12 +1093,12 @@ fn load_scene_any_filtered(
             }
         }
         if let Some(mut scene) = pack.try_load_scene(eff_world, target)? {
-            apply_esm_plugin_names_to_scene(&mut scene, esm);
+            prepare_loaded_scene(&mut scene, esm, rpg);
             return Ok(scene);
         }
     }
     let mut scene = load_scene_cached(vfs, esm, eff_world, target, radius, nif_cache)?;
-    apply_esm_plugin_names_to_scene(&mut scene, esm);
+    prepare_loaded_scene(&mut scene, esm, rpg);
     Ok(scene)
 }
 
@@ -1136,12 +1141,12 @@ fn load_door_destination_any_filtered(
             }
         }
         if let Some(mut scene) = pack.try_load_door_destination(target)? {
-            apply_esm_plugin_names_to_scene(&mut scene, esm);
+            prepare_loaded_scene(&mut scene, esm, rpg);
             return Ok(scene);
         }
     }
     let mut scene = load_door_destination_cached(vfs, esm, target, radius, nif_cache)?;
-    apply_esm_plugin_names_to_scene(&mut scene, esm);
+    prepare_loaded_scene(&mut scene, esm, rpg);
     Ok(scene)
 }
 
@@ -2757,9 +2762,7 @@ fn sync_collider_disabled_refs(scene: &mut Scene, esm: &EsmIndex, rpg: &RpgState
         }
     }
     for sd in &scene.swing_doors {
-        if sd.open_progress > 0.35 || !rpg.is_ref_enabled(esm, sd.refr_form_id) {
-            scene.collider.set_ref_disabled(sd.refr_form_id, true);
-        }
+        sd.sync_collision(&mut scene.collider, esm, rpg);
     }
 }
 
@@ -12781,7 +12784,7 @@ fn main() {
                                 }
                                 LockpickTargetKind::SwingDoor(sidx) => {
                                     if let Some(sd) = scene.swing_doors.get_mut(sidx) {
-                                        sd.is_open = true;
+                                        sd.set_player_open(&mut rpg, true);
                                         if let Some(sfx) = sd.open_sound_path.as_deref() {
                                             audio.play_vfs_wav(&vfs, sfx, 0.72);
                                         }
@@ -16483,7 +16486,7 @@ fn main() {
                         if !blocked_by_lock {
                             let new_open = !sd.is_open;
                             if let Some(slot) = scene.swing_doors.get_mut(sd_idx) {
-                                slot.is_open = new_open;
+                                slot.set_player_open(&mut rpg, new_open);
                             }
                             // Opening plays immediately; closing latch sound triggers when leaf reaches `<= 0.06`.
                             if new_open {
@@ -17402,6 +17405,7 @@ fn main() {
                             args.radius,
                             &mut nif_cache,
                         ) {
+                            prepare_streamed_scene(&mut next_scene, &streamer, None, &vfs, &esm, Some(&rpg));
                             rpg.world_actors.capture_exterior_walkers(scene, runtimes, &esm);
                             actor_templates.absorb_scene(scene);
                             reconcile_scene_actors(
@@ -18948,6 +18952,8 @@ fn main() {
                             && (rt.pos.x - dcenter.x).hypot(rt.pos.y - dcenter.y) <= 85.0
                     });
                     if npc_near {
+                        // A passing actor can move a leaf in this scene without
+                        // changing the last persistent player or script request.
                         sd.is_open = true;
                         if let Some(ref sfx) = sd.open_sound_path {
                             door_sfx_events.push((sfx.clone(), dcenter.to_array()));
@@ -18980,9 +18986,7 @@ fn main() {
                     }
                     let now_col_open = sd.open_progress > 0.35;
                     if now_col_open != prev_col_open {
-                        let disabled = now_col_open || !rpg.is_ref_enabled(&esm, sd.refr_form_id)
-                            || rpg.destroyed_refs.contains(&sd.refr_form_id);
-                        scene.collider.set_ref_disabled(sd.refr_form_id, disabled);
+                        sd.sync_collision(&mut scene.collider, &esm, &rpg);
                     }
                     if !sd.is_open && prev_prog > 0.06 && sd.open_progress <= 0.06 {
                         if let Some(sfx) = sd
@@ -20143,6 +20147,8 @@ fn emit_dismemberment_vfx(
 
 #[cfg(test)]
 mod autoplay_guard_tests;
+#[cfg(test)]
+mod door_state_tests;
 #[cfg(test)]
 mod waypoint_tests;
 

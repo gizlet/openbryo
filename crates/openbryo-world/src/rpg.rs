@@ -30,6 +30,7 @@ use crate::stage2::{
 };
 
 pub(crate) mod breath;
+mod doors;
 mod waypoint;
 
 pub const BOBBY_PIN_FORM_ID: u32 = 0x0000_000A;
@@ -2725,11 +2726,26 @@ impl RpgState {
             for (reference, terms) in groups {
                 if *reference != id { continue; }
                 guarded = true;
-                if terms.is_empty() || eval_conditions_with_esm(terms,
-                    context.get_or_insert_with(|| self.build_condition_context(0, None, false, cell)), esm)
-                {
-                    return true;
-                }
+                if terms.is_empty() { return true; }
+                let ctx = context.get_or_insert_with(|| {
+                    use openbryo_formats::esm::{CTDA_GET_DEAD_COUNT, CTDA_GET_DESTRUCTION_STAGE};
+                    let mut ctx = self.build_condition_context(0, None, false, cell);
+                    let uses = |func| groups.iter().any(|(_, terms)| terms.iter().any(|c| c.func_id == func));
+                    if !self.dead_actors.is_empty() && uses(CTDA_GET_DEAD_COUNT) {
+                        ctx.dead_base_counts = self.compute_dead_base_counts(esm);
+                    }
+                    // A newly restored save can be queried before the first scene snapshot.
+                    if ctx.world.condition_frame().is_none() && uses(CTDA_GET_DESTRUCTION_STAGE) {
+                        let frame = std::sync::Arc::make_mut(&mut ctx.world).condition_frame_mut();
+                        frame.destruction_stages.extend(self.destruction_stages.iter().map(|(&r, &(_, s))| (r, s)));
+                    }
+                    ctx
+                });
+                // QSTA's subject is this placed target. Leave the base unset for the
+                // evaluator to resolve from the live actor or persistent reference.
+                // Explicit reference and player selectors remain independent.
+                ctx.speaker_ref_id = id;
+                if eval_conditions_with_esm(terms, ctx, esm) { return true; }
             }
             !guarded
         }).collect()
@@ -6934,6 +6950,38 @@ mod tests {
         obj.target_refs.truncate(2);
         state.globals.insert(1001, 3.0);
         assert!(state.eligible_quest_targets(&esm, &obj, None).is_empty());
+    }
+
+    #[test]
+    fn objective_subject_tracks_each_placement_and_preserves_explicit_selectors() {
+        use openbryo_formats::esm::{Condition, QuestObjective, CTDA_GET_DEAD, CTDA_GET_DEAD_COUNT,
+            CTDA_GET_DISABLED, CTDA_GET_IS_REFERENCE, CTDA_GET_DESTRUCTION_STAGE};
+        let esm = test_dialogue_esm(Default::default());
+        let term = |func_id, param1, comp_val, run_on, reference| Condition {
+            operator: 0, func_id, comp_val, param1, param2: 0, run_on, reference,
+        };
+        let mut state = RpgState::default();
+        state.dead_actors.insert(101);
+        state.dead_ref_bases.insert(101, 201);
+        state.disabled_refs.insert(102);
+        let alive = term(CTDA_GET_DEAD, 0, 0., 0, 0);
+        let enabled = term(CTDA_GET_DISABLED, 0, 0., 0, 0);
+        let obj = QuestObjective {
+            index: 1, text: String::new(), target_refs: vec![101, 102, 103, 104, 105],
+            target_conditions: vec![
+                (101, vec![alive]), (102, vec![enabled]),
+                (103, vec![alive, enabled, term(CTDA_GET_IS_REFERENCE, 103, 1., 0, 0),
+                    term(CTDA_GET_IS_REFERENCE, 0x14, 1., 1, 0), term(CTDA_GET_DEAD, 0, 1., 2, 101),
+                    term(CTDA_GET_DEAD_COUNT, 201, 1., 0, 0)]),
+                (104, vec![term(CTDA_GET_DESTRUCTION_STAGE, 0, 0., 0, 0)]),
+                (105, vec![term(CTDA_GET_IS_REFERENCE, 103, 1., 0, 0)]),
+            ],
+        };
+        assert_eq!(state.eligible_quest_targets(&esm, &obj, None), [103]);
+        assert!(state.world_snapshot.condition_frame().is_none());
+        state.dead_actors.clear();
+        state.disabled_refs.clear();
+        assert_eq!(state.eligible_quest_targets(&esm, &obj, None), [101, 102]);
     }
 
     #[test]
