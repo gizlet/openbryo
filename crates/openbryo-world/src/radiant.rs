@@ -271,6 +271,8 @@ pub struct RadiantActorSnapshot {
 #[derive(Clone, Debug)]
 struct RadiantActorState {
     override_pack_id: Option<u32>,
+    /// Anchor for PLDT Near Current Location, captured when the package starts.
+    package_origin: Vec3,
     active_pack_id: Option<u32>,
     active_pack_edid: String,
     active_pack_type: u8,
@@ -307,6 +309,7 @@ impl RadiantActorState {
             ^ 0x517C_C1B7_2722_0A95;
         Self {
             override_pack_id: None,
+            package_origin: initial_pos,
             active_pack_id: None,
             active_pack_edid: String::new(),
             active_pack_type: PACK_TYPE_SANDBOX,
@@ -732,6 +735,7 @@ impl RadiantAiState {
                         kind: PackageLifecycleKind::Start,
                     });
                 }
+                self.actors[i].package_origin = rt.pos;
                 self.actors[i].active_pack_id = pack_id;
                 self.actors[i].active_pack_edid = pack_edid;
                 self.actors[i].active_pack_type = pack_type;
@@ -813,11 +817,16 @@ impl RadiantAiState {
                     let target_furn_id = loc_ref_id
                         .filter(|&id| self.is_furniture_ref(id, scene))
                         .or_else(|| target_ref_id.filter(|&id| self.is_furniture_ref(id, scene)));
-                    let dest = self
-                        .resolve_ref_position(loc_ref_id, &actor_positions, scene)
-                        .or_else(|| chosen_pack.and_then(|p| Self::persistent_travel_goal(p, scene, esm)))
-                        .or_else(|| self.resolve_ref_position(target_ref_id, &actor_positions, scene))
-                        .unwrap_or(rt.home_pos);
+                    let dest = if chosen_pack.and_then(|p| p.location).is_some_and(|l| l.loc_type == 2) {
+                        // Near Current Location stays with the actor when the package
+                        // starts. Near Editor Location uses the original home instead.
+                        self.actors[i].package_origin
+                    } else {
+                        self.resolve_ref_position(loc_ref_id, &actor_positions, scene)
+                            .or_else(|| chosen_pack.and_then(|p| Self::persistent_travel_goal(p, scene, esm)))
+                            .or_else(|| self.resolve_ref_position(target_ref_id, &actor_positions, scene))
+                            .unwrap_or(rt.home_pos)
+                    };
                     // Furniture meshes carry solid Havok/visual collision & NavMesh carve-outs,
                     // so Gamebryo actors enter furniture markers from ~88u in front of the seat!
                     let arrive_dist = if target_furn_id.is_some() { 92.0 } else { 36.0 };
@@ -2253,6 +2262,37 @@ mod tests {
         assert_eq!(scene.actors[0].transform.translation.y, 10.0);
         assert_eq!(scene.actors[1].transform.translation.y, 20.0);
         assert_eq!(reconcile_scene_actors(&mut scene, &esm, &rpg, &mut templates, None, build), (0, 0));
+    }
+
+    #[test]
+    fn travel_near_current_location_stays_at_the_package_start_position() {
+        let mut esm = crate::portal::tests::make_two_interior_esm();
+        let mut scene = make_test_scene("room", vec![], vec![]);
+        let origin = Vec3::new(100.0, 100.0, 0.0);
+        scene.actors.push(make_test_actor(51, 52, "Guard", "Guard", origin));
+        let rpg = RpgState::default();
+        let mut live = ActorRuntime::from_scene_actors(&scene.actors, &rpg);
+        let mut ai = RadiantAiState::new(&scene, &esm);
+        let arrived = Vec3::new(600.0, 600.0, 0.0);
+        live[0].pos = arrived;
+        for (id, kind) in [(60, 2), (61, 3)] {
+            esm.packages.insert(id, PackageRecord {
+                form_id: id, edid: "Wait".into(), package_type: PACK_TYPE_TRAVEL,
+                flags: 0, schedule: PackageSchedule::default(),
+                location: Some(PackageLocation { loc_type: kind, loc_id: 0, radius: 0 }),
+                target: None, conditions: vec![], on_begin_script: None,
+                on_end_script: None, on_change_script: None,
+            });
+            ai.set_override_package(0, Some(id));
+            for _ in 0..25 {
+                ai.step(0.05, 10.0, origin, true, None, &scene, &esm, &rpg, &mut live);
+            }
+            if kind == 2 {
+                assert_eq!(live[0].pos, arrived);
+            } else {
+                assert!(horiz_dist(live[0].pos, origin) < horiz_dist(arrived, origin));
+            }
+        }
     }
 
     #[test]
