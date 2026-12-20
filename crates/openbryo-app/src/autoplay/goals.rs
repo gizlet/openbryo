@@ -68,6 +68,18 @@ pub(super) fn objective(v: &View<'_>) -> Option<Goal> {
             return Some(Goal::Shoot(b.aabb.center()));
         }
     }
+    if let Some(q) = v.esm.find_quest_by_edid("VCG02") {
+        let active = |i| {
+            v.rpg.displayed_objectives.contains(&(q.form_id, i))
+                && !v.rpg.completed_objectives.contains(&(q.form_id, i))
+        };
+        if active(20) {
+            let ids = &q.objectives.iter().find(|o| o.index == 20)?.target_refs;
+            if let Some(i) = s.actors.iter().position(|a| ids.contains(&a.form_id)) {
+                return Some(Goal::Follow(i));
+            }
+        }
+    }
     let wp = v
         .rpg
         .resolve_quest_waypoint(v.esm, p.foot_pos, p.yaw_deg, s, &w.runtimes);
