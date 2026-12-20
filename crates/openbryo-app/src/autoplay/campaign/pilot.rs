@@ -971,6 +971,7 @@ impl Pilot {
                     || (valley_bound && self.valley.on_bend(rid))
                     || self.substation.bend(rid)
                     || ultra_luxe::bend(rid)
+                    || takeover::security_bend(rid)
                     || fort::on_trail(rid)
                     || republic::on_road(q, rid) =>
             {

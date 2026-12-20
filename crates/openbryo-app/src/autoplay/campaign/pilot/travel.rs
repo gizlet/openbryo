@@ -482,7 +482,9 @@ impl Pilot {
                 return Ok(Some(waypoint));
             }
         }
-        if let Some((rid, goal)) = super::takeover::goal(v, q, obj.map_or(-1, |o| o.index))? {
+        if let Some((rid, goal)) =
+            super::takeover::goal(&mut self.penthouse_walk, v, q, obj.map_or(-1, |o| o.index))?
+        {
             return Ok(strip_gate(v, goal).or(Some((rid, goal))));
         }
         if matches!(

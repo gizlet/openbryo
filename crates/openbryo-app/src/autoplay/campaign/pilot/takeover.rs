@@ -2,7 +2,7 @@
 //! for it. Every door, terminal, filtered command and confirmation remains live.
 use super::lucky38::CASINO_LIFT;
 use super::{
-    active, lucky38, row, target, walk::Walk, AppOverlay, Goal, InputFrame, Pilot, Vec3, View,
+    active, dist, lucky38, row, target, walk::Walk, AppOverlay, Goal, InputFrame, Pilot, Vec3, View,
 };
 use openbryo_formats::esm::QuestRecord;
 use openbryo_formats::factions::{PLAYER_FACTION_ID, REACTION_ALLY, REACTION_FRIEND};
@@ -97,6 +97,7 @@ fn requested(v: &View<'_>, q: &QuestRecord, objective: i32) -> bool {
 }
 
 pub(super) fn goal(
+    walk: &mut PenthouseWalk,
     v: &View<'_>,
     q: &QuestRecord,
     objective: i32,
@@ -163,6 +164,21 @@ pub(super) fn goal(
         PANEL
     } else if !w.scene.is_interior && w.world_edid == "Lucky38World" {
         if seeking_override(v, q) {
+            let wall = w
+                .scene
+                .swing_doors
+                .iter()
+                .find(|d| d.refr_form_id == WALL_DOOR)
+                .ok_or("Missing opened penthouse wall")?;
+            let panel = w
+                .scene
+                .terminals
+                .iter()
+                .find(|t| t.form_id == SECURITY)
+                .ok_or("Missing penthouse security panel")?;
+            if let Some(bend) = walk.corridor(wall.pos, panel.pos, w.player.foot_pos) {
+                return Ok(Some((SECURITY, Goal::Reach(bend))));
+            }
             SECURITY
         } else if v.rpg.unlocked_refs.contains(&INNER_LIFT) {
             INNER_LIFT
@@ -191,9 +207,34 @@ pub(super) fn goal(
 pub(super) struct PenthouseWalk {
     trail: Walk,
     return_quest: Option<u32>,
+    corridor_leg: usize,
+}
+
+pub(super) fn security_bend(rid: u32) -> bool {
+    rid == SECURITY
 }
 
 impl PenthouseWalk {
+    // The nearest navmesh belongs to the floor above the wall switch. Face
+    // the open passage on this floor and cross it before turning toward the
+    // steps. The terminal still needs a real reticle hit and the Science check.
+    fn corridor(&mut self, wall: Vec3, panel: Vec3, foot: Vec3) -> Option<Vec3> {
+        let bends = [
+            (wall.x - 40., wall.y - 72.),
+            (wall.x - 40., wall.y + 110.),
+            (panel.x - 12., panel.y - 382.),
+            (panel.x - 34., panel.y - 198.),
+        ];
+        while let Some(&(x, y)) = bends.get(self.corridor_leg) {
+            let next = Vec3::new(x, y, foot.z);
+            if foot.y < y + 32. && dist(foot, next) > 32. {
+                return Some(next);
+            }
+            self.corridor_leg += 1;
+        }
+        None
+    }
+
     pub(super) fn return_steps(
         &mut self,
         v: &View<'_>,
@@ -214,6 +255,7 @@ impl PenthouseWalk {
         }
         if w.scene.is_interior || w.world_edid != "Lucky38World" {
             self.trail.clear();
+            self.corridor_leg = 0;
             self.return_quest = None;
             return None;
         }
@@ -390,6 +432,24 @@ impl Pilot {
             CONTROLLER_BUTTON_A,
         )))
     }
+}
+
+#[test]
+fn an_open_penthouse_passage_keeps_the_approach_on_the_current_floor() {
+    let wall = Vec3::new(100., 200., 40.);
+    let panel = Vec3::new(-584., 1630., 146.);
+    let mut walk = PenthouseWalk::default();
+    let mut foot = Vec3::new(-82., 45., 0.);
+    for (x, y) in [(60., 128.), (60., 310.), (-596., 1248.), (-618., 1432.)] {
+        let next = walk.corridor(wall, panel, foot).unwrap();
+        assert_eq!(next, Vec3::new(x, y, foot.z));
+        foot = next;
+    }
+    assert!(walk.corridor(wall, panel, foot).is_none());
+    assert!(PenthouseWalk::default()
+        .corridor(wall, panel, panel)
+        .is_none());
+    assert!(security_bend(SECURITY) && !security_bend(INNER));
 }
 
 #[cfg(test)]
