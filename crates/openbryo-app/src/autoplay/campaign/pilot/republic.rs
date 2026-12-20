@@ -146,7 +146,7 @@ pub(super) struct Road {
     west: Option<usize>,
     assignment: Option<i32>,
     discussion: Option<Discussion>,
-    investigation: Option<omertas::Investigation>,
+    investigation: omertas::Investigation,
     protection: Option<grant::Checkpoint>,
     visits: visits::Visits,
     room: Option<(u32, bool)>,
@@ -382,12 +382,7 @@ impl Road {
                 _ => Err(format!("No available Regis offer, talk={talk}")),
             };
         }
-        if step == 30
-            && self
-                .investigation
-                .as_ref()
-                .is_some_and(|i| i.fee_due.is_some())
-        {
+        if step == 30 && self.investigation.waiting_for_fee() {
             return Ok(Some((JACK, Goal::Reach(w.player.foot_pos))));
         }
         let who = match step {

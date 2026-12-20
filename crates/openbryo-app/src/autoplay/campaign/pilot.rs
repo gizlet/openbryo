@@ -51,7 +51,7 @@ pub(super) struct Pilot {
     substation: substation::Visit,
     power: dam::Receipt,
     terrace: ultra_luxe::Approach,
-    house_investigation: Option<republic::omertas::Investigation>,
+    house_investigation: republic::omertas::Investigation,
     kings: Option<kings::Observation>,
     demo: lucky38::Demonstration,
     visit: fort::Visit,
