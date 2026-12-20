@@ -293,24 +293,22 @@ impl ActivatorInstance {
             .unwrap_or(false)
     }
 
-    pub fn is_campfire(&self) -> bool {
-        crate::identity::contains_ascii_ci(&self.edid, "campfire")
-            || crate::identity::contains_ascii_ci(&self.name, "campfire")
+    /// Hint only. The VM must still evaluate the actual OnActivate branches.
+    pub fn opens_recipe_menu(&self, esm: &EsmIndex) -> bool {
+        esm.resolve_object_script(self.base_id).and_then(|id| esm.scripts.get(&id)).is_some_and(|sc| {
+            crate::script::scda_calls_function(&sc.bytecode, crate::script::FN_SHOW_RECIPE_MENU)
+        })
     }
 
-    /// Returns the `FalloutNV.esm` `ALCH` EDID harvested from this forage plant, if any.
-    pub fn forage_herb_alch_edid(&self) -> Option<&'static str> {
-        if crate::identity::contains_ascii_ci(&self.edid, "xander")
-            || crate::identity::contains_ascii_ci(&self.name, "xander")
-        {
-            Some("XanderRoot")
-        } else if crate::identity::contains_ascii_ci(&self.edid, "broc")
-            || crate::identity::contains_ascii_ci(&self.name, "broc")
-        {
-            Some("BrocFlower")
-        } else {
-            None
-        }
+    pub fn is_campfire(&self, esm: &EsmIndex) -> bool {
+        self.opens_recipe_menu(esm)
+            && esm.resolve_object_script(self.base_id).and_then(|id| esm.scripts.get(&id)).is_some_and(|sc| {
+                sc.refs.iter().any(|id| {
+                    esm.recipe_categories
+                        .get(id)
+                        .is_some_and(|c| c.edid.eq_ignore_ascii_case("CampfireRecipes"))
+                })
+            })
     }
 }
 
@@ -330,7 +328,7 @@ pub struct TerminalInstance {
     pub linked_ref_id: Option<u32>,
 }
 
-/// Shootable target bottle placed behind Prospector Saloon for Sunny Smiles' tutorial.
+/// A shootable scripted MISC reference.
 #[derive(Clone, Debug)]
 pub struct TargetBottleInstance {
     pub form_id: u32,
@@ -338,6 +336,26 @@ pub struct TargetBottleInstance {
     pub pos: Vec3,
     pub aabb: Aabb,
     pub batches: Vec<MeshBatch>,
+}
+
+fn has_hit_script(esm: &EsmIndex, base_id: u32) -> bool {
+    use crate::script::{inspect_scda_blocks, BLOCK_ON_HIT, BLOCK_ON_HIT_WITH};
+    esm.resolve_object_script(base_id).and_then(|sid| esm.scripts.get(&sid)).is_some_and(|sc| {
+        inspect_scda_blocks(&sc.bytecode).iter().any(|&b| matches!(b, BLOCK_ON_HIT | BLOCK_ON_HIT_WITH))
+    })
+}
+
+impl TargetBottleInstance {
+    /// Legacy cells store the reference and FULL name, without a base ID.
+    /// Require a unique matching scripted MISC. Ambiguous records stay unbound.
+    pub fn scripted_base(&self, esm: &EsmIndex) -> Option<u32> {
+        let mut candidates = esm
+            .miscs
+            .values()
+            .filter(|m| !self.name.is_empty() && m.full_name == self.name && has_hit_script(esm, m.form_id));
+        let id = candidates.next()?.form_id;
+        candidates.next().is_none().then_some(id)
+    }
 }
 
 /// Interactive `FURN` furniture reference placed in a cell (Chair, Bench/Couch/Booth, or Bed)
@@ -471,6 +489,34 @@ pub struct DoorInstance {
 }
 
 impl DoorInstance {
+    /// XTEL instances predate storing the base ID. On activation look up the
+    /// original reference when mounted. A packed-only label must be unambiguous.
+    pub fn activation_base(&self, esm: &EsmIndex) -> Option<u32> {
+        if esm.path().is_file() {
+            let contents = match *esm.door_owners.get(&self.form_id)? {
+                DoorOwner::Interior { cell_idx } => {
+                    esm.load_cell_meta_contents(esm.interior_cells.get(cell_idx)?)
+                }
+                DoorOwner::World { world_idx } => esm.load_persistent_in_bounds(
+                    esm.worlds.get(world_idx)?,
+                    self.pos.x - 1.0,
+                    self.pos.x + 1.0,
+                    self.pos.y - 1.0,
+                    self.pos.y + 1.0,
+                ),
+            };
+            if let Some(r) = contents.ok()?.refrs.into_iter().find(|r| r.form_id == self.form_id) {
+                return Some(r.base_id);
+            }
+        }
+        let mut candidates = esm
+            .base_objects
+            .values()
+            .filter(|base| &base.sig == b"DOOR" && !base.full_name.is_empty() && base.full_name == self.name);
+        let id = candidates.next()?.form_id;
+        candidates.next().is_none().then_some(id)
+    }
+
     pub fn prompt_text(&self) -> String {
         if self.dest_cell_name.is_empty() {
             format!("[A/E] Open {}", self.name)
@@ -482,9 +528,7 @@ impl DoorInstance {
     pub fn prompt_text_with_lock(&self, unlocked: bool) -> String {
         if !unlocked {
             if let Some(lock) = self.lock {
-                if lock.is_locked() {
-                    return format!("[A/E] Unlock {} [{}]", self.name, lock.difficulty_label());
-                }
+                return format!("[A/E] Unlock {} [{}]", self.name, crate::gameplay::lock_label(lock.level, false));
             }
         }
         self.prompt_text()
@@ -606,9 +650,7 @@ impl SwingDoorInstance {
     pub fn prompt_text_with_lock(&self, unlocked: bool) -> String {
         if !unlocked && !self.is_open {
             if let Some(lock) = self.lock {
-                if lock.is_locked() {
-                    return format!("[A/E] Unlock {} [{}]", self.name, lock.difficulty_label());
-                }
+                return format!("[A/E] Unlock {} [{}]", self.name, crate::gameplay::lock_label(lock.level, false));
             }
         }
         if self.is_open {
@@ -623,9 +665,7 @@ impl ContainerInstance {
     pub fn prompt_text_with_lock(&self, unlocked: bool) -> String {
         if !unlocked {
             if let Some(lock) = self.lock {
-                if lock.is_locked() {
-                    return format!("[A/E] Unlock {} [{}]", self.name, lock.difficulty_label());
-                }
+                return format!("[A/E] Unlock {} [{}]", self.name, crate::gameplay::lock_label(lock.level, false));
             }
         }
         format!("[A/E] Search {}", self.name)
@@ -1292,30 +1332,8 @@ fn load_interior_scene(
     let swing_doors =
         build_swing_door_instances(vfs, esm, nif_cache, &swing_door_refrs, cell.owner_id);
     let empty_terrain = TerrainHeightMap::default();
-    let mut interior_actors = contents.actors;
-    // Materialize Trudy behind the Prospector Saloon bar (initially disabled by FNV intro script).
-    if cell.edid.eq_ignore_ascii_case("GSProspectorSaloonInterior") {
-        if let Some(trudy) = esm.find_npc_by_edid("GSTrudy") {
-            let already = interior_actors.iter().any(|a| a.base_id == trudy.form_id);
-            if !already {
-                interior_actors.push(PlacedActor {
-                    form_id: 0x0010_4c6d,
-                    is_creature: false,
-                    edid: "TrudyRef".to_string(),
-                    base_id: trudy.form_id,
-                    pos: [-336.8, -171.0, 3456.0],
-                    rot: [0.0, 0.0, 0.0],
-                    scale: 1.0,
-                    linked_ref_id: None,
-                    patrol_idle_secs: None,
-                    enable_parent_id: None,
-                    enable_parent_flags: 0,
-                    initially_disabled: false,
-                    starts_dead: false,
-                });
-            }
-        }
-    }
+    // Use authored ACHR references, including XESP / initially-disabled state.
+    let interior_actors = contents.actors;
     let actors = build_actor_instances(vfs, esm, &interior_actors, &empty_terrain);
 
     let batches = finalize_batches(builders, Vec::new());
@@ -2372,9 +2390,8 @@ pub(crate) fn try_build_activator(
     if name.is_empty() && !is_radio {
         return None;
     }
-    let low = format!("{} {}", base.edid, name).to_ascii_lowercase();
-    // Skip invisible script triggers (e.g. VigorTesterTrigger / CouchTrigger)
-    if low.contains("trigger") {
+    // Trigger volumes have primitive bounds and trigger events, not a name convention.
+    if try_extract_trigger_volume(esm, refr).is_some() {
         return None;
     }
     let display = if name.is_empty() { "Radio" } else { name };
@@ -2549,10 +2566,7 @@ pub(crate) fn try_build_terminal(
     })
 }
 
-/// Generic rule: scripted `MISC` bottle references placed in the ESM (e.g. target-shooting
-/// bottles whose base `MISC` carries a `SCRI` script and a bottle `.nif` model) are promoted from
-/// loose pickable `world_items` into shootable `target_bottles` using their authentic ESM FormID,
-/// transform, and mesh — with zero hardcoded coordinates, quest names, or synthetic FormIDs.
+/// Only promote targets with an authored hit event. The model filename is not a script.
 pub(crate) fn try_promote_scripted_target_bottle(
     esm: &EsmIndex,
     refr: &PlacedRef,
@@ -2563,19 +2577,7 @@ pub(crate) fn try_promote_scripted_target_bottle(
     let Some(base) = esm.base_objects.get(&refr.base_id) else {
         return;
     };
-    if &base.sig != b"MISC" || base.script_id.is_none() {
-        return;
-    }
-    let Some(model) = base.model.as_deref() else {
-        return;
-    };
-    let low = model.to_ascii_lowercase();
-    if !low.contains("bottle")
-        || low.contains("broken")
-        || low.contains("cap")
-        || low.contains("case")
-        || low.contains("crate")
-    {
+    if &base.sig != b"MISC" || !has_hit_script(esm, refr.base_id) {
         return;
     }
     if world_items

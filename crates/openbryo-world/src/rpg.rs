@@ -620,38 +620,6 @@ pub fn is_engine_stimpak(esm: &EsmIndex, form_id: u32) -> bool {
 /// Debug `--cheats` Trainer teleport table (lives in `cheats.rs`; never used by gameplay).
 pub use crate::cheats::{FastTravelTarget, FAST_TRAVEL_LOCATIONS};
 
-/// Authentic discovered-only exterior landmarks available for Pip-Boy DATA Fast Travel.
-pub const EXTERIOR_FAST_TRAVEL_TARGETS: &[FastTravelTarget] = &[
-    FastTravelTarget {
-        label: "Goodsprings",
-        cell_spec: "Goodsprings",
-        world_edid: "WastelandNV",
-        is_exterior: true,
-        discovery_key: "Goodsprings",
-    },
-    FastTravelTarget {
-        label: "Goodsprings Source",
-        cell_spec: "-16,-5",
-        world_edid: "WastelandNV",
-        is_exterior: true,
-        discovery_key: "Goodsprings Source",
-    },
-    FastTravelTarget {
-        label: "Goodsprings Gas Station",
-        cell_spec: "Goodsprings",
-        world_edid: "WastelandNV",
-        is_exterior: true,
-        discovery_key: "Goodsprings Gas Station",
-    },
-    FastTravelTarget {
-        label: "Goodsprings Cemetery",
-        cell_spec: "Goodsprings",
-        world_edid: "WastelandNV",
-        is_exterior: true,
-        discovery_key: "Goodsprings Cemetery",
-    },
-];
-
 /// Authentic Fallout: New Vegas Damage Threshold (DT) combat formula:
 /// `dmg = max(base_dmg * 0.2, base_dmg - target_dt) * (2.0 if headshot else 1.0)`.
 pub fn compute_damage(base_dmg: f32, target_dt: f32, headshot: bool) -> f32 {
@@ -662,6 +630,52 @@ pub fn compute_damage(base_dmg: f32, target_dt: f32, headshot: bool) -> f32 {
         mitigated * 2.0
     } else {
         mitigated
+    }
+}
+
+/// Calendar globals are already persisted by the save system. Months are zero-based.
+#[derive(Clone, Copy)]
+pub(crate) struct GameDate {
+    pub year: i32,
+    pub month: i32,
+    pub day: i32,
+    pub days_passed: i32,
+}
+
+impl GameDate {
+    fn month_days(self) -> i32 {
+        match self.month {
+            1 if self.year % 4 == 0 && (self.year % 100 != 0 || self.year % 400 == 0) => 29,
+            1 => 28,
+            3 | 5 | 8 | 10 => 30,
+            _ => 31,
+        }
+    }
+
+    pub(crate) fn previous(mut self) -> Self {
+        self.days_passed -= 1;
+        self.day -= 1;
+        if self.day < 1 {
+            if self.month == 0 {
+                self.year -= 1;
+            }
+            self.month = (self.month + 11) % 12;
+            self.day = self.month_days();
+        }
+        self
+    }
+
+    fn next(mut self) -> Self {
+        self.days_passed += 1;
+        self.day += 1;
+        if self.day > self.month_days() {
+            self.day = 1;
+            self.month = (self.month + 1) % 12;
+            if self.month == 0 {
+                self.year += 1;
+            }
+        }
+        self
     }
 }
 
@@ -2617,20 +2631,28 @@ impl RpgState {
         }
     }
 
-    /// Record an exterior Mojave location as discovered for authentic Pip-Boy DATA Fast Travel.
-    /// Returns `true` if newly discovered.
+    /// Legacy location history is display-only. Travel is keyed by reference FormID.
     pub fn discover_location(&mut self, key: &str) -> bool {
         self.discovered_locations.insert(key.to_string())
     }
 
-    /// Return only discovered exterior Fast Travel destinations (authentic Fallout rules — never
-    /// allows teleporting straight into unvisited interiors).
-    pub fn discovered_fast_travel_targets(&self) -> Vec<FastTravelTarget> {
-        EXTERIOR_FAST_TRAVEL_TARGETS
+    /// Keep DATA selection stable even if two markers have the same localized name.
+    pub fn discovered_fast_travel_targets<'a>(
+        &self,
+        esm: &'a EsmIndex,
+    ) -> Vec<&'a openbryo_formats::esm::MapMarkerRecord> {
+        let mut markers: Vec<_> = esm
+            .map_markers
             .iter()
-            .copied()
-            .filter(|t| self.discovered_locations.contains(t.discovery_key))
-            .collect()
+            .filter(|m| {
+                (self.discovered_map_markers.contains(&m.form_id)
+                    || (m.is_initially_visible() && m.can_initially_travel())
+                    || (self.map_all_reachable && !m.is_show_all_hidden()))
+                    && self.is_ref_enabled(esm, m.form_id)
+            })
+            .collect();
+        markers.sort_unstable_by_key(|m| (&m.full_name, &m.edid, m.form_id));
+        markers
     }
 
     /// Generic active quest title & localized ESM `QOBJ::NNAM` objective text for HUD & Pause menu.
@@ -2964,6 +2986,16 @@ impl RpgState {
         esm.is_ref_enabled_with_overrides(ref_id, &self.enabled_refs, &self.disabled_refs)
     }
 
+    /// A wait order or explicit dismissal takes precedence over the last door placement.
+    pub(crate) fn follows_player(&self, id: u32) -> bool {
+        if let Some(c) = self.companions.get(id) {
+            return !c.stance_wait && !c.is_unconscious() && c.hp > 0.0;
+        }
+        self.player_teammates.contains(&id)
+            || (!self.script_locals.contains_key(&(id, 0xFF17))
+                && self.world_actors.get(id).is_some_and(|p| p.is_following_player && !p.is_dead))
+    }
+
     /// Apply `Enable` (`enabled = true`) or `Disable` (`enabled = false`) to `ref_id`.
     /// Returns `false` (no-op) if `ref_id` has an `XESP` enable parent, matching vanilla Gamebryo.
     pub fn set_ref_enabled(&mut self, esm: &EsmIndex, ref_id: u32, enabled: bool) -> bool {
@@ -2987,6 +3019,50 @@ impl RpgState {
             self.disabled_refs.insert(ref_id);
         }
         true
+    }
+
+    pub(crate) fn game_date(&self, esm: &EsmIndex) -> GameDate {
+        let value = |name, fallback| {
+            esm.find_global_by_edid(name).map(|g| self.get_global(esm, g.form_id) as i32).unwrap_or(fallback)
+        };
+        GameDate {
+            year: value("GameYear", 1).clamp(1, 9999),
+            month: value("GameMonth", 0).clamp(0, 11),
+            day: value("GameDay", 1).clamp(1, 31),
+            days_passed: value("GameDaysPassed", (self.total_game_hours / 24.0) as i32).clamp(0, i32::MAX - 1),
+        }
+    }
+
+    pub fn set_game_hour(&mut self, esm: &EsmIndex, hour: f32) {
+        self.game_hour = hour.rem_euclid(24.0);
+        if let Some(g) = esm.find_global_by_edid("GameHour") {
+            self.globals.insert(g.form_id, self.game_hour);
+        }
+    }
+
+    /// A frame, trip or wait spans at most one day. Count midnight from the displayed
+    /// hour, independently of the monotonic respawn timer and the game's starting hour.
+    pub fn advance_world_clock(&mut self, esm: &EsmIndex, hour: &mut f32, elapsed: f32) {
+        if !elapsed.is_finite() || !(0.0..=24.0).contains(&elapsed) {
+            return;
+        }
+        let end = hour.rem_euclid(24.0) + elapsed;
+        if end >= 24.0 {
+            let date = self.game_date(esm).next();
+            for (name, value) in [
+                ("GameDaysPassed", date.days_passed),
+                ("GameDay", date.day),
+                ("GameMonth", date.month),
+                ("GameYear", date.year),
+            ] {
+                if let Some(g) = esm.find_global_by_edid(name) {
+                    self.globals.insert(g.form_id, value as f32);
+                }
+            }
+        }
+        self.set_game_hour(esm, end);
+        *hour = self.game_hour;
+        self.advance_game_hours(elapsed as f64);
     }
 
     /// Advance cumulative in-game hours monotonically (ignoring non-positive/non-finite deltas).
@@ -3113,55 +3189,6 @@ impl RpgState {
     pub fn complete_quest(&mut self, quest_id: u32) {
         if let Some(q) = self.quests.iter_mut().find(|q| q.quest_id == quest_id) {
             q.completed = true;
-        }
-    }
-
-    /// Apply faction reputation points without requiring `EsmIndex` (using canonical FNV Goodsprings
-    /// & Powder Ganger `REPU` thresholds) and build the Fallout Reputation Banner event.
-    pub fn apply_reputation_simple(
-        &mut self,
-        rep_id: u32,
-        is_positive: bool,
-        points: f32,
-    ) -> crate::director::ReputationBannerEvent {
-        let (edid, full_name, scale) = if rep_id == crate::director::REPU_GOODSPRINGS_ID {
-            ("RepNVGoodsprings", "Goodsprings", 15.0f32)
-        } else if rep_id == crate::director::REPU_POWDER_GANGERS_ID {
-            ("RepNVPowderGanger", "Powder Gangers", 30.0f32)
-        } else {
-            ("Faction", "Mojave Faction", 30.0f32)
-        };
-        let entry = self.reputations.entry(rep_id).or_insert((0.0, 0.0));
-        let (old_fame, old_infamy) = *entry;
-        if is_positive {
-            entry.0 = (entry.0 + points).clamp(0.0, scale);
-        } else {
-            entry.1 = (entry.1 + points).clamp(0.0, scale);
-        }
-        let (new_fame, new_infamy) = *entry;
-        let old_ft = crate::script::reputation_tier_for_score(old_fame, scale);
-        let old_it = crate::script::reputation_tier_for_score(old_infamy, scale);
-        let fame_tier = crate::script::reputation_tier_for_score(new_fame, scale);
-        let infamy_tier = crate::script::reputation_tier_for_score(new_infamy, scale);
-        let (title_en, title_zh) = crate::director::reputation_title(fame_tier, infamy_tier);
-        let (delta_label_en, delta_label_zh) = match (is_positive, points >= 0.0) {
-            (true, true) => ("Fame Gained!", "声望提升！"),
-            (true, false) => ("Fame Lost", "声望下降"),
-            (false, true) => ("Infamy Gained!", "恶名增加！"),
-            (false, false) => ("Infamy Reduced", "恶名降低"),
-        };
-        crate::director::ReputationBannerEvent {
-            rep_id,
-            faction_name_en: crate::director::faction_display_name(edid, full_name, false),
-            faction_name_zh: crate::director::faction_display_name(edid, full_name, true),
-            delta_label_en,
-            delta_label_zh,
-            title_en,
-            title_zh,
-            is_positive,
-            tier_changed: old_ft != fame_tier || old_it != infamy_tier,
-            fame_tier,
-            infamy_tier,
         }
     }
 
@@ -3432,7 +3459,8 @@ impl RpgState {
                 return (((v - 1.0).round().clamp(0.0, 255.0)) as u8, true);
             }
         }
-        (xl, xloc.map(|l| l.is_locked()).unwrap_or(false))
+        // XLOC presence denotes a lock. Level 0 is a Very Easy lock, just like `Lock 0`.
+        (xl, xloc.is_some())
     }
 
     /// Deterministic per-epoch `GetRandomPercent` roll (`0..=99`) for `salt`.
@@ -5284,22 +5312,12 @@ impl ActorRuntime {
                 let fwd = a.transform.rotation.mul_vec3(Vec3::Y);
                 let yaw_rad = fwd.x.atan2(fwd.y);
                 let comp_state = rpg.companions.get(a.form_id);
-                let is_teammate = comp_state.is_some()
-                    || rpg.player_teammates.contains(&a.form_id)
-                    || rpg
-                        .world_actors
-                        .get(a.form_id)
-                        .map(|p| p.is_following_player)
-                        .unwrap_or(false);
-                let comp_waiting = comp_state.map(|c| c.stance_wait).unwrap_or(false);
-                let comp_unconscious = comp_state.map(|c| c.is_unconscious()).unwrap_or(false);
+                let follow = rpg.follows_player(a.form_id) && !is_dead;
                 let state = if is_dead {
                     ActorAiState::Dead
                 } else if rpg.disabled_refs.contains(&a.form_id) {
                     ActorAiState::Inactive
-                } else if comp_unconscious || comp_waiting {
-                    ActorAiState::Idle
-                } else if is_teammate {
+                } else if follow {
                     ActorAiState::Follow
                 } else {
                     ActorAiState::Idle
@@ -5340,7 +5358,7 @@ impl ActorRuntime {
                     hp,
                     max_hp,
                     hostile,
-                    following_player: is_teammate && !is_dead && !comp_waiting && !comp_unconscious,
+                    following_player: follow,
                     state,
                     pos: a.transform.translation,
                     home_pos: a.transform.translation,
@@ -6451,19 +6469,13 @@ pub fn sync_actor_list_enable_states(
         if rt.state == ActorAiState::Dead || rpg.dead_actors.contains(&a.form_id) {
             continue;
         }
-        let is_teammate = rpg.companions.get(a.form_id).is_some()
-            || rpg.player_teammates.contains(&a.form_id)
-            || rpg
-                .world_actors
-                .get(a.form_id)
-                .map(|p| p.is_following_player)
-                .unwrap_or(false);
+        rt.following_player = rpg.follows_player(a.form_id) && rt.unconscious_timer <= 0.0;
         let enabled = rpg.is_ref_enabled(esm, a.form_id);
         if !enabled {
             rt.state = ActorAiState::Inactive;
             rt.hostile = false;
         } else if rt.state == ActorAiState::Inactive {
-            rt.state = if is_teammate {
+            rt.state = if rt.following_player {
                 ActorAiState::Follow
             } else {
                 ActorAiState::Idle
@@ -6481,6 +6493,13 @@ pub fn sync_actor_enable_states(
     runtimes: &mut [ActorRuntime],
 ) {
     sync_actor_list_enable_states(&scene.actors, esm, rpg, runtimes);
+    // Enabling another object in the same cell must not bring a departed actor back.
+    for (actor, rt) in scene.actors.iter().zip(runtimes.iter_mut()) {
+        if rpg.world_actors.actor_presence_in_scene(actor.form_id, scene, esm) == Some(false) {
+            rt.state = ActorAiState::Inactive;
+            rt.hostile = false;
+        }
+    }
 }
 
 /// Evaluate generic Bethesda `GMST` cell respawn (`iHoursToRespawnCell` / `iHoursToRespawnCellCleared`)
@@ -6863,10 +6882,25 @@ mod tests {
         assert!((wp.distance_meters.unwrap() - 10.0).abs() < 0.2);
 
         // M12: entering a cell by name discovers nothing (discovery is map-marker proximity).
-        assert!(rpg.discovered_fast_travel_targets().is_empty());
+        assert!(rpg.discovered_fast_travel_targets(&esm).is_empty());
         let t2 = rpg.on_entered_cell("Goodsprings (-18,0)");
         assert!(t2.is_none());
         assert!(!rpg.discovered_locations.contains("Goodsprings"));
+    }
+
+    #[test]
+    fn authored_zero_lock_script_relock_and_key_are_distinct() {
+        let mut rpg = RpgState::default();
+        let lock = Some(openbryo_formats::esm::LockData { level: 0, key_form_id: Some(12), flags: 0 });
+        assert_eq!(rpg.lock_state(31, None), (0, false));
+        assert_eq!(rpg.lock_state(31, lock), (0, true));
+        rpg.unlocked_refs.insert(31);
+        assert_eq!(rpg.lock_state(31, lock), (0, false));
+        rpg.unlocked_refs.remove(&31);
+        rpg.script_locals.insert((31, 0xFF04), 256.0);
+        let effective = rpg.effective_lock(31, lock).unwrap();
+        assert_eq!(effective.key_form_id, Some(12));
+        assert!(effective.requires_key());
     }
 
     #[test]
@@ -6904,7 +6938,7 @@ mod tests {
         );
         let mut rpg = RpgState::new_game(&esm);
         assert!(!rpg.god_mode);
-        assert!(rpg.discovered_fast_travel_targets().is_empty());
+        assert!(rpg.discovered_fast_travel_targets(&esm).is_empty());
 
         // Normal damage & AP spend
         let d = rpg.apply_player_damage(25.0);
@@ -6922,12 +6956,27 @@ mod tests {
         assert_eq!(rpg.ap, rpg.max_ap);
         assert!(rpg.consume_equipped_shot(&esm));
 
-        // Fast travel lists only exterior landmarks discovered (by map-marker name).
+        let marker = openbryo_formats::esm::MapMarkerRecord {
+            form_id: 101, edid: "MarkerA".into(), full_name: "Goodsprings Source".into(),
+            world_id: 33, world_edid: "OtherWorld".into(), pos: [12.0, -4.0, 8.0],
+            rot_z: 0.0, flags: 0, marker_type: 4,
+        };
+        let mut duplicate = marker.clone();
+        duplicate.form_id = 102;
+        let esm = esm.with_map_markers(vec![marker, duplicate]);
         rpg.discover_location("Goodsprings Source");
-        let targets = rpg.discovered_fast_travel_targets();
+        crate::worldmap::reveal_map_marker(&esm, &mut rpg, 102, false);
+        assert!(rpg.discovered_fast_travel_targets(&esm).is_empty());
+        crate::worldmap::reveal_map_marker(&esm, &mut rpg, 101, true);
+        let targets = rpg.discovered_fast_travel_targets(&esm);
         assert_eq!(targets.len(), 1);
-        assert_eq!(targets[0].discovery_key, "Goodsprings Source");
-        assert!(targets.iter().all(|t| t.is_exterior));
+        assert_eq!(targets[0].full_name, "Goodsprings Source");
+        assert!(targets.iter().all(|t| t.world_id == 33 && t.form_id == 101));
+        let dest = crate::worldmap::validate_fast_travel_from_world(
+            &esm, &rpg, "OtherWorld", targets[0].form_id, Vec3::ZERO, false, false,
+        ).unwrap();
+        assert_eq!(dest.grid, (0, -1));
+        assert_eq!(dest.pos.to_array(), [12.0, -4.0, 8.0]);
     }
 
     #[test]

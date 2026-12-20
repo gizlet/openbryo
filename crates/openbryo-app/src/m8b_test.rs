@@ -377,6 +377,12 @@ pub fn run_test_m8b(
             safe_unlocked: false,
             status_line: String::new(),
         };
+        // A translated label alone must not authorize a linked lock change.
+        term.activate_entry_localized(&mut rpg, true);
+        if term.safe_unlocked || rpg.unlocked_refs.contains(&safe_ref) {
+            return Err("Terminal text alone changed a linked lock".into());
+        }
+        push_stmt(&mut term.entry_meta[0].result_script, FN_UNLOCK, &[]);
         let msg = term
             .activate_entry_localized(&mut rpg, true)
             .ok_or("ZH terminal ITXT '解锁保险箱' did not unlock linked safe")?;
@@ -404,7 +410,7 @@ pub fn run_test_m8b(
             return Err("SCDA FN_UNLOCK did not insert safe_ref2 into unlocked_refs".into());
         }
         passed += 1;
-        println!("  [{passed}/{total}] PASS: Terminal ZH ITXT & SCDA FN_UNLOCK both unlock linked safe");
+        println!("  [{passed}/{total}] PASS: Terminal ZH status follows SCDA FN_UNLOCK, never ITXT alone");
     }
 
     // 7. PERK first-DATA parsing yields the exact 10 base FNV playable traits.

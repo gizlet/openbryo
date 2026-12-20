@@ -78,7 +78,7 @@ use openbryo_gfx::hud::{
     StealthHudState, TerminalUiState, UiOverlay, VatsPartRow, VatsUiState, VkbdAction,
     WeaponModSlotUi, WeaponModUiState, WorldMapMarkerUi, vkbd_activate, vkbd_move,
 };
-use openbryo_gfx::i18n::{lock_difficulty_label_localized, UiLang};
+use openbryo_gfx::i18n::UiLang;
 use openbryo_gfx::renderer::{
     compute_lucky38_bearing_deg, should_distance_cull, BackdropSpec, Camera, DynamicPropDraw,
     DynamiteVfx, EfshDrawOverlay, ExplosionVfx, ImpactKind, ImpactVfx, MojaveEnvironment,
@@ -130,7 +130,7 @@ use openbryo_world::director::{
 };
 use openbryo_world::gameplay::{
     detonate_active_explosives_for_owner, detonate_placed_explosives_for_owner, npc_offers_repair,
-    required_lockpick_skill, step_explosives, step_placed_explosives, throw_dynamite,
+    lock_label, required_lockpick_skill, step_explosives, step_placed_explosives, throw_dynamite,
     throw_explosive_from_esm, ActiveDynamite, BarterActionOutcome, BarterPane, BarterSession,
     CampfireCraftSession, CraftOutcome, CraftStationKind, ExplosionEffect, ExplosiveKind,
     LockpickOutcome, LockpickSession, LockpickTargetKind, NpcRepairOutcome, NpcRepairSession,
@@ -155,6 +155,7 @@ use openbryo_world::physics::{
 use openbryo_world::polish::{
     apply_sleep_or_wait, attempt_pickpocket_plant, attempt_pickpocket_steal, build_pickpocket_rows,
     commit_theft, ensure_npc_pickpocket_inventory, is_bed_owned, is_bed_owned_with_rpg,
+    is_theft_for_owner, resolve_effective_owner,
     is_container_stealing_with_rpg, is_item_stealing, is_item_stealing_with_rpg,
     is_world_radio_on, speaking_offsets_from_lip, step_speaking_motion, toggle_world_radio,
     WakeupPovState, LocalMapData,
@@ -975,6 +976,25 @@ fn is_ref_enabled_opt(esm: &EsmIndex, rpg: Option<&RpgState>, rid: u32) -> bool 
     }
 }
 
+fn prepare_streamed_scene(
+    scene: &mut Scene,
+    streamer: &WorldStreamer,
+    packed: Option<&PackedDataset>,
+    vfs: &Vfs,
+    esm: &EsmIndex,
+    rpg: Option<&RpgState>,
+) {
+    openbryo_world::portal::include_streamed_patrols(
+        scene,
+        streamer,
+        esm,
+        rpg,
+        packed.is_none().then_some(vfs),
+        |id, base| packed.and_then(|p| p.find_actor_instance_in_packed_cells(esm, id, base)),
+    );
+    apply_esm_plugin_names_to_scene(scene, esm);
+}
+
 pub(crate) fn load_scene_any(
     packed: Option<&PackedDataset>,
     vfs: &Vfs,
@@ -1016,7 +1036,7 @@ fn load_scene_any_filtered(
         if radius > 0 {
             if let Some((w, gx, gy)) = resolved_ext {
                 if pack.has_individual_tiles(w) {
-                    if let Ok((_, mut scene)) = WorldStreamer::open_with_tile_loader(
+                    if let Ok((streamer, mut scene)) = WorldStreamer::open_with_tile_loader(
                         esm,
                         w,
                         gx,
@@ -1032,7 +1052,7 @@ fn load_scene_any_filtered(
                                 .map(|sc| CellChunk::from_tile_scene((tx, ty), sc)))
                         },
                     ) {
-                        apply_esm_plugin_names_to_scene(&mut scene, esm);
+                        prepare_streamed_scene(&mut scene, &streamer, packed, vfs, esm, rpg);
                         return Ok(scene);
                     }
                 }
@@ -1072,7 +1092,7 @@ fn load_door_destination_any_filtered(
         if radius > 0 {
             if let DoorCellTarget::Exterior { world_edid, gx, gy } = target {
                 if pack.has_individual_tiles(world_edid) {
-                    if let Ok((_, mut scene)) = WorldStreamer::open_with_tile_loader(
+                    if let Ok((streamer, mut scene)) = WorldStreamer::open_with_tile_loader(
                         esm,
                         world_edid,
                         *gx,
@@ -1088,7 +1108,7 @@ fn load_door_destination_any_filtered(
                                 .map(|sc| CellChunk::from_tile_scene((tx, ty), sc)))
                         },
                     ) {
-                        apply_esm_plugin_names_to_scene(&mut scene, esm);
+                        prepare_streamed_scene(&mut scene, &streamer, packed, vfs, esm, rpg);
                         return Ok(scene);
                     }
                 }
@@ -1173,6 +1193,28 @@ enum LookHit {
     Actor { index: usize, dist: f32 },
 }
 
+impl LookHit {
+    /// Only the fresh interaction ray can drive scripts. HUD stickiness is cosmetic.
+    fn activation_target(self, scene: &Scene, esm: &EsmIndex) -> Option<(u32, u32)> {
+        match self {
+            Self::Door(i) => {
+                let d = scene.doors.get(i)?;
+                Some((d.form_id, d.activation_base(esm)?))
+            }
+            Self::SwingDoor(i) => scene.swing_doors.get(i).map(|d| (d.refr_form_id, d.base_id)),
+            Self::WorldItem(i) => scene.world_items.get(i).map(|a| (a.form_id, a.base_id)),
+            Self::Container(i) => scene.containers.get(i).map(|a| (a.form_id, a.base_id)),
+            Self::Activator(i) => scene.activators.get(i).map(|a| (a.form_id, a.base_id)),
+            Self::Terminal(i) => scene.terminals.get(i).map(|a| (a.form_id, a.base_id)),
+            Self::Furniture(i) => scene.furniture.get(i).map(|a| (a.form_id, a.base_id)),
+            Self::Actor { index, dist } if dist <= ACTOR_INTERACT_REACH => {
+                scene.actors.get(index).map(|a| (a.form_id, a.base_id))
+            }
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 struct StickyLookTarget {
     last_hit: Option<LookHit>,
@@ -1209,26 +1251,6 @@ impl StickyLookTarget {
             }
         }
         self.last_hit = None;
-        LookHit::None
-    }
-
-    fn fallback_if_valid(
-        &self,
-        raw: LookHit,
-        scene: &Scene,
-        runtimes: &[ActorRuntime],
-        picked_up_refs: &HashSet<u32>,
-    ) -> LookHit {
-        if !matches!(raw, LookHit::None) {
-            return raw;
-        }
-        if self.grace_rem > 0.0 {
-            if let Some(prev) = self.last_hit {
-                if Self::still_valid(prev, scene, runtimes, picked_up_refs) {
-                    return prev;
-                }
-            }
-        }
         LookHit::None
     }
 
@@ -1384,10 +1406,10 @@ fn compute_look_hit_filtered(
         }
     }
 
-    // 3b. Activators (Vit-o-matic Vigor Tester, Campfire, forageable Broc Flower / Xander Root)
+    // 3b. Scripted activators, including legacy saves with already-picked references.
     for (idx, act) in scene.activators.iter().enumerate() {
         if !is_enabled(act.form_id)
-            || (act.forage_herb_alch_edid().is_some() && picked_up_refs.contains(&act.form_id))
+            || picked_up_refs.contains(&act.form_id)
         {
             continue;
         }
@@ -1420,7 +1442,7 @@ fn compute_look_hit_filtered(
 
     // 3d. Interactive Furniture (`FURN`: Chairs, Benches, Beds)
     for (idx, furn) in scene.furniture.iter().enumerate() {
-        if !matches!(
+        if !is_enabled(furn.form_id) || !matches!(
             furn.kind,
             FurnitureKind::Chair | FurnitureKind::Bench | FurnitureKind::Bed
         ) {
@@ -1440,7 +1462,7 @@ fn compute_look_hit_filtered(
 
     // 4. Actors (both close-range Talk/Loot and longer-range combat targeting; skip Inactive!)
     for (idx, rt) in runtimes.iter().enumerate() {
-        if rt.state == ActorAiState::Inactive {
+        if rt.state == ActorAiState::Inactive || !scene.actors.get(idx).is_some_and(|a| is_enabled(a.form_id)) {
             continue;
         }
         let reach = if rt.hostile && rt.state != ActorAiState::Dead {
@@ -2522,6 +2544,10 @@ fn build_npc_repair_ui(esm: &EsmIndex, rpg: &RpgState, nr: &NpcRepairSession) ->
     }
 }
 
+fn lock_prompt(name: &str, level: u8, lang: UiLang) -> String {
+    format!("[A/E] {} {} [{}]", lang.pick("Unlock", "撬锁"), name, lock_label(level, lang.is_zh()))
+}
+
 fn build_lockpick_ui(
     esm: &EsmIndex,
     rpg: &RpgState,
@@ -2529,13 +2555,7 @@ fn build_lockpick_ui(
     lang: UiLang,
 ) -> LockpickUiState {
     let player_skill = rpg.skill(Skill::Lockpick);
-    let diff = if lp.lock.requires_key() {
-        lang.pick("Requires Key", "需要钥匙").to_string()
-    } else if !lp.lock.is_locked() {
-        lang.pick("Unlocked", "已解锁").to_string()
-    } else {
-        lock_difficulty_label_localized(lp.lock.level, lang).to_string()
-    };
+    let diff = lock_label(lp.lock.level, lang.is_zh()).to_string();
     LockpickUiState {
         target_name: lp.target_name.clone(),
         difficulty_label: diff,
@@ -2680,13 +2700,18 @@ fn combined_hidden_refs(rpg: &RpgState, esm: &EsmIndex, scene: &Scene) -> HashSe
 
 /// Synchronize `SpatialCollider::disabled_refs` with `rpg.disabled_refs` (script `Disable`/`Enable`)
 /// and currently open non-`XTEL` swinging doors in `scene` (synced to physical `open_progress > 0.35`).
-fn sync_collider_disabled_refs(scene: &mut Scene, rpg: &RpgState) {
+fn sync_collider_disabled_refs(scene: &mut Scene, esm: &EsmIndex, rpg: &RpgState) {
     scene.collider.clear_disabled_refs();
-    for &rid in &rpg.disabled_refs {
+    for &rid in rpg.disabled_refs.iter().chain(&rpg.destroyed_refs).chain(&rpg.picked_up_refs) {
         scene.collider.set_ref_disabled(rid, true);
     }
+    for d in &scene.doors {
+        if !rpg.is_ref_enabled(esm, d.form_id) {
+            scene.collider.set_ref_disabled(d.form_id, true);
+        }
+    }
     for sd in &scene.swing_doors {
-        if sd.open_progress > 0.35 {
+        if sd.open_progress > 0.35 || !rpg.is_ref_enabled(esm, sd.refr_form_id) {
             scene.collider.set_ref_disabled(sd.refr_form_id, true);
         }
     }
@@ -3421,15 +3446,16 @@ fn load_scene_and_streamer_filtered(
                             .map(|sc| CellChunk::from_tile_scene((tx, ty), sc)))
                     },
                 ) {
-                    apply_esm_plugin_names_to_scene(&mut scene, esm);
+                    prepare_streamed_scene(&mut scene, &streamer, packed, vfs, esm, rpg);
                     return Ok((scene, Some(streamer)));
                 }
             }
         }
     } else if esm.path().is_file() {
         if let Some((w, gx, gy)) = resolved_ext {
-            let (streamer, scene) =
+            let (streamer, mut scene) =
                 WorldStreamer::open(vfs, esm, w, gx, gy, radius, nif_cache)?;
+            prepare_streamed_scene(&mut scene, &streamer, None, vfs, esm, rpg);
             return Ok((scene, Some(streamer)));
         }
     }
@@ -3465,13 +3491,14 @@ fn load_door_and_streamer_filtered(
                             .map(|sc| CellChunk::from_tile_scene((tx, ty), sc)))
                     },
                 ) {
-                    apply_esm_plugin_names_to_scene(&mut scene, esm);
+                    prepare_streamed_scene(&mut scene, &streamer, packed, vfs, esm, rpg);
                     return Ok((scene, Some(streamer)));
                 }
             }
         } else if esm.path().is_file() {
-            let (streamer, scene) =
+            let (streamer, mut scene) =
                 WorldStreamer::open(vfs, esm, world_edid, *gx, *gy, radius, nif_cache)?;
+            prepare_streamed_scene(&mut scene, &streamer, None, vfs, esm, rpg);
             return Ok((scene, Some(streamer)));
         }
     }
@@ -4283,12 +4310,13 @@ fn build_pipboy_ui(
         lang.pick("Quick Save Game (F5)", "快速存档 (F5)").to_string(),
         lang.pick("Quick Load Game (F9)", "快速读档 (F9)").to_string(),
     ];
-    for ft in rpg.discovered_fast_travel_targets() {
+    for ft in rpg.discovered_fast_travel_targets(esm) {
+        let name = if ft.full_name.trim().is_empty() { &ft.edid } else { ft.full_name.trim() };
         let label = match lang {
-            UiLang::En => format!("Fast Travel: {}", ft.label),
+            UiLang::En => format!("Fast Travel: {name}"),
             UiLang::Zh => format!(
                 "快速旅行: {}",
-                frontend::localized_location_name(ft.label, lang)
+                frontend::localized_location_name(name, lang)
             ),
         };
         data_actions.push(label);
@@ -5099,53 +5127,23 @@ fn build_hud_state(
     let (target, prompt) = match look_hit {
         LookHit::Door(i) => {
             let d = &scene.doors[i];
-            let eff_lock = rpg.effective_lock(d.form_id, d.lock);
-            let unlocked = eff_lock.is_none();
-            let txt = if lang.is_zh() {
-                if !unlocked {
-                    if let Some(lock) = eff_lock {
-                        if lock.is_locked() {
-                            let dl = if lock.requires_key() { "需要钥匙" } else { lock_difficulty_label_localized(lock.level, lang) };
-                            format!("[A/E] 撬锁 {} [{}]", d.name, dl)
-                        } else if d.dest_cell_name.is_empty() {
-                            format!("[A/E] 打开 {}", d.name)
-                        } else {
-                            format!("[A/E] 打开 {} -> {}", d.name, d.dest_cell_name)
-                        }
-                    } else if d.dest_cell_name.is_empty() {
-                        format!("[A/E] 打开 {}", d.name)
-                    } else {
-                        format!("[A/E] 打开 {} -> {}", d.name, d.dest_cell_name)
-                    }
-                } else if d.dest_cell_name.is_empty() {
-                    format!("[A/E] 打开 {}", d.name)
-                } else {
-                    format!("[A/E] 打开 {} -> {}", d.name, d.dest_cell_name)
-                }
+            let txt = if let Some(lock) = rpg.effective_lock(d.form_id, d.lock) {
+                lock_prompt(&d.name, lock.level, lang)
+            } else if d.dest_cell_name.is_empty() {
+                format!("[A/E] {} {}", lang.pick("Open", "打开"), d.name)
             } else {
-                d.prompt_text_with_lock(unlocked)
+                format!("[A/E] {} {} -> {}", lang.pick("Open", "打开"), d.name, d.dest_cell_name)
             };
             (CrosshairTarget::Door, Some(txt))
         }
         LookHit::SwingDoor(i) => {
             let sd = &scene.swing_doors[i];
-            let eff_lock = rpg.effective_lock(sd.refr_form_id, sd.lock);
-            let unlocked = eff_lock.is_none();
-            let txt = if lang.is_zh() {
-                if !unlocked && !sd.is_open {
-                    if let Some(lock) = eff_lock.filter(|l| l.is_locked()) {
-                        let dl = if lock.requires_key() { "需要钥匙" } else { lock_difficulty_label_localized(lock.level, lang) };
-                        format!("[A/E] 撬锁 {} [{}]", sd.name, dl)
-                    } else {
-                        format!("[A/E] 打开 {}", sd.name)
-                    }
-                } else if sd.is_open {
-                    format!("[A/E] 关闭 {}", sd.name)
-                } else {
-                    format!("[A/E] 打开 {}", sd.name)
-                }
+            let txt = if sd.is_open {
+                format!("[A/E] {} {}", lang.pick("Close", "关闭"), sd.name)
+            } else if let Some(lock) = rpg.effective_lock(sd.refr_form_id, sd.lock) {
+                lock_prompt(&sd.name, lock.level, lang)
             } else {
-                sd.prompt_text_with_lock(unlocked)
+                format!("[A/E] {} {}", lang.pick("Open", "打开"), sd.name)
             };
             (CrosshairTarget::Door, Some(txt))
         }
@@ -5173,30 +5171,12 @@ fn build_hud_state(
         }
         LookHit::Container(i) => {
             let c = &scene.containers[i];
-            let eff_lock = rpg.effective_lock(c.form_id, c.lock);
-            let unlocked = eff_lock.is_none();
-            let is_locked = eff_lock.map(|l| l.is_locked() && !unlocked).unwrap_or(false);
-            if !is_locked && is_container_stealing_with_rpg(c, scene, runtimes, rpg) {
-                (
-                    CrosshairTarget::Steal,
-                    Some(format!("[A/E] {} {}", lang.pick("Steal", "偷窃"), c.name)),
-                )
+            if let Some(lock) = rpg.effective_lock(c.form_id, c.lock) {
+                (CrosshairTarget::Container, Some(lock_prompt(&c.name, lock.level, lang)))
+            } else if is_container_stealing_with_rpg(c, scene, runtimes, rpg) {
+                (CrosshairTarget::Steal, Some(format!("[A/E] {} {}", lang.pick("Steal", "偷窃"), c.name)))
             } else {
-                let txt = if lang.is_zh() {
-                    if is_locked {
-                        if let Some(lock) = c.lock {
-                            let dl = if lock.requires_key() { "需要钥匙" } else { lock_difficulty_label_localized(lock.level, lang) };
-                            format!("[A/E] 撬锁 {} [{}]", c.name, dl)
-                        } else {
-                            format!("[A/E] 搜索 {}", c.name)
-                        }
-                    } else {
-                        format!("[A/E] 搜索 {}", c.name)
-                    }
-                } else {
-                    c.prompt_text_with_lock(unlocked)
-                };
-                (CrosshairTarget::Container, Some(txt))
+                (CrosshairTarget::Container, Some(format!("[A/E] {} {}", lang.pick("Search", "搜索"), c.name)))
             }
         }
         LookHit::Activator(i) => {
@@ -5207,9 +5187,8 @@ fn build_hud_state(
                     "[A/E] 使用 活力测试机 (S.P.E.C.I.A.L.)",
                 )
                 .to_string()
-            } else if act.is_campfire() {
-                lang.pick("[A/E] Use Campfire (Craft)", "[A/E] 使用篝火 (制作)")
-                    .to_string()
+            } else if act.opens_recipe_menu(esm) {
+                format!("[A/E] {} {}", lang.pick("Craft", "制作"), act.name)
             } else if act.is_radio() {
                 let on = is_world_radio_on(act, rpg);
                 if on {
@@ -5219,8 +5198,6 @@ fn build_hud_state(
                     lang.pick("[A/E] Turn Radio On", "[A/E] 开启收音机")
                         .to_string()
                 }
-            } else if act.forage_herb_alch_edid().is_some() {
-                format!("[A/E] {} {}", lang.pick("Harvest", "采集"), act.name)
             } else {
                 format!("[A/E] {} {}", lang.pick("Use", "使用"), act.name)
             };
@@ -7963,6 +7940,8 @@ fn main() {
     };
 
     let mut hour = args.hour;
+    rpg.set_game_hour(&esm, hour);
+    let time_scale_global = esm.find_global_by_edid("TimeScale").map(|g| g.form_id);
     let mut show_hud = args.show_hud;
 
     // 3D-scene headless screenshot capture (`--screenshot`): staging lives in `screenshot_stage.rs`.
@@ -9166,6 +9145,7 @@ fn main() {
                 apply_weapon_override(&mut rpg);
                 play_time_secs = 0.0;
                 hour = args.hour;
+                rpg.set_game_hour(&esm, hour);
                 match load_cell_into_active(
                     &ng_cell,
                     &ng_world,
@@ -9323,6 +9303,7 @@ fn main() {
                         ) {
                             Ok((mut next_scene, next_streamer)) => {
                                 rpg = loaded_rpg;
+                                rpg.set_game_hour(&esm, sd.hour);
                                 let _ = reconcile_scene_actors(
                                     &mut next_scene,
                                     &esm,
@@ -9988,7 +9969,7 @@ fn main() {
 
         // Process active modal overlay controls
         let mut pending_quick_load = quick_load_pressed;
-        let mut pending_fast_travel: Option<(String, String, String)> = None;
+        let mut pending_cheat_teleport: Option<(String, String, String)> = None;
         let mut pending_world_fast_travel: Option<FastTravelDestination> = None;
         let mut close_overlay = false;
         let mut next_overlay_override: Option<AppOverlay> = None;
@@ -11302,7 +11283,7 @@ fn main() {
                                 }
                                 _ => {
                             let q_count = rpg.quests.len();
-                            let discovered_ft = rpg.discovered_fast_travel_targets();
+                            let discovered_ft = rpg.discovered_fast_travel_targets(&esm);
                             let total_rows = q_count + 3 + discovered_ft.len();
                             if pb.data_selected >= total_rows && total_rows > 0 {
                                 pb.data_selected = total_rows - 1;
@@ -11474,22 +11455,22 @@ fn main() {
                                             ));
                                         }
                                     } else if let Some(ft) = discovered_ft.get(act_idx - 3) {
-                                        if !rpg.fast_travel_enabled {
-                                            toast_msg = Some((
-                                                lang.pick(
-                                                    "Fast travel is currently unavailable.",
-                                                    "当前无法快速旅行。",
-                                                )
-                                                .into(),
-                                                now + 2.4,
-                                            ));
-                                        } else {
-                                            pending_fast_travel = Some((
-                                                ft.cell_spec.to_string(),
-                                                ft.world_edid.to_string(),
-                                                ft.label.to_string(),
-                                            ));
-                                            close_overlay = true;
+                                        let enemies_nearby = runtimes.iter().any(|rt| {
+                                            rt.is_alive_active() && rt.hostile
+                                                && rt.pos.sub(player.foot_pos).length() < 1600.0
+                                        });
+                                        match validate_fast_travel_from_world(
+                                            &esm, &rpg, world_edid, ft.form_id, player.foot_pos,
+                                            scene.is_interior, enemies_nearby,
+                                        ) {
+                                            Ok(dest) => {
+                                                pending_world_fast_travel = Some(dest);
+                                                close_overlay = true;
+                                            }
+                                            Err(reason) => {
+                                                let msg = if lang.is_zh() { reason.message_zh() } else { reason.message_en() };
+                                                toast_msg = Some((msg.to_string(), now + 2.4));
+                                            }
                                         }
                                     }
                                 }
@@ -11705,6 +11686,10 @@ fn main() {
                             radiant,
                             runtimes,
                         );
+                        deferred_dir_out.merge(director.apply_radiant_events(
+                            &out.radiant_events, scene, &esm, &mut rpg, radiant, runtimes,
+                            player.foot_pos, hour,
+                        ));
                         let _ = simulate_scheduled_portal_transitions(
                             hour,
                             scene,
@@ -11735,7 +11720,7 @@ fn main() {
                                 args.max_tex,
                                 args.compact_tex,
                             );
-                            *runtimes = ActorRuntime::from_scene_actors(&scene.actors, &rpg);
+                            *runtimes = WorldStreamer::preserve_actor_runtimes(runtimes, scene, &rpg);
                             *radiant = RadiantAiState::new_with_portal_graph(
                                 scene,
                                 Some(portal_graph.clone()),
@@ -11904,11 +11889,13 @@ fn main() {
                             loot.qty = step_quantity(loot.qty, sel_cnt, 1);
                         }
                         if nav_take_all {
-                            let is_steal_cont = match loot.source {
+                            let theft_owner = match loot.source {
                                 LootSource::Container(idx) => {
-                                    is_container_stealing_with_rpg(&scene.containers[idx], scene, runtimes, &rpg)
+                                    let c = &scene.containers[idx];
+                                    resolve_effective_owner(c.form_id, c.owner_id, scene, &rpg)
+                                        .filter(|&id| is_theft_for_owner(Some(id), scene, runtimes))
                                 }
-                                LootSource::Actor(_) => false,
+                                LootSource::Actor(_) => None,
                             };
                             let cont_name = match loot.source {
                                 LootSource::Container(idx) => scene.containers[idx].name.clone(),
@@ -11945,8 +11932,9 @@ fn main() {
                             if let Some(sfx) = pickup_wav.as_deref() {
                                 audio.play_vfs_wav(&vfs, sfx, 0.7);
                             }
-                            if is_steal_cont && n > 0 {
+                            if theft_owner.is_some() && n > 0 {
                                 match commit_theft(
+                                    &esm, theft_owner,
                                     &cont_name,
                                     player.crouching,
                                     player.foot_pos,
@@ -11964,18 +11952,10 @@ fn main() {
                                         toast_msg = Some((msg, now + 2.4));
                                     }
                                     TheftOutcome::Witnessed {
-                                        witness_idx,
                                         witness_name,
                                         turned_hostile,
-                                        rep_banner,
-                                        bark_en,
-                                        bark_zh,
+                                        ..
                                     } => {
-                                        reputation_banner = Some((rep_banner, now + 4.8));
-                                        let bark = if lang.is_zh() { bark_zh } else { bark_en };
-                                        ambient_subtitle =
-                                            Some((witness_name.clone(), bark.to_string(), now + 3.8));
-                                        bark_speaker = Some((witness_idx, now + 3.6));
                                         let msg = if turned_hostile {
                                             if lang.is_zh() {
                                                 format!("盗窃被发现！{witness_name} 变得敌对！")
@@ -12002,11 +11982,13 @@ fn main() {
                             }
                             close_overlay = true;
                         } else if nav_accept {
-                            let is_steal_cont = match loot.source {
+                            let theft_owner = match loot.source {
                                 LootSource::Container(idx) => {
-                                    is_container_stealing_with_rpg(&scene.containers[idx], scene, runtimes, &rpg)
+                                    let c = &scene.containers[idx];
+                                    resolve_effective_owner(c.form_id, c.owner_id, scene, &rpg)
+                                        .filter(|&id| is_theft_for_owner(Some(id), scene, runtimes))
                                 }
-                                LootSource::Actor(_) => false,
+                                LootSource::Actor(_) => None,
                             };
                             let take_qty = loot.qty.max(1);
                             let (item_fid, taken_count, removed_row) = match loot.source {
@@ -12057,8 +12039,9 @@ fn main() {
                             if let Some(sfx) = pickup_wav.as_deref() {
                                 audio.play_vfs_wav(&vfs, sfx, 0.7);
                             }
-                            if is_steal_cont {
+                            if theft_owner.is_some() {
                                 match commit_theft(
+                                    &esm, theft_owner,
                                     &iname,
                                     player.crouching,
                                     player.foot_pos,
@@ -12076,18 +12059,10 @@ fn main() {
                                         toast_msg = Some((msg, now + 2.4));
                                     }
                                     TheftOutcome::Witnessed {
-                                        witness_idx,
                                         witness_name,
                                         turned_hostile,
-                                        rep_banner,
-                                        bark_en,
-                                        bark_zh,
+                                        ..
                                     } => {
-                                        reputation_banner = Some((rep_banner, now + 4.8));
-                                        let bark = if lang.is_zh() { bark_zh } else { bark_en };
-                                        ambient_subtitle =
-                                            Some((witness_name.clone(), bark.to_string(), now + 3.8));
-                                        bark_speaker = Some((witness_idx, now + 3.6));
                                         let msg = if turned_hostile {
                                             if lang.is_zh() {
                                                 format!("盗窃被发现！{witness_name} 变得敌对！")
@@ -12269,18 +12244,10 @@ fn main() {
                                     }
                                 }
                                 PickpocketOutcome::Caught {
-                                    target_idx,
                                     target_name,
                                     turned_hostile,
-                                    rep_banner,
-                                    bark_en,
-                                    bark_zh,
+                                    ..
                                 } => {
-                                    reputation_banner = Some((rep_banner, now + 4.8));
-                                    let bark = if lang.is_zh() { bark_zh } else { bark_en };
-                                    ambient_subtitle =
-                                        Some((target_name.clone(), bark.to_string(), now + 3.8));
-                                    bark_speaker = Some((target_idx, now + 3.6));
                                     let msg = if turned_hostile {
                                         if lang.is_zh() {
                                             format!("扒窃败露！{target_name} 发动了攻击！")
@@ -13237,7 +13204,7 @@ fn main() {
                             }
                             8 => {
                                 if let Some(ft) = FAST_TRAVEL_LOCATIONS.get(ch.teleport_idx) {
-                                    pending_fast_travel = Some((
+                                    pending_cheat_teleport = Some((
                                         ft.cell_spec.to_string(),
                                         ft.world_edid.to_string(),
                                         ft.label.to_string(),
@@ -13703,6 +13670,9 @@ fn main() {
                                         } else {
                                             ActorAiState::Idle
                                         };
+                                        openbryo_world::portal::record_companion_position(
+                                            scene, &esm, &mut rpg, aidx, rt,
+                                        );
                                     }
                                 }
                             }
@@ -14388,6 +14358,7 @@ fn main() {
             ) {
                 Ok((mut next_scene, next_streamer)) => {
                     rpg = loaded_rpg;
+                    rpg.set_game_hour(&esm, sd.hour);
                     let _ = reconcile_scene_actors(
                         &mut next_scene,
                         &esm,
@@ -14518,7 +14489,10 @@ fn main() {
 
         // If a locked door was just picked open, immediately step through it
         if let Some(didx) = pending_unlock_door {
-            if let Some(door) = scene.doors.get(didx).cloned() {
+            if let Some(door) = scene.doors.get(didx).filter(|d| {
+                rpg.effective_lock(d.form_id, d.lock).is_none() && rpg.is_ref_enabled(&esm, d.form_id)
+                    && !rpg.destroyed_refs.contains(&d.form_id)
+            }).cloned() {
                 if let Some(dest_target) = &door.dest_target {
                     let dest_lbl = if !door.dest_cell_name.is_empty() {
                         door.dest_cell_name.as_str()
@@ -14684,8 +14658,7 @@ fn main() {
                 Some(&rpg),
             ) {
                 Ok((mut next_scene, mut next_streamer)) => {
-                    hour = (hour + ft_dest.travel_hours).rem_euclid(24.0);
-                    rpg.advance_game_hours(ft_dest.travel_hours as f64);
+                    rpg.advance_world_clock(&esm, &mut hour, ft_dest.travel_hours);
                     let hc_ft = advance_hardcore_needs(
                         &esm,
                         &mut rpg,
@@ -14767,7 +14740,7 @@ fn main() {
                         ft_dest.pos,
                         ft_dest.yaw_deg,
                         0.0,
-                        false,
+                        true,
                         keep_walk,
                         &scene.collider,
                     );
@@ -14815,8 +14788,8 @@ fn main() {
             }
         }
 
-        // Execute Fast Travel from Pip-Boy DATA tab (with authentic Fallout loading screen!)
-        if let Some((dest_cell, dest_world, dest_label)) = pending_fast_travel {
+        // Trainer teleport only. Both Pip-Boy tabs use the validated marker destination above.
+        if let Some((dest_cell, dest_world, dest_label)) = pending_cheat_teleport {
             show_loading_art(
                 &window,
                 &mut renderer,
@@ -14844,12 +14817,13 @@ fn main() {
                         runtimes,
                         radiant,
                         &next_scene,
-                        next_scene.default_camera.pos,
+                        next_scene.default_camera.pos.sub(Vec3::new(0.0, 0.0, PLAYER_STAND_EYE)),
                         next_scene.default_camera.yaw_deg.to_radians(),
                         &esm,
                         &mut rpg,
                         &mut actor_templates,
                     );
+                    rpg.advance_world_clock(&esm, &mut hour, 1.0);
                     let _ = simulate_scheduled_portal_transitions(
                         hour,
                         &next_scene,
@@ -14871,8 +14845,6 @@ fn main() {
                     );
                     *scene = next_scene;
                     *world_streamer = next_streamer;
-                    hour = (hour + 1.0).rem_euclid(24.0);
-                    rpg.advance_game_hours(1.0);
                     let hc_ft = advance_hardcore_needs(&esm, &mut rpg, 1.0, false, false);
                     let hc_notes = if lang.is_zh() {
                         &hc_ft.notifications_zh
@@ -15014,6 +14986,7 @@ fn main() {
 
         // World gameplay update (only when no modal overlay is open)
         if matches!(overlay, AppOverlay::None) {
+            let mut interaction_events = DirectorTickOutput::default();
             if toggle_third_person {
                 *third_person = !*third_person;
                 toast_msg = Some((
@@ -15916,18 +15889,19 @@ fn main() {
                                 hit_point,
                                 toast,
                             } => {
-                                let _ = director.on_destruction_damage(
-                                    bottle_ref_id,
-                                    bottle_ref_id,
-                                    100.0,
-                                    scene,
-                                    &esm,
-                                    &mut rpg,
-                                    radiant,
-                                    runtimes,
-                                    player.foot_pos,
-                                    hour,
-                                );
+                                if let Some(base) = scene.target_bottles.iter()
+                                    .find(|b| b.form_id == bottle_ref_id)
+                                    .and_then(|b| b.scripted_base(&esm))
+                                {
+                                    interaction_events.merge(director.on_hit(
+                                        bottle_ref_id, base, PLAYER_REF_ID, rpg.equipped_weapon,
+                                        scene, &esm, &mut rpg, radiant, runtimes, player.foot_pos, hour,
+                                    ));
+                                    interaction_events.merge(director.on_destruction_damage(
+                                        bottle_ref_id, base, 100.0, scene, &esm, &mut rpg,
+                                        radiant, runtimes, player.foot_pos, hour,
+                                    ));
+                                }
                                 if !is_melee {
                                     live_tracers.push((
                                         muzzle_start,
@@ -16107,25 +16081,19 @@ fn main() {
                 }
             }
 
-            // Crosshair interaction (`[E]` / Gamepad `A`) — unified 1st/3rd-person ray origin & sticky grace
+            // Interaction requires a current hit. Only HUD prompts have sticky grace.
             let pre_cam = if *third_person && dialogue_cam.is_none() && !wakeup_active {
                 compute_third_person_camera(&player, &scene, *third_person_dist, aim_fov)
             } else {
                 camera_from_player(&player, &scene, aim_fov)
             };
-            let raw_pre_hit = if wakeup_active || player.is_seated || ctrl_flags.activate_disabled {
+            let mut pre_hit = if wakeup_active || player.is_seated || ctrl_flags.activate_disabled {
                 LookHit::None
             } else {
                 compute_look_hit_filtered(&pre_cam, &scene, &runtimes, &rpg.picked_up_refs, |rid| {
-                    rpg.is_ref_enabled(&esm, rid)
+                    !rpg.destroyed_refs.contains(&rid) && rpg.is_ref_enabled(&esm, rid)
                 })
             };
-            let pre_hit = if wakeup_active || player.is_seated || ctrl_flags.activate_disabled {
-                LookHit::None
-            } else {
-                sticky_look.fallback_if_valid(raw_pre_hit, &scene, &runtimes, &rpg.picked_up_refs)
-            };
-
             if player.is_seated
                 && !ctrl_flags.movement_disabled
                 && (interact_pressed || jump_pressed || toggle_crouch)
@@ -16143,6 +16111,17 @@ fn main() {
             }
 
             if interact_pressed && !wakeup_active {
+                if let Some((id, base)) = pre_hit.activation_target(scene, &esm) {
+                    let event = director.on_activate(id, base, PLAYER_REF_ID, scene, &esm,
+                        &mut rpg, radiant, runtimes, player.foot_pos, hour);
+                    if event.activation_consumed || !rpg.is_ref_enabled(&esm, id)
+                        || rpg.destroyed_refs.contains(&id) || event.player_teleport.is_some()
+                    {
+                        hint_dismissed_by_action = true;
+                        pre_hit = LookHit::None;
+                    }
+                    interaction_events.merge(event);
+                }
                 match pre_hit {
                     LookHit::Door(door_idx) => {
                         let door = scene.doors[door_idx].clone();
@@ -16554,6 +16533,7 @@ fn main() {
                         }
                         if is_steal {
                             match commit_theft(
+                                &esm, resolve_effective_owner(item.form_id, item.owner_id, scene, &rpg),
                                 &item_name,
                                 player.crouching,
                                 player.foot_pos,
@@ -16571,18 +16551,10 @@ fn main() {
                                     toast_msg = Some((msg, now + 2.4));
                                 }
                                 TheftOutcome::Witnessed {
-                                    witness_idx,
                                     witness_name,
                                     turned_hostile,
-                                    rep_banner,
-                                    bark_en,
-                                    bark_zh,
+                                    ..
                                 } => {
-                                    reputation_banner = Some((rep_banner, now + 4.8));
-                                    let bark = if lang.is_zh() { bark_zh } else { bark_en };
-                                    ambient_subtitle =
-                                        Some((witness_name.clone(), bark.to_string(), now + 3.8));
-                                    bark_speaker = Some((witness_idx, now + 3.6));
                                     let msg = if turned_hostile {
                                         if lang.is_zh() {
                                             format!("盗窃被发现！{witness_name} 变得敌对！")
@@ -16718,111 +16690,6 @@ fn main() {
                                 },
                                 now + 2.2,
                             ));
-                        } else if let Some(herb_edid) = act.forage_herb_alch_edid() {
-                            if let Some(alch) = esm.find_alch_by_edid(herb_edid) {
-                                rpg.add_item(&esm, alch.form_id, 1);
-                            }
-                            rpg.picked_up_refs.insert(act.form_id);
-                            if let Some(sfx) = pickup_wav.as_deref() {
-                                audio.play_vfs_wav(&vfs, sfx, 0.72);
-                            }
-                            toast_msg = Some((
-                                if lang.is_zh() {
-                                    format!("采集获得 {}", act.name)
-                                } else {
-                                    format!("Harvested {}", act.name)
-                                },
-                                now + 2.2,
-                            ));
-                        } else {
-                            // Always run real `FalloutNV.esm` `Begin OnActivate` bytecode FIRST
-                            // (e.g. `VCG01VigorTesterSCRIPT` -> `ShowLoveTesterMenuParams 40`,
-                            // Campfire `ShowRecipeMenu`, etc.)!
-                            let act_fid = act.form_id;
-                            let act_bid = act.base_id;
-                            let act_name = act.name.clone();
-                            let act_edid = act.edid.clone();
-                            let act_is_vigor = act.is_vigor_tester(&esm);
-                            let dir_act = director.on_activate(
-                                act_fid,
-                                act_bid,
-                                PLAYER_REF_ID,
-                                scene,
-                                &esm,
-                                &mut rpg,
-                                radiant,
-                                runtimes,
-                                player.foot_pos,
-                                hour,
-                            );
-                            for rb in dir_act.reputation_banners {
-                                reputation_banner = Some((rb, now + 4.5));
-                            }
-                            for sp in dir_act.speech_starts {
-                                dispatch_scene_speech(
-                                    sp,
-                                    &esm,
-                                    director,
-                                    packed.as_ref(),
-                                    &vfs,
-                                    &mut audio,
-                                    &mut ambient_subtitle,
-                                    now,
-                                );
-                            }
-                            let act_listener = make_audio_listener(player, hour);
-                            for sfx in &dir_act.sounds {
-                                play_sound_request(&mut audio, &vfs, &esm, sfx, act_listener);
-                            }
-                            if let Some(hook) = director.pop_chargen_hook() {
-                                if let Some(sfx) = ui_ok_wav.as_deref() {
-                                    audio.play_vfs_wav(&vfs, sfx, 0.72);
-                                }
-                                saved_capture_before_modal = mouse_captured;
-                                mouse_captured = false;
-                                window.set_relative_mouse(false);
-                                hint_dismissed_by_action = true;
-                                let mut cg = CharGenOverlayState::from_hook(hook, &rpg, lang);
-                                cg.populate_traits(&esm, &rpg, lang);
-                                overlay = AppOverlay::CharGen(cg);
-                            } else if director.pop_recipe_menu().is_some() {
-                                if let Some(sfx) = ui_ok_wav.as_deref() {
-                                    audio.play_vfs_wav(&vfs, sfx, 0.72);
-                                }
-                                saved_capture_before_modal = mouse_captured;
-                                mouse_captured = false;
-                                window.set_relative_mouse(false);
-                                hint_dismissed_by_action = true;
-                                let station = CraftStationKind::from_activator_edid(&act_edid);
-                                overlay = AppOverlay::Craft(CampfireCraftSession::from_esm(
-                                    &esm, &rpg, station,
-                                ));
-                            } else if act_is_vigor && dir_act.blocks_executed == 0 {
-                                if let Some(sfx) = ui_ok_wav.as_deref() {
-                                    audio.play_vfs_wav(&vfs, sfx, 0.72);
-                                }
-                                saved_capture_before_modal = mouse_captured;
-                                mouse_captured = false;
-                                window.set_relative_mouse(false);
-                                hint_dismissed_by_action = true;
-                                let mut cg = CharGenOverlayState::from_hook(
-                                    CharGenHookRequest::Special { points: 40 },
-                                    &rpg,
-                                    lang,
-                                );
-                                cg.populate_traits(&esm, &rpg, lang);
-                                overlay = AppOverlay::CharGen(cg);
-                            } else if let Some(m) = dir_act.toasts.last() {
-                                toast_msg = Some((m.clone(), now + 2.6));
-                            } else if dir_act.blocks_executed == 0 {
-                                toast_msg = Some((
-                                    match lang {
-                                        UiLang::En => format!("Activated {act_name}"),
-                                        UiLang::Zh => format!("已激活 {act_name}"),
-                                    },
-                                    now + 2.0,
-                                ));
-                            }
                         }
                     }
                     LookHit::Terminal(idx) => {
@@ -16859,23 +16726,10 @@ fn main() {
                         match furn.kind {
                             FurnitureKind::Chair | FurnitureKind::Bench => {
                                 let furn_fid = furn.form_id;
-                                let furn_bid = furn.base_id;
                                 let furn_name = furn.name.clone();
                                 crouch_toggled = false;
                                 player.sit_on(furn.pos, furn.rot_z, furn.aabb);
                                 rpg.player_furniture_ref_id = Some(furn_fid);
-                                let _ = director.on_activate(
-                                    furn_fid,
-                                    furn_bid,
-                                    PLAYER_REF_ID,
-                                    scene,
-                                    &esm,
-                                    &mut rpg,
-                                    radiant,
-                                    runtimes,
-                                    player.foot_pos,
-                                    hour,
-                                );
                                 if let Some(sfx) = ui_ok_wav.as_deref() {
                                     audio.play_vfs_wav(&vfs, sfx, 0.45);
                                 }
@@ -17162,8 +17016,9 @@ fn main() {
             // Route A Phase 3 + Stage 2: Step timed ActiveEffects, Hardcore Survival Needs,
             // Faction Disguise detection & Dynamic WeatherEngine (`WTHR`/`CLMT`)
             rpg.step_active_effects(dt, &esm);
-            let game_hours_dt = dt * (rpg.time_scale.max(0.1) * 30.0 / 3600.0);
-            rpg.advance_game_hours(game_hours_dt as f64);
+            let scale = time_scale_global.map(|id| rpg.get_global(&esm, id)).unwrap_or(30.0);
+            let game_hours_dt = dt * (rpg.time_scale * scale.max(0.0) / 3600.0);
+            rpg.advance_world_clock(&esm, &mut hour, game_hours_dt);
             if rpg.is_hardcore {
                 let hc_ev = advance_hardcore_needs(&esm, &mut rpg, game_hours_dt, false, false);
                 let hc_notes = if lang.is_zh() {
@@ -17215,7 +17070,7 @@ fn main() {
             weather_engine.step(dt);
 
             // Keep collider disabled-ref set aligned with script `Disable`/`Enable` & open swinging doors.
-            sync_collider_disabled_refs(scene, &rpg);
+            sync_collider_disabled_refs(scene, &esm, &rpg);
 
             let water_here = scene.water_at(player.foot_pos.x, player.foot_pos.y);
             player.set_water_surface(water_here.map(|w| (w.height, w.water_id)));
@@ -17511,6 +17366,7 @@ fn main() {
                     };
                     if let Ok((upd, Some(mut next_scene))) = stream_res {
                         if upd.shifted {
+                            prepare_streamed_scene(&mut next_scene, streamer, packed.as_ref(), &vfs, &esm, Some(&rpg));
                             let prev_label = scene.display_name.clone();
                             let _ = transfer_followers_through_portal(
                                 scene,
@@ -17733,6 +17589,7 @@ fn main() {
                 runtimes,
             );
             dir_out.merge(rad_dir_out);
+            dir_out.merge(interaction_events);
             // Milestone M12: `SetOpenState` drives the real in-cell swing doors.
             for &(door_ref, open) in &dir_out.open_state_changes {
                 if let Some(sd) = scene.swing_doors.iter_mut().find(|d| d.refr_form_id == door_ref) {
@@ -18315,14 +18172,14 @@ fn main() {
                     let mut cg = CharGenOverlayState::from_hook(hook, &rpg, lang);
                     cg.populate_traits(&esm, &rpg, lang);
                     overlay = AppOverlay::CharGen(cg);
-                } else if director.pop_recipe_menu().is_some() {
+                } else if let Some(category) = director.pop_recipe_menu() {
                     saved_capture_before_modal = mouse_captured;
                     mouse_captured = false;
                     window.set_relative_mouse(false);
                     overlay = AppOverlay::Craft(CampfireCraftSession::from_esm(
                         &esm,
                         &rpg,
-                        CraftStationKind::Campfire,
+                        CraftStationKind::from_menu(&esm, category),
                     ));
                 } else if (!blackout_hold || next_mesg_is_modal)
                     && !director.pending_mesg_queue.is_empty()
@@ -19043,7 +18900,11 @@ fn main() {
             for sd in &mut scene.swing_doors {
                 // Lightweight NPC auto-open
                 let is_unlocked = rpg.effective_lock(sd.refr_form_id, sd.lock).is_none();
-                if !sd.is_open && is_unlocked {
+                if !sd.is_open && is_unlocked && rpg.is_ref_enabled(&esm, sd.refr_form_id)
+                    && !rpg.destroyed_refs.contains(&sd.refr_form_id)
+                    && !rpg.disabled_path_links.contains(&sd.refr_form_id)
+                    && esm.resolve_object_script(sd.base_id).is_none()
+                {
                     let dcenter = sd.aabb.center();
                     let npc_near = runtimes.iter().any(|rt| {
                         rt.is_alive_active()
@@ -19073,7 +18934,11 @@ fn main() {
                         let next_prog = (sd.open_progress - step).max(target);
                         if prev_col_open
                             && next_prog <= 0.38
-                            && player_overlaps_door_xy(player.foot_pos, PLAYER_RADIUS, &sd.aabb)
+                            && (player_overlaps_door_xy(player.foot_pos, PLAYER_RADIUS, &sd.aabb)
+                                || scene.actors.iter().zip(runtimes.iter()).any(|(a, rt)| {
+                                    let (radius, _) = actor_capsule_dims(&a.local_aabb, rt.scale_override, a.is_creature);
+                                    rt.is_alive_active() && player_overlaps_door_xy(rt.pos, radius, &sd.aabb)
+                                }))
                         {
                             // Pause closing at 0.38 until the player clears the doorway.
                             sd.open_progress = 0.38;
@@ -19083,7 +18948,9 @@ fn main() {
                     }
                     let now_col_open = sd.open_progress > 0.35;
                     if now_col_open != prev_col_open {
-                        scene.collider.set_ref_disabled(sd.refr_form_id, now_col_open);
+                        let disabled = now_col_open || !rpg.is_ref_enabled(&esm, sd.refr_form_id)
+                            || rpg.destroyed_refs.contains(&sd.refr_form_id);
+                        scene.collider.set_ref_disabled(sd.refr_form_id, disabled);
                     }
                     if !sd.is_open && prev_prog > 0.06 && sd.open_progress <= 0.06 {
                         if let Some(sfx) = sd
@@ -19302,7 +19169,7 @@ fn main() {
                 LookHit::None
             } else {
                 compute_look_hit_filtered(&camera, scene, runtimes, &rpg.picked_up_refs, |rid| {
-                    rpg.is_ref_enabled(&esm, rid)
+                    !rpg.destroyed_refs.contains(&rid) && rpg.is_ref_enabled(&esm, rid)
                 })
             };
             let look_hit = if wakeup_active || player.is_seated || director.player_controls.activate_disabled {

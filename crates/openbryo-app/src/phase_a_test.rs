@@ -168,7 +168,7 @@ pub fn run_test_phase_a(
     };
     let lp_lo = LockpickSession::open_with_skill(LockpickTargetKind::Door(0), 1, "Door", lock50, 15);
     let lp_hi = LockpickSession::open_with_skill(LockpickTargetKind::Door(0), 1, "Door", lock50, 75);
-    if lp_hi.sweet_half_width <= lp_lo.sweet_half_width || required_lockpick_skill(50) != 25 {
+    if lp_hi.sweet_half_width <= lp_lo.sweet_half_width || required_lockpick_skill(50) != 50 {
         return Err("Lockpick skill did not scale sweet spot or tier".into());
     }
     println!(

@@ -1,7 +1,7 @@
 //! End-to-end verification suite for PR #14 (`--test-authentic-polish`):
 //! Verifies Doc Mitchell clinic bed wake-up POV, real data-driven Pip-Boy Local Map (`NAVM` +
-//! buildings + `XTEL` doors + NPCs), `XOWN` crimson-red Stealing (Hidden vs Witnessed + Goodsprings
-//! `REPU` infamy + repeat hostility + Doc clinic exception), `FURN` Chair Sitting & Bed Sleeping
+//! buildings + `XTEL` doors + NPCs), `XOWN` crimson-red Stealing (Hidden vs Witnessed,
+//! GMST karma and no implicit town reputation), `FURN` Chair Sitting & Bed Sleeping
 //! advancing time & shifting Radiant AI `PACK` schedules, interactive tabletop Radios, expressive
 //! NPC speaking motion, and pure-Rust `Obvid` intro video container roundtrip — on BOTH Raw `Data/`
 //! and Standalone `PackedData` v8!
@@ -243,7 +243,11 @@ pub fn run_test_authentic_polish(
         .get(&REPU_GOODSPRINGS_ID)
         .map(|&(_, inf)| inf)
         .unwrap_or(0.0);
+    let karma = |state: &RpgState| state.script_locals.get(&(0x14, 0xFF20)).copied().unwrap_or_default();
+    let start_karma = karma(&rpg);
+    let penalty = esm.gmst_float("fKarmaModStealing", 0.0);
     let hidden_out = commit_theft(
+        esm, owned_item.owner_id,
         &owned_item.name,
         true,
         owned_item.pos,
@@ -264,10 +268,11 @@ pub fn run_test_authentic_polish(
         return Err("Hidden theft must incur 0 Goodsprings infamy".into());
     }
 
-    // Case B: Stealing while Detected right next to Chet -> Witnessed + Goodsprings infamy += 4.0!
+    // Case B: the owner must see the theft.
     store_runtimes[chet_idx].pos = chet_saved_pos;
     let detected_pos = Vec3::new(chet_saved_pos.x + 90.0, chet_saved_pos.y - 40.0, chet_saved_pos.z);
     let wit_out1 = commit_theft(
+        esm, owned_item.owner_id,
         &owned_item.name,
         false,
         detected_pos,
@@ -302,14 +307,12 @@ pub fn run_test_authentic_polish(
         .get(&REPU_GOODSPRINGS_ID)
         .map(|&(_, inf)| inf)
         .unwrap_or(0.0);
-    if infamy_after_wit < infamy_0 + 3.9 {
-        return Err(format!(
-            "Expected Goodsprings infamy += 4.0 on witnessed theft, got {infamy_after_wit:.1}"
-        ));
+    if infamy_after_wit != infamy_0 || penalty >= 0.0 || karma(&rpg) != start_karma + penalty * 2.0 {
+        return Err("Theft should apply authored karma without unrelated REPU changes".into());
     }
 
-    // Second witnessed theft turns Chet hostile
     let wit_out2 = commit_theft(
+        esm, owned_cont.owner_id,
         &owned_cont.name,
         false,
         detected_pos,
@@ -318,15 +321,12 @@ pub fn run_test_authentic_polish(
         &mut store_runtimes,
         &mut rpg,
     );
-    if !matches!(wit_out2, TheftOutcome::Witnessed { turned_hostile: true, .. })
-        || !store_runtimes[chet_idx].hostile
+    if !matches!(wit_out2, TheftOutcome::Witnessed { turned_hostile: false, .. })
+        || store_runtimes[chet_idx].hostile || karma(&rpg) != start_karma + penalty * 3.0
     {
-        return Err("Repeated witnessed theft (>=2) should turn witness hostile".into());
+        return Err("A theft count alone must not provoke combat".into());
     }
-    println!(
-        "[PASS] XOWN Red-Text Stealing: GSGeneralStore '{}' + '{}' flagged | Hidden=0 infamy | Witnessed by Chet -> Goodsprings infamy={:.1}, repeat hostility=true",
-        owned_item.name, owned_cont.name, infamy_after_wit
-    );
+    println!("[PASS] XOWN hidden and witnessed theft, GMST karma, no fixed infamy or hostility");
 
     // -------------------------------------------------------------------------
     // 4. Bed Sleeping (12h) -> Full HP + Clock +12h + Radiant AI Schedule Shift

@@ -22,6 +22,81 @@ use crate::rpg::{ActorAiState, ActorRuntime, RpgState};
 use crate::scene::{Scene, SceneMarker};
 use crate::script::PLAYER_REF_ID;
 
+/// `PSDT` day filters apply to the day a shift *starts*, including overnight shifts.
+fn schedule_matches(pack: &PackageRecord, actor: u32, hour: f32, esm: &EsmIndex, rpg: &RpgState) -> bool {
+    let mut schedule = pack.schedule;
+    if let Some(&duration) =
+        rpg.pack_duration_overrides.get(&actor).or_else(|| rpg.pack_duration_overrides.get(&pack.form_id))
+    {
+        schedule.duration = duration.clamp(0, 24) as u8;
+    }
+    if !schedule.is_active_at_hour(hour) {
+        return false;
+    }
+    if schedule.day_of_week < 0 && schedule.month < 0 && schedule.date == 0 {
+        return true;
+    }
+    let mut date = rpg.game_date(esm);
+    if schedule.duration > 0 && hour.rem_euclid(24.0) < schedule.hour as f32 {
+        date = date.previous();
+    }
+    // Same Sunday-based epoch as GetDayOfWeek in the script VM.
+    let weekday = date.days_passed.rem_euclid(7) as i8;
+    let matches_day = match schedule.day_of_week {
+        -1 => true,
+        7 => (1..=5).contains(&weekday),
+        8 => matches!(weekday, 0 | 6),
+        9 => matches!(weekday, 1 | 3 | 5),
+        10 => matches!(weekday, 2 | 4),
+        d => d == weekday,
+    };
+    matches_day
+        && (schedule.month < 0 || schedule.month as i32 == date.month)
+        && (schedule.date == 0 || schedule.date as i32 == date.day)
+}
+
+pub(crate) fn script_package(rpg: &RpgState, actor: u32) -> Option<u32> {
+    rpg.script_locals.get(&(actor, 0xFF10)).map(|&id| id as u32).filter(|&id| id != 0)
+}
+
+/// Live actors and offscreen waits use the same ordered, inherited PKID stack.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn scheduled_package<'a>(
+    esm: &'a EsmIndex,
+    rpg: &RpgState,
+    hour: f32,
+    actor: u32,
+    base: u32,
+    race: Option<u32>,
+    creature: bool,
+    cell: Option<u32>,
+    override_id: Option<u32>,
+) -> Option<&'a PackageRecord> {
+    if let Some(pack) =
+        override_id.or_else(|| script_package(rpg, actor)).and_then(|id| esm.packages.get(&id))
+    {
+        return Some(pack);
+    }
+    let ids = esm.resolve_actor_packages(base, creature);
+    let mut context = None;
+    ids.iter().filter_map(|id| esm.packages.get(id)).find(|pack| {
+        if !schedule_matches(pack, actor, hour, esm, rpg) {
+            return false;
+        }
+        pack.conditions.is_empty()
+            || eval_conditions_with_esm(
+                &pack.conditions,
+                context.get_or_insert_with(|| {
+                    let mut ctx = rpg.build_condition_context_for_actor(esm, base, race, creature, cell);
+                    ctx.speaker_ref_id = actor;
+                    ctx.current_hour = Some(hour.rem_euclid(24.0));
+                    ctx
+                }),
+                esm,
+            )
+    })
+}
+
 /// Wrap an angle in radians to `[-PI, PI]`.
 #[inline]
 pub fn wrap_angle_rad(angle: f32) -> f32 {
@@ -472,7 +547,7 @@ impl RadiantAiState {
         esm: &EsmIndex,
         rpg: &RpgState,
         runtimes: &mut [ActorRuntime],
-    ) -> usize {
+    ) -> (usize, RadiantTickEvents) {
         let mut changed = 0usize;
         let prev_packs: Vec<Option<u32>> = self.actors.iter().map(|a| a.active_pack_id).collect();
         for st in &mut self.actors {
@@ -482,7 +557,7 @@ impl RadiantAiState {
             st.seated_furniture_ref_id = None;
             st.is_seated = false;
         }
-        let _ = self.step(
+        let events = self.step(
             0.05,
             game_hour,
             player_foot_pos,
@@ -498,7 +573,7 @@ impl RadiantAiState {
                 changed += 1;
             }
         }
-        changed
+        (changed, events)
     }
 
     /// Inspect an actor's current Radiant AI status (for HUD debug & E2E verification).
@@ -534,6 +609,15 @@ impl RadiantAiState {
 
         if self.actors.len() != scene.actors.len() {
             *self = Self::new(scene, esm);
+        }
+        if self.navmesh.disabled_path_links != rpg.disabled_path_links
+            || self.navmesh.disabled_navmeshes != rpg.disabled_navmeshes
+        {
+            self.navmesh.disabled_path_links.clone_from(&rpg.disabled_path_links);
+            self.navmesh.disabled_navmeshes.clone_from(&rpg.disabled_navmeshes);
+            for actor in &mut self.actors {
+                actor.clear_path();
+            }
         }
 
         if self.global_bark_cooldown > 0.0 {
@@ -604,8 +688,20 @@ impl RadiantAiState {
 
             let dist_to_player = horiz_dist(rt.pos, player_foot_pos);
 
-            // 1. Companion Follow (`rt.following_player`)
-            if rt.following_player {
+            // Waiting companions do not resume their ordinary sandbox or follow package.
+            let companion = rpg.companions.get(actor.form_id);
+            if rt.unconscious_timer > 0.0 || companion.is_some_and(|c| c.stance_wait || c.is_unconscious()) {
+                self.actors[i].clear_path();
+                rt.state = ActorAiState::Idle;
+                continue;
+            }
+            if companion.is_some() || rpg.script_locals.contains_key(&(actor.form_id, 0xFF17)) {
+                rt.following_player = rpg.follows_player(actor.form_id);
+            }
+            if rt.following_player && self.override_package(i).is_none()
+                && script_package(rpg, actor.form_id).is_none()
+            {
+                self.actors[i].active_pack_id = None;
                 self.actors[i].active_pack_type = PACK_TYPE_FOLLOW;
                 self.actors[i].active_pack_edid = "CompanionFollow".to_string();
                 self.actors[i].is_seated = false;
@@ -616,8 +712,8 @@ impl RadiantAiState {
                     i,
                     dt,
                     player_foot_pos,
-                    155.0,
-                    225.0,
+                    companion.map_or(155.0, |c| c.follow_distance_units()),
+                    companion.map_or(225.0, |c| c.follow_distance_units() + 70.0),
                     actor,
                     rt,
                     &scene.collider,
@@ -654,7 +750,7 @@ impl RadiantAiState {
                     )
                 };
 
-            if self.actors[i].active_pack_id != pack_id {
+            if self.actors[i].active_pack_id != pack_id || self.actors[i].active_pack_type != pack_type {
                 // Emit `POEA` (OnEnd) + `OnPackageEnd`/`OnPackageChange` for previous package
                 // and `POBA` (OnBegin) + `OnPackageStart` for new package!
                 if let Some(old_pid) = self.actors[i].active_pack_id {
@@ -716,7 +812,14 @@ impl RadiantAiState {
             //     first hop's `XTEL` door (`dist <= 65u`), exit the current scene, and emit
             //     `PortalTransitionEvent` so `WorldActorRegistry` persists the actor in the destination!
             if let Some(pack) = chosen_pack {
-                if let Some(hop) = self.resolve_cross_cell_first_hop(pack, scene, rt.pos, esm) {
+                if let Some(hop) = self.resolve_cross_cell_first_hop(pack, scene, rt.pos, esm, rpg) {
+                    if !self.navmesh.is_path_link_enabled(hop.door_ref_id)
+                        || !hop.available(scene, esm, rpg)
+                    {
+                        self.actors[i].clear_path();
+                        rt.state = ActorAiState::Idle;
+                        continue;
+                    }
                     let scene_door = scene.doors.iter().find(|d| d.form_id == hop.door_ref_id);
                     let door_goal = scene_door
                         .map(|d| d.pos)
@@ -739,7 +842,9 @@ impl RadiantAiState {
                         rt,
                         &scene.collider,
                     );
-                    if arrived || horiz_dist(rt.pos, door_goal) <= 65.0 {
+                    if (arrived || horiz_dist(rt.pos, door_goal) <= 65.0)
+                        && (rt.pos.z - door_goal.z).abs() <= 96.0
+                    {
                         self.actors[i].clear_path();
                         self.actors[i].is_seated = false;
                         self.actors[i].seated_furniture_ref_id = None;
@@ -937,22 +1042,29 @@ impl RadiantAiState {
                     }
                 }
                 PACK_TYPE_FOLLOW | PACK_TYPE_ACCOMPANY => {
-                    let follow_pos = self
-                        .resolve_ref_position(target_ref_id, &actor_positions, scene)
-                        .or_else(|| {
-                            // `PTDT` Object ID targets name a base form: follow the loaded actor of it.
-                            scene.actors.iter().enumerate().find_map(|(j, a)| {
-                                (target_ref_id.is_some_and(|t| t != 0 && a.base_id == t) && actor_positions[j].3)
-                                    .then_some(actor_positions[j].2)
-                            })
-                        })
-                        .unwrap_or(player_foot_pos);
+                    // An unloaded target is not the player. Only an explicit player
+                    // reference (or player base form) grants a player-follow package.
+                    let target = chosen_pack.and_then(|p| p.target);
+                    let follow_pos = target.and_then(|t| match (t.target_type, t.target_id) {
+                        (0, PLAYER_REF_ID) | (1, crate::polish::PLAYER_BASE_ID) => Some(player_foot_pos),
+                        (kind @ (0 | 1), id) if id != 0 => actor_positions.iter()
+                            .find(|&&(rid, bid, _, alive)| alive && rid != actor.form_id
+                                && if kind == 0 { rid == id } else { bid == id })
+                            .map(|t| t.2),
+                        _ => None,
+                    });
+                    let Some(follow_pos) = follow_pos else {
+                        self.actors[i].clear_path();
+                        rt.state = ActorAiState::Idle;
+                        continue;
+                    };
+                    let spacing = if target_dist > 0 { target_dist as f32 } else { 140.0 };
                     self.step_follow_target(
                         i,
                         dt,
                         follow_pos,
-                        140.0,
-                        230.0,
+                        spacing,
+                        spacing + 90.0,
                         actor,
                         rt,
                         &scene.collider,
@@ -1090,94 +1202,30 @@ impl RadiantAiState {
         scene.furniture.iter().any(|f| f.form_id == ref_id)
     }
 
-    fn select_active_package<'a>(
+    pub(crate) fn override_package(&self, index: usize) -> Option<u32> {
+        self.actors.get(index)?.override_pack_id
+    }
+
+    pub(crate) fn select_active_package<'a>(
         &self,
-        actor_idx: usize,
-        game_hour: f32,
+        index: usize,
+        hour: f32,
         actor: &ActorInstance,
         scene: &Scene,
         esm: &'a EsmIndex,
         rpg: &RpgState,
     ) -> Option<&'a PackageRecord> {
-        // Priority 1: Explicit script/quest override package (`AddScriptPackage`).
-        if let Some(ov_id) = self.actors[actor_idx].override_pack_id {
-            if let Some(pack) = esm.packages.get(&ov_id) {
-                return Some(pack);
-            }
-        }
-
-        let pkg_ids = esm.resolve_actor_packages(actor.base_id, actor.is_creature);
-        if pkg_ids.is_empty() {
-            return None;
-        }
-
-        let mut cond_ctx = rpg.build_condition_context_for_actor(
+        scheduled_package(
             esm,
+            rpg,
+            hour,
+            actor.form_id,
             actor.base_id,
             actor.race_id,
             actor.is_creature,
             scene.cell_form_id,
-        );
-        cond_ctx.speaker_ref_id = actor.form_id;
-
-        let mut fallback_out_of_scene: Option<&'a PackageRecord> = None;
-        let mut fallback_sleep: Option<&'a PackageRecord> = None;
-
-        for pid in pkg_ids {
-            let Some(pack) = esm.packages.get(&pid) else {
-                continue;
-            };
-            let mut sched = pack.schedule;
-            if let Some(&dur_override) = rpg.pack_duration_overrides.get(&pid) {
-                sched.duration = dur_override.clamp(0, 24) as u8;
-            }
-            if !sched.is_active_at_hour(game_hour) {
-                continue;
-            }
-
-            // Evaluate authentic `PACK` `CTDA` conditions (with full AND/OR chain semantics!).
-            if !eval_conditions_with_esm(&pack.conditions, &cond_ctx, esm) {
-                continue;
-            }
-
-            // Prefer packages whose `PLDT` reference exists in the current scene OR resolves cleanly
-            // to a reachable cross-cell destination via `CellPortalGraph`!
-            let target_in_scene = match pack.location.as_ref() {
-                None => true,
-                Some(loc) => match loc.loc_type {
-                    0 => {
-                        loc.loc_id == 0
-                            || self.marker_by_id.contains_key(&loc.loc_id)
-                            || scene.furniture.iter().any(|f| f.form_id == loc.loc_id)
-                            || scene.activators.iter().any(|a| a.form_id == loc.loc_id)
-                            || scene.doors.iter().any(|d| d.form_id == loc.loc_id)
-                            || scene.actors.iter().any(|a| a.form_id == loc.loc_id)
-                    }
-                    1 => scene.cell_form_id == Some(loc.loc_id),
-                    _ => true,
-                },
-            };
-
-            if target_in_scene {
-                return Some(pack);
-            }
-            if let Some(hop) = self.resolve_cross_cell_first_hop(pack, scene, actor.transform.translation, esm) {
-                if self.navmesh.is_path_link_enabled(hop.door_ref_id)
-                    && !rpg.disabled_path_links.contains(&hop.door_ref_id)
-                {
-                    return Some(pack);
-                }
-            }
-            if fallback_out_of_scene.is_none()
-                && !matches!(pack.package_type, PACK_TYPE_SLEEP | PACK_TYPE_TRAVEL)
-            {
-                fallback_out_of_scene = Some(pack);
-            } else if fallback_sleep.is_none() && pack.package_type == PACK_TYPE_SLEEP {
-                fallback_sleep = Some(pack);
-            }
-        }
-
-        fallback_out_of_scene.or(fallback_sleep)
+            self.override_package(index),
+        )
     }
 
     /// If `pack` targets a location in a DIFFERENT cell that is reachable through `self.portal_graph`,
@@ -1188,6 +1236,7 @@ impl RadiantAiState {
         scene: &Scene,
         actor_pos: Vec3,
         esm: &EsmIndex,
+        rpg: &RpgState,
     ) -> Option<PortalHop> {
         if !matches!(
             pack.package_type,
@@ -1198,17 +1247,30 @@ impl RadiantAiState {
                 | PACK_TYPE_FLEE_NOT_COMBAT
                 | PACK_TYPE_DIALOGUE
                 | PACK_TYPE_ESCORT
+                | PACK_TYPE_FOLLOW
+                | PACK_TYPE_ACCOMPANY
                 | PACK_TYPE_GUARD
         ) {
             return None;
         }
         let graph = self.portal_graph.as_ref()?;
         let cur_node = PortalNode::from_scene(scene, esm)?;
-        let dest = graph.resolve_package_destination(pack, esm)?;
-        if dest.node == cur_node {
+        let (node, pos) = if matches!(pack.package_type, PACK_TYPE_FOLLOW | PACK_TYPE_ACCOMPANY) {
+            // Follow the leader's current placement rather than the original ACHR home.
+            let target = pack.target.filter(|t| t.target_type == 0 && t.target_id != PLAYER_REF_ID)?;
+            let pl = rpg.world_actors.get(target.target_id)?;
+            if pl.is_dead || !rpg.is_ref_enabled(esm, target.target_id) {
+                return None;
+            }
+            (PortalNode::from_cell_id(esm, pl.cell_id)?, Some(Vec3::from_array(pl.pos)))
+        } else {
+            let dest = graph.resolve_package_destination(pack, esm)?;
+            (dest.node, dest.pos)
+        };
+        if node == cur_node {
             return None;
         }
-        let hops = graph.find_portal_path_nodes(cur_node, dest.node, Some(actor_pos), dest.pos)?;
+        let hops = graph.find_portal_path_nodes(cur_node, node, Some(actor_pos), pos)?;
         hops.into_iter().next()
     }
 
@@ -1351,7 +1413,7 @@ impl RadiantAiState {
             self.actors[actor_idx].patrol_cursor = 0;
             self.actors[actor_idx].patrol_seed_ref = seed_ref;
             self.actors[actor_idx].clear_path();
-            // Start patrolling immediately on first entry into Goodsprings!
+            // Allow a short orientation pause before starting the circuit.
             self.actors[actor_idx].pause_timer = 0.25;
         }
 
@@ -1716,15 +1778,12 @@ impl RadiantAiState {
         st.stuck_timer = 0.0;
         st.last_progress_pos = start;
 
-        let mut pts = if !self.navmesh.is_empty() {
-            self.navmesh.find_path(start, goal)
+        // A failed A* query on an existing mesh means disconnected or blocked.
+        st.path = if self.navmesh.is_empty() {
+            vec![goal]
         } else {
-            Vec::new()
+            self.navmesh.find_path(start, goal)
         };
-        if pts.is_empty() {
-            pts.push(goal);
-        }
-        st.path = pts;
         st.path_idx = 0;
     }
 
@@ -1761,30 +1820,24 @@ impl RadiantAiState {
         let ny = dy / d;
         let candidate = Vec3::new(rt.pos.x + nx * step_dist, rt.pos.y + ny * step_dist, rt.pos.z);
 
-        // If on a real NavMesh, follow the NavMesh geometry directly (with vertical snap);
-        // otherwise use horizontal capsule collision sliding so off-mesh NPCs don't clip walls.
+        // A NAVM triangle can run through a closed door. Always resolve the
+        // capsule against live collision before sampling the supporting surface.
         let (cap_r, cap_h) = actor_capsule_dims(&actor.local_aabb, rt.scale_override, actor.is_creature);
-        let (final_xy, nav_z) = if let Some((_, proj)) = self.navmesh.find_nearest_triangle(candidate)
-        {
-            if horiz_dist(candidate, proj) <= 44.0 && (proj.z - rt.pos.z).abs() <= 110.0 {
-                (Vec3::new(candidate.x, candidate.y, proj.z), Some(proj.z))
-            } else {
-                let slid = collider.resolve_capsule_horizontal(candidate, cap_r, cap_h, 28.0);
-                (slid, None)
-            }
-        } else {
-            let slid = collider.resolve_capsule_horizontal(candidate, cap_r, cap_h, 28.0);
-            (slid, None)
+        let final_xy = collider.resolve_capsule_horizontal(candidate, cap_r, cap_h, 28.0);
+        let floor = collider.ground_height_below(final_xy.x, final_xy.y, rt.pos.z + 28.0, 80.0)
+            .map(|(z, _)| z);
+        let nav_z = self.navmesh.find_nearest_triangle(final_xy).and_then(|(_, proj)| {
+            (horiz_dist(final_xy, proj) <= cap_r && (proj.z - rt.pos.z).abs() <= 32.0)
+                .then_some(proj.z)
+        });
+        let Some(gz) = floor.or(nav_z).or_else(|| {
+            (collider.triangle_count() == 0 && collider.terrain().cells().is_empty()
+                && self.navmesh.is_empty()).then_some(rt.pos.z)
+        }) else {
+            st.clear_path();
+            rt.state = ActorAiState::Idle;
+            return;
         };
-
-        let gz = nav_z
-            .or_else(|| {
-                collider
-                    .ground_height_below(final_xy.x, final_xy.y, rt.pos.z + 56.0, 220.0)
-                    .map(|(z, _)| z)
-            })
-            .or_else(|| collider.terrain().sample(final_xy.x, final_xy.y))
-            .unwrap_or(rt.pos.z);
 
         let moved = horiz_dist(rt.pos, final_xy);
         rt.pos = Vec3::new(final_xy.x, final_xy.y, gz);
