@@ -67,7 +67,7 @@ pub(crate) fn damage(
 }
 
 /// A saved id alone is not evidence that the reference is currently loaded.
-fn loaded_base(id: u32, scene: &Scene, esm: &EsmIndex, runtimes: &[ActorRuntime]) -> Option<u32> {
+pub(super) fn loaded_base(id: u32, scene: &Scene, esm: &EsmIndex, runtimes: &[ActorRuntime]) -> Option<u32> {
     scene
         .activators
         .iter()
