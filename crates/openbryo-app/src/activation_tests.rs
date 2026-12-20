@@ -123,3 +123,45 @@ fn authored_activation_prompt_survives_raw_and_packed_rays() {
     }
     println!("Original placement label {name:?} survived the packed round trip. The disabled placement was not selectable.");
 }
+
+#[test]
+#[ignore = "requires OPENBRYO_DATA with original or rebaked activation labels"]
+fn panel_load_script_blocks_the_real_ray_outside_the_battle() {
+    let (esm, scene, _) = fixture();
+    let packed = decode_scene(&encode_scene(&scene)).unwrap();
+    for current in [&scene, &packed] {
+        let mut state = RpgState::new_game(&esm);
+        let cam = camera_at_panel(current, &state, &esm);
+        let trigger = current
+            .triggers
+            .iter()
+            .find(|t| t.form_id == 0x15423c)
+            .unwrap();
+        let mut ai = RadiantAiState::new(current, &esm);
+        let mut actors = ActorRuntime::from_scene_actors_with_esm(&current.actors, &esm, &state);
+        let mut dir = ScriptDirector::new();
+        let entry = current
+            .doors
+            .iter()
+            .find(|d| d.form_id == 0x133881)
+            .unwrap()
+            .pos;
+        assert!(!trigger.contains_actor(entry));
+        dir.on_enter_cell(current, &esm, &mut state, &mut ai, &mut actors, entry, 12.);
+        assert!(state.destroyed_refs.contains(&PANEL));
+        assert!(!ray(current, &state, &esm, &cam));
+        dir.step(
+            1. / 30.,
+            12.,
+            trigger.pos,
+            current,
+            &esm,
+            &mut state,
+            &mut ai,
+            &mut actors,
+        );
+        assert!(state.destroyed_refs.contains(&PANEL));
+        assert!(!ray(current, &state, &esm, &cam));
+        assert!(dir.pop_pending_mesg().is_none());
+    }
+}

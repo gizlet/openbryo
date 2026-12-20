@@ -915,7 +915,7 @@ pub struct ScriptDirector {
     fired_onload: HashSet<u32>,
     /// Active non-actor PlayGroup selections and their elapsed game seconds.
     pub object_groups: HashMap<u32, (u16, f32)>,
-    /// XPRM references whose loaded model targets were initialized in this window.
+    /// XPRM references whose models or activation targets were initialized in this window.
     loaded_model_triggers: HashSet<u32>,
     /// Currently playing multi-NPC `Say`/`SayTo` line.
     pub current_scene_line: Option<ActiveSceneLine>,
@@ -2935,7 +2935,7 @@ impl ScriptDirector {
         player_pos: Vec3,
         hour: f32,
     ) -> DirectorTickOutput {
-        if esm.base_objects.get(&base_id).is_some_and(|b| &b.sig == b"ACTI")
+        if esm.base_objects.get(&base_id).is_some_and(|b| matches!(&b.sig, b"ACTI" | b"TACT"))
             && (!rpg.is_ref_enabled(esm, ref_id) || rpg.destroyed_refs.contains(&ref_id))
         {
             return DirectorTickOutput { activation_consumed: true, ..Default::default() };
@@ -3568,9 +3568,16 @@ impl ScriptDirector {
             if !rpg.is_ref_enabled(esm, tv.form_id) {
                 continue;
             }
-            if !self.object_groups.is_empty() && !self.loaded_model_triggers.contains(&tv.form_id) {
+            // Apply the trigger's authored device state before its first
+            // containment test, including at stream boundaries. A later
+            // OnTriggerEnter can legitimately make the device usable again.
+            let arriving = !self.trigger_inside.contains_key(&tv.form_id);
+            if (arriving || !self.object_groups.is_empty()) && !self.loaded_model_triggers.contains(&tv.form_id) {
                 if let Some(sc) = esm.scripts.get(&tv.script_id).filter(|sc| {
                     self.object_groups.keys().any(|&id| sc.selects_model_on_load(id))
+                        || (arriving && sc.gates_activation_on_load(|id| {
+                            scene.activators.iter().any(|a| a.form_id == id)
+                        }))
                 }) {
                     self.loaded_model_triggers.insert(tv.form_id);
                     let ctx = self.build_context(tv.form_id, tv.form_id, tv.base_id, tv.pos.to_array(),
@@ -7001,6 +7008,70 @@ mod tests {
             director.on_enter_cell(&dest, &esm, &mut rpg, &mut dest_ai, &mut [], Vec3::ZERO, 12.0);
             director.step(0.25, 12.0, Vec3::ZERO, &dest, &esm, &mut rpg, &mut dest_ai, &mut []);
             assert_eq!(selected(&rpg, &scene), 602);
+        }
+    }
+
+    #[test]
+    fn activation_gate_runs_before_entry_and_only_once_per_loaded_window() {
+        use crate::scene::ActivatorInstance;
+        use crate::script::{FN_SET_DESTROYED, FN_UNLOCK};
+        use openbryo_formats::esm::{BaseObject, SCRV_REF_TAG};
+        let (mut esm, mut scene) = empty_test_world();
+        let set = |flag| [vec![0x1c, 0, 1, 0], statement(FN_SET_DESTROYED, &[1, 0, b'n', flag, 0, 0, 0])].concat();
+        let init = event_block(BLOCK_ON_LOAD, &[], &set(1));
+        let enter = event_block(BLOCK_ON_TRIGGER_ENTER, &[], &set(0));
+        let action = event_block(BLOCK_ON_ACTIVATE, &[], &statement(FN_UNLOCK, &[0, 0]));
+        for (id, bytecode, target) in [
+            (21, [init.clone(), enter.clone()].concat(), 201),
+            (22, action, 201), (23, enter, 201), (24, init.clone(), SCRV_REF_TAG | 1), (25, init, 999),
+        ] {
+            esm.scripts.insert(id, ScriptRecord {
+                form_id: id, edid: String::new(), script_type: 0, ref_count: 1,
+                compiled_size: bytecode.len() as u32, var_count: 0, bytecode, vars: vec![], refs: vec![target],
+            });
+        }
+        for id in [23,24] { assert!(!esm.scripts[&id].gates_activation_on_load(|_| true)); }
+        esm.base_objects.insert(11, BaseObject {
+            form_id: 11, sig: *b"TACT", edid: String::new(), full_name: String::new(),
+            desc: String::new(), model: Some("button.nif".into()), alt_textures: vec![],
+            open_sound_id: None, close_sound_id: None, script_id: Some(22), furn_marker_flags: 0,
+        });
+        scene.activators.push(ActivatorInstance {
+            form_id: 201, base_id: 11, edid: String::new(), name: "Request entry".into(),
+            pos: Vec3::X, aabb: Aabb::EMPTY, is_radio: false, radio_starts_on: false,
+        });
+        for (id, sid) in [(101, 21), (102, 25)] {
+            scene.triggers.push(TriggerVolume {
+                form_id: id, base_id: 12, edid: String::new(), base_edid: String::new(),
+                script_id: sid, pos: Vec3::ZERO, rot: [0.; 3], half_extents: [1.; 3], prim_type: 1,
+            });
+        }
+        let outside = Vec3::new(90., 0., 0.);
+        for streamed in [false, true] {
+            let mut dir = ScriptDirector::new();
+            let mut ai = RadiantAiState::default();
+            let mut rpg = RpgState::default();
+            if !streamed {
+                dir.on_enter_cell(&scene, &esm, &mut rpg, &mut ai, &mut [], outside, 12.);
+            }
+            dir.step(0.01, 12., outside, &scene, &esm, &mut rpg, &mut ai, &mut []);
+            assert_eq!(rpg.destroyed_refs, HashSet::from([201]));
+            dir.on_activate(201, 11, PLAYER_REF_ID, &scene, &esm, &mut rpg, &mut ai, &mut [], outside, 12.);
+            assert!(!rpg.unlocked_refs.contains(&201));
+            for pos in [Vec3::ZERO, outside, outside] {
+                dir.step(0.01, 12., pos, &scene, &esm, &mut rpg, &mut ai, &mut []);
+                assert!(rpg.destroyed_refs.is_empty());
+            }
+            dir.on_activate(201, 11, PLAYER_REF_ID, &scene, &esm, &mut rpg, &mut ai, &mut [], outside, 12.);
+            assert!(rpg.unlocked_refs.remove(&201));
+            rpg.disabled_refs.insert(201);
+            dir.on_activate(201, 11, PLAYER_REF_ID, &scene, &esm, &mut rpg, &mut ai, &mut [], outside, 12.);
+            assert!(!rpg.unlocked_refs.contains(&201));
+            rpg.disabled_refs.remove(&201);
+            let (_, empty) = empty_test_world();
+            dir.step(0.01, 12., outside, &empty, &esm, &mut rpg, &mut ai, &mut []);
+            dir.step(0.01, 12., outside, &scene, &esm, &mut rpg, &mut ai, &mut []);
+            assert_eq!(rpg.destroyed_refs, HashSet::from([201]));
         }
     }
 

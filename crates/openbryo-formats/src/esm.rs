@@ -499,6 +499,14 @@ impl ScriptRecord {
         })
     }
 
+    /// An OnLoad block establishing activation state on a placed device.
+    /// Only a literal SCRO target is identifiable before the script executes.
+    pub fn gates_activation_on_load(&self, loaded: impl Fn(u32) -> bool) -> bool {
+        self.directed_commands().any(|(event, id, op, args)| {
+            event == Some(0x15) && op == 0x10CC && args.len() >= 2 && loaded(id)
+        })
+    }
+
     /// A script which both enables and selects a group on a persistent object
     /// needs that object's geometry even if its pivot is outside this tile.
     fn controls_model(&self, reference: u32) -> bool {
