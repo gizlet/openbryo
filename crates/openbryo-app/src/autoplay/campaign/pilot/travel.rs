@@ -23,8 +23,19 @@ const ECHO: u32 = 0x1132cb;
 const COVE: u32 = 0x12b3c7;
 const COVE_ROAD: &[(u32, f32, f32)] = &[
     (HIGHWAYMAN, 0., 0.),
-    (HIGHWAYMAN, 730., -1710.),
-    (SNYDER, -3120., -1070.),
+    // Leave the wreck on its northern side and stay east of the herd.
+    // The old southern turn crossed several clustered bighorner spawns.
+    (HIGHWAYMAN, 1216., 944.),
+    (HIGHWAYMAN, 1824., 976.),
+    (HIGHWAYMAN, 1984., 784.),
+    (HIGHWAYMAN, 2816., -1232.),
+    (SNYDER, 1072., 5040.),
+    (SNYDER, -432., 1968.),
+    (SNYDER, -464., 1552.),
+    (SNYDER, 400., -112.),
+    (SNYDER, 720., -3120.),
+    (SNYDER, 1104., -3504.),
+    (SNYDER, 1424., -5296.),
     (SNYDER, 2130., -5810.),
     (MINES, 1870., 4560.),
     // Stay above the cliff on the north side, then turn downhill at the
@@ -45,9 +56,12 @@ const COVE_ROAD: &[(u32, f32, f32)] = &[
 ];
 
 pub(super) fn canyon_bend(leg: usize) -> bool {
-    COVE_ROAD
-        .get(leg)
-        .is_some_and(|&(id, dx, _)| (id == MINES && dx > 1870.) || id == ECHO)
+    COVE_ROAD.get(leg).is_some_and(|&(id, dx, _)| match id {
+        HIGHWAYMAN => dx != 0.,
+        SNYDER | ECHO => true,
+        MINES => dx > 1870.,
+        _ => false,
+    })
 }
 
 fn cove_road(v: &View<'_>, leg: &mut usize) -> Result<Option<(u32, Goal)>, String> {
