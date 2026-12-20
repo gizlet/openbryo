@@ -2033,6 +2033,39 @@ mod tests {
     }
 
     #[test]
+    fn pocket_note_moves_once_only_on_success_and_stays_removed_on_reload() {
+        use crate::save::SaveData;
+        use openbryo_formats::esm::NoteRecord;
+
+        let mut esm = scheduled_store_esm();
+        let id = 0x8765;
+        esm.notes.insert(id, NoteRecord { form_id: id, ..Default::default() });
+        let mut npc = dummy_actor(51, 52, "Courier", Vec3::ZERO);
+        npc.loot_items.push((id, 1));
+        let scene = make_polish_scene("Shop", vec![npc]);
+        let hidden = StealthState::Hidden;
+        let rows = |s: &mut RpgState| build_pickpocket_rows(&esm, s, &scene.actors[0], PickpocketMode::Steal, hidden);
+        let mut rpg = RpgState::default();
+        let index = rows(&mut rpg).iter().position(|row| row.form_id == id).unwrap();
+        let attempt = |s: &mut RpgState, roll| {
+            let mut actors = ActorRuntime::from_scene_actors_with_esm(&scene.actors, &esm, s);
+            attempt_pickpocket_steal(0, index, hidden, Vec3::X, &esm, &scene, &mut actors, s, Some(roll))
+        };
+        let mut failed = rpg.clone();
+        assert!(matches!(attempt(&mut failed, 100), PickpocketOutcome::Caught { .. }));
+        assert!(!failed.has_note(&esm, id));
+        assert_eq!(rows(&mut failed)[index].count, 1);
+        assert!(matches!(attempt(&mut rpg, 1), PickpocketOutcome::SuccessSteal { item_id, count: 1, .. } if item_id == id));
+        let save = SaveData::from_runtime("Shop", "World", [0.; 3], 0., 0., true, 12., &rpg);
+        let mut rpg = SaveData::from_json(&save.to_json()).unwrap().into_rpg_state(&esm);
+        assert_eq!(rpg.item_count(id), 1);
+        assert!(rpg.has_note(&esm, id) && !rpg.notes.contains(&id));
+        assert!(!rows(&mut rpg).iter().any(|row| row.form_id == id));
+        assert!(rpg.remove_item(id, 1));
+        assert!(!rpg.has_note(&esm, id));
+    }
+
+    #[test]
     fn stage1_dynamic_ownership_and_pickpocket_steal_plant_caught() {
         use std::collections::HashMap;
         use openbryo_formats::esm::{AlchRecord, MiscRecord, WeaponRecord};

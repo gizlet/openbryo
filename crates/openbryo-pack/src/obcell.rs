@@ -3255,11 +3255,11 @@ fn read_stats(r: &mut BinReader<'_>) -> Result<SceneStats> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use openbryo_formats::math::{Aabb, Vec3};
 
-    fn fixture_scene() -> Scene {
+    pub(crate) fn fixture_scene() -> Scene {
         let mut collider = SpatialCollider::default();
         collider.add_triangle(
             Vec3::new(0.0, 0.0, 10.0),
