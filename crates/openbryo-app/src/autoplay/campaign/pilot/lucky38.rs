@@ -12,6 +12,9 @@ const CASINO_VICTOR: u32 = 0x0015_725f;
 const PENTHOUSE_VICTOR: u32 = 0x0015_7262;
 const PENTHOUSE_LANDING: u32 = 0x0011_6a55;
 const VICTOR_MENU: u32 = 0x0015_7263;
+const PENTHOUSE_DOOR: u32 = 0x0011_6a56;
+const CASINO_DOOR: u32 = 0x0011_6a5b;
+const DOOR_MENU: u32 = 0x0011_6a54;
 const CHIP: u32 = 0x0011_64fb;
 
 // Rank only replies already offered for this speaker. Some player topics
@@ -52,7 +55,12 @@ impl Demonstration {
         let objective =
             if !w.scene.is_interior && w.world_edid == "Lucky38World" && active(v, quest, 25) {
                 25
-            } else if w.scene.cell_form_id == Some(BASEMENT) && active(v, quest, 26) {
+            } else if w.scene.cell_form_id == Some(BASEMENT)
+                && (active(v, quest, 26)
+                    // The last INFO completes 26 on Begin and displays 27 on End.
+                    || (v.rpg.completed_objectives.contains(&(quest, 26))
+                        && !v.rpg.displayed_objectives.contains(&(quest, 27))))
+            {
                 26
             } else if w.scene.cell_form_id == Some(BASEMENT) && active(v, quest, 27) {
                 27
@@ -105,7 +113,8 @@ pub(super) enum Floor {
 
 fn house_destination(objective: i32, has_chip: bool) -> Option<Floor> {
     match objective {
-        5 => Some(Floor::Penthouse),
+        5 | 45 | 47 => Some(Floor::Penthouse),
+        40 | 42 => Some(Floor::Casino),
         10 | 20 if has_chip => Some(Floor::Penthouse),
         10 | 12 if !has_chip => Some(Floor::Casino),
         _ => None,
@@ -128,6 +137,19 @@ pub(super) fn elevator(v: &View<'_>, floor: Floor) -> Result<Option<(u32, Goal)>
         Floor::Casino if !w.scene.is_interior && w.world_edid == "Lucky38World" => PENTHOUSE_VICTOR,
         _ => return Ok(None),
     };
+    // The second House quest retires the operator and enables the door's
+    // own OnActivate script. Its menu has a different button order.
+    if v.stage("VDialogueLucky38Entrance") == 10 && !v.rpg.is_ref_enabled(v.esm, actor) {
+        let door = match floor {
+            Floor::Penthouse => CASINO_DOOR,
+            Floor::Casino => PENTHOUSE_DOOR,
+        };
+        let Some((goal @ (Goal::Door(_) | Goal::SwingDoor(_)), _)) = target(v, door, false, false)
+        else {
+            return Err(format!("Missing scripted elevator {door:08X}"));
+        };
+        return Ok(Some((door, goal)));
+    }
     let Some((goal @ Goal::Actor(index), _)) = target(v, actor, false, false) else {
         return Err(format!(
             "No available Lucky 38 elevator operator {actor:08X}"
@@ -173,15 +195,17 @@ pub(super) fn prompt(
     operator: u32,
     m: &crate::MessageBoxState,
 ) -> Result<Option<InputFrame>, String> {
-    let floor = match operator {
-        CASINO_VICTOR => Floor::Penthouse as usize,
-        PENTHOUSE_VICTOR => Floor::Casino as usize,
+    let (menu, floor) = match operator {
+        CASINO_VICTOR => (VICTOR_MENU, Floor::Penthouse as usize),
+        PENTHOUSE_VICTOR => (VICTOR_MENU, Floor::Casino as usize),
+        CASINO_DOOR => (DOOR_MENU, 1),
+        PENTHOUSE_DOOR => (DOOR_MENU, 4),
         _ => return Ok(None),
     };
     let record = v
         .esm
         .messages
-        .get(&VICTOR_MENU)
+        .get(&menu)
         .ok_or("Missing Lucky 38 floor menu")?;
     if record.cleaned_desc() != m.body {
         return Ok(None);
@@ -251,6 +275,10 @@ pub(super) fn check(esm: &crate::EsmIndex) {
     for actor in [CASINO_VICTOR, PENTHOUSE_VICTOR] {
         assert!(delay_slot(esm, actor).is_some());
     }
+    let door_menu = &esm.messages[&DOOR_MENU];
+    for i in [1, 4] {
+        assert!(!door_menu.buttons[i].trim().is_empty());
+    }
     let record = &esm.messages[&VICTOR_MENU];
     for floor in [Floor::Casino, Floor::Penthouse] {
         assert!(!record.buttons[floor as usize].trim().is_empty());
@@ -266,6 +294,8 @@ fn the_house_meeting_precedes_chip_recovery_and_return() {
     assert_eq!(house_destination(10, true), Some(Floor::Penthouse));
     assert_eq!(house_destination(20, true), Some(Floor::Penthouse));
     assert_eq!(house_destination(25, false), None);
+    assert_eq!(house_destination(40, true), Some(Floor::Casino));
+    assert_eq!(house_destination(45, false), Some(Floor::Penthouse));
 }
 
 #[test]

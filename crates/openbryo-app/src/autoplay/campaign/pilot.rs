@@ -242,7 +242,9 @@ impl Pilot {
                 return Ok(Some(InputFrame::press(CONTROLLER_BUTTON_B)));
             }
             AppOverlay::Dialogue(s) => return conversation(v, plan, id, s).map(Some),
-            AppOverlay::MessageBox(m) if v.esm.quests[&id].edid == "VMQHouse1" => {
+            AppOverlay::MessageBox(m)
+                if matches!(v.esm.quests[&id].edid.as_str(), "VMQHouse1" | "VMQHouse3") =>
+            {
                 if let Some((_, _, actor)) = self.goal {
                     return lucky38::prompt(v, actor, m);
                 }
