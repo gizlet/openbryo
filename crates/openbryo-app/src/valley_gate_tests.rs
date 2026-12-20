@@ -103,3 +103,97 @@ fn check_admission(key: &str, assigned: bool) {
     );
     assert_eq!(std::fs::read(file).unwrap(), before);
 }
+
+/// The approach crosses a real swinging gate. Exercise its prompt and physical
+/// clearance independently of the long walk to the valley.
+#[test]
+#[ignore = "requires OPENBRYO_DATA and OPENBRYO_VALLEY_SAVE before first entering Hidden Valley"]
+fn the_road_gate_opens_at_the_reticle_before_the_player_can_cross() {
+    const GATE: u32 = 0xaf86d;
+    let (file, original, save, pack, esm, vfs) = load_fixture("OPENBRYO_VALLEY_SAVE");
+    let mut state = save.into_rpg_state(&esm);
+    let (mut scene, _) = load_scene_and_streamer_filtered(
+        pack.as_ref(),
+        &vfs,
+        &esm,
+        "WastelandNV",
+        &CellTarget::Grid(-6, -3),
+        1,
+        &mut NifCache::new(),
+        Some(&state),
+    )
+    .unwrap();
+    let index = scene
+        .swing_doors
+        .iter()
+        .position(|g| g.refr_form_id == GATE)
+        .unwrap();
+    let gate = &scene.swing_doors[index];
+    assert!(!gate.is_open && state.is_ref_enabled(&esm, GATE));
+    assert!(state.effective_lock(GATE, gate.lock).is_none());
+    assert!(esm.resolve_object_script(gate.base_id).is_none());
+    let center = gate.aabb.center();
+    // The gate lies diagonally across the road. Sliding along the closed
+    // leaf can carry the player east of its center without ever crossing it.
+    let normal = Vec3::new(gate.rot_z.sin(), gate.rot_z.cos(), 0.);
+    let side = |pos: Vec3| pos.sub(center).dot(normal);
+    let mut player = PlayerController::spawn_grounded(
+        Vec3::new(center.x - 146., center.y, gate.pos.z),
+        90.,
+        0.,
+        true,
+        true,
+        &scene.collider,
+    );
+    let direction = center.sub(player.eye_pos());
+    player.pitch_deg = direction
+        .z
+        .atan2(direction.x.hypot(direction.y))
+        .to_degrees();
+    let actors = ActorRuntime::from_scene_actors_with_esm(&scene.actors, &esm, &state);
+    let hit = compute_look_hit_filtered(
+        &camera_from_player(&player, &scene, 70.),
+        &scene,
+        &actors,
+        &state.picked_up_refs,
+        |id| state.is_ref_enabled(&esm, id) && !state.destroyed_refs.contains(&id),
+    );
+    assert!(
+        matches!(hit, LookHit::SwingDoor(i) if i == index),
+        "{hit:?}"
+    );
+    assert!(side(player.foot_pos) < -100.);
+    assert_eq!(
+        hit.activation_target(&scene, &esm),
+        Some((GATE, gate.base_id))
+    );
+    let forward = MoveInput {
+        forward: 1.,
+        ..Default::default()
+    };
+    for _ in 0..45 {
+        player.step(1. / 30., forward, false, &scene.collider);
+    }
+    assert!(
+        side(player.foot_pos) < 0.,
+        "closed gate must block passage at {:?}",
+        player.foot_pos
+    );
+    scene.swing_doors[index].set_player_open(&mut state, true);
+    for _ in 0..90 {
+        advance_swing_doors(&mut scene, &esm, &state, &actors, player.foot_pos, 1. / 30.);
+        if scene.swing_doors[index].open_progress > 0.35 {
+            break;
+        }
+    }
+    assert!(scene.swing_doors[index].open_progress > 0.35);
+    for _ in 0..45 {
+        player.step(1. / 30., forward, false, &scene.collider);
+    }
+    assert!(
+        side(player.foot_pos) > 140.,
+        "player stopped at {:?}",
+        player.foot_pos
+    );
+    assert_eq!(std::fs::read(file).unwrap(), original);
+}
