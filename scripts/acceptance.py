@@ -351,6 +351,8 @@ def main() -> int:
                 require(marker in text, f'missing completion marker {marker}')
                 if suite == 'm7':
                     require('[PASS] Synthetic SCRV' in text, 'missing script and navigation checks')
+                if suite == 'script-director' and (not manifest.is_file() or fields['version'] >= 35):
+                    require('[PASS] Conditional QSDT results' in text, 'missing independent quest entry checks')
                 if suite == 'engine-b2':
                     require('companion+SaveData OK' in text, 'missing cross-world companion restoration')
                 if suite == 'm7b' and manifest.is_file():
@@ -358,6 +360,7 @@ def main() -> int:
                             'missing real packed actor lookups or streaming')
                 require('panicked at' not in text and '[FAIL' not in text, 'failure in component log')
                 return [line for line in text.splitlines() if marker in line or 'skipped' in line.lower()
+                        or '[SKIP]' in line or '[PASS] Conditional QSDT results' in line
                         or 'synthetic' in line.lower() or 'exact hits' in line]
             check(suite, ['--test-' + suite], verify_component)
     if args.group in ('frames', 'all'):

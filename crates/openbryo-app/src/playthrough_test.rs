@@ -206,6 +206,14 @@ fn check_real_esm_semantics(esm: &EsmIndex, packed: Option<&PackedDataset>) -> R
         }
     }
     for q in esm.quests.values() {
+        for c in &q.conditions {
+            tally(c);
+        }
+        for entry in q.stages.iter().flat_map(|s| &s.entries) {
+            for c in &entry.conditions {
+                tally(c);
+            }
+        }
         for obj in &q.objectives {
             for (_, conds) in &obj.target_conditions {
                 for c in conds {
@@ -218,10 +226,10 @@ fn check_real_esm_semantics(esm: &EsmIndex, packed: Option<&PackedDataset>) -> R
     let mut qsdt_fail = 0usize;
     for q in esm.quests.values() {
         for st in &q.stages {
-            if (st.flags & QUEST_STAGE_COMPLETE) != 0 {
+            if st.has_flag(QUEST_STAGE_COMPLETE) {
                 qsdt_complete += 1;
             }
-            if (st.flags & QUEST_STAGE_FAIL) != 0 {
+            if st.has_flag(QUEST_STAGE_FAIL) {
                 qsdt_fail += 1;
             }
         }
@@ -340,7 +348,7 @@ fn check_real_esm_semantics(esm: &EsmIndex, packed: Option<&PackedDataset>) -> R
         return Err("ScriptDirector::new() did not produce clean state".into());
     }
 
-    // Verify unknown-distance CTDA is NOT 200 units (does not falsely trigger < 500)
+    // Missing positions must stay unavailable for either comparison direction.
     let c_dist = Condition {
         operator: 4 << 5, // <
         comp_val: 500.0,
@@ -350,8 +358,24 @@ fn check_real_esm_semantics(esm: &EsmIndex, packed: Option<&PackedDataset>) -> R
         run_on: 0,
         reference: 0,
     };
-    if eval_condition_with_esm(&c_dist, &ConditionContext::default(), esm) != Some(false) {
-        return Err("CTDA GetDistance with unknown position falsely evaluated < 500".into());
+    for operator in [4 << 5, 3 << 5] {
+        let c = Condition { operator, ..c_dist };
+        let unknown = ConditionContext::default();
+        if eval_condition_with_esm(&c, &unknown, esm).is_some()
+            || openbryo_formats::esm::eval_conditions_with_esm(&[c], &unknown, esm)
+        {
+            return Err("CTDA GetDistance resolved an unknown position".into());
+        }
+        for (distance, below) in [(499.0, true), (500.0, false)] {
+            let measured = ConditionContext {
+                speaker_ref_id: 0x10_0001,
+                distance_to_player: Some(distance),
+                ..Default::default()
+            };
+            if eval_condition_with_esm(&c, &measured, esm) != Some(if operator == 4 << 5 { below } else { !below }) {
+                return Err(format!("CTDA GetDistance comparison failed at {distance}"));
+            }
+        }
     }
 
     println!(

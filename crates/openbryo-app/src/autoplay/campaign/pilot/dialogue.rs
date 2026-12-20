@@ -79,7 +79,7 @@ fn score(info: &DialogueInfo, view: &View<'_>, plan: &Plan, current: u32) -> Opt
             let failure = op == FN_FAIL_QUEST
                 || (op == FN_SET_STAGE
                     && q.stages.iter().any(|s| {
-                        Some(i32::from(s.index)) == number && s.flags & QUEST_STAGE_FAIL != 0
+                        Some(i32::from(s.index)) == number && s.has_flag(QUEST_STAGE_FAIL)
                     }));
             let on_path = plan.quests.contains(&id);
             if failure {

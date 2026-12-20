@@ -1152,42 +1152,34 @@ impl ScriptDirector {
     /// to its owning cell. The scripts run in a throwaway VM/`RpgState`, so nothing is mutated.
     pub fn new_game_start_location(esm: &EsmIndex) -> Option<NewGameStartLocation> {
         let quest = opening_quest(esm)?;
-        let stage0 = quest.stages.iter().find(|s| s.index == 0)?;
         let mut scratch = RpgState::new_game(esm);
-        let ctx = ScriptContext {
-            owner_id: quest.form_id,
-            self_ref_id: quest.form_id,
-            ..ScriptContext::default()
-        };
-        for rs in &stage0.result_scripts {
-            let rep = ScriptVm::execute_compiled(rs, esm, &mut scratch, &ctx);
-            for (actor_ref, dest_ref) in rep.moved_refs {
-                if actor_ref != PLAYER_REF_ID {
-                    continue;
-                }
-                let (Some(&owner), Some(&pos)) =
-                    (esm.door_owners.get(&dest_ref), esm.persistent_positions.get(&dest_ref))
-                else {
-                    continue;
-                };
-                let (_cid, cname, wedid) = describe_owner_at_pos(esm, owner, pos);
-                if cname.is_empty() {
-                    continue;
-                }
-                let cell_spec = if wedid.is_empty() {
-                    cname
-                } else {
-                    let gx = (pos[0] / crate::terrain::CELL_SIZE).floor() as i32;
-                    let gy = (pos[1] / crate::terrain::CELL_SIZE).floor() as i32;
-                    format!("{gx},{gy}")
-                };
-                return Some(NewGameStartLocation {
-                    cell_spec,
-                    world_edid: wedid,
-                    marker_ref: dest_ref,
-                    marker_pos: Vec3::from_array(pos),
-                });
+        let rep = crate::script::run_quest_stage(esm, &mut scratch, quest.form_id, 0);
+        for (actor_ref, dest_ref) in rep.moved_refs {
+            if actor_ref != PLAYER_REF_ID {
+                continue;
             }
+            let (Some(&owner), Some(&pos)) =
+                (esm.door_owners.get(&dest_ref), esm.persistent_positions.get(&dest_ref))
+            else {
+                continue;
+            };
+            let (_cid, cname, wedid) = describe_owner_at_pos(esm, owner, pos);
+            if cname.is_empty() {
+                continue;
+            }
+            let cell_spec = if wedid.is_empty() {
+                cname
+            } else {
+                let gx = (pos[0] / crate::terrain::CELL_SIZE).floor() as i32;
+                let gy = (pos[1] / crate::terrain::CELL_SIZE).floor() as i32;
+                format!("{gx},{gy}")
+            };
+            return Some(NewGameStartLocation {
+                cell_spec,
+                world_edid: wedid,
+                marker_ref: dest_ref,
+                marker_pos: Vec3::from_array(pos),
+            });
         }
         None
     }
@@ -1240,29 +1232,26 @@ impl ScriptDirector {
                     objective: String::new(),
                 });
             }
-            if let Some(st0) = vcg00.stages.iter().find(|s| s.index == 0) {
-                let scripts = st0.result_scripts.clone();
-                rpg.completed_stages.insert((qid, 0));
-                for rs in &scripts {
-                    let ctx = self.build_context(
-                        qid,
-                        qid,
-                        qid,
-                        player_pos.to_array(),
-                        player_pos,
-                        scene,
-                        runtimes,
-                        hour,
-                        0.0,
-                        None,
-                        None,
-                        None,
-                        PLAYER_REF_ID,
-                        None,
-                    );
-                    let rep = ScriptVm::execute_compiled(rs, esm, rpg, &ctx);
-                    self.apply_report(rep, scene, esm, rpg, radiant, runtimes, player_pos, hour, &mut out);
-                }
+            if vcg00.stages.iter().any(|s| s.index == 0) {
+                let ctx = self.build_context(
+                    qid,
+                    qid,
+                    qid,
+                    player_pos.to_array(),
+                    player_pos,
+                    scene,
+                    runtimes,
+                    hour,
+                    0.0,
+                    None,
+                    None,
+                    None,
+                    PLAYER_REF_ID,
+                    None,
+                );
+                let mut rep = crate::script::ScriptExecReport::default();
+                crate::script::apply_quest_stage(esm, rpg, &ctx, &mut rep, qid, 0);
+                self.apply_report(rep, scene, esm, rpg, radiant, runtimes, player_pos, hour, &mut out);
             }
         }
 
@@ -5307,6 +5296,7 @@ mod tests {
         esm.quests.insert(
             0x0030_0009,
             QuestRecord {
+                conditions: Vec::new(),
                 form_id: 0x0030_0009,
                 edid: "VCG00".into(),
                 full_name: String::new(),
@@ -5315,11 +5305,12 @@ mod tests {
                 script_id: None,
                 stages: vec![QuestStage {
                     index: 0,
-                    log_entry: String::new(),
-                    flags: 0,
-                    result_scripts: vec![openbryo_formats::esm::CompiledScript {
-                        bytecode: scda,
-                        refs: vec![PLAYER_REF_ID, MARKER],
+                    entries: vec![openbryo_formats::esm::QuestStageEntry {
+                        result_scripts: vec![openbryo_formats::esm::CompiledScript {
+                            bytecode: scda,
+                            refs: vec![PLAYER_REF_ID, MARKER],
+                        }],
+                        ..Default::default()
                     }],
                 }],
                 objectives: Vec::new(),
@@ -5400,6 +5391,7 @@ mod tests {
         esm.quests.insert(
             0x0020_0010,
             QuestRecord {
+                conditions: Vec::new(),
                 form_id: 0x0020_0010,
                 edid: "VCG01".into(),
                 full_name: "Opening Quest".into(),
@@ -5420,6 +5412,7 @@ mod tests {
         esm.quests.insert(
             0x0020_0009,
             QuestRecord {
+                conditions: Vec::new(),
                 form_id: 0x0020_0009,
                 edid: "VCG00".into(),
                 full_name: String::new(),
@@ -5428,11 +5421,12 @@ mod tests {
                 script_id: None,
                 stages: vec![QuestStage {
                     index: 0,
-                    log_entry: String::new(),
-                    flags: 0,
-                    result_scripts: vec![openbryo_formats::esm::CompiledScript {
-                        bytecode: stage0_scda,
-                        refs: vec![0x0020_0001],
+                    entries: vec![openbryo_formats::esm::QuestStageEntry {
+                        result_scripts: vec![openbryo_formats::esm::CompiledScript {
+                            bytecode: stage0_scda,
+                            refs: vec![0x0020_0001],
+                        }],
+                        ..Default::default()
                     }],
                 }],
                 objectives: Vec::new(),
@@ -5590,6 +5584,7 @@ mod tests {
         esm.quests.insert(
             qid,
             QuestRecord {
+                conditions: Vec::new(),
                 form_id: qid,
                 edid: "LifecycleQuest".into(),
                 full_name: "Lifecycle".into(),
@@ -6059,6 +6054,7 @@ mod tests {
         });
         scene.terminals.push(term);
         esm.quests.insert(401, QuestRecord {
+            conditions: Vec::new(),
             form_id: 401, edid: String::new(), full_name: String::new(), flags: 1, priority: 0,
             script_id: Some(301), stages: Vec::new(), objectives: Vec::new(),
         });

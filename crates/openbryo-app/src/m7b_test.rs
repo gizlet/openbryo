@@ -490,7 +490,7 @@ pub fn run_test_m7b(
             }
         }
         for st in &q.stages {
-            let _ = (st.index, st.flags, st.log_entry.len(), st.result_scripts.len());
+            let _ = (st.index, st.entries.len(), st.result_scripts().count());
         }
         for obj in &q.objectives {
             let _ = (obj.index, obj.text.len(), obj.target_refs.len(), obj.target_conditions.len());

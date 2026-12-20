@@ -20,6 +20,8 @@ use openbryo_world::script::{get_quest_var, PLAYER_REF_ID};
 
 use crate::load_scene_any;
 
+mod stages;
+
 pub fn run_test_script_director(
     packed: Option<&PackedDataset>,
     vfs: &Vfs,
@@ -65,7 +67,7 @@ pub fn run_test_script_director(
         .iter()
         .find(|s| s.index == 100)
         .ok_or("VMS16b stage 100 missing")?;
-    if st100.result_scripts.is_empty() || st100b.result_scripts.is_empty() {
+    if st100.result_scripts().next().is_none() || st100b.result_scripts().next().is_none() {
         return Err("VMS16 / VMS16b stage 100 missing compiled SCDA result script".into());
     }
 
@@ -516,6 +518,11 @@ pub fn run_test_script_director(
     );
 
     check_gate_access(esm)?;
+    if packed.is_none_or(|p| p.manifest().version >= 35) {
+        stages::check(esm)?;
+    } else {
+        println!("[SKIP] Conditional QSDT results require source data or pack v35+");
+    }
     println!("=== 6 SCRIPT DIRECTOR FIXTURES PASSED ({mode_tag})! ===");
     Ok(())
 }

@@ -3586,64 +3586,7 @@ fn exec_builtin_call(
                 args.first().map(|a| a.as_u32()),
                 args.get(1).map(|a| a.as_i32() as i16),
             ) {
-                let already_done = rpg.completed_stages.contains(&(qid, stage));
-                let q = ensure_quest_entry(esm, rpg, qid);
-                q.stage = stage;
-                let (stage_scripts, stage_flags, allow_repeat): (Vec<CompiledScript>, u8, bool) =
-                    if let Some(qrec) = esm.quests.get(&qid) {
-                        let repeat = (qrec.flags & 0x10) != 0;
-                        if let Some(st) = qrec.stages.iter().find(|s| s.index == stage) {
-                            if !st.log_entry.is_empty() {
-                                q.objective = st.log_entry.clone();
-                            }
-                            (st.result_scripts.clone(), st.flags, repeat)
-                        } else {
-                            (Vec::new(), 0, repeat)
-                        }
-                    } else {
-                        (Vec::new(), 0, false)
-                    };
-                let has_display_title = esm
-                    .quests
-                    .get(&qid)
-                    .map(|qr| !qr.full_name.trim().is_empty())
-                    .unwrap_or(false);
-                let title = q.title.clone();
-                if (stage_flags & openbryo_formats::esm::QUEST_STAGE_COMPLETE) != 0 {
-                    if !q.completed {
-                        q.completed = true;
-                        report.messages.push(format!("Quest Completed: {title}"));
-                    }
-                }
-                if (stage_flags & openbryo_formats::esm::QUEST_STAGE_FAIL) != 0 {
-                    rpg.stopped_quests.insert(qid);
-                    if rpg.failed_quests.insert(qid) {
-                        report.messages.push(format!("Quest Failed: {title}"));
-                    }
-                }
-                rpg.completed_stages.insert((qid, stage));
-                if !already_done || allow_repeat {
-                    if !already_done && has_display_title && stage > 0 {
-                        report.messages.push(format!("Quest Updated: {title}"));
-                    }
-                    // Execute authentic `QUST` stage result `SCDA` scripts!
-                    if !stage_scripts.is_empty() && ctx.stage_recursion_depth < 6 {
-                        let mut sub_ctx = ctx.clone();
-                        sub_ctx.owner_id = qid;
-                        sub_ctx.block_filter = None;
-                        sub_ctx.stage_recursion_depth = ctx.stage_recursion_depth + 1;
-                        if report.consumed_button_press {
-                            sub_ctx.last_button_pressed = None;
-                        }
-                        for rs in &stage_scripts {
-                            let sub_rep = ScriptVm::execute_compiled(rs, esm, rpg, &sub_ctx);
-                            if sub_rep.consumed_button_press {
-                                sub_ctx.last_button_pressed = None;
-                            }
-                            report.merge(sub_rep);
-                        }
-                    }
-                }
+                apply_quest_stage(esm, rpg, ctx, report, qid, stage);
             }
             0.0
         }
@@ -6209,7 +6152,7 @@ fn visit_scda(esm: &EsmIndex, mut visit: impl FnMut(&[u8])) {
     }
     for q in esm.quests.values() {
         for st in &q.stages {
-            for rs in &st.result_scripts {
+            for rs in st.result_scripts() {
                 visit(&rs.bytecode);
             }
         }
@@ -6388,6 +6331,75 @@ pub fn script_begin_blocks(script: &ScriptRecord) -> Vec<(u16, Option<u32>)> {
         }
     }
     out
+}
+
+/// SetStage reaches the index even for marker stages and entries whose
+/// conditions do not pass. Only selected rows supply journal text and effects.
+pub(crate) fn apply_quest_stage(
+    esm: &EsmIndex,
+    rpg: &mut RpgState,
+    ctx: &ScriptContext,
+    report: &mut ScriptExecReport,
+    qid: u32,
+    stage: i16,
+) {
+    use openbryo_formats::esm::{eval_conditions_with_esm, QUEST_STAGE_COMPLETE, QUEST_STAGE_FAIL};
+
+    let record = esm.quests.get(&qid);
+    let first = rpg.completed_stages.insert((qid, stage));
+    ensure_quest_entry(esm, rpg, qid).stage = stage;
+    if !first && !record.is_some_and(|q| q.flags & 0x10 != 0) {
+        return;
+    }
+    let entries = record
+        .and_then(|q| q.stages.iter().find(|s| s.index == stage))
+        .map(|s| s.entries.as_slice())
+        .unwrap_or_default();
+    // Freeze the decision before dispatch. The first script may change a
+    // variable used by a later row, or re-enter SetStage for this same index.
+    let conditions = entries.iter().any(|row| !row.conditions.is_empty()).then(|| {
+        let mut c = rpg.build_condition_context_for_actor(
+            esm, crate::polish::PLAYER_BASE_ID, None, false, ctx.current_cell_id,
+        );
+        c.current_hour = Some(ctx.current_hour);
+        c.current_worldspace_id = ctx.current_worldspace_id.or(c.current_worldspace_id);
+        c
+    });
+    let selected: Vec<_> = entries.iter().filter(|row| {
+        conditions.as_ref().is_none_or(|c| eval_conditions_with_esm(&row.conditions, c, esm))
+    }).collect();
+    let flags = selected.iter().fold(0, |flags, row| flags | row.flags);
+    let q = ensure_quest_entry(esm, rpg, qid);
+    if let Some(log) = selected.iter().rev().find(|row| !row.log_entry.is_empty()) {
+        q.objective.clone_from(&log.log_entry);
+    }
+    let title = q.title.clone();
+    if flags & QUEST_STAGE_FAIL != 0 {
+        rpg.stopped_quests.insert(qid);
+        if rpg.failed_quests.insert(qid) {
+            report.messages.push(format!("Quest Failed: {title}"));
+        }
+    } else if flags & QUEST_STAGE_COMPLETE != 0 && !q.completed {
+        q.completed = true;
+        report.messages.push(format!("Quest Completed: {title}"));
+    }
+    if first && stage > 0 && record.is_some_and(|q| !q.full_name.trim().is_empty()) {
+        report.messages.push(format!("Quest Updated: {title}"));
+    }
+    if ctx.stage_recursion_depth >= 6 || selected.iter().all(|row| row.result_scripts.is_empty()) {
+        return;
+    }
+    let mut sub_ctx = ctx.clone();
+    sub_ctx.owner_id = qid;
+    sub_ctx.block_filter = None;
+    sub_ctx.stage_recursion_depth += 1;
+    for script in selected.iter().flat_map(|row| &row.result_scripts) {
+        if report.consumed_button_press {
+            sub_ctx.last_button_pressed = None;
+        }
+        let result = ScriptVm::execute_compiled(script, esm, rpg, &sub_ctx);
+        report.merge(result);
+    }
 }
 
 fn ensure_quest_entry<'a>(esm: &EsmIndex, rpg: &'a mut RpgState, qid: u32) -> &'a mut QuestProgress {
@@ -7180,6 +7192,7 @@ mod tests {
         quests.insert(
             0x0010_4EAE,
             QuestRecord {
+                conditions: Vec::new(),
                 form_id: 0x0010_4EAE,
                 edid: "VMS16".into(),
                 full_name: "Ghost Town Gunfight".into(),
@@ -7227,6 +7240,73 @@ mod tests {
     }
 
     #[test]
+    fn quest_stage_filters_before_scripts_and_consumes_each_result_once() {
+        use openbryo_formats::esm::{Condition, QuestStageEntry, CTDA_GET_QUEST_VARIABLE};
+        let mut esm = empty_esm();
+        let id = 0x0123_4567;
+        let cond = |value| Condition {
+            operator: 0, comp_val: value, func_id: CTDA_GET_QUEST_VARIABLE,
+            param1: id, param2: 1, run_on: 0, reference: 0,
+        };
+        let message = |reference| CompiledScript {
+            bytecode: hex_bytes("5910 0500 0100 720100"), refs: vec![reference],
+        };
+        let button = |slot: u8| CompiledScript {
+            bytecode: hex_bytes(&format!("1500 0b00 73{slot:02x}00 0600 20581f100000")),
+            refs: Vec::new(),
+        };
+        let rows = vec![
+            QuestStageEntry {
+                result_scripts: vec![message(10), button(1)],
+                ..Default::default()
+            },
+            QuestStageEntry {
+                flags: 1, conditions: vec![cond(1.0)], log_entry: "pass".into(),
+                result_scripts: vec![message(11)],
+            },
+            QuestStageEntry {
+                flags: 2, conditions: vec![cond(2.0)], log_entry: "fail".into(),
+                result_scripts: vec![message(12)],
+            },
+            QuestStageEntry {
+                flags: 1, conditions: vec![cond(0.0)], log_entry: "zero".into(),
+                result_scripts: vec![message(13)],
+            },
+            QuestStageEntry {
+                result_scripts: vec![button(2), message(14)],
+                ..Default::default()
+            },
+        ];
+        esm.quests.insert(id, QuestRecord {
+            conditions: Vec::new(),
+            form_id: id, edid: "test".into(), full_name: String::new(), flags: 0,
+            priority: 0, script_id: None, objectives: Vec::new(),
+            stages: vec![QuestStage { index: 10, entries: rows }],
+        });
+        let ctx = ScriptContext { owner_id: id, self_ref_id: id, last_button_pressed: Some(2), ..Default::default() };
+        for (value, expected, complete, failed, log) in [
+            (Some(1.0), vec![10, 11, 14], true, false, "pass"),
+            (Some(2.0), vec![10, 12, 14], false, true, "fail"),
+            (Some(0.0), vec![10, 13, 14], true, false, "zero"),
+            (None, vec![10, 14], false, false, ""),
+        ] {
+            let mut rpg = RpgState::default();
+            if let Some(v) = value { rpg.script_locals.insert((id, 1), v); }
+            let mut report = ScriptExecReport::default();
+            apply_quest_stage(&esm, &mut rpg, &ctx, &mut report, id, 10);
+            assert_eq!(report.queued_messages.iter().map(|m| m.0).collect::<Vec<_>>(), expected);
+            assert!(report.consumed_button_press);
+            assert_eq!(rpg.script_locals[&(id, 1)], 2.0);
+            assert_eq!(rpg.script_locals[&(id, 2)], -1.0);
+            assert_eq!(rpg.quests[0].completed, complete);
+            assert_eq!(rpg.quests[0].objective, log);
+            assert_eq!(rpg.failed_quests.contains(&id), failed);
+            assert!(run_quest_stage(&esm, &mut rpg, id, 10).queued_messages.is_empty());
+            assert_eq!(rpg.quests[0].objective, log);
+        }
+    }
+
+    #[test]
     fn scda_vm_runs_setstage_result_scripts_reputation_packages_button_and_unknown_opcode() {
         let mut esm = empty_esm().with_reputations(HashMap::from([(
             0x0010_4C22,
@@ -7249,6 +7329,7 @@ mod tests {
         esm.quests.insert(
             0x0010_4EAE,
             QuestRecord {
+                conditions: Vec::new(),
                 form_id: 0x0010_4EAE,
                 edid: "VMS16".into(),
                 full_name: "Ghost Town Gunfight".into(),
@@ -7257,11 +7338,13 @@ mod tests {
                 script_id: None,
                 stages: vec![QuestStage {
                     index: 100,
-                    log_entry: "Defended Goodsprings!".into(),
-                    flags: 0,
-                    result_scripts: vec![CompiledScript {
-                        bytecode: stage100_scda,
-                        refs: vec![0x0010_4C22, 0x0010_4C68, 0x0016_ADDC],
+                    entries: vec![openbryo_formats::esm::QuestStageEntry {
+                        log_entry: "Defended Goodsprings!".into(),
+                        result_scripts: vec![CompiledScript {
+                            bytecode: stage100_scda,
+                            refs: vec![0x0010_4C22, 0x0010_4C68, 0x0016_ADDC],
+                        }],
+                        ..Default::default()
                     }],
                 }],
                 objectives: Vec::new(),
@@ -7317,6 +7400,7 @@ mod tests {
         esm.quests.insert(
             0x0010_4C1C,
             QuestRecord {
+                conditions: Vec::new(),
                 form_id: 0x0010_4C1C,
                 edid: "VCG01".into(),
                 full_name: "Ain't That a Kick in the Head".into(),
@@ -7503,6 +7587,7 @@ mod tests {
         esm.quests.insert(
             0x0010_5000,
             QuestRecord {
+                conditions: Vec::new(),
                 form_id: 0x0010_5000,
                 edid: "TestQuestP2".into(),
                 full_name: "Phase 2 Quest".into(),
