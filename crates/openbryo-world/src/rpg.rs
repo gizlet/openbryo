@@ -3297,6 +3297,9 @@ impl RpgState {
             speaker_is_female: false,
             speaker_voice_type_id: None,
             speaker_factions: Vec::new(),
+            actor_dispositions: self.actor_dispositions.clone(),
+            ref_ownership_overrides: self.ref_ownership_overrides.clone(),
+            vats_camera: None,
             target_ref_id: 0x0000_0014,
             target_base_id: 0x0000_0007,
             linked_ref_id: None,
@@ -5513,12 +5516,16 @@ impl ActorRuntime {
         self.update_aabb(actor);
     }
 
-    fn update_aabb(&mut self, actor: &ActorInstance) {
-        let rot = Mat3::from_refr_euler(
+    pub(crate) fn body_rotation(&self) -> Mat3 {
+        Mat3::from_refr_euler(
             self.death_pitch + self.pitch_rad + self.knocked_pitch,
             self.roll_rad + self.knocked_roll + self.death_roll,
             self.yaw_rad,
-        );
+        )
+    }
+
+    fn update_aabb(&mut self, actor: &ActorInstance) {
+        let rot = self.body_rotation();
         let xf = Transform {
             translation: self.pos,
             rotation: rot,
@@ -7496,6 +7503,126 @@ mod tests {
     use crate::gameplay::{weapon_vats_ap_cost, VatsSession};
     use crate::script::PLAYER_REF_ID;
     use openbryo_formats::esm::{BodyPartEntry, BptdRecord, GmstValue};
+
+    #[test]
+    fn ctda_samples_live_references_ownership_and_disposition() {
+        use crate::director::ScriptDirector;
+        use crate::radiant::RadiantAiState;
+        use openbryo_formats::esm::{eval_condition_with_esm, Condition};
+        use openbryo_formats::factions::PLAYER_FACTION_ID;
+
+        let mut base = ts::npc(101, &[ts::FAC_PG], 1, false, None);
+        base.stats.disposition_base = 41;
+        let mut esm = ts::esm_with(vec![base]);
+        let mut actor = ts::actor(201, Vec3::ZERO, None);
+        actor.base_id = 101;
+        actor.transform.scale = 0.75;
+        let mut scene = combat_scene(vec![actor]);
+        scene.cell_form_id = Some(400);
+        scene.cell_owner_id = Some(ts::FAC_TOWN);
+        scene.world_items.push(crate::scene::WorldItemInstance {
+            form_id: 301,
+            base_id: 302,
+            name: String::new(),
+            pos: Vec3::ZERO,
+            aabb: scene.actors[0].aabb,
+            batches: Vec::new(),
+            owner_id: None,
+        });
+        let mut rpg = RpgState::default();
+        rpg.ref_scales.insert(201, 2.0);
+        rpg.faction_runtime.modifier_overrides.insert((ts::FAC_PG, PLAYER_FACTION_ID), -12);
+        let radiant = RadiantAiState::new(&scene, &esm);
+        let mut actors = ActorRuntime::from_scene_actors(&scene.actors, &rpg);
+        actors[0].yaw_rad = std::f32::consts::FRAC_PI_2; // humanoid facing north
+        let dir = ScriptDirector::new();
+        let refresh = |rpg: &mut RpgState| {
+            dir.refresh_world_snapshot(&scene, &esm, rpg, &radiant, &actors, Vec3::X, false);
+        };
+        let query = |rpg: &RpgState, esm: &EsmIndex, func_id, param1, reference, comp_val| {
+            let mut ctx = rpg.build_condition_context(101, None, false, Some(400));
+            ctx.speaker_ref_id = 201;
+            let c = Condition {
+                operator: 0,
+                func_id,
+                param1,
+                param2: 0,
+                comp_val,
+                run_on: if reference == 0 { 0 } else { 2 },
+                reference,
+            };
+            eval_condition_with_esm(&c, &ctx, esm)
+        };
+        for (id, arg, reference) in [(24, 0, 0), (99, PLAYER_REF_ID, 0), (278, 7, 301), (415, 0, 0)] {
+            assert_eq!(query(&rpg, &esm, id, arg, reference, 0.0), None);
+        }
+        refresh(&mut rpg);
+        assert_eq!(query(&rpg, &esm, 24, 0, 0, 1.5), Some(true));
+        assert_eq!(query(&rpg, &esm, 99, PLAYER_REF_ID, 0, 90.0), Some(true));
+        assert_eq!(query(&rpg, &esm, 99, 201, 0, 0.0), None);
+        assert_eq!(query(&rpg, &esm, 415, 0, 0, 1.0), Some(true));
+        assert_eq!(query(&rpg, &esm, 415, 301, 0, 1.0), Some(true));
+        assert_eq!(query(&rpg, &esm, 415, 302, 0, 0.0), None);
+        assert_eq!(query(&rpg, &esm, 278, ts::FAC_TOWN, 301, 1.0), Some(true));
+        rpg.cell_ownership_overrides.insert(400, Some(PLAYER_REF_ID));
+        refresh(&mut rpg);
+        assert_eq!(query(&rpg, &esm, 278, 7, 301, 1.0), Some(true));
+        rpg.ref_ownership_overrides.insert(301, None);
+        assert_eq!(query(&rpg, &esm, 278, 7, 301, 0.0), Some(true));
+        assert_eq!(query(&rpg, &esm, 278, 7, 302, 0.0), None);
+        assert_eq!(query(&rpg, &esm, 76, 0, 0, 29.0), Some(true));
+        esm.npcs.get_mut(&101).unwrap().stats.parsed = false;
+        assert_eq!(query(&rpg, &esm, 76, 0, 0, 29.0), None);
+        rpg.actor_dispositions.insert(201, 77);
+        assert_eq!(query(&rpg, &esm, 76, PLAYER_REF_ID, 0, 77.0), Some(true));
+        assert_eq!(query(&rpg, &esm, 76, 303, 0, 77.0), None);
+    }
+
+    #[test]
+    fn ctda_knockdown_uses_the_transformed_body_axes() {
+        use crate::director::ScriptDirector;
+        use crate::radiant::RadiantAiState;
+        use openbryo_formats::esm::{eval_condition, Condition};
+        let esm = ts::esm_with(Vec::new());
+        let mut creature = ts::actor(202, Vec3::Y, None);
+        creature.is_creature = true;
+        let scene = combat_scene(vec![ts::actor(201, Vec3::ZERO, None), creature]);
+        let mut rpg = RpgState::default();
+        let radiant = RadiantAiState::new(&scene, &esm);
+        let mut actors = ActorRuntime::from_scene_actors(&scene.actors, &rpg);
+        let dir = ScriptDirector::new();
+        let sample = |rpg: &mut RpgState, actors: &[ActorRuntime]| {
+            dir.refresh_world_snapshot(&scene, &esm, rpg, &radiant, actors, Vec3::ZERO, false);
+            rpg.build_condition_context(201, None, false, None)
+        };
+        let check = |ctx: &ConditionContext, id, func_id, expected| {
+            let c = Condition {
+                operator: 0, func_id, param1: 0, param2: 0, comp_val: 1.0, run_on: 2, reference: id,
+            };
+            assert_eq!(eval_condition(&c, ctx), expected);
+        };
+        let ctx = sample(&mut rpg, &actors);
+        check(&ctx, 201, 106, None);
+        check(&ctx, 202, 285, None);
+        for rt in &mut actors {
+            rt.knocked_timer = 1.0;
+            rt.knocked_roll = -0.9;
+            rt.knocked_pitch = 0.6;
+            rt.yaw_rad = 0.0;
+        }
+        let ctx = sample(&mut rpg, &actors);
+        // Humanoid local forward/left = -X/-Y, creature = +Y/-X.
+        check(&ctx, 201, 106, Some(true));
+        check(&ctx, 201, 285, Some(true));
+        check(&ctx, 202, 106, Some(false));
+        check(&ctx, 202, 285, Some(true));
+        actors[0].yaw_rad = std::f32::consts::PI;
+        actors[1].knocked_roll = f32::NAN;
+        let ctx = sample(&mut rpg, &actors);
+        check(&ctx, 201, 106, Some(false));
+        check(&ctx, 201, 285, Some(false));
+        check(&ctx, 202, 285, None);
+    }
 
     fn test_weapon() -> (EsmIndex, RpgState) {
         let esm = ts::esm_with(vec![]);

@@ -12513,12 +12513,14 @@ fn main() {
                                     } else {
                                         KillCamKind::VatsLethal
                                     };
-                                    if kill_cam.try_trigger(
+                                    if kill_cam.try_trigger_vats(
                                         &esm,
                                         kind,
                                         player.eye_pos(),
                                         hit_pt,
                                         decal_seed,
+                                        &scene.collider,
+                                        &rpg,
                                     ) {
                                         kill_cam_target_idx = Some(shot.actor_idx);
                                     }
