@@ -7,13 +7,18 @@ const CITY: u32 = travel::BOULDER[2];
 const DELTA: u32 = 0x0011_24b4;
 const DAM: u32 = 0x0013_5e5f;
 const DECK: u32 = 0x0013_155f;
-const RETURN_ROAD: u32 = 0x000f_3775;
+const CAMP: u32 = 0x000f_3775;
+const HQ: u32 = 0x0010_43da;
+const GAS: u32 = 0x0015_5a59;
+const CHANCE: u32 = 0x0015_e8b0;
+const RANCH: u32 = 0x000c_df54;
+const CANYON: u32 = 0x000c_df53;
 const KHANS: u32 = 0x0013_d90d;
 const REGIS: u32 = 0x0014_0e73;
 
 // Offsets from the map markers for Boulder City, Ranger Station Delta
 // and Hoover Dam. Steer along the road, including on the narrow bridge.
-const BENDS: &[(u32, f32, f32)] = &[
+const DAM_ROAD: &[(u32, f32, f32)] = &[
     (CITY, 3166., -815.),
     (CITY, 4670., -1199.),
     (CITY, 6014., -2639.),
@@ -32,8 +37,56 @@ const BENDS: &[(u32, f32, f32)] = &[
     (DAM, -9400., -5008.),
 ];
 
+// Follow the streets below Sunset Sarsaparilla and north of the Fiends.
+// Enter the canyon from the south, then take the path beside the tents.
+const WEST_ROAD: &[(u32, f32, f32)] = &[
+    (CAMP, -3720., 136.),
+    (CAMP, -4264., 552.),
+    (CAMP, -4712., 1608.),
+    (CAMP, -5224., 2152.),
+    (CAMP, -7944., 2664.),
+    (CAMP, -8776., 3848.),
+    (HQ, 7722., -4735.),
+    (HQ, 6698., -4895.),
+    (HQ, 5642., -5215.),
+    (HQ, 2858., -4607.),
+    (HQ, 1610., -4287.),
+    (HQ, 1578., -4287.),
+    (HQ, 1450., -4223.),
+    (HQ, 1418., -4159.),
+    (HQ, -374., -4383.),
+    (HQ, -2646., -4415.),
+    (HQ, -3446., -4575.),
+    (HQ, -3862., -4895.),
+    (HQ, -4310., -5055.),
+    (GAS, 880., 6368.),
+    (CHANCE, 4320., 3200.),
+    (CHANCE, 2976., -448.),
+    (CHANCE, 352., -4608.),
+    (CHANCE, 288., -7360.),
+    (CHANCE, -5152., -10048.),
+    (RANCH, 6520., 6964.),
+    (RANCH, 5560., 8564.),
+    (RANCH, 4664., 9524.),
+    (CANYON, 6390., -5075.),
+    (CANYON, 3190., -1427.),
+    (CANYON, 1270., -567.),
+    (CANYON, 1206., 429.),
+    (CANYON, 1782., 813.),
+    (CANYON, 2806., 1261.),
+    (CANYON, 3190., 1453.),
+    (CANYON, 3190., 2413.),
+    (CANYON, 2870., 2733.),
+    (CANYON, 2230., 3501.),
+    (CANYON, 2230., 3885.),
+];
+
 pub(super) fn on_road(q: &QuestRecord, id: u32) -> bool {
-    q.edid == "VMQ05" && matches!(id, CITY | DELTA | DAM)
+    q.edid == "VMQ05"
+        && matches!(
+            id,
+            CITY | DELTA | DAM | CAMP | HQ | GAS | CHANCE | RANCH | CANYON
+        )
 }
 
 fn landmark(esm: &crate::EsmIndex, id: u32) -> Result<Vec3, String> {
@@ -45,7 +98,8 @@ fn landmark(esm: &crate::EsmIndex, id: u32) -> Result<Vec3, String> {
 
 #[derive(Default)]
 pub(super) struct Road {
-    bend: Option<usize>,
+    dam: Option<usize>,
+    west: Option<usize>,
 }
 
 impl Road {
@@ -63,7 +117,8 @@ impl Road {
         }
         let eligible = v.rpg.eligible_quest_targets(v.esm, o, w.scene.cell_form_id);
         let approach = |id| target(v, id, false, false).map(|(g, _)| (id, g));
-        if o.index == 20 && eligible.contains(&KHANS) {
+        let westbound = o.index == 20 && eligible.contains(&KHANS);
+        if westbound {
             // Retrace the elevator and observation deck from the upstairs
             // offices before heading west to ask the second-in-command.
             for id in [0x0013_3175, 0x0013_0de1, 0x0013_151a] {
@@ -71,33 +126,36 @@ impl Road {
                     return Ok(approach(id));
                 }
             }
-            return Ok(approach(REGIS));
         }
-        if o.index != 10
-            || w.scene.is_interior
-            || w.world_edid != "WastelandNV"
-            || !eligible.contains(&DECK)
-        {
+        if w.scene.is_interior || w.world_edid != "WastelandNV" {
+            return Ok(if westbound { approach(REGIS) } else { None });
+        }
+        let (route, state, start, label) = if westbound {
+            (WEST_ROAD, &mut self.west, CAMP, "Red Rock")
+        } else if o.index == 10 && eligible.contains(&DECK) {
+            (DAM_ROAD, &mut self.dam, CITY, "dam")
+        } else {
             return Ok(None);
-        }
+        };
         let foot = w.player.foot_pos;
-        if self.bend.is_none() && dist(foot, landmark(v.esm, CITY)?) > 2200. {
-            return Ok(None);
+        let next = || if westbound { approach(REGIS) } else { None };
+        if state.is_none() && dist(foot, landmark(v.esm, start)?) > 2200. {
+            return Ok(next());
         }
-        let leg = self.bend.get_or_insert(0);
-        while let Some(&(id, dx, dy)) = BENDS.get(*leg) {
+        let leg = state.get_or_insert(0);
+        while let Some(&(id, dx, dy)) = route.get(*leg) {
             let anchor = landmark(v.esm, id)?;
             let target = Vec3::new(anchor.x + dx, anchor.y + dy, foot.z);
             if dist(foot, target) > 30. {
                 return Ok(Some((id, Goal::Reach(target))));
             }
             println!(
-                "[route] dam approach leg={} marker={id:08X} foot={foot:?}",
+                "[route] {label} approach leg={} marker={id:08X} foot={foot:?}",
                 *leg
             );
             *leg += 1;
         }
-        Ok(None)
+        Ok(next())
     }
 }
 
@@ -108,7 +166,7 @@ pub(super) fn return_marker(v: &View<'_>, id: u32, goal: Goal) -> Option<u32> {
     }
     match (id, goal) {
         (DECK, Goal::Reach(pos)) if dist(w.player.foot_pos, pos) > 22000. => Some(CITY),
-        (REGIS, Goal::Reach(_)) if w.player.foot_pos.x > 0. => Some(RETURN_ROAD),
+        (REGIS, Goal::Reach(_)) if w.player.foot_pos.x > 0. => Some(CAMP),
         _ => None,
     }
 }
@@ -126,7 +184,7 @@ pub(super) fn priority(topic: &str) -> u8 {
 
 #[cfg(test)]
 pub(super) fn check(esm: &crate::EsmIndex) {
-    for id in [CITY, DELTA, DAM, RETURN_ROAD] {
+    for &(id, _, _) in DAM_ROAD.iter().chain(WEST_ROAD) {
         landmark(esm, id).unwrap();
     }
     let story = esm.find_quest_by_edid("VMQ05").unwrap();
