@@ -2788,30 +2788,8 @@ impl RpgState {
             }
         };
 
-        let Some(qid) = self.effective_tracked_quest_id(esm) else {
-            return make("", "", None, WaypointTargetKind::None);
-        };
         let (quest_title, label) = self.active_quest_objective_text(esm);
-
-        let Some(qrec) = esm.quests.get(&qid) else {
-            return make(&quest_title, &label, None, WaypointTargetKind::None);
-        };
-
-        let active_obj = qrec
-            .objectives
-            .iter()
-            .filter(|o| {
-                self.displayed_objectives.contains(&(qid, o.index))
-                    && !self.completed_objectives.contains(&(qid, o.index))
-            })
-            .max_by_key(|o| o.index);
-
-        let Some(obj) = active_obj else {
-            return make(&quest_title, &label, None, WaypointTargetKind::None);
-        };
-
-        let candidates = self.eligible_quest_targets(esm, obj, scene.cell_form_id);
-
+        let candidates = self.tracked_waypoint_refs(esm, scene.cell_form_id);
         match self.compass_point(esm, scene, runtimes, player_pos, world_edid, graph, &candidates) {
             Some((point, kind)) => make(&quest_title, &label, Some(point), kind),
             None => make(&quest_title, &label, None, WaypointTargetKind::None),

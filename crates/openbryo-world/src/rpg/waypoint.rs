@@ -28,9 +28,9 @@ fn finite(p: Vec3) -> bool {
 struct Compass<'a> {
     state: &'a RpgState,
     esm: &'a EsmIndex,
-    scene: &'a Scene,
+    scene: Option<&'a Scene>,
     graph: Option<&'a CellPortalGraph>,
-    player: Vec3,
+    player: Option<Vec3>,
 }
 
 impl Compass<'_> {
@@ -97,9 +97,7 @@ impl Compass<'_> {
         }
         let lock = self
             .scene
-            .doors
-            .iter()
-            .find(|d| d.form_id == source)
+            .and_then(|scene| scene.doors.iter().find(|d| d.form_id == source))
             .and_then(|d| d.lock);
         self.state.effective_lock(source, lock).is_none_or(|l| {
             l.key_form_id
@@ -109,9 +107,7 @@ impl Compass<'_> {
 
     fn door_position(&self, id: u32, source: Vec3) -> Vec3 {
         self.scene
-            .doors
-            .iter()
-            .find(|d| d.form_id == id)
+            .and_then(|scene| scene.doors.iter().find(|d| d.form_id == id))
             .map(|d| d.aabb.center())
             .filter(|&p| finite(p))
             .unwrap_or(source)
@@ -151,7 +147,10 @@ impl Compass<'_> {
     }
 
     fn first_door(&self, from: PortalNode, dest: &Destination) -> Option<Vec3> {
-        let distance = |p: Vec3| (p.x - self.player.x).hypot(p.y - self.player.y);
+        let distance = |p: Vec3| {
+            self.player
+                .map_or(0., |from| (p.x - from.x).hypot(p.y - from.y))
+        };
         // Usually there is a direct connection. Score both sides in their own
         // coordinate systems. Avoid a graph search or lock checks for unrelated doors.
         let direct = self
@@ -208,6 +207,61 @@ impl Compass<'_> {
 }
 
 impl RpgState {
+    pub(super) fn tracked_waypoint_refs(&self, esm: &EsmIndex, cell: Option<u32>) -> Vec<u32> {
+        let Some(qid) = self.effective_tracked_quest_id(esm) else {
+            return Vec::new();
+        };
+        let Some(quest) = esm.quests.get(&qid) else {
+            return Vec::new();
+        };
+        let active = quest
+            .objectives
+            .iter()
+            .filter(|o| {
+                self.displayed_objectives.contains(&(qid, o.index))
+                    && !self.completed_objectives.contains(&(qid, o.index))
+            })
+            .max_by_key(|o| o.index);
+        let Some(obj) = active else { return Vec::new() };
+        let mut refs = self.eligible_quest_targets(esm, obj, cell);
+        refs.retain(|&id| {
+            self.is_ref_enabled(esm, id)
+                && !self.dead_actors.contains(&id)
+                && !self.destroyed_refs.contains(&id)
+                && !self.picked_up_refs.contains(&id)
+                && !self.world_actors.get(id).is_some_and(|a| a.is_dead)
+        });
+        refs
+    }
+
+    /// Headless map callers have no live scene. Resolve the same objective using
+    /// only indexed destinations and the player's known exterior worldspace.
+    pub(crate) fn map_quest_point(
+        &self,
+        esm: &EsmIndex,
+        world: u32,
+        player: Option<Vec3>,
+    ) -> Option<Vec3> {
+        let context = Compass {
+            state: self,
+            esm,
+            scene: None,
+            graph: None,
+            player,
+        };
+        let from = PortalNode::Worldspace(world);
+        self.tracked_waypoint_refs(esm, None)
+            .into_iter()
+            .find_map(|id| {
+                let dest = context.destination(id)?;
+                if from == dest.node {
+                    dest.pos
+                } else {
+                    context.first_door(from, &dest)
+                }
+            })
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn compass_point(
         &self,
@@ -234,23 +288,14 @@ impl RpgState {
         let compass = Compass {
             state: self,
             esm,
-            scene,
+            scene: Some(scene),
             graph,
-            player,
+            player: Some(player),
         };
         let mut local: Option<(f32, Vec3, Kind)> = None;
         let mut offscreen = Vec::new();
         for &id in refs {
             let moved = self.world_actors.get(id);
-            if id == 0
-                || !self.is_ref_enabled(esm, id)
-                || self.dead_actors.contains(&id)
-                || self.destroyed_refs.contains(&id)
-                || self.picked_up_refs.contains(&id)
-                || moved.is_some_and(|a| a.is_dead)
-            {
-                continue;
-            }
             let actor = scene.actors.iter().position(|a| a.form_id == id);
             let found = if let Some(i) = actor {
                 runtimes
