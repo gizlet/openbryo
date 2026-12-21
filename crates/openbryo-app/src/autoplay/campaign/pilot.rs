@@ -327,7 +327,11 @@ impl Pilot {
                     .ok_or("Planned item disappeared from the Pip-Boy")?;
                 if pb.item_selected == index {
                     if self.heal_item.take().is_some() {
-                        self.last_meal = 8.0;
+                        self.last_meal = if v.rpg.hp < v.rpg.max_hp * 0.65 {
+                            1.0
+                        } else {
+                            8.0
+                        };
                     } else {
                         println!("[route] Pip-Boy equip {:08X} at row {index}", items[index]);
                         self.equip_item = None;
@@ -743,8 +747,42 @@ impl Pilot {
                     (q.edid.as_str(), obj.map(|o| o.index)),
                     ("VMQ01", Some(40 | 50)) | ("VMQTops", Some(10)) | ("VMQYesMan02", Some(40))
                 ));
+        // Once the reactor alarm sounds, head straight for the stairs.
+        // Chasing the alarm reinforcements leaves the player exposed in the hall.
+        let evacuating =
+            regulators::evacuating(v, q) || valley::evacuating(v, q, obj.map_or(-1, |o| o.index));
+        // Re-equip the best protective armor after scripted gear confiscation
+        // (such as Hidden Valley's strip container) returns the player's items.
+        if !evacuating
+            && v.rpg.equipped_armor.is_none()
+            && !w.director.player_controls.pipboy_disabled
+        {
+            let best_armor = v
+                .rpg
+                .inventory
+                .iter()
+                .filter(|item| item.count > 0)
+                .filter_map(|item| {
+                    let armor = v.esm.armors.get(&item.form_id)?;
+                    let eff_dt = armor.dt
+                        * v.rpg
+                            .gmst
+                            .armor_condition_dt_mult(v.rpg.item_condition(item.form_id));
+                    (eff_dt > 0.0).then_some((item.form_id, eff_dt))
+                })
+                .max_by(|a, b| a.1.total_cmp(&b.1));
+            if let Some((armor_id, _)) = best_armor {
+                self.equip_item = Some(armor_id);
+                return Ok(Some(InputFrame::press(CONTROLLER_BUTTON_B)));
+            }
+        }
+        if evacuating {
+            if let Some(pad) = self.combat.emergency_stimpak(v, dt, 0.75) {
+                return Ok(Some(pad));
+            }
+        }
         self.last_meal -= dt;
-        if (travelling || q.edid == "VMQTops")
+        if (travelling || evacuating || q.edid == "VMQTops")
             && v.rpg.hp < v.rpg.max_hp * 0.75
             && self.last_meal <= 0.
             && !w.director.player_controls.pipboy_disabled
@@ -753,17 +791,26 @@ impl Pilot {
                 .rpg
                 .inventory
                 .iter()
-                .find(|i| v.esm.alchs.get(&i.form_id).is_some_and(|a| a.heal_hp > 0.0))
+                .filter(|i| {
+                    i.count > 0
+                        && (!evacuating
+                            || !openbryo_world::rpg::is_engine_stimpak(v.esm, i.form_id))
+                        && v.esm
+                            .alchs
+                            .get(&i.form_id)
+                            .is_some_and(|a| a.heal_hp > 0.0)
+                })
+                .max_by(|a, b| {
+                    let ha = v.esm.alchs.get(&a.form_id).map_or(0.0, |x| x.heal_hp);
+                    let hb = v.esm.alchs.get(&b.form_id).map_or(0.0, |x| x.heal_hp);
+                    ha.total_cmp(&hb)
+                })
             {
                 self.heal_item = Some(item.form_id);
                 println!("[route] use aid {:08X} hp={}", item.form_id, v.rpg.hp);
                 return Ok(Some(InputFrame::press(CONTROLLER_BUTTON_B)));
             }
         }
-        // Once the reactor alarm sounds, head straight for the stairs.
-        // Chasing the alarm reinforcements leaves the player exposed in the hall.
-        let evacuating =
-            regulators::evacuating(v, q) || valley::evacuating(v, q, obj.map_or(-1, |o| o.index));
         let approach_security = takeover::run_to_controls(v, q);
         let crossfire = kings::crossfire(v, q);
         let threat = w

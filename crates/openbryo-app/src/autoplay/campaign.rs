@@ -245,6 +245,7 @@ impl Campaign {
         let done = |id| r.quests.iter().any(|q| q.quest_id == id && q.completed);
         let e = &mut self.evidence;
         if e.chapter && self.last_hp.is_none_or(|hp| (hp - r.hp).abs() >= 10.) {
+            let eye = w.player.eye_pos();
             let nearest = w
                 .runtimes
                 .iter()
@@ -255,11 +256,31 @@ impl Campaign {
                         .length()
                         .total_cmp(&b.pos.sub(w.player.foot_pos).length())
                 });
+            let visible = w
+                .runtimes
+                .iter()
+                .filter(|a| {
+                    a.hostile
+                        && a.is_alive_active()
+                        && openbryo_world::combat::has_los(
+                            &w.scene.collider,
+                            eye,
+                            a.world_aabb.center(),
+                        )
+                })
+                .min_by(|a, b| {
+                    a.pos
+                        .sub(w.player.foot_pos)
+                        .length()
+                        .total_cmp(&b.pos.sub(w.player.foot_pos).length())
+                });
             println!(
-                "[route-hp] f={frame} hp={:.0}/{:.0} ammo={:?} near={:?}",
+                "[route-hp] f={frame} hp={:.0}/{:.0} dt={:.1} ammo={:?} vis={:?} near={:?}",
                 r.hp,
                 r.max_hp,
+                r.player_dt(view.esm),
                 r.equipped_weapon_ammo_status(view.esm),
+                visible.map(|rt| (rt.form_id, rt.pos.sub(w.player.foot_pos).length())),
                 nearest.map(|rt| (rt.form_id, rt.pos.sub(w.player.foot_pos).length()))
             );
             self.last_hp = Some(r.hp);

@@ -56,17 +56,91 @@ const BENDS: &[(u32, f32, f32)] = &[
     (VALLEY, -2795., 1920.),
 ];
 
+// The second bunker sits in the southeast hollow. Follow the valley floor
+// around the ridge in both directions, with no trip back to Goodsprings.
+// Offsets use the same Hidden Valley map marker as the first approach.
+const RANGER_WALK: &[(f32, f32)] = &[
+    (-2955., 1760.),
+    (-2539., 1472.),
+    (-1611., -640.),
+    (-1707., -1216.),
+    (-2059., -1856.),
+    (-2283., -2080.),
+    (-2219., -3072.),
+    (-1867., -3520.),
+    // Leave headroom beside the low southern overhang.
+    (-587., -4480.),
+    (-555., -4640.),
+    (-779., -5120.),
+    (-811., -5152.),
+];
+const CENTER: u32 = 0xe379b;
+const FIRST_WARNING: f32 = 16000.;
+
 #[derive(Default)]
 pub(in super::super) struct Road {
     leg: usize,
+    to_camp: usize,
+    to_elder: usize,
 }
 
 impl Road {
     pub(in super::super) fn on_bend(&self, rid: u32) -> bool {
+        if rid == CENTER {
+            return true;
+        }
         self.leg > 0
             && BENDS
                 .get(self.leg)
                 .is_some_and(|&(marker, ..)| rid == marker)
+    }
+
+    pub(super) fn ranger_walk(
+        &mut self,
+        v: &View<'_>,
+        returning: bool,
+    ) -> Result<Option<(u32, Goal)>, String> {
+        let w = v.world.ok_or("No exterior on the ranger assignment")?;
+        let foot = w.player.foot_pos;
+        let center = Vec3::from_array(
+            *v.esm
+                .persistent_positions
+                .get(&CENTER)
+                .ok_or("Missing collar reference marker")?,
+        );
+        let anchor = v
+            .esm
+            .find_map_marker_by_id(VALLEY)
+            .ok_or("Missing Hidden Valley marker")?
+            .pos;
+        let leg = if returning {
+            &mut self.to_elder
+        } else {
+            &mut self.to_camp
+        };
+        while *leg < RANGER_WALK.len() {
+            let i = if returning {
+                RANGER_WALK.len() - 1 - *leg
+            } else {
+                *leg
+            };
+            let (x, y) = RANGER_WALK[i];
+            let next = Vec3::new(anchor[0] + x, anchor[1] + y, foot.z);
+            if next.sub(center).length() >= FIRST_WARNING
+                || foot.sub(center).length() >= FIRST_WARNING
+            {
+                return Err("Ranger route outside the collar warning radius".into());
+            }
+            if dist(foot, next) > 48. {
+                return Ok(Some((CENTER, Goal::Reach(next))));
+            }
+            println!(
+                "[valley] ranger return={returning} bend={i} radius={:.1} foot={foot:?}",
+                foot.sub(center).length()
+            );
+            *leg += 1;
+        }
+        super::at(v, if returning { BUNKER } else { super::CAMP_ENTRY })
     }
 
     pub(super) fn approach(&mut self, v: &View<'_>) -> Result<Option<(u32, Goal)>, String> {
@@ -154,6 +228,28 @@ fn the_road_gate_needs_one_reticle_hit_then_clearance() {
 
 #[cfg(test)]
 pub(super) fn check(esm: &crate::EsmIndex) {
+    let center = Vec3::from_array(esm.persistent_positions[&CENTER]);
+    let anchor = esm.find_map_marker_by_id(VALLEY).unwrap().pos;
+    let trail: Vec<_> = RANGER_WALK
+        .iter()
+        .map(|&(x, y)| Vec3::new(anchor[0] + x, anchor[1] + y, anchor[2]))
+        .collect();
+    assert!(trail
+        .iter()
+        .all(|point| point.sub(center).length() < FIRST_WARNING));
+    for (portal, dst, bend) in [
+        (super::OUTSIDE, BUNKER, trail[0]),
+        (super::CAMP_EXIT, super::CAMP_ENTRY, *trail.last().unwrap()),
+    ] {
+        let door = esm
+            .door_portals
+            .iter()
+            .find(|p| p.door_ref_id == portal)
+            .unwrap();
+        assert_eq!(door.dest_door_ref_id, dst);
+        assert!(dist(Vec3::from_array(door.dest_pos), bend) < 48.);
+    }
+    assert!(esm.scripts[&0xe378d].refs.contains(&CENTER));
     for &(id, _, _) in BENDS {
         if id == ROAD_GATE {
             continue;

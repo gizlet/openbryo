@@ -108,7 +108,8 @@ pub(super) fn free_to_report(v: &View<'_>) -> bool {
 }
 
 pub(super) fn travelling(v: &View<'_>, q: &QuestRecord, index: i32) -> bool {
-    matches!(mission(v, q, index), Some(Task::Resolve | Task::Contact)) && index != 102
+    matches!(mission(v, q, index), Some(Task::Resolve | Task::Contact))
+        && (index != 102 || active(v, SIDE, 5) || active(v, SIDE, 9))
 }
 
 pub(super) fn evacuating(v: &View<'_>, q: &QuestRecord, index: i32) -> bool {
@@ -168,10 +169,18 @@ impl Road {
                     Goal::Reach(blast.pos.add(Vec3::new(-530., -795., 0.))),
                 )));
             }
+            let returning = active(v, SIDE, 9);
+            if (ranger || returning)
+                && state == 10
+                && !v.rpg.fast_travel_enabled
+                && v.rpg.item_count(0xe3791) > 0
+            {
+                return self.ranger_walk(v, returning);
+            }
             if ranger {
                 return at(v, CAMP_ENTRY);
             }
-            if active(v, SIDE, 9) {
+            if returning {
                 return at(v, BUNKER);
             }
             if contacted {

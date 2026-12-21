@@ -611,15 +611,20 @@ pub struct QuestProgress {
     pub objective: String,
 }
 
-/// The engine's Stimpak item: `DOBJ` Default Object Manager slot 0. Only when the loaded data has
-/// no `DOBJ` record does it fall back to the `ALCH` EDID.
+/// The engine's Stimpak item. Prefer the loaded `DOBJ` slot 0, while retaining
+/// the canonical FalloutNV base and localized ALCH identity fallbacks when an
+/// overlaid data set points DOBJ at a different item.
 pub fn is_engine_stimpak(esm: &EsmIndex, form_id: u32) -> bool {
+    let named_alch = || {
+        esm.alchs.get(&form_id).is_some_and(|a| {
+            a.edid.to_ascii_lowercase().contains("stimpak")
+                || a.full_name.to_ascii_lowercase().contains("stimpak")
+        })
+    };
+    let canonical = form_id == crate::identity::BASE_STIMPAK;
     match esm.default_objects.as_ref().and_then(|d| d.slot(0)) {
-        Some(id) => id == form_id,
-        None => esm
-            .alchs
-            .get(&form_id)
-            .is_some_and(|a| a.edid.to_ascii_lowercase().contains("stimpak")),
+        Some(id) => id == form_id || canonical || named_alch(),
+        None => canonical || named_alch(),
     }
 }
 
@@ -7661,7 +7666,7 @@ mod tests {
 
     #[test]
     fn weapon_holster_draw_cycle_and_stimpak_work_cleanly() {
-        use openbryo_formats::esm::{AlchRecord, WeaponRecord};
+        use openbryo_formats::esm::{AlchRecord, DefaultObjectsRecord, WeaponRecord};
         use std::path::PathBuf;
 
         let mut weapons = HashMap::new();
@@ -7775,7 +7780,14 @@ mod tests {
             HashMap::new(),
             None,
             None,
-        );
+        )
+        .with_default_objects(Some(DefaultObjectsRecord {
+            form_id: 0x3000,
+            edid: "DefaultObjectManager".into(),
+            slots: vec![0x3002],
+        }));
+        assert!(is_engine_stimpak(&esm, 0x2001));
+        assert!(is_engine_stimpak(&esm, crate::identity::BASE_STIMPAK));
 
         let mut rpg = crate::cheats::new_game_with_test_kit(&esm);
         assert!(rpg.weapon_holstered);

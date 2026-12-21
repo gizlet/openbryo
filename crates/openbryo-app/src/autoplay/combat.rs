@@ -64,6 +64,27 @@ fn melee_input(mut pad: InputFrame, in_reach: bool, safe_step: bool, ready: bool
 }
 
 impl Combat {
+    pub(super) fn emergency_stimpak(
+        &mut self,
+        v: &View<'_>,
+        dt: f32,
+        threshold: f32,
+    ) -> Option<InputFrame> {
+        self.stimpak_wait -= dt;
+        let r = v.rpg;
+        if r.hp < r.max_hp * threshold
+            && self.stimpak_wait <= 0.0
+            && r.inventory
+                .iter()
+                .any(|it| it.count > 0 && openbryo_world::rpg::is_engine_stimpak(v.esm, it.form_id))
+        {
+            self.stimpak_wait = 0.5;
+            Some(InputFrame::press(CONTROLLER_BUTTON_DPAD_UP))
+        } else {
+            None
+        }
+    }
+
     pub(super) fn engage(
         &mut self,
         v: &View<'_>,
@@ -71,18 +92,11 @@ impl Combat {
         dt: f32,
         threat: Option<u32>,
     ) -> Result<InputFrame, String> {
-        let r = v.rpg;
-        self.stimpak_wait -= dt;
-        self.shot_wait -= dt;
-        if r.hp < r.max_hp * 0.6
-            && self.stimpak_wait <= 0.0
-            && r.inventory
-                .iter()
-                .any(|it| it.count > 0 && openbryo_world::rpg::is_engine_stimpak(v.esm, it.form_id))
-        {
-            self.stimpak_wait = 0.5;
-            return Ok(InputFrame::press(CONTROLLER_BUTTON_DPAD_UP));
+        if let Some(pad) = self.emergency_stimpak(v, dt, 0.6) {
+            return Ok(pad);
         }
+        let r = v.rpg;
+        self.shot_wait -= dt;
         // Bottles and scripted devices still require the ranged action.
         if let (Some(id), Some(w)) = (threat, v.world) {
             if melee_ready(v) {

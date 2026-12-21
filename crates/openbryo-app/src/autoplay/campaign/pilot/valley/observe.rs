@@ -17,6 +17,8 @@ struct Sample {
     speech: Option<u32>,
     travel: bool,
     armed: bool,
+    collar: u32,
+    ranger: i32,
     stored: usize,
     terminal: Option<u32>,
     objective: Option<i32>,
@@ -60,6 +62,9 @@ impl super::super::Pilot {
             },
             travel: v.rpg.fast_travel_enabled,
             armed: armed(v),
+            collar: v.rpg.item_count(0xe3791),
+            ranger: get_quest_var(v.esm, v.rpg, DIALOGUE, "RangerState")
+                .ok_or("Missing ranger state")? as i32,
             stored: v
                 .rpg
                 .container_contents
@@ -99,7 +104,7 @@ impl super::super::Pilot {
         if !seen.custody.is_empty() && !w.scene.is_interior {
             return Err("Hidden Valley equipment still held at departure".into());
         }
-        println!("[valley] f={frame} cell={} {}={} VMS55={} objective={:?} escort={} controls={} travel={} locker={} dialogue={:X?} terminal={:X?} armed={} science={} speech={}", w.current_cell,q.edid,sample.task,sample.stage,sample.objective,sample.admitted,sample.controls,sample.travel,sample.stored,sample.speech,sample.terminal,sample.armed,v.rpg.skill(crate::Skill::Science),v.rpg.skill(crate::Skill::Speech));
+        println!("[valley] f={frame} cell={} {}={} VMS55={} objective={:?} escort={} controls={} travel={} locker={} dialogue={:X?} terminal={:X?} armed={} science={} speech={} collar={} ranger={} hour={:.2}", w.current_cell,q.edid,sample.task,sample.stage,sample.objective,sample.admitted,sample.controls,sample.travel,sample.stored,sample.speech,sample.terminal,sample.armed,v.rpg.skill(crate::Skill::Science),v.rpg.skill(crate::Skill::Speech),sample.collar,sample.ranger,v.rpg.game_hour);
         seen.last = Some(sample);
         Ok(())
     }
