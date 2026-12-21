@@ -82,9 +82,18 @@ pub(in super::super) struct Road {
     leg: usize,
     to_camp: usize,
     to_elder: usize,
+    clinic_stocked: bool,
 }
 
 impl Road {
+    pub(in super::super) fn clinic_stocked(&self) -> bool {
+        self.clinic_stocked
+    }
+
+    pub(in super::super) fn finish_clinic(&mut self) {
+        self.clinic_stocked = true;
+    }
+
     pub(in super::super) fn on_bend(&self, rid: u32) -> bool {
         if rid == CENTER {
             return true;
