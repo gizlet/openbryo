@@ -113,6 +113,87 @@ fn meal_cooldown(evacuating: bool, hp: f32, max_hp: f32) -> f32 {
     }
 }
 
+fn best_healing_aid(v: &View<'_>, evacuating: bool) -> Option<u32> {
+    v.rpg
+        .inventory
+        .iter()
+        .filter(|i| {
+            i.count > 0
+                && (!evacuating || !openbryo_world::rpg::is_engine_stimpak(v.esm, i.form_id))
+                && v.esm
+                    .alchs
+                    .get(&i.form_id)
+                    .is_some_and(|a| a.heal_hp > 0.0)
+        })
+        .max_by(|a, b| {
+            let ha = v.esm.alchs.get(&a.form_id).map_or(0.0, |x| x.heal_hp);
+            let hb = v.esm.alchs.get(&b.form_id).map_or(0.0, |x| x.heal_hp);
+            ha.total_cmp(&hb)
+        })
+        .map(|i| i.form_id)
+}
+
+fn clinic_sell_candidate(
+    v: &View<'_>,
+    session: &openbryo_world::gameplay::BarterSession,
+) -> Option<usize> {
+    let merchant_caps = session.merchant_caps(v.rpg);
+    if merchant_caps == 0 {
+        return None;
+    }
+    let needs_stimpak_caps = session.merchant_stock(v.rpg).iter().any(|item| {
+        item.count > 0
+            && openbryo_world::rpg::is_engine_stimpak(v.esm, item.form_id)
+            && session.buy_price(v.esm, v.rpg, item.form_id) > v.rpg.caps
+    });
+    if !needs_stimpak_caps {
+        return None;
+    }
+    let equipped_dt = v
+        .rpg
+        .equipped_armor
+        .and_then(|id| v.esm.armors.get(&id))
+        .map(|a| a.dt)
+        .unwrap_or(0.0);
+    v.rpg
+        .inventory
+        .iter()
+        .enumerate()
+        .filter_map(|(i, item)| {
+            let fid = item.form_id;
+            if item.count == 0
+                || v.rpg.is_quest_item(fid)
+                || v.rpg.equipped_weapon == Some(fid)
+                || v.rpg.equipped_armor == Some(fid)
+            {
+                return None;
+            }
+            let surplus = if let Some(alch) = v.esm.alchs.get(&fid) {
+                let low = alch.edid.to_ascii_lowercase();
+                alch.heal_hp <= 0.0
+                    && !openbryo_world::rpg::is_engine_stimpak(v.esm, fid)
+                    && !low.contains("rad")
+                    && !low.contains("radio")
+            } else if let Some(armor) = v.esm.armors.get(&fid) {
+                let low = armor.edid.to_ascii_lowercase();
+                equipped_dt > 0.0
+                    && armor.dt < equipped_dt
+                    && !low.contains("pipboy")
+                    && !low.contains("rebreather")
+            } else {
+                // Empty Syringes from clinic First Aid Kits.
+                fid == 0x0002_50a8
+            };
+            if !surplus {
+                return None;
+            }
+            let price = session.sell_price(v.esm, v.rpg, fid);
+            (price > 0 && price <= merchant_caps).then_some((i, price))
+        })
+        .max_by_key(|&(_, price)| price)
+        .map(|(i, _)| i)
+}
+
 fn select_barter_aid(
     v: &View<'_>,
     session: &openbryo_world::gameplay::BarterSession,
@@ -289,6 +370,23 @@ impl Pilot {
             }
             AppOverlay::Barter { session, .. } => {
                 let clinic = session.merchant_base_id == valley::SCHULER_BASE;
+                if clinic {
+                    if let Some(i) = clinic_sell_candidate(v, session) {
+                        if session.active_pane != openbryo_world::gameplay::BarterPane::Player {
+                            return Ok(Some(InputFrame::press(CONTROLLER_BUTTON_DPAD_LEFT)));
+                        }
+                        if session.player_selected == i {
+                            println!(
+                                "[route] sell surplus {:08X} caps={}",
+                                v.rpg.inventory[i].form_id, v.rpg.caps
+                            );
+                        }
+                        return Ok(Some(row(session.player_selected, i, CONTROLLER_BUTTON_A)));
+                    }
+                    if session.active_pane != openbryo_world::gameplay::BarterPane::Merchant {
+                        return Ok(Some(InputFrame::press(CONTROLLER_BUTTON_DPAD_LEFT)));
+                    }
+                }
                 let stock = session.merchant_stock(v.rpg);
                 // Keep the King's school admission fee in reserve on the NCR run
                 // until after Goodsprings; at Hidden Valley clinic spend freely.
@@ -370,7 +468,20 @@ impl Pilot {
                 }
                 return warning::prompt(v.esm, plan.route, proof.index, m);
             }
-            AppOverlay::PipBoy(pb) if self.heal_item.is_some() || self.equip_item.is_some() => {
+            AppOverlay::PipBoy(pb)
+                if self.heal_item.is_some()
+                    || self.equip_item.is_some()
+                    || (pb.tab == crate::PipBoyTab::Items
+                        && is_evacuating(v, &v.esm.quests[&id])
+                        && v.rpg.hp < v.rpg.max_hp * 0.85
+                        && best_healing_aid(v, true).is_some()) =>
+            {
+                if self.heal_item.is_none() && self.equip_item.is_none() {
+                    if let Some(next) = best_healing_aid(v, true) {
+                        self.heal_item = Some(next);
+                        println!("[route] use aid {next:08X} hp={}", v.rpg.hp);
+                    }
+                }
                 if pb.tab != crate::PipBoyTab::Items {
                     return Ok(Some(InputFrame::press(CONTROLLER_BUTTON_RIGHTSHOULDER)));
                 }
@@ -840,27 +951,9 @@ impl Pilot {
             && self.last_meal <= 0.
             && !w.director.player_controls.pipboy_disabled
         {
-            if let Some(item) = v
-                .rpg
-                .inventory
-                .iter()
-                .filter(|i| {
-                    i.count > 0
-                        && (!evacuating
-                            || !openbryo_world::rpg::is_engine_stimpak(v.esm, i.form_id))
-                        && v.esm
-                            .alchs
-                            .get(&i.form_id)
-                            .is_some_and(|a| a.heal_hp > 0.0)
-                })
-                .max_by(|a, b| {
-                    let ha = v.esm.alchs.get(&a.form_id).map_or(0.0, |x| x.heal_hp);
-                    let hb = v.esm.alchs.get(&b.form_id).map_or(0.0, |x| x.heal_hp);
-                    ha.total_cmp(&hb)
-                })
-            {
-                self.heal_item = Some(item.form_id);
-                println!("[route] use aid {:08X} hp={}", item.form_id, v.rpg.hp);
+            if let Some(item_id) = best_healing_aid(v, evacuating) {
+                self.heal_item = Some(item_id);
+                println!("[route] use aid {item_id:08X} hp={}", v.rpg.hp);
                 return Ok(Some(InputFrame::press(CONTROLLER_BUTTON_B)));
             }
         }
