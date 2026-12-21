@@ -109,9 +109,10 @@ impl Combat {
                 let attack = PlayerAttack::equipped(v.esm, r, false, StealthMovementKind::Still);
                 let eye = w.player.eye_pos();
                 let heading = crate::camera_from_player(&w.player, &w.scene, 70.).forward();
+                let reach = openbryo_world::combat::melee_ray_range(attack.range, heading.z);
                 let in_reach = target
                     .world_aabb
-                    .intersects_ray(eye, heading, attack.range)
+                    .intersects_ray(eye, heading, reach)
                     .is_some();
                 let foot = w.player.foot_pos;
                 let ahead = foot.add(heading.scale(45.));

@@ -6398,7 +6398,12 @@ pub fn fire_player_volley(
             projectiles.push(p);
             continue;
         }
-        let outcome = fire_hitscan_projectile(origin, dir, damage, attack.range, Some(esm), scene, runtimes, rpg);
+        let range = if attack.melee {
+            crate::combat::melee_ray_range(attack.range, dir.z)
+        } else {
+            attack.range
+        };
+        let outcome = fire_hitscan_projectile(origin, dir, damage, range, Some(esm), scene, runtimes, rpg);
         if let ShotOutcome::Actor(ref hit) = outcome {
             if let Some((_, ShotOutcome::Actor(prev))) = events.iter_mut().find(|(_, ev)| {
                 matches!(ev, ShotOutcome::Actor(h) if h.actor_idx == hit.actor_idx)

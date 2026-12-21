@@ -766,7 +766,16 @@ pub fn refire_interval(w: &WeaponRecord) -> f32 {
 // No base contact distance or bare hand animation is exposed by the index.
 pub const UNARMED_ATTACK_INTERVAL: f32 = 0.55;
 pub fn melee_reach(w: Option<&WeaponRecord>) -> f32 {
-    125.0 * w.map(|w| w.reach).filter(|&v| v > 0.0).unwrap_or(1.0)
+    match w.map(|w| w.reach).filter(|&v| v.is_finite() && v > 0.0) {
+        Some(reach) => 85.0 + 60.0 * reach,
+        None => 125.0,
+    }
+}
+
+/// Compensate for eye-origin raycasts when swinging downward at low ground creatures
+/// (e.g. bark scorpions, mantises) whose capsules sit below standing eye height (`108u`).
+pub fn melee_ray_range(base_range: f32, dir_z: f32) -> f32 {
+    base_range + (-dir_z).max(0.0) * 44.0
 }
 
 fn melee_bonus(esm: Option<&EsmIndex>, strength: u8) -> f32 {
@@ -1610,6 +1619,24 @@ mod tests {
         // Crosses y = 100 at z = 400 (> 300 wall top).
         assert!(has_los(&wall, eye, Vec3::new(0.0, 300.0, 1000.0)), "over the wall is visible");
         assert!(has_los(&wall, eye, Vec3::new(0.0, 90.0, 100.0)), "target in front of the wall");
+    }
+
+    #[test]
+    fn melee_reach_handles_short_blades_and_low_creatures() {
+        let machete = WeaponRecord { reach: 0.5, ..test_support::pistol() };
+        let sledge = WeaponRecord { reach: 1.0, ..test_support::pistol() };
+
+        let short = melee_reach(Some(&machete));
+        let long = melee_reach(Some(&sledge));
+        assert!(short < long, "machete ({short}) should stay shorter than sledge ({long})");
+        assert!((melee_reach(None) - 125.0).abs() < 1e-3);
+
+        // Standing eye (z=108) aiming downward at a ground creature on a slight slope (~86.5u horiz, -95u z).
+        let dir = Vec3::new(86.5, 0.0, -95.0).normalize_or_z();
+        let downward = melee_ray_range(short, dir.z);
+        assert!(downward > 140.0, "downward machete swing ({downward}) must reach point-blank low creatures");
+        assert!((melee_ray_range(short, 0.0) - short).abs() < 1e-3, "horizontal swing keeps base reach");
+        assert!((melee_ray_range(short, 0.5) - short).abs() < 1e-3, "upward swing adds no bonus");
     }
 
     #[test]
