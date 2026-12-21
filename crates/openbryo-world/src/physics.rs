@@ -733,6 +733,53 @@ impl SpatialCollider {
         pos
     }
 
+    /// Substep a horizontal capsule displacement `(dx, dy)` and reject any step whose
+    /// center crosses a solid wall triangle. Prevents large separation impulses (e.g.
+    /// actor-vs-player cylinder pushout) from jumping across thin single-sided walls
+    /// into interior void.
+    pub fn slide_capsule_horizontal(
+        &self,
+        start: Vec3,
+        dx: f32,
+        dy: f32,
+        radius: f32,
+        height: f32,
+        step_height: f32,
+    ) -> Vec3 {
+        let total = dx.hypot(dy);
+        if !total.is_finite() || total <= 1e-5 {
+            return start;
+        }
+        let max_sub = (radius * 0.25).clamp(2.0, 6.0);
+        let steps = (total / max_sub).ceil().clamp(1.0, 32.0) as usize;
+        let sdx = dx / steps as f32;
+        let sdy = dy / steps as f32;
+        let probe_z_low = step_height + 4.0;
+        let probe_z_mid = (height * 0.5).max(probe_z_low);
+        let mut cur = start;
+        for _ in 0..steps {
+            let cand = Vec3::new(cur.x + sdx, cur.y + sdy, cur.z);
+            let res = self.resolve_capsule_horizontal(cand, radius, height, step_height);
+            let mx = res.x - cur.x;
+            let my = res.y - cur.y;
+            let md = mx.hypot(my);
+            if md <= 1e-4 {
+                break;
+            }
+            let dir = Vec3::new(mx / md, my / md, 0.0);
+            let crossed_wall = [probe_z_low, probe_z_mid].into_iter().any(|z_off| {
+                self.raycast_hit(Vec3::new(cur.x, cur.y, cur.z + z_off), dir, md + 0.5)
+                    .is_some_and(|(_, n, _)| n.z.abs() < WALKABLE_NORMAL_Z)
+            });
+            if crossed_wall {
+                break;
+            }
+            cur.x = res.x;
+            cur.y = res.y;
+        }
+        cur
+    }
+
     /// Cast a ray from `origin` along unit `dir` up to `max_dist`, returning the nearest hit
     /// distance against solid collider triangles and exterior `LAND` terrain.
     pub fn raycast_distance(&self, origin: Vec3, dir: Vec3, max_dist: f32) -> Option<f32> {
@@ -2459,5 +2506,75 @@ mod tests {
             pl2.foot_pos
         );
         assert_eq!(pl2.landed_impact_speed, 0.0);
+    }
+
+    #[test]
+    fn slide_capsule_horizontal_blocks_thin_wall_tunneling_from_separation_pushes() {
+        let mut col = SpatialCollider::default();
+        // Thin single-sided vertical wall at x = 0 spanning y in [-128, 128], z in [0, 140].
+        add_quad(
+            &mut col,
+            Vec3::new(0.0, -128.0, 0.0),
+            Vec3::new(0.0, 128.0, 0.0),
+            Vec3::new(0.0, 128.0, 140.0),
+            Vec3::new(0.0, -128.0, 140.0),
+        );
+
+        // Standing just inside the +X side of the thin wall; a large -X push from an overlapping
+        // actor must slide along the wall instead of jumping past x = 0 onto the void side.
+        let start = Vec3::new(PLAYER_RADIUS + 1.0, 0.0, 0.0);
+        let raw_jump = col.resolve_capsule_horizontal(
+            Vec3::new(start.x - 30.0, start.y + 8.0, start.z),
+            PLAYER_RADIUS,
+            PLAYER_STAND_HEIGHT,
+            PLAYER_STEP_HEIGHT,
+        );
+        assert!(
+            raw_jump.x < 0.0,
+            "control check: single-jump resolve tunnels across thin wall: {raw_jump:?}"
+        );
+
+        let slid = col.slide_capsule_horizontal(
+            start,
+            -30.0,
+            8.0,
+            PLAYER_RADIUS,
+            PLAYER_STAND_HEIGHT,
+            PLAYER_STEP_HEIGHT,
+        );
+        assert!(
+            slid.x >= PLAYER_RADIUS - 0.5,
+            "substepped slide must stay on interior +X side, got {slid:?}"
+        );
+        assert!(
+            (slid.y - 8.0).abs() < 0.5,
+            "tangential slide along wall must be preserved, got {slid:?}"
+        );
+
+        // Even when starting squeezed close to a thin wall, the ray wall-crossing guard stops it.
+        let squeezed = Vec3::new(3.0, 0.0, 0.0);
+        let blocked = col.slide_capsule_horizontal(
+            squeezed,
+            -12.0,
+            0.0,
+            PLAYER_RADIUS,
+            PLAYER_STAND_HEIGHT,
+            PLAYER_STEP_HEIGHT,
+        );
+        assert!(
+            blocked.x > 0.0,
+            "squeezed capsule must never tunnel across wall plane, got {blocked:?}"
+        );
+
+        // In open space away from walls, the full displacement is applied verbatim.
+        let open = col.slide_capsule_horizontal(
+            Vec3::new(200.0, 0.0, 0.0),
+            -30.0,
+            15.0,
+            PLAYER_RADIUS,
+            PLAYER_STAND_HEIGHT,
+            PLAYER_STEP_HEIGHT,
+        );
+        assert!((open.x - 170.0).abs() < 1e-3 && (open.y - 15.0).abs() < 1e-3);
     }
 }

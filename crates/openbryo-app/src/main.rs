@@ -17351,8 +17351,10 @@ fn main() {
                         continue;
                     }
                     if let Some((px, py)) = separate_circles_xy(player.foot_pos, PLAYER_RADIUS, rt.pos, ar) {
-                        let res = scene.collider.resolve_capsule_horizontal(
-                            Vec3::new(player.foot_pos.x + px, player.foot_pos.y + py, player.foot_pos.z),
+                        let res = scene.collider.slide_capsule_horizontal(
+                            player.foot_pos,
+                            px,
+                            py,
                             PLAYER_RADIUS,
                             p_h,
                             PLAYER_STEP_HEIGHT,
@@ -17398,14 +17400,18 @@ fn main() {
                         if let Some((px, py)) = separate_circles_xy(runtimes[i].pos, ri, runtimes[j].pos, rj) {
                             let hx = px * 0.5;
                             let hy = py * 0.5;
-                            let pi = scene.collider.resolve_capsule_horizontal(
-                                Vec3::new(runtimes[i].pos.x + hx, runtimes[i].pos.y + hy, runtimes[i].pos.z),
+                            let pi = scene.collider.slide_capsule_horizontal(
+                                runtimes[i].pos,
+                                hx,
+                                hy,
                                 ri,
                                 hi,
                                 PLAYER_STEP_HEIGHT,
                             );
-                            let pj = scene.collider.resolve_capsule_horizontal(
-                                Vec3::new(runtimes[j].pos.x - hx, runtimes[j].pos.y - hy, runtimes[j].pos.z),
+                            let pj = scene.collider.slide_capsule_horizontal(
+                                runtimes[j].pos,
+                                -hx,
+                                -hy,
                                 rj,
                                 hj,
                                 PLAYER_STEP_HEIGHT,
