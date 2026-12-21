@@ -26,6 +26,11 @@ fn assignment(name: &str, live: impl Fn(i32) -> bool) -> Option<(i32, i32)> {
     }
 }
 
+pub(super) fn run_to_panel(v: &View<'_>, q: &QuestRecord) -> bool {
+    matches!(q.edid.as_str(), "VMQHouse7" | "VMQYesMan03")
+        && v.world.is_some_and(|w| w.scene.cell_form_id == Some(CELL))
+}
+
 pub(super) fn guard_running(v: &View<'_>) -> bool {
     let enabled = v.esm.quests.get(&GUARD).is_some_and(|q| q.flags & 1 != 0);
     !v.rpg.stopped_quests.contains(&GUARD)

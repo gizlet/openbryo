@@ -68,6 +68,7 @@ pub(super) struct Pilot {
     equip_item: Option<u32>,
     checked_equipment: bool,
     last_meal: f32,
+    evacuating_active: bool,
     primm_leg: usize,
     highway_leg: usize,
     novac_leg: usize,
@@ -327,11 +328,7 @@ impl Pilot {
                     .ok_or("Planned item disappeared from the Pip-Boy")?;
                 if pb.item_selected == index {
                     if self.heal_item.take().is_some() {
-                        self.last_meal = if v.rpg.hp < v.rpg.max_hp * 0.65 {
-                            1.0
-                        } else {
-                            8.0
-                        };
+                        self.last_meal = if self.evacuating_active { 0.5 } else { 8.0 };
                     } else {
                         println!("[route] Pip-Boy equip {:08X} at row {index}", items[index]);
                         self.equip_item = None;
@@ -752,8 +749,10 @@ impl Pilot {
                 ));
         // Once the reactor alarm sounds, head straight for the stairs.
         // Chasing the alarm reinforcements leaves the player exposed in the hall.
-        let evacuating =
-            regulators::evacuating(v, q) || valley::evacuating(v, q, obj.map_or(-1, |o| o.index));
+        let evacuating = regulators::evacuating(v, q)
+            || valley::evacuating(v, q, obj.map_or(-1, |o| o.index))
+            || substation::run_to_panel(v, q);
+        self.evacuating_active = evacuating;
         // Re-equip the best protective armor after scripted gear confiscation
         // (such as Hidden Valley's strip container) returns the player's items.
         if !evacuating
