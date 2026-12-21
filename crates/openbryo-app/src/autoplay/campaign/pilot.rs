@@ -366,7 +366,10 @@ impl Pilot {
                 // Lucky 38. Reserve the override skill on leaving him.
                 let (science, medicine) = nellis::skill_targets(
                     &q.edid,
-                    q.edid == "VMQ05" || takeover::prepare(v, q),
+                    q.edid == "VMQ05"
+                        || takeover::prepare(v, q)
+                        || (q.edid == "VMQ02"
+                            && v.rpg.completed_objectives.contains(&(0x129d14, 7))),
                     recruiting(v, q),
                 );
                 let inspection = republic::grant::train(&q.edid, |i| active(v, id, i));

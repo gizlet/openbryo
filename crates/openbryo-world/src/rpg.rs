@@ -803,6 +803,9 @@ pub struct RpgState {
     pub radio_states: HashMap<u32, bool>,
     /// Route A Phase 2: whether fast travel is enabled (`EnableFastTravel` `0x1111`, default `true`).
     pub fast_travel_enabled: bool,
+    /// Third argument of `EnableFastTravel` (`keepOnCellChange`): when `false` (default),
+    /// exiting an interior cell to an exterior worldspace restores fast travel.
+    pub fast_travel_persist_cell_change: bool,
     /// Route A Phase 2: map marker FormIDs revealed via `ShowMap` (`0x1055`) / `ShowAllMapMarkers` (`0x11f8`).
     pub shown_map_markers: HashSet<u32>,
     /// Route A Phase 4: ESM `MapMarker` FormIDs visible on the Pip-Boy World Map.
@@ -1048,6 +1051,7 @@ impl Default for RpgState {
             local_theft_count: 0,
             radio_states: HashMap::new(),
             fast_travel_enabled: true,
+            fast_travel_persist_cell_change: false,
             shown_map_markers: HashSet::new(),
             visible_map_markers: HashSet::new(),
             discovered_map_markers: HashSet::new(),

@@ -985,6 +985,9 @@ pub struct ScriptDirector {
     pub active_swap_textures: HashMap<crate::TextureTarget, String>,
     /// Active `WRLD` FormID of the currently loaded exterior scene (`None` indoors).
     current_worldspace_id: Option<u32>,
+    /// Tracks whether the previous loaded cell was an interior to implement Gamebryo's
+    /// `EnableFastTravel` interior-exit reset when `keepOnCellChange == 0`.
+    last_cell_was_interior: Option<bool>,
     /// Active quest FormIDs whose `QUST::SCRI` `Begin GameMode` runs at 4 Hz.
     active_quest_ids: Vec<u32>,
     /// Actors currently tracked as in-combat to detect `OnStartCombat` / `OnCombatEnd` transitions.
@@ -2342,6 +2345,14 @@ impl ScriptDirector {
         // Direct loads (including save restoration) have no departure scene.
         // Portal transfers marked this already, before their first PACK query.
         rpg.begin_player_space_entry();
+        if self.last_cell_was_interior == Some(true)
+            && !scene.is_interior
+            && !rpg.fast_travel_enabled
+            && !rpg.fast_travel_persist_cell_change
+        {
+            rpg.fast_travel_enabled = true;
+        }
+        self.last_cell_was_interior = Some(scene.is_interior);
         self.player_running = None;
         self.player_swimming = None;
         self.player_anim_action = None;
@@ -8557,5 +8568,41 @@ mod tests {
         assert!((dir.extend_current_speech_duration(0x104BEE, 1, 2.0) - 5.5).abs() < 1e-4);
         assert!((dir.extend_current_speech_duration(0x999999, 1, 9.0) - 9.0).abs() < 1e-4);
         assert!((dir.current_scene_line.as_ref().unwrap().duration_secs - 5.5).abs() < 1e-4);
+    }
+
+    #[test]
+    fn fast_travel_resets_on_interior_exit_unless_keep_on_cell_change_is_set() {
+        let (esm, base_scene) = empty_test_world();
+        let mut interior = base_scene.clone();
+        interior.is_interior = true;
+        let mut exterior = base_scene;
+        exterior.is_interior = false;
+
+        let mut rpg = RpgState::default();
+        let mut radiant = RadiantAiState::new(&interior, &esm);
+        let mut runtimes = Vec::new();
+        let mut dir = ScriptDirector::new();
+
+        // Direct load into exterior (e.g., save restore) must preserve fast_travel_enabled=false.
+        rpg.fast_travel_enabled = false;
+        rpg.fast_travel_persist_cell_change = false;
+        dir.on_enter_cell(&exterior, &esm, &mut rpg, &mut radiant, &mut runtimes, Vec3::ZERO, 12.0);
+        assert!(!rpg.fast_travel_enabled, "initial exterior load must preserve saved flag");
+
+        // Interior -> interior keeps fast travel disabled (e.g., HiddenValley02 -> Bunker1).
+        dir.on_enter_cell(&interior, &esm, &mut rpg, &mut radiant, &mut runtimes, Vec3::ZERO, 12.0);
+        dir.on_enter_cell(&interior, &esm, &mut rpg, &mut radiant, &mut runtimes, Vec3::ZERO, 12.0);
+        assert!(!rpg.fast_travel_enabled, "interior->interior must keep fast travel disabled");
+
+        // Interior -> exterior with keepOnCellChange=false resets fast travel to enabled.
+        dir.on_enter_cell(&exterior, &esm, &mut rpg, &mut radiant, &mut runtimes, Vec3::ZERO, 12.0);
+        assert!(rpg.fast_travel_enabled, "interior->exterior must restore fast travel by default");
+
+        // Interior -> exterior with keepOnCellChange=true (EnableFastTravel 0 0 1) keeps it disabled.
+        dir.on_enter_cell(&interior, &esm, &mut rpg, &mut radiant, &mut runtimes, Vec3::ZERO, 12.0);
+        rpg.fast_travel_enabled = false;
+        rpg.fast_travel_persist_cell_change = true;
+        dir.on_enter_cell(&exterior, &esm, &mut rpg, &mut radiant, &mut runtimes, Vec3::ZERO, 12.0);
+        assert!(!rpg.fast_travel_enabled, "keepOnCellChange=true must survive interior exit");
     }
 }

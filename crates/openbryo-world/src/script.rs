@@ -3664,7 +3664,9 @@ fn exec_builtin_call(
         }
         FN_ENABLE_FAST_TRAVEL => {
             let enable = args.first().map(|a| a.as_i32()).unwrap_or(1) != 0;
+            let keep_on_cell_change = !enable && args.get(2).is_some_and(|a| a.as_i32() != 0);
             rpg.fast_travel_enabled = enable;
+            rpg.fast_travel_persist_cell_change = keep_on_cell_change;
             0.0
         }
         FN_CAN_FAST_TRAVEL_FROM_LOCATION => {

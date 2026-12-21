@@ -93,6 +93,7 @@ pub struct SaveData {
     pub reputations: Vec<(u32, f32, f32)>,
     /// Route A Phase 2: `SCDA` world flags & persistent cross-cell actor placements.
     pub fast_travel_enabled: bool,
+    pub fast_travel_persist_cell_change: bool,
     pub shown_map_markers: Vec<u32>,
     pub pc_enemy_factions: Vec<u32>,
     pub player_teammates: Vec<u32>,
@@ -699,6 +700,7 @@ impl SaveData {
             campfire_crafted: rpg.campfire_crafted,
             reputations,
             fast_travel_enabled: rpg.fast_travel_enabled,
+            fast_travel_persist_cell_change: rpg.fast_travel_persist_cell_change,
             shown_map_markers,
             pc_enemy_factions,
             player_teammates,
@@ -1253,6 +1255,7 @@ impl SaveData {
             local_theft_count: 0,
             radio_states: self.radio_states.iter().copied().collect(),
             fast_travel_enabled: self.fast_travel_enabled,
+            fast_travel_persist_cell_change: self.fast_travel_persist_cell_change,
             shown_map_markers: self.shown_map_markers.iter().copied().collect(),
             visible_map_markers: self
                 .visible_map_markers
@@ -1690,9 +1693,14 @@ impl SaveData {
         let _ = std::fmt::Write::write_fmt(
             &mut out,
             format_args!(
-                ",\n  \"campfire_crafted\": {},\n  \"fast_travel_enabled\": {},\n  \"pc_can_use_power_armor\": {},\n",
+                ",\n  \"campfire_crafted\": {},\n  \"fast_travel_enabled\": {},{}\n  \"pc_can_use_power_armor\": {},\n",
                 self.campfire_crafted,
                 self.fast_travel_enabled,
+                if self.fast_travel_persist_cell_change {
+                    "\n  \"fast_travel_persist_cell_change\": true,"
+                } else {
+                    ""
+                },
                 self.pc_can_use_power_armor,
             ),
         );
@@ -2619,6 +2627,7 @@ impl SaveData {
             campfire_crafted: get_bool("campfire_crafted", false),
             reputations,
             fast_travel_enabled: get_bool("fast_travel_enabled", true),
+            fast_travel_persist_cell_change: get_bool("fast_travel_persist_cell_change", false),
             shown_map_markers: parse_u32s("shown_map_markers"),
             pc_enemy_factions: parse_u32s("pc_enemy_factions"),
             player_teammates: parse_u32s("player_teammates"),
