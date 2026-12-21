@@ -327,11 +327,7 @@ impl Pilot {
                     .ok_or("Planned item disappeared from the Pip-Boy")?;
                 if pb.item_selected == index {
                     if self.heal_item.take().is_some() {
-                        self.last_meal = if v.rpg.hp < v.rpg.max_hp * 0.65 {
-                            1.0
-                        } else {
-                            8.0
-                        };
+                        self.last_meal = AID_NORMAL_COOLDOWN;
                     } else {
                         println!("[route] Pip-Boy equip {:08X} at row {index}", items[index]);
                         self.equip_item = None;
@@ -781,10 +777,15 @@ impl Pilot {
                 return Ok(Some(pad));
             }
         }
-        self.last_meal -= dt;
-        if (travelling || evacuating || q.edid == "VMQTops")
+        self.last_meal = (self.last_meal - dt).max(0.0);
+        let has_stimpak = v.rpg.inventory.iter().any(|i| {
+            i.count > 0 && openbryo_world::rpg::is_engine_stimpak(v.esm, i.form_id)
+        });
+        let urgent_aid = v.rpg.hp < v.rpg.max_hp * 0.65;
+        if ((travelling || evacuating || q.edid == "VMQTops")
+            || (urgent_aid && !has_stimpak))
             && v.rpg.hp < v.rpg.max_hp * 0.75
-            && self.last_meal <= 0.
+            && aid_cooldown_ready(self.last_meal, v.rpg.hp, v.rpg.max_hp)
             && !w.director.player_controls.pipboy_disabled
         {
             if let Some(item) = v
@@ -1134,6 +1135,31 @@ fn a_scripted_lift_must_respond_even_when_it_also_has_a_portal() {
         assert_eq!(pilot.blocked_interaction(0x10ecd7, Goal::Door(1)), None);
     }
     assert_eq!(pilot.blocked_interaction(51, Goal::Door(1)), None);
+}
+
+const AID_NORMAL_COOLDOWN: f32 = 8.0;
+const AID_URGENT_COOLDOWN: f32 = 0.5;
+
+fn aid_cooldown_ready(last_meal_remaining: f32, hp: f32, max_hp: f32) -> bool {
+    let urgent = hp < max_hp * 0.65;
+    let remaining_limit = if urgent {
+        AID_NORMAL_COOLDOWN - AID_URGENT_COOLDOWN
+    } else {
+        0.0
+    };
+    last_meal_remaining <= remaining_limit
+}
+
+#[test]
+fn aid_cooldown_reopens_early_when_hp_drops_into_emergency() {
+    assert!(aid_cooldown_ready(0.0, 220.0, 300.0));
+    // Immediately after eating at 71.8% HP (last_meal = 8.0), short burst protection holds.
+    assert!(!aid_cooldown_ready(7.8, 170.0, 300.0));
+    // After 0.6s (last_meal = 7.4), non-urgent top-off still waits the full 8s...
+    assert!(!aid_cooldown_ready(7.4, 210.0, 300.0));
+    // ...but dropping below 65% HP immediately reopens emergency Pip-Boy aid.
+    assert!(aid_cooldown_ready(7.4, 170.0, 300.0));
+    assert!(aid_cooldown_ready(0.0, 210.0, 300.0));
 }
 
 #[test]
