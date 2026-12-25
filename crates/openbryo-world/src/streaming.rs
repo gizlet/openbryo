@@ -1129,12 +1129,22 @@ impl WorldStreamer {
             );
             if !init_enabled {
                 if let Some(aabb) = refr_aabb {
+                    if refr.xtel.is_some() {
+                        door_refrs.push((refr, aabb));
+                    }
                     if let Some(cont) = try_build_container(vfs, esm, refr, None, aabb) {
                         containers.push(cont);
                     }
                     if let Some(act) = try_build_activator(esm, refr, aabb) {
                         activators.push(act);
                     }
+                } else if refr.xtel.is_some() {
+                    let p = Vec3::new(refr.pos[0], refr.pos[1], refr.pos[2]);
+                    let fallback = Aabb {
+                        min: p.sub(Vec3::new(40.0, 40.0, 0.0)),
+                        max: p.add(Vec3::new(40.0, 40.0, 140.0)),
+                    };
+                    door_refrs.push((refr, fallback));
                 }
                 if refr_aabb.is_some() {
                     try_promote_scripted_target_bottle(

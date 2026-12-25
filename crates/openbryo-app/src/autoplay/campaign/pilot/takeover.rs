@@ -318,6 +318,11 @@ impl Pilot {
             return Ok(None);
         };
         if let AppOverlay::MessageBox(m) = v.overlay {
+            if self.last_terminal.is_some_and(|(owner, menu, _)| {
+                owner == rid && commands(rid).is_some_and(|(root, _)| menu == root)
+            }) {
+                self.last_terminal = None;
+            }
             let Some(w) = v.world else { return Ok(None) };
             let floor = match rid {
                 INNER_LIFT
@@ -394,13 +399,6 @@ impl Pilot {
         let Some((root, allowed)) = commands(rid) else {
             return Ok(None);
         };
-        if matches!(v.overlay, AppOverlay::MessageBox(_))
-            && self
-                .last_terminal
-                .is_some_and(|(owner, menu, _)| owner == rid && menu == root)
-        {
-            self.last_terminal = None;
-        }
         let AppOverlay::Terminal(term) = v.overlay else {
             return Ok(None);
         };

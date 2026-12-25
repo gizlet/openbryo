@@ -2621,27 +2621,55 @@ pub fn detonate_dynamite_with_esm(
         if !rt.is_alive_active() {
             continue;
         }
+        // `SetGhost 1` (`0xFF18`) actors are immune to explosion damage, knockback, and aggro.
+        if rpg
+            .script_locals
+            .get(&(actor.form_id, 0xFF18))
+            .is_some_and(|&v| v != 0.0)
+        {
+            continue;
+        }
         let center = rt.world_aabb.center();
         let dist = center.sub(blast_pos).length();
         if dist > radius {
             continue;
         }
         let falloff = (1.0 - 0.65 * (dist / radius.max(1.0))).clamp(0.35, 1.0);
-        let dmg = compute_damage(
-            base_damage * rpg.explosive_damage_multiplier() * falloff,
-            actor.dt,
-            false,
-        );
-        rt.hp = (rt.hp - dmg).max(0.0);
-        rt.hostile = true;
-        rt.combat_target = Some(crate::script::PLAYER_REF_ID);
-        rt.hurt_flash = 1.0;
-        rt.flinch_timer = 0.40;
+        let dmg = if base_damage > 0.0 {
+            compute_damage(
+                base_damage * rpg.explosive_damage_multiplier() * falloff,
+                actor.dt,
+                false,
+            )
+        } else {
+            0.0
+        };
+        if dmg > 0.0 {
+            rt.hp = (rt.hp - dmg).max(0.0);
+            if owner_ref_id != 0 && owner_ref_id != actor.form_id {
+                let is_player_blast = owner_ref_id == crate::script::PLAYER_REF_ID;
+                if is_player_blast
+                    && !crate::combat::is_player_side(rpg, actor.form_id)
+                    && !rt.following_player
+                {
+                    rt.hostile = true;
+                    rt.combat_target = Some(owner_ref_id);
+                } else if !is_player_blast
+                    && actors.iter().any(|other| other.form_id == owner_ref_id)
+                {
+                    rt.combat_target = Some(owner_ref_id);
+                }
+            }
+            rt.hurt_flash = 1.0;
+            rt.flinch_timer = 0.40;
+        }
         let away = center.sub(blast_pos);
-        rt.apply_knockback(away, (blast_force * falloff).max(4.0));
+        if blast_force > 0.0 {
+            rt.apply_knockback(away, (blast_force * falloff).max(4.0));
+        }
         let mut killed = false;
-        if rt.hp <= 0.0 {
-            match crate::combat::apply_lethal(esm, rpg, actor, rt, crate::script::PLAYER_REF_ID) {
+        if dmg > 0.0 && rt.hp <= 0.0 {
+            match crate::combat::apply_lethal(esm, rpg, actor, rt, owner_ref_id) {
                 crate::combat::LethalOutcome::Killed(ev) => {
                     killed = true;
                     xp_awarded = xp_awarded.saturating_add(ev.xp_awarded);
@@ -2666,7 +2694,9 @@ pub fn detonate_dynamite_with_esm(
                     .or_insert(bits);
             }
         }
-        hits.push((idx, actor.name.clone(), dmg, killed));
+        if dmg > 0.0 || killed {
+            hits.push((idx, actor.name.clone(), dmg, killed));
+        }
     }
 
     // Dynamite blast also shatters nearby Sunset Sarsaparilla target bottles!
@@ -3681,5 +3711,130 @@ mod tests {
         assert_eq!(seen, vec![0, 1, 2, 0]);
         assert!(rt.pos.x > 10.0, "should slide along +X wall tangent, x={}", rt.pos.x);
         assert!(rt.pos.z.abs() < 1.5, "should settle on floor z=0, z={}", rt.pos.z);
+    }
+
+    #[test]
+    fn scripted_marker_explosion_does_not_provoke_player_or_knock_ghosts() {
+        let make_actor = |form_id: u32, x: f32| ActorInstance {
+            form_id,
+            base_id: 0x2002,
+            race_id: None,
+            name: "Ranger".into(),
+            edid: "Ranger".into(),
+            is_creature: false,
+            is_female: false,
+            services: 0,
+            max_hp: 200.0,
+            attack_damage: 10.0,
+            dt: 0.0,
+            has_ranged_weapon: false,
+            equipped_weapon_id: None,
+            initially_dead: false,
+            loot_items: Vec::new(),
+            transform: openbryo_formats::math::Transform {
+                translation: Vec3::new(x, 0.0, 0.0),
+                rotation: openbryo_formats::math::Mat3::IDENTITY,
+                scale: 1.0,
+            },
+            local_aabb: openbryo_formats::math::Aabb {
+                min: Vec3::new(-20.0, -20.0, 0.0),
+                max: Vec3::new(20.0, 20.0, 120.0),
+            },
+            local_height: 120.0,
+            aabb: openbryo_formats::math::Aabb {
+                min: Vec3::new(x - 20.0, -20.0, 0.0),
+                max: Vec3::new(x + 20.0, 20.0, 120.0),
+            },
+            triangle_count: 0,
+            phase: 0.0,
+            batches: Vec::new(),
+            skin_rig: None,
+        };
+        let scene = Scene {
+            name: "Test".into(),
+            display_name: "Test".into(),
+            cell_form_id: None,
+            cell_owner_id: None,
+            encounter_zone_id: None,
+            acoustic_space_id: None,
+            is_interior: false,
+            sun_dir: Vec3::Z,
+            sun_color: [1.0; 3],
+            ambient_color: [0.5; 3],
+            sky_color: [0.5; 3],
+            ground_color: [0.5; 3],
+            fog_color: [0.5; 3],
+            fog_near: 1000.0,
+            fog_far: 5000.0,
+            batches: Vec::new(),
+            point_lights: Vec::new(),
+            doors: Vec::new(),
+            actors: vec![make_actor(0x3001, 200.0), make_actor(0x3002, 240.0)],
+            world_items: Vec::new(),
+            containers: Vec::new(),
+            activators: Vec::new(),
+            terminals: Vec::new(),
+            furniture: Vec::new(),
+            target_bottles: Vec::new(),
+            navmeshes: Vec::new(),
+            markers: Vec::new(),
+            triggers: Vec::new(),
+            sound_emitters: Vec::new(),
+            grass_patches: Vec::new(),
+            particle_emitters: Vec::new(),
+            placed_explosives: Vec::new(),
+            building_footprints: Vec::new(),
+            water: None,
+            extra_water_planes: Vec::new(),
+            swing_doors: Vec::new(),
+            collider: crate::physics::SpatialCollider::default(),
+            default_camera: crate::scene::CameraSpawn {
+                pos: Vec3::ZERO,
+                yaw_deg: 0.0,
+                pitch_deg: 0.0,
+            },
+            stats: crate::scene::SceneStats::default(),
+        };
+        let mut rpg = RpgState::default();
+        // Actor 0x3001 has SetGhost 1 (like Oliver & his guards during gate breach).
+        rpg.script_locals.insert((0x3001, 0xFF18), 1.0);
+        let mut rts = ActorRuntime::from_scene_actors(&scene.actors, &rpg);
+
+        // Zero-damage theatrical marker explosion (e.g. vHDHooverDamExplosion anchored at XMarker).
+        let det = detonate_dynamite_with_esm(
+            None,
+            Vec3::ZERO,
+            1200.0,
+            0.0,
+            800.0,
+            0x0014_83F2,
+            &scene,
+            &scene.actors,
+            &mut rts,
+            &mut rpg,
+        );
+        assert!(det.hits.is_empty());
+        assert!(!rts[0].hostile && rts[0].combat_target.is_none());
+        assert_eq!(rts[0].knocked_timer, 0.0, "SetGhost actor must not be knocked down");
+        assert!(!rts[1].hostile && rts[1].combat_target.is_none());
+        assert_eq!(rts[1].hp, 200.0);
+
+        // Damaging player explosion must still provoke non-ghost actors while leaving ghosts intact.
+        let det2 = detonate_dynamite_with_esm(
+            None,
+            Vec3::ZERO,
+            1200.0,
+            60.0,
+            12.0,
+            crate::script::PLAYER_REF_ID,
+            &scene,
+            &scene.actors,
+            &mut rts,
+            &mut rpg,
+        );
+        assert_eq!(det2.hits.len(), 1);
+        assert!(!rts[0].hostile && rts[0].hp == 200.0);
+        assert!(rts[1].hostile && rts[1].combat_target == Some(crate::script::PLAYER_REF_ID));
+        assert!(rts[1].hp < 200.0);
     }
 }

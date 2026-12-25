@@ -1257,7 +1257,11 @@ impl RadiantAiState {
                                     }
                                 }
                             }
-                        } else if dist_to_player < 950.0 {
+                        } else if dist_to_player < 950.0
+                            || (loc_ref_id.is_none()
+                                && target_ref_id == Some(PLAYER_REF_ID)
+                                && dist_to_player < 3200.0)
+                        {
                             self.step_travel_or_escort(
                                 i,
                                 dt,
@@ -1632,7 +1636,7 @@ impl RadiantAiState {
             }
             let mut best: Option<(f32, PortalHop)> = None;
             for d in &scene.doors {
-                if d.dest_door_ref_id == 0 {
+                if d.dest_door_ref_id == 0 || !rpg.is_ref_enabled(esm, d.form_id) {
                     continue;
                 }
                 let Some(&owner) = esm.door_owners.get(&d.dest_door_ref_id) else {
@@ -3528,5 +3532,101 @@ mod tests {
         assert_eq!(radiant.look_target(0), Some(PLAYER_REF_ID));
         radiant.set_look_target(0, None);
         assert_eq!(radiant.look_target(0), None);
+    }
+
+    #[test]
+    fn locationless_player_forcegreet_approaches_beyond_950u() {
+        let mut packages = HashMap::new();
+        packages.insert(
+            0x0014_83FD,
+            PackageRecord {
+                form_id: 0x0014_83FD,
+                edid: "vHDNCROliverDialoguePackage2".into(),
+                package_type: PACK_TYPE_DIALOGUE,
+                flags: 0,
+                schedule: PackageSchedule::default(),
+                location: None,
+                target: Some(openbryo_formats::esm::PackageTarget {
+                    target_type: 0,
+                    target_id: PLAYER_REF_ID,
+                    count_or_dist: 256,
+                }),
+                conditions: Vec::new(),
+                on_begin_script: None,
+                on_end_script: None,
+                on_change_script: None,
+            },
+        );
+        let npc = make_test_actor(
+            0x0014_83F1,
+            0x0013_00A9,
+            "vHDGeneralOliverRef2",
+            "General Lee Oliver",
+            Vec3::new(0.0, 0.0, 0.0),
+        );
+        let mut scene = make_test_scene("LegateCamp", vec![npc], Vec::new());
+        scene.navmeshes.clear();
+        let esm = EsmIndex::from_parts(
+            std::path::PathBuf::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            Vec::new(),
+            Vec::new(),
+            HashMap::new(),
+            None,
+            None,
+        )
+        .with_packages(packages);
+        let rpg = RpgState::default();
+        let mut runtimes = ActorRuntime::from_scene_actors(&scene.actors, &rpg);
+        let mut radiant = RadiantAiState::new(&scene, &esm);
+        radiant.set_override_package(0, Some(0x0014_83FD));
+
+        // Player stands 1500u away (like Legate's Camp Oliver cutscene, > 950u).
+        let player_pos = Vec3::new(1500.0, 0.0, 0.0);
+        let mut greeted = false;
+        for _ in 0..400 {
+            let ev = radiant.step(
+                0.05,
+                12.0,
+                player_pos,
+                false,
+                None,
+                &scene,
+                &esm,
+                &rpg,
+                &mut runtimes,
+            );
+            if !ev.force_greets.is_empty() {
+                greeted = true;
+                break;
+            }
+        }
+        assert!(
+            greeted,
+            "locationless player ForceGreet must walk from 1500u and greet (final pos={:?})",
+            runtimes[0].pos
+        );
     }
 }

@@ -1361,17 +1361,27 @@ fn load_interior_scene(
             static_sink.as_deref_mut(),
         );
         if !init_enabled {
-            // Keep disabled containers in the interaction index so an authentic
-            // Enable from a later quest script can expose the same authored ref.
-            // The interaction ray still filters them through is_ref_enabled, while
-            // the original mesh/collider remains available for the room.
+            // Keep disabled containers, activators, and XTEL doors in the interaction
+            // index so an authentic Enable from a later quest script can expose the
+            // same authored ref. The interaction ray and collider still filter them
+            // through is_ref_enabled.
             if let Some(aabb) = refr_aabb {
+                if refr.xtel.is_some() {
+                    door_refrs.push((refr, aabb));
+                }
                 if let Some(cont) = try_build_container(vfs, esm, refr, cell.owner_id, aabb) {
                     containers.push(cont);
                 }
                 if let Some(act) = try_build_activator(esm, refr, aabb) {
                     activators.push(act);
                 }
+            } else if refr.xtel.is_some() {
+                let p = Vec3::new(refr.pos[0], refr.pos[1], refr.pos[2]);
+                let fallback = Aabb {
+                    min: p.sub(Vec3::new(40.0, 40.0, 0.0)),
+                    max: p.add(Vec3::new(40.0, 40.0, 140.0)),
+                };
+                door_refrs.push((refr, fallback));
             }
             continue;
         }
@@ -1845,12 +1855,22 @@ fn load_exterior_scene(
         );
         if !init_enabled {
             if let Some(aabb) = refr_aabb {
+                if refr.xtel.is_some() {
+                    door_refrs.push((refr, aabb));
+                }
                 if let Some(cont) = try_build_container(vfs, esm, refr, None, aabb) {
                     containers.push(cont);
                 }
                 if let Some(act) = try_build_activator(esm, refr, aabb) {
                     activators.push(act);
                 }
+            } else if refr.xtel.is_some() {
+                let p = Vec3::new(refr.pos[0], refr.pos[1], refr.pos[2]);
+                let fallback = Aabb {
+                    min: p.sub(Vec3::new(40.0, 40.0, 0.0)),
+                    max: p.add(Vec3::new(40.0, 40.0, 140.0)),
+                };
+                door_refrs.push((refr, fallback));
             }
             if refr_aabb.is_some() {
                 try_promote_scripted_target_bottle(
@@ -2947,8 +2967,13 @@ pub(crate) fn emit_refr(
         && &base.sig == b"ACTI"
         && base.script_id.is_some()
         && !base.full_name.trim().is_empty();
+    let xesp_scripted_door = !initially_enabled
+        && refr.xtel.is_some()
+        && refr.enable_parent_id.is_some();
     let script_visible = !initially_enabled
-        && (esm.scripted_disabled_refs.contains_key(&refr.form_id) || xesp_scripted_acti);
+        && (esm.scripted_disabled_refs.contains_key(&refr.form_id)
+            || xesp_scripted_acti
+            || xesp_scripted_door);
     if !initially_enabled && !script_visible && !is_pickable && static_sink.is_none() {
         return None;
     }

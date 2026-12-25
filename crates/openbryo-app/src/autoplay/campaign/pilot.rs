@@ -634,6 +634,7 @@ impl Pilot {
                 } else {
                     republic::MEETING_SPEECH + 2
                 };
+                let pre_science = if plan.route == Route::YesMan { 0 } else { 100 };
                 let pre_guns = if plan.route == Route::Legion { 75 } else { 0 };
                 let pre_med = if plan.route == Route::Legion { 75 } else { 0 };
                 let post_med = if plan.route == Route::YesMan { 100 } else { 0 };
@@ -645,13 +646,15 @@ impl Pilot {
                     // debuffs); Legion skips Gomorrah and invests in Guns 75 before
                     // Hidden Valley Ranger Dobson, then Medicine 75 for Caesar's
                     // surgery (`VMS35`) before Speech 100 for Hoover Dam. Yes Man
-                    // caps Medicine 100 after Speech 100 for Dam Stimpaks.
+                    // caps Speech 100 before Science 100 / Medicine 100 so level 10
+                    // clears Lanius and Oliver peacefully before Dam Stimpaks.
                     (Skill::Speech, mid_speech),
-                    (Skill::Science, 100),
+                    (Skill::Science, pre_science),
                     (Skill::Repair, repair_target),
                     (Skill::Guns, pre_guns),
                     (Skill::Medicine, pre_med),
                     (Skill::Speech, 100),
+                    (Skill::Science, 100),
                     (Skill::Medicine, post_med),
                     (Skill::Guns, 100),
                 ] {
