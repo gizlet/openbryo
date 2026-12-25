@@ -973,6 +973,8 @@ pub struct ScriptDirector {
     pub pending_force_greets: VecDeque<u32>,
     /// Explicit PKDD conversations and script-granted player greetings await acceptance.
     greet_packages: HashMap<u32, u32>,
+    /// Explicit DIAL FormID requested by `Actor.StartConversation Player, <Topic>`.
+    greet_topics: HashMap<u32, u32>,
     /// Button index clicked on the most recent `MESG` modal (consumed by `GetButtonPressed`).
     pub last_button_pressed: Option<i32>,
     /// Generic `IMAD` ImageSpace Modifier state (zero FBO cost on Mali-G31).
@@ -1174,6 +1176,7 @@ impl ScriptDirector {
     pub fn pop_force_greet(&mut self) -> Option<u32> {
         let id = self.pending_force_greets.pop_front()?;
         self.greet_packages.remove(&id);
+        self.greet_topics.remove(&id);
         Some(id)
     }
 
@@ -1186,6 +1189,7 @@ impl ScriptDirector {
     ) -> Option<(usize, DialogueSession, DirectorTickOutput)> {
         let id = *self.pending_force_greets.front()?;
         let requested = self.greet_packages.get(&id).copied();
+        let requested_topic = self.greet_topics.get(&id).copied();
         self.pop_force_greet();
         let idx = scene.actors.iter().position(|a| a.form_id == id)?;
         let actor = &scene.actors[idx];
@@ -1210,6 +1214,9 @@ impl ScriptDirector {
             if !distance.is_finite() || distance > range { return None; }
             let session = DialogueSession::package_topic(esm, rpg, actor, scene.cell_form_id, topic)?;
             if !radiant.accept_package_dialogue(idx, id, pack_id, rpg) { return None; }
+            session.begin_greeting(esm, rpg, hour)
+        } else if let Some(topic_id) = requested_topic {
+            let session = DialogueSession::package_topic(esm, rpg, actor, scene.cell_form_id, Some(topic_id))?;
             session.begin_greeting(esm, rpg, hour)
         } else {
             DialogueSession::start_interactive(esm, rpg, id, actor.base_id, &actor.name, actor.race_id,
@@ -2358,8 +2365,10 @@ impl ScriptDirector {
         self.player_anim_action = None;
         self.raining = None;
         self.planted_on = None;
-        self.pending_force_greets.retain(|id| !self.greet_packages.contains_key(id));
+        self.pending_force_greets
+            .retain(|id| !self.greet_packages.contains_key(id) && !self.greet_topics.contains_key(id));
         self.greet_packages.clear();
+        self.greet_topics.clear();
         self.trigger_inside.clear();
         self.fired_onload.clear();
         for id in self.object_groups.keys() { rpg.actor_anim_groups.remove(id); }
@@ -3488,6 +3497,55 @@ impl ScriptDirector {
         } else {
             false
         }
+    }
+
+    /// `Actor.StartConversation Player, <Topic>` opens interactive dialogue with the player
+    /// starting at `<Topic>` (or `GREETING` if `GREETING` is passed), rather than playing a
+    /// non-interactive floating subtitle line.
+    fn enqueue_script_player_conversation(
+        &mut self,
+        req: &SayRequest,
+        scene: &Scene,
+        esm: &EsmIndex,
+        rpg: &RpgState,
+        runtimes: &[ActorRuntime],
+        out: &mut DirectorTickOutput,
+    ) -> bool {
+        if req.kind != SayKind::StartConversation
+            || req.target_ref_id != Some(PLAYER_REF_ID)
+            || rpg.talking_activator_actor(req.speaker_ref_id).is_some()
+        {
+            return false;
+        }
+        let Some(idx) = scene.actors.iter().position(|a| a.form_id == req.speaker_ref_id) else {
+            return false;
+        };
+        let actor = &scene.actors[idx];
+        let Some(rt) = runtimes.get(idx) else {
+            return false;
+        };
+        if rt.form_id != actor.form_id
+            || !rt.is_alive_active()
+            || rt.hostile
+            || !rpg.is_ref_enabled(esm, actor.form_id)
+        {
+            return false;
+        }
+        let topic = crate::radiant::specific_topic(esm, Some(req.topic_id));
+        if DialogueSession::package_topic(esm, rpg, actor, scene.cell_form_id, topic).is_none() {
+            return false;
+        }
+        self.greet_packages.remove(&actor.form_id);
+        if let Some(tid) = topic {
+            self.greet_topics.insert(actor.form_id, tid);
+        } else {
+            self.greet_topics.remove(&actor.form_id);
+        }
+        if !self.pending_force_greets.contains(&actor.form_id) {
+            self.pending_force_greets.push_back(actor.form_id);
+        }
+        out.force_greet_refs.push(actor.form_id);
+        true
     }
 
     /// A script can address a TACT directly with `StartConversation Player GREETING`.
@@ -4861,6 +4919,8 @@ impl ScriptDirector {
         for req in rep.say_requests {
             if !self.enqueue_script_talking_activator(
                 &req, scene, esm, rpg, radiant, runtimes, player_pos, hour, out,
+            ) && !self.enqueue_script_player_conversation(
+                &req, scene, esm, rpg, runtimes, out,
             ) {
                 self.enqueue_say_request(req, scene, esm, rpg);
             }
@@ -8604,5 +8664,118 @@ mod tests {
         rpg.fast_travel_persist_cell_change = true;
         dir.on_enter_cell(&exterior, &esm, &mut rpg, &mut radiant, &mut runtimes, Vec3::ZERO, 12.0);
         assert!(!rpg.fast_travel_enabled, "keepOnCellChange=true must survive interior exit");
+    }
+
+    #[test]
+    fn script_start_conversation_player_with_topic_opens_interactive_dialogue() {
+        const ACTOR: u32 = 0x0013_721F;
+        const BASE: u32 = 0x0013_721E;
+        const MORNING_DIAL: u32 = 0x0014_4693;
+        const REPLY_DIAL: u32 = 0x0014_468D;
+        const MORNING_INFO: u32 = 0x0014_469C;
+        const REPLY_INFO: u32 = 0x0014_469A;
+
+        let mut db = DialogueDatabase::default();
+        db.topics.insert(
+            MORNING_DIAL,
+            DialogueTopic {
+                form_id: MORNING_DIAL,
+                edid: "MorningTopic".into(),
+                full_name: "<Morning>".into(),
+                dialogue_type: 0,
+                flags: 0,
+            },
+        );
+        db.topics.insert(
+            REPLY_DIAL,
+            DialogueTopic {
+                form_id: REPLY_DIAL,
+                edid: "MorningReply".into(),
+                full_name: "I'm ready.".into(),
+                dialogue_type: 0,
+                flags: 0,
+            },
+        );
+        db.infos.push(DialogueInfo {
+            form_id: MORNING_INFO,
+            dial_id: MORNING_DIAL,
+            quest_id: 0,
+            flags: 0,
+            prev_info_id: None,
+            prompt_override: None,
+            responses: vec!["Glad you could join us.".into()],
+            response_numbers: vec![1],
+            response_sound_id: None,
+            conditions: vec![],
+            linked_topics: vec![REPLY_DIAL],
+            follow_up_infos: vec![],
+            add_topics: vec![],
+            speaker_id: Some(BASE),
+            result_scripts: vec![],
+            end_scripts: vec![],
+        });
+        db.infos.push(DialogueInfo {
+            form_id: REPLY_INFO,
+            dial_id: REPLY_DIAL,
+            quest_id: 0,
+            flags: 0,
+            prev_info_id: None,
+            prompt_override: None,
+            responses: vec!["Meet me outside on the observation deck.".into()],
+            response_numbers: vec![1],
+            response_sound_id: None,
+            conditions: vec![],
+            linked_topics: vec![],
+            follow_up_infos: vec![],
+            add_topics: vec![],
+            speaker_id: Some(BASE),
+            result_scripts: vec![],
+            end_scripts: vec![],
+        });
+        db.topic_infos.insert(MORNING_DIAL, vec![0]);
+        db.topic_infos.insert(REPLY_DIAL, vec![1]);
+        db.speaker_infos.insert(BASE, vec![0, 1]);
+
+        let esm = crate::rpg::test_dialogue_esm(db);
+        let (_, mut scene) = empty_test_world();
+        scene.actors.push(make_actor(ACTOR, BASE, "Ranger Grant", Vec3::ZERO));
+        let mut rpg = RpgState::default();
+        let mut runtimes = ActorRuntime::from_scene_actors(&scene.actors, &rpg);
+        let mut ai = RadiantAiState::new(&scene, &esm);
+        let mut dir = ScriptDirector::new();
+
+        let mut report = ScriptExecReport::default();
+        report.say_requests.push(SayRequest {
+            kind: SayKind::StartConversation,
+            speaker_ref_id: ACTOR,
+            target_ref_id: Some(PLAYER_REF_ID),
+            topic_id: MORNING_DIAL,
+        });
+        let out = dir.ingest_external_report(
+            report,
+            &scene,
+            &esm,
+            &mut rpg,
+            &mut ai,
+            &mut runtimes,
+            Vec3::ZERO,
+            5.0,
+        );
+        assert!(
+            dir.scene_queue.is_empty(),
+            "Actor.StartConversation Player, <Topic> must not play as a non-interactive subtitle"
+        );
+        assert_eq!(out.force_greet_refs, vec![ACTOR]);
+        assert_eq!(dir.pending_force_greets, VecDeque::from([ACTOR]));
+
+        let (idx, session, _) = dir
+            .take_force_greet_dialogue(&scene, &esm, &mut rpg, &mut ai, &mut runtimes, Vec3::ZERO, 5.0)
+            .expect("interactive dialogue session must open on the requested topic");
+        assert_eq!(idx, 0);
+        assert_eq!(session.current_info_id, Some(MORNING_INFO));
+        assert!(
+            session.choices.iter().any(|c| c.dial_id == REPLY_DIAL && c.info_form_id == Some(REPLY_INFO)),
+            "requested topic's linked choices must be offered interactively"
+        );
     }
 }

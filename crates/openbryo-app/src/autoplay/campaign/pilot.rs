@@ -188,9 +188,24 @@ fn clinic_sell_candidate(
                     && armor.dt < equipped_dt
                     && !low.contains("pipboy")
                     && !low.contains("rebreather")
+            } else if let Some(weap) = v.esm.weapons.get(&fid) {
+                // Sell unequipped weapons with no usable ammo (or spare melee weapons)
+                // when raising caps for clinic Stimpaks.
+                let clip = v.rpg.ammo_in_clip.get(&fid).copied().unwrap_or_default();
+                let spare = v
+                    .rpg
+                    .active_weapon_ammo_id(v.esm, fid)
+                    .map_or(0, |ammo| v.rpg.item_count(ammo));
+                if weap.is_melee() {
+                    v.rpg.equipped_weapon.is_some()
+                } else {
+                    clip.saturating_add(spare) == 0
+                }
+            } else if v.esm.miscs.contains_key(&fid) {
+                // Keep Caps (0xF) and Bobby Pins (0xA).
+                fid != 0x0000_000f && fid != 0x0000_000a
             } else {
-                // Empty Syringes from clinic First Aid Kits.
-                fid == 0x0002_50a8
+                false
             };
             if !surplus {
                 return None;
@@ -539,30 +554,25 @@ impl Pilot {
                 // Lucky 38. Reserve the override skill on leaving him.
                 let (science, medicine) = nellis::skill_targets(
                     &q.edid,
-                    q.edid == "VMQ05"
-                        || takeover::prepare(v, q)
-                        || (q.edid == "VMQ02" && v.rpg.quest_stage(0x129d14) >= 5),
+                    q.edid == "VMQ05" || takeover::prepare(v, q) || q.edid == "VMQ02",
                     recruiting(v, q),
                 );
                 let inspection = republic::grant::train(&q.edid, |i| active(v, id, i));
+                let repair_target = if inspection || plan.route == Route::House {
+                    50
+                } else {
+                    0
+                };
                 for (skill, needed) in [
                     (Skill::Speech, speech),
                     (Skill::Science, science),
                     (Skill::Medicine, medicine),
-                    // Gomorrah needs Speech 80. Keep the remaining points for
-                    // the very hard Hidden Valley terminal before maxing Speech.
-                    (
-                        Skill::Speech,
-                        if inspection
-                            || valley::train(&q.edid, recruiting(v, q), |i| active(v, id, i))
-                        {
-                            republic::MEETING_SPEECH
-                        } else {
-                            100
-                        },
-                    ),
+                    // Gomorrah needs Speech 80. Keep remaining points for the
+                    // Hidden Valley terminal (Science 100) and Grant's aircraft
+                    // search (Repair 50) before pushing Speech to 100.
+                    (Skill::Speech, republic::MEETING_SPEECH),
                     (Skill::Science, 100),
-                    (Skill::Repair, if inspection { 50 } else { 0 }),
+                    (Skill::Repair, repair_target),
                     (Skill::Speech, 100),
                     (Skill::Guns, 100),
                 ] {
