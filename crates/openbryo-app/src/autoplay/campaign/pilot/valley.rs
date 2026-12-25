@@ -39,6 +39,10 @@ const PANEL: u32 = 0x1645f5;
 const MENU: u32 = 0x1645e2;
 const CONFIRM: u32 = 0x1645e0;
 const BLAST: u32 = 0x160091;
+pub(super) const SCHULER: u32 = 0xe2808;
+pub(super) const SCHULER_BASE: u32 = 0xe27e6;
+const SCHULER_CHEST: u32 = 0x16a236;
+const FIRST_AID_KITS: &[u32] = &[0xda3f9, 0xda435];
 
 #[derive(PartialEq, Eq, Debug, Clone, Copy)]
 enum Task {
@@ -117,6 +121,47 @@ pub(super) fn evacuating(v: &View<'_>, q: &QuestRecord, index: i32) -> bool {
         && armed(v)
         && v.world
             .is_some_and(|w| matches!(w.scene.cell_form_id, Some(FOYER | HALL | COMMAND)))
+}
+
+fn clinic_prep_needed(task: Task, reported: bool, leave: bool) -> bool {
+    task == Task::Resolve && reported && !leave
+}
+
+fn clinic_prep_target(
+    v: &View<'_>,
+    task: Task,
+    reported: bool,
+    leave: bool,
+    clinic_stocked: bool,
+) -> Option<u32> {
+    if !clinic_prep_needed(task, reported, leave) {
+        return None;
+    }
+    let w = v.world?;
+    if let Some(&kit) = FIRST_AID_KITS.iter().find(|&&kit| {
+        w.scene
+            .containers
+            .iter()
+            .any(|c| c.form_id == kit && c.lock.is_none())
+            && !v
+                .rpg
+                .container_contents
+                .get(&kit)
+                .is_some_and(Vec::is_empty)
+    }) {
+        return Some(kit);
+    }
+    if !clinic_stocked
+        && v.rpg.caps > 0
+        && w.scene
+            .actors
+            .iter()
+            .zip(&w.runtimes)
+            .any(|(a, rt)| a.form_id == SCHULER && rt.is_alive_active() && !rt.hostile)
+    {
+        return Some(SCHULER);
+    }
+    None
 }
 
 impl Road {
@@ -246,7 +291,8 @@ impl Road {
                 RAMOS
             }
             Some(HALL) if active(v, SIDE, 9) => ELDER,
-            Some(HALL) => DOWN,
+            Some(HALL) => clinic_prep_target(v, task, reported, leave, self.clinic_stocked())
+                .unwrap_or(DOWN),
             Some(COMMAND) if leave => UP,
             Some(COMMAND) if active(v, SIDE, 1) || active(v, SIDE, 9) => ELDER,
             Some(COMMAND) if ranger => return wait(ELDER),
@@ -380,6 +426,15 @@ fn only_the_requested_active_objective_can_select_the_terminal_route() {
     assert_eq!(assignment("VMQYesMan02", 103), None);
 }
 
+#[test]
+fn clinic_prep_only_runs_after_collar_removal_on_resolve_routes() {
+    assert!(clinic_prep_needed(Task::Resolve, true, false));
+    assert!(!clinic_prep_needed(Task::Resolve, false, false));
+    assert!(!clinic_prep_needed(Task::Resolve, true, true));
+    assert!(!clinic_prep_needed(Task::Contact, true, false));
+    assert!(!clinic_prep_needed(Task::Leave, true, false));
+}
+
 #[cfg(test)]
 pub(super) fn check(esm: &crate::EsmIndex) {
     road::check(esm);
@@ -406,15 +461,18 @@ pub(super) fn check(esm: &crate::EsmIndex) {
             .iter()
             .any(|o| o.index == step && o.target_refs.contains(&target)));
     }
-    for actor in [PALADIN, RAMOS, ELDER, RANGER] {
+    for actor in [PALADIN, RAMOS, ELDER, RANGER, SCHULER] {
         assert!(esm.persistent_actors.contains_key(&actor));
     }
+    assert_eq!(esm.persistent_actors[&SCHULER].base_id, SCHULER_BASE);
+    assert_eq!(esm.merchant_containers[&SCHULER].0, SCHULER_CHEST);
     let dlg = esm.dialogue();
     for (speaker, info) in [
         (PALADIN, 0xe2849),
         (RAMOS, 0xa3ce0),
         (ELDER, 0xacc65),
         (RANGER, 0x1632af),
+        (SCHULER, 0x163abb),
     ] {
         let base = esm.persistent_actors[&speaker].base_id;
         assert!(dlg
