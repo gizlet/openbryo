@@ -7,6 +7,7 @@ use openbryo_gfx::sdl::CONTROLLER_BUTTON_A;
 use openbryo_world::script::get_quest_var;
 
 const PROTECTION: u32 = 0x0013_1f08;
+const DIALOGUE: u32 = 0x0013_a243;
 const SPEECH: u32 = 0x0013_0c78;
 const TIMER: u32 = 0x0014_46af;
 const GRANT: u32 = 0x0013_721f;
@@ -318,6 +319,26 @@ pub(super) fn goal(v: &View<'_>, q: &QuestRecord) -> Result<Option<(u32, Goal)>,
             // Wait on the landing for the briefing officer to cross his portal.
             return Ok(Some((GRANT, Goal::Reach(w.player.foot_pos))));
         }
+        if step == 10
+            && mission(v, "iGrahamLocation")? == 1
+            && get_quest_var(v.esm, v.rpg, DIALOGUE, "iGrahamDialogStage") == Some(0.)
+        {
+            if let Some(rt) = w
+                .runtimes
+                .iter()
+                .find(|rt| rt.form_id == GRANT && rt.is_alive_active())
+            {
+                // VHDGrahamKimballDialoguePackage (0x139A7A) fires at 150u from
+                // Grant's office marker; stopping at ACTOR_INTERACT_REACH (~215u)
+                // and pressing A only opens his placeholder greeting.
+                let dest = if super::dist(w.player.foot_pos, rt.pos) > 100.0 {
+                    rt.pos
+                } else {
+                    w.player.foot_pos
+                };
+                return Ok(Some((GRANT, Goal::Reach(dest))));
+            }
+        }
         return Ok(approach(GRANT));
     }
     if step == 20 && eligible.contains(&PODIUM) {
@@ -513,6 +534,7 @@ pub(super) fn check(esm: &crate::EsmIndex) {
     assert!(esm.scripts[&script].refs.contains(&SEARCH));
     assert_eq!(esm.messages[&SEARCH].buttons.len(), 2);
     for (q, name) in [
+        (DIALOGUE, "iGrahamDialogStage"),
         (PROTECTION, "iGrahamLocation"),
         (PROTECTION, "bRoofAccess"),
         (PROTECTION, "iCaptainGrahamDialogStage"),

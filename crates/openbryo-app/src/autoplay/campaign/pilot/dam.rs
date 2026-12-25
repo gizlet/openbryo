@@ -36,6 +36,25 @@ fn speaker(quest: u32) -> Option<(u32, u8)> {
     }
 }
 
+pub(super) fn crossing(v: &View<'_>, q: &QuestRecord) -> bool {
+    let Some(w) = v.world else { return false };
+    match q.edid.as_str() {
+        "VHDHouseBattle" | "VHDIndependentBattle" => {
+            active(v, q.form_id, 10)
+                || active(v, q.form_id, 20)
+                || active(v, q.form_id, 25)
+                || active(v, q.form_id, 30)
+        }
+        "VHDLegionBattle" => {
+            (active(v, q.form_id, 10) || active(v, q.form_id, 20)) && !active(v, q.form_id, 30)
+        }
+        "vHDBattleController" => {
+            active(v, q.form_id, 10) && (w.scene.is_interior || w.world_edid == "WastelandNV")
+        }
+        _ => false,
+    }
+}
+
 fn controls(quest: u32, used: u32, state: u8, upgrade: bool, step: i32, installed: bool) -> bool {
     if speaker(quest) != Some((used, state)) {
         return false;

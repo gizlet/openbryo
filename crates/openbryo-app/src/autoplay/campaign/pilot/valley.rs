@@ -130,8 +130,8 @@ pub(super) fn evacuating(v: &View<'_>, q: &QuestRecord, index: i32) -> bool {
             .is_some_and(|w| matches!(w.scene.cell_form_id, Some(FOYER | HALL | COMMAND)))
 }
 
-fn clinic_prep_needed(task: Task, reported: bool, leave: bool) -> bool {
-    task == Task::Resolve && reported && !leave
+fn clinic_prep_needed(task: Task, reported: bool, armed: bool) -> bool {
+    matches!(task, Task::Resolve | Task::Contact) && reported && !armed
 }
 
 fn turrets_reprogrammed(v: &View<'_>) -> bool {
@@ -145,10 +145,10 @@ fn clinic_prep_target(
     v: &View<'_>,
     task: Task,
     reported: bool,
-    leave: bool,
+    armed: bool,
     clinic_stocked: bool,
 ) -> Option<u32> {
-    if !clinic_prep_needed(task, reported, leave) {
+    if !clinic_prep_needed(task, reported, armed) {
         return None;
     }
     let w = v.world?;
@@ -175,7 +175,8 @@ fn clinic_prep_target(
     {
         return Some(SCHULER);
     }
-    if !turrets_reprogrammed(v)
+    if task == Task::Resolve
+        && !turrets_reprogrammed(v)
         && v.rpg.skill(crate::Skill::Science) >= 75
         && w.scene
             .terminals
@@ -302,9 +303,13 @@ impl Road {
                 INTERCOM
             }
             Some(FOYER) => INSIDE,
-            Some(CAMP) if ranger => RANGER,
+            Some(CAMP) if ranger => {
+                return target(v, RANGER, false, false)
+                    .map(|(g, _)| Some((RANGER, g)))
+                    .ok_or_else(|| format!("No reachable Hidden Valley target {RANGER:08X}"));
+            }
             Some(CAMP) => CAMP_EXIT,
-            Some(HALL) if leave => STAIRS,
+            Some(HALL) if armed(v) => STAIRS,
             Some(HALL) if state == 0 => {
                 // Ramos's fade runs only while the player is in his trigger.
                 let checkpoint = trigger(CHECKPOINT)?;
@@ -314,8 +319,8 @@ impl Road {
                 RAMOS
             }
             Some(HALL) if active(v, SIDE, 9) => ELDER,
-            Some(HALL) => clinic_prep_target(v, task, reported, leave, self.clinic_stocked())
-                .unwrap_or(DOWN),
+            Some(HALL) => clinic_prep_target(v, task, reported, armed(v), self.clinic_stocked())
+                .unwrap_or(if leave { STAIRS } else { DOWN }),
             Some(COMMAND) if leave => UP,
             Some(COMMAND) if active(v, SIDE, 1) || active(v, SIDE, 9) => ELDER,
             Some(COMMAND) if ranger => return wait(ELDER),
@@ -336,7 +341,11 @@ pub(super) fn priority(v: &View<'_>, q: &QuestRecord, index: i32, speaker: u32, 
         (RANGER, 0x1632af) if active(v, SIDE, 5) && v.rpg.skill(crate::Skill::Speech) >= 50 => 26,
         (RANGER, 0x163298 | 0x16329f) if active(v, SIDE, 5) => 24,
         (RANGER, 0x1632a5 | 0xacc08 | 0xacc23 | 0xacc25) if active(v, SIDE, 5) => 23,
-        (ELDER, 0xacd4e | 0x16329c | 0x16328d) if active(v, SIDE, 9) => 25,
+        (ELDER, 0xacd4e | 0x16329c | 0x16328d | 0xacc22 | 0xe3ed7 | 0xe284b)
+            if active(v, SIDE, 9) =>
+        {
+            25
+        }
         _ => 0,
     }
 }
@@ -500,7 +509,8 @@ fn clinic_prep_only_runs_after_collar_removal_on_resolve_routes() {
     assert!(clinic_prep_needed(Task::Resolve, true, false));
     assert!(!clinic_prep_needed(Task::Resolve, false, false));
     assert!(!clinic_prep_needed(Task::Resolve, true, true));
-    assert!(!clinic_prep_needed(Task::Contact, true, false));
+    assert!(clinic_prep_needed(Task::Contact, true, false));
+    assert!(!clinic_prep_needed(Task::Contact, false, false));
     assert!(!clinic_prep_needed(Task::Leave, true, false));
 }
 

@@ -107,6 +107,7 @@ fn is_evacuating(v: &View<'_>, q: &QuestRecord) -> bool {
     regulators::evacuating(v, q)
         || valley::evacuating(v, q, idx)
         || substation::run_to_panel(v, q)
+        || dam::crossing(v, q)
 }
 
 fn aid_cooldown_ready(last_meal_remaining: f32, evacuating: bool, hp: f32, max_hp: f32) -> bool {
@@ -583,8 +584,10 @@ impl Pilot {
                     &["SwiftLearner", "Toughness"]
                 } else if plan.route == Route::Ncr {
                     &["ConfirmedBachelor", "Educated", "Toughness"]
+                } else if v.rpg.level <= 6 {
+                    &["ConfirmedBachelor", "Educated", "SwiftLearner", "Toughness"]
                 } else {
-                    &["ConfirmedBachelor", "Toughness"]
+                    &["ConfirmedBachelor", "Educated", "Toughness"]
                 };
                 let next = wish
                     .iter()
@@ -1033,7 +1036,10 @@ impl Pilot {
             self.delay = 0.65;
             return Ok(Some(InputFrame::press(CONTROLLER_BUTTON_X)));
         }
-        let candidate = threat.or(self.travel(v, q, obj)?);
+        let candidate = match threat {
+            Some(t) => Some(t),
+            None => self.travel(v, q, obj)?,
+        };
         let Some((rid, goal)) = candidate else {
             self.waiting += dt;
             if self.waiting > 30.0 {
