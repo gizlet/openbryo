@@ -46,6 +46,18 @@ impl Returns {
         ))
     }
 
+    fn arrival_distance(v: &View<'_>, id: u32) -> Option<f32> {
+        let w = v.world?;
+        let marker = v.esm.find_map_marker_by_id(id)?;
+        if w.scene.is_interior || marker.world_id != v.esm.find_world(&w.world_edid)?.form_id {
+            return None;
+        }
+        Some(super::super::nav::dist(
+            w.player.foot_pos,
+            Vec3::from_array(marker.fast_travel_pos()),
+        ))
+    }
+
     pub(super) fn finish(&self) -> Result<(), String> {
         if let Some((id, _, frame)) = self.pending {
             return Err(format!(
@@ -64,7 +76,7 @@ impl Returns {
             if frame != input
                 || !hours.is_finite()
                 || hours < 0.5
-                || Self::distance(v, id).is_none_or(|d| d > PROXIMITY_DISCOVERY_RADIUS)
+                || Self::arrival_distance(v, id).is_none_or(|d| d > PROXIMITY_DISCOVERY_RADIUS)
             {
                 return Err(format!(
                     "Data travel {id:08X} did not arrive, hours={hours} cell={} at {:?}",
@@ -121,7 +133,10 @@ impl Returns {
     }
 
     pub(super) fn request(&mut self, v: &View<'_>, id: u32) -> Option<InputFrame> {
-        if !self.available(v, id) || Self::distance(v, id).is_some_and(|d| d < 8000.) {
+        if !self.available(v, id)
+            || Self::distance(v, id).is_some_and(|d| d < 8000.)
+            || Self::arrival_distance(v, id).is_some_and(|d| d < 8000.)
+        {
             return None;
         }
         self.destination = Some(id);
