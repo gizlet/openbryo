@@ -10,6 +10,7 @@ use openbryo_formats::esm::QuestRecord;
 use openbryo_gfx::sdl::*;
 use openbryo_world::script::{scda_calls_function, FN_SHOW_BARTER_MENU};
 
+mod caesar;
 mod dam;
 mod debrief;
 mod dialogue;
@@ -51,6 +52,7 @@ pub(super) struct Pilot {
     valley_visit: valley::Visit,
     substation: substation::Visit,
     restock: restock::Restock,
+    caesar: caesar::Caesar,
     power: dam::Receipt,
     terrace: ultra_luxe::Approach,
     house_investigation: republic::omertas::Investigation,
@@ -153,7 +155,9 @@ fn clinic_sell_candidate(
     }
     let needs_stimpak_caps = session.merchant_stock(v.rpg).iter().any(|item| {
         item.count > 0
-            && openbryo_world::rpg::is_engine_stimpak(v.esm, item.form_id)
+            && (openbryo_world::rpg::is_engine_stimpak(v.esm, item.form_id)
+                || (item.form_id == caesar::DOCTOR_BAG
+                    && v.rpg.item_count(caesar::DOCTOR_BAG) == 0))
             && session.buy_price(v.esm, v.rpg, item.form_id) > v.rpg.caps
     });
     if !needs_stimpak_caps {
@@ -184,6 +188,7 @@ fn clinic_sell_candidate(
                     && !openbryo_world::rpg::is_engine_stimpak(v.esm, fid)
                     && fid != restock::MED_X
                     && fid != restock::BUFFOUT
+                    && fid != caesar::DOCTOR_BAG
                     && !low.contains("rad")
                     && !low.contains("radio")
             } else if let Some(armor) = v.esm.armors.get(&fid) {
@@ -239,6 +244,18 @@ fn select_barter_aid(
 ) -> Option<usize> {
     let stock = session.merchant_stock(v.rpg);
     if prefer_stimpaks {
+        if v.rpg.item_count(caesar::DOCTOR_BAG) == 0 {
+            if let Some(i) = stock.iter().enumerate().find_map(|(i, item)| {
+                let price = session.buy_price(v.esm, v.rpg, item.form_id);
+                (item.form_id == caesar::DOCTOR_BAG
+                    && item.count > 0
+                    && price > 0
+                    && price <= budget)
+                .then_some(i)
+            }) {
+                return Some(i);
+            }
+        }
         if let Some((i, _)) = stock
             .iter()
             .enumerate()
@@ -392,7 +409,8 @@ impl Pilot {
                     && v.esm.quests[&id].edid == "VMQ01"
                     && (active(v, id, 34) || active(v, id, 30)))
                     || (!self.valley.clinic_stocked() && s.speaker_ref_id == valley::SCHULER)
-                    || self.restock.bartering(s.speaker_ref_id))
+                    || self.restock.bartering(s.speaker_ref_id)
+                    || self.caesar.bartering(v, &v.esm.quests[&id], s.speaker_ref_id))
                     && !s.has_more_pages() =>
             {
                 if let Some(i) = s.choices.iter().position(|c| {
@@ -413,6 +431,8 @@ impl Pilot {
                 }
                 if s.speaker_ref_id == valley::SCHULER {
                     self.valley.finish_clinic();
+                } else if s.speaker_ref_id == caesar::USANAGI {
+                    self.caesar.finish_usanagi();
                 } else {
                     self.restock.finish_speaker(s.speaker_ref_id);
                 }
@@ -420,7 +440,8 @@ impl Pilot {
             }
             AppOverlay::Barter { session, .. } => {
                 let clinic = session.merchant_base_id == valley::SCHULER_BASE
-                    || self.restock.is_doctor_base(session.merchant_base_id);
+                    || self.restock.is_doctor_base(session.merchant_base_id)
+                    || self.caesar.is_usanagi_base(session.merchant_base_id);
                 if clinic {
                     if let Some(i) = clinic_sell_candidate(v, session) {
                         if session.active_pane != openbryo_world::gameplay::BarterPane::Player {
@@ -468,6 +489,14 @@ impl Pilot {
                         "[route] clinic supplies caps={} stimpaks={}",
                         v.rpg.caps, stimpaks
                     );
+                } else if self.caesar.is_usanagi_base(session.merchant_base_id) {
+                    self.caesar.finish_usanagi();
+                    println!(
+                        "[route] Usanagi supplies caps={} stimpaks={} doctor_bag={}",
+                        v.rpg.caps,
+                        stimpaks,
+                        v.rpg.item_count(caesar::DOCTOR_BAG)
+                    );
                 } else if self.restock.is_doctor_base(session.merchant_base_id) {
                     self.restock.finish_base(session.merchant_base_id);
                     println!(
@@ -484,6 +513,9 @@ impl Pilot {
             AppOverlay::MessageBox(m) if !plan.route.local() => {
                 let q = &v.esm.quests[&id];
                 if let Some(pad) = dam::prompt(v, q, self.goal, m)? {
+                    return Ok(Some(pad));
+                }
+                if let Some(pad) = caesar::prompt(v, q, m)? {
                     return Ok(Some(pad));
                 }
                 if let Some(pad) = substation::prompt(v, q, self.goal, m)? {
@@ -947,6 +979,7 @@ impl Pilot {
                     && dist(a.pos, w.player.foot_pos) < 430.
             });
         let sneak = crawl
+            || self.caesar.sneak_for_tools(v, q)
             || republic::looking_for_journal(v, q)
             || (lucky38::investigating(v, id) && republic::omertas::at_desk(v))
             || (q.edid == "VMQ01"
@@ -977,6 +1010,7 @@ impl Pilot {
             && (fort_bound
                 || valley_bound
                 || recruiting
+                || caesar::travelling(v, q)
                 || self.restock.travelling(v, q, obj.map_or(-1, |o| o.index))
                 || matches!(
                     (q.edid.as_str(), obj.map(|o| o.index)),
@@ -988,9 +1022,18 @@ impl Pilot {
         // Once the reactor alarm sounds, head straight for the stairs.
         // Chasing the alarm reinforcements leaves the player exposed in the hall.
         let evacuating = is_evacuating(v, q);
+        // Equip NCR Trooper Armor during Arizona Killer so Hoover Dam stays non-hostile.
+        let wearing_ncr_disguise = caesar::needs_ncr_disguise(v, q);
+        if wearing_ncr_disguise
+            && v.rpg.equipped_armor != Some(caesar::NCR_TROOPER_ARMOR)
+            && !w.director.player_controls.pipboy_disabled
+        {
+            self.equip_item = Some(caesar::NCR_TROOPER_ARMOR);
+            return Ok(Some(InputFrame::press(CONTROLLER_BUTTON_B)));
+        }
         // Equip or upgrade to the best non-disguise protective armor (e.g. after
         // Hidden Valley's strip locker returns gear or after looting Combat Armor).
-        if !evacuating && !w.director.player_controls.pipboy_disabled {
+        if !evacuating && !wearing_ncr_disguise && !w.director.player_controls.pipboy_disabled {
             let current_dt = v
                 .rpg
                 .equipped_armor
@@ -1120,6 +1163,7 @@ impl Pilot {
             || (takeover::prepare(v, q) && w.world_edid == "TheStripWorldNew")
             || recruiting
             || valley::train(&q.edid, recruiting, |i| active(v, id, i))
+            || caesar::train(v, q)
             || republic::grant::train(&q.edid, |i| active(v, id, i))
             || matches!(q.edid.as_str(), "VMQTops" | "VMS23" | "VMS29"))
             && threat.is_none()
@@ -1165,7 +1209,8 @@ impl Pilot {
         let rid = gomorrah::owner(v, goal).unwrap_or(rid);
         let key = (id, obj.map_or(-1, |o| o.index), rid);
         if matches!(goal, Goal::Reach(pos) if dist(w.player.foot_pos, pos) < 25.0) {
-            let watching = republic::grant::watching_arrival(v, q, rid);
+            let watching =
+                republic::grant::watching_arrival(v, q, rid) || caesar::watching_speech(v, q);
             if !(watching && w.director.current_scene_line.is_some()) {
                 self.waiting += dt;
             }
@@ -1235,6 +1280,8 @@ impl Pilot {
             let restock_idx = obj.map_or(-1, |o| o.index);
             let marker = if self.restock.is_active(v, q, restock_idx) {
                 self.restock.fast_travel_marker(v, q, restock_idx)
+            } else if let Some(m) = self.caesar.fast_travel_marker(v, q) {
+                Some(m)
             } else {
                 match (q.edid.as_str(), obj.map(|o| o.index), rid) {
                     _ if debrief::gate(v, q) => Some(debrief::STRIP_GATE),
@@ -1587,6 +1634,7 @@ pub(super) fn check_route_metadata(esm: &crate::EsmIndex) {
     valley::check(esm);
     substation::check(esm);
     dam::check(esm);
+    caesar::check(esm);
     restock::check(esm);
     side_bets::check(esm);
     ultra_luxe::check(esm);

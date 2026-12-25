@@ -468,6 +468,9 @@ impl Pilot {
         if let Some(waypoint) = self.restock.goal(v, q, obj.map_or(-1, |o| o.index))? {
             return Ok(Some(waypoint));
         }
+        if let Some(waypoint) = self.caesar.goal(v, q, obj.map_or(-1, |o| o.index))? {
+            return Ok(Some(waypoint));
+        }
         if let Some(waypoint) = super::dam::goal(v, q, obj.map_or(-1, |o| o.index))? {
             return Ok(Some(waypoint));
         }

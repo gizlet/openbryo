@@ -385,6 +385,12 @@ pub(super) fn conversation(
                 s.speaker_ref_id,
                 info.form_id,
             ));
+            rank = rank.max(super::caesar::priority(
+                view,
+                &view.esm.quests[&id],
+                s.speaker_ref_id,
+                info.form_id,
+            ));
             rank = rank.max(super::valley::priority(
                 view,
                 &view.esm.quests[&id],

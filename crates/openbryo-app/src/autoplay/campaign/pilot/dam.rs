@@ -9,6 +9,7 @@ use openbryo_world::script::get_quest_var;
 const HOUSE: u32 = 0x154234;
 const INDEPENDENT: u32 = 0x154233;
 const CONTROLLER: u32 = 0x133075;
+const LEGION_BATTLE: u32 = 0x137ab9;
 const FORT: u32 = 0x132f3c;
 const MR_HOUSE: u32 = 0x1264c5;
 const YES_MAN: u32 = 0x1164fa;
@@ -21,6 +22,11 @@ const SECOND_TOWER: u32 = 0x1699f6;
 const THIRD_TOWER: u32 = 0x1699f5;
 const VAULT: u32 = 0x154238;
 const LEGATE_CAMP_EXT_GATE: u32 = 0x0014_65e7;
+const LEGATE_CAMP_GATE: u32 = 0x0014_4ee3;
+const ODECK_CELL: u32 = 0x0013_0dde;
+const ODECK_EXT_DOOR: u32 = 0x0013_155f;
+const ODECK_ELEV_DOOR: u32 = 0x0013_151c;
+const POWER_PLANT_01: u32 = 0x0012_06d8;
 const POWER_PLANT_04: u32 = 0x0014_4125;
 const POWER_PLANT_03: u32 = 0x0013_ec23;
 const POWER_PLANT_02: u32 = 0x0014_4126;
@@ -30,13 +36,23 @@ const GENERAL_OLIVER_CAMP: u32 = 0x0014_83f1;
 const LEGATE_END_TRIGGER: u32 = 0x0014_83fc;
 const HOUSE_SECURITRON: u32 = 0x0015_a0bc;
 const YES_MAN_CAMP: u32 = 0x0015_54ea;
-// Authored ESM markers along the canyon road from Legate's Camp entrance gate
-// through the main gate and central plaza up to Lanius's ridge.
+// Authored persistent ESM markers along the curved Hoover Dam highway from the
+// west observation-deck road ramp across the dam crest to the east spillway.
+const DAM_ROAD: &[u32] = &[
+    0x0013_a9b3, // vHDZone01TrooperMarker                (66745, 23882, 4357)
+    0x0013_1567, // VHDTowerDoorExt01REF                  (68279, 26270, 4344)
+    0x0013_1566, // VHDTowerDoorExt02REF                  (71992, 28996, 4344)
+    0x0013_1565, // VHDTowerDoorExt03REF                  (77623, 28992, 4344)
+    0x0013_7aa4, // VHDLegionPackageDestination02Marker   (81166, 27048, 4365)
+    0x0015_ce02, // vHDNCRZone09Trigger                   (84180, 23104, 4395)
+];
+// Authored persistent ESM markers along the canyon road from Legate's Camp
+// entrance gate through the main gate and central plaza up to Lanius's ridge.
 const LEGATE_CAMP_ROAD: &[u32] = &[
-    0x0016_1e81, // VLegateCampSecuritronArmyMarker (102354, 18744)
-    0x0014_83f2, // vHDLegateCampOliverMarker       (103968, 18720)
-    0x0014_80b9, // VHDLegionLegateCampPreBattleEnableMarker (106144, 19152)
-    0x0014_38d7, // VLegateCampLegateRuleMarker03REF (108630, 20243)
+    0x0015_a0bc, // VHDSecuritronHouseREF                    (102569, 18669, 5344)
+    0x0014_83f2, // vHDLegateCampOliverMarker                (103968, 18720, 5358)
+    0x0014_80b9, // VHDLegionLegateCampPreBattleEnableMarker (106144, 19152, 5248)
+    0x0016_9561, // VLegateWaitPlayerMarker                  (108663, 20071, 5955)
 ];
 
 // (objective, physical reference, base, MESG). All use original ITXT 1.
@@ -57,13 +73,15 @@ fn speaker(quest: u32) -> Option<(u32, u8)> {
 pub(super) fn east_dam(v: &View<'_>, q: &QuestRecord) -> bool {
     match q.edid.as_str() {
         "VHDHouseBattle" | "VHDIndependentBattle" => active(v, q.form_id, 40),
+        "VHDLegionBattle" => {
+            active(v, q.form_id, 10)
+                && v.world
+                    .is_some_and(|w| !w.scene.is_interior && w.world_edid == "WastelandNV")
+        }
         "vHDBattleController" => {
             active(v, q.form_id, 10)
-                && v.world.is_some_and(|w| {
-                    !w.scene.is_interior
-                        && w.world_edid == "WastelandNV"
-                        && w.player.foot_pos.x > 74_000.0
-                })
+                && v.world
+                    .is_some_and(|w| !w.scene.is_interior && w.world_edid == "WastelandNV")
         }
         _ => false,
     }
@@ -131,7 +149,7 @@ fn offer(
     v: &View<'_>,
     q: &QuestRecord,
     m: &crate::MessageBoxState,
-) -> Result<Option<(i32, u32, usize)>, String> {
+) -> Result<Option<(i32, u32, u32, usize)>, String> {
     let Some(&(step, id, base, message)) = COMMANDS.iter().find(|t| m.record_id == Some(t.3))
     else {
         return Ok(None);
@@ -169,7 +187,7 @@ fn offer(
     }
     let choice =
         lucky38::offered_floor(m, &record.buttons, 1).ok_or("Dam command was not offered")?;
-    Ok(Some((step, id, choice)))
+    Ok(Some((step, id, message, choice)))
 }
 
 pub(super) fn prompt(
@@ -178,7 +196,7 @@ pub(super) fn prompt(
     goal: Option<(u32, i32, u32)>,
     m: &crate::MessageBoxState,
 ) -> Result<Option<InputFrame>, String> {
-    let Some((step, id, choice)) = offer(v, q, m)? else {
+    let Some((step, id, _, choice)) = offer(v, q, m)? else {
         return Ok(None);
     };
     if goal != Some((q.form_id, step, id)) {
@@ -198,26 +216,112 @@ pub(super) fn goal(
     let Some(w) = v.world else { return Ok(None) };
     let approach = |id| target(v, id, false, false).map(|(g, _)| (id, g));
     let cell = w.scene.cell_form_id;
-    let legate_camp_approach = |foot: super::Vec3| -> Option<(u32, Goal)> {
-        for &rid in LEGATE_CAMP_ROAD {
-            let pos = v
-                .esm
-                .persistent_positions
-                .get(&rid)
-                .copied()
-                .map(super::Vec3::from_array)?;
-            if foot.x < pos.x - 160.0 && super::dist(foot, pos) > 320.0 {
+    let marker_pos = |rid: u32| -> Option<super::Vec3> {
+        v.esm
+            .persistent_positions
+            .get(&rid)
+            .copied()
+            .map(super::Vec3::from_array)
+    };
+    let dam_road_east = |foot: super::Vec3| -> Option<(u32, Goal)> {
+        if foot.x < 67_800.0 && foot.y < 23_600.0 {
+            let rid = DAM_ROAD[0];
+            if let Some(pos) = marker_pos(rid) {
                 return Some((rid, Goal::Reach(pos)));
+            }
+        }
+        for &rid in &DAM_ROAD[1..] {
+            if let Some(pos) = marker_pos(rid) {
+                if foot.x < pos.x - 180.0 && super::dist(foot, pos) > 360.0 {
+                    return Some((rid, Goal::Reach(pos)));
+                }
             }
         }
         None
     };
+    let dam_road_west = |foot: super::Vec3| -> Option<(u32, Goal)> {
+        for &rid in DAM_ROAD.iter().rev() {
+            if let Some(pos) = marker_pos(rid) {
+                if foot.x > pos.x + 180.0 && super::dist(foot, pos) > 360.0 {
+                    return Some((rid, Goal::Reach(pos)));
+                }
+            }
+        }
+        None
+    };
+    let legate_camp_east = |foot: super::Vec3| -> Option<(u32, Goal)> {
+        for &rid in LEGATE_CAMP_ROAD {
+            if let Some(pos) = marker_pos(rid) {
+                if foot.x < pos.x - 160.0 && super::dist(foot, pos) > 320.0 {
+                    return Some((rid, Goal::Reach(pos)));
+                }
+            }
+        }
+        None
+    };
+    let legate_camp_west = |foot: super::Vec3, min_x: f32| -> Option<(u32, Goal)> {
+        for &rid in LEGATE_CAMP_ROAD.iter().rev() {
+            if let Some(pos) = marker_pos(rid) {
+                if pos.x >= min_x && foot.x > pos.x + 160.0 && super::dist(foot, pos) > 320.0 {
+                    return Some((rid, Goal::Reach(pos)));
+                }
+            }
+        }
+        None
+    };
+    // Legion Hoover Dam battle: exit Legate's Camp -> cross Hoover Dam road
+    // east-to-west -> Visitor Center -> level-floor PowerPlant01..04 -> Oliver.
+    if q.form_id == LEGION_BATTLE {
+        if step == 10 {
+            if !w.scene.is_interior && w.world_edid == "WastelandNV" {
+                if w.player.foot_pos.x >= 94_000.0 {
+                    if let Some(wp) = legate_camp_west(w.player.foot_pos, 0.0) {
+                        return Ok(Some(wp));
+                    }
+                    return Ok(approach(LEGATE_CAMP_GATE));
+                }
+                if let Some(wp) = dam_road_west(w.player.foot_pos) {
+                    return Ok(Some(wp));
+                }
+                return Ok(approach(ODECK_EXT_DOOR));
+            }
+            if cell == Some(ODECK_CELL) {
+                return Ok(approach(ODECK_ELEV_DOOR));
+            }
+        }
+        if step == 20 {
+            if cell == Some(POWER_PLANT_01) {
+                return Ok(approach(0x0014_4127));
+            }
+            if cell == Some(POWER_PLANT_02) {
+                return Ok(approach(0x0014_4181));
+            }
+            if cell == Some(POWER_PLANT_03) {
+                return Ok(approach(0x0014_42fa));
+            }
+            if cell == Some(POWER_PLANT_04) {
+                return Ok(approach(0x0013_3173));
+            }
+        }
+        return Ok(None);
+    }
     // NCR Hoover Dam battle: follow the level-floor turbine corridor out of
-    // Power Plant 04 -> 03 -> 02 -> 01, then cross the east dam to the
-    // same-worldspace Legate's Camp XTEL gate and follow the camp road.
+    // Power Plant 04 -> 03 -> 02 -> 01, then follow the curved dam road to
+    // the same-worldspace Legate's Camp XTEL gate and up the camp road.
     if q.form_id == CONTROLLER {
-        if step == 45 && !v.rpg.is_ref_enabled(v.esm, GENERAL_OLIVER_CAMP) {
-            return Ok(approach(LEGATE_END_TRIGGER));
+        if step == 45 {
+            if !w.scene.is_interior && w.world_edid == "WastelandNV" {
+                if !v.rpg.is_ref_enabled(v.esm, GENERAL_OLIVER_CAMP) {
+                    if let Some(wp) = legate_camp_west(w.player.foot_pos, 105_000.0) {
+                        return Ok(Some(wp));
+                    }
+                    return Ok(approach(LEGATE_END_TRIGGER));
+                }
+                if let Some(wp) = legate_camp_west(w.player.foot_pos, 103_800.0) {
+                    return Ok(Some(wp));
+                }
+            }
+            return Ok(None);
         }
         if step == 10 {
             if cell == Some(POWER_PLANT_04) {
@@ -231,9 +335,12 @@ pub(super) fn goal(
             }
             if !w.scene.is_interior && w.world_edid == "WastelandNV" {
                 if w.player.foot_pos.x < 94_000.0 {
+                    if let Some(wp) = dam_road_east(w.player.foot_pos) {
+                        return Ok(Some(wp));
+                    }
                     return Ok(approach(LEGATE_CAMP_EXT_GATE));
                 }
-                if let Some(wp) = legate_camp_approach(w.player.foot_pos) {
+                if let Some(wp) = legate_camp_east(w.player.foot_pos) {
                     return Ok(Some(wp));
                 }
             }
@@ -243,8 +350,16 @@ pub(super) fn goal(
     if speaker(q.form_id).is_none() {
         return Ok(None);
     }
-    if step == 50 && !v.rpg.is_ref_enabled(v.esm, GENERAL_OLIVER_CAMP) {
-        return Ok(approach(LEGATE_END_TRIGGER));
+    if step == 50 && !w.scene.is_interior && w.world_edid == "WastelandNV" {
+        if !v.rpg.is_ref_enabled(v.esm, GENERAL_OLIVER_CAMP) {
+            if let Some(wp) = legate_camp_west(w.player.foot_pos, 105_000.0) {
+                return Ok(Some(wp));
+            }
+            return Ok(approach(LEGATE_END_TRIGGER));
+        }
+        if let Some(wp) = legate_camp_west(w.player.foot_pos, 103_800.0) {
+            return Ok(Some(wp));
+        }
     }
     if step == 90 {
         let finisher = if q.form_id == HOUSE {
@@ -258,9 +373,12 @@ pub(super) fn goal(
     }
     if step == 40 && !w.scene.is_interior && w.world_edid == "WastelandNV" {
         if w.player.foot_pos.x < 94_000.0 {
+            if let Some(wp) = dam_road_east(w.player.foot_pos) {
+                return Ok(Some(wp));
+            }
             return Ok(approach(LEGATE_CAMP_EXT_GATE));
         }
-        if let Some(wp) = legate_camp_approach(w.player.foot_pos) {
+        if let Some(wp) = legate_camp_east(w.player.foot_pos) {
             return Ok(Some(wp));
         }
     }
@@ -331,7 +449,7 @@ pub(super) fn priority(
     session: &crate::DialogueSession,
     info: u32,
 ) -> Option<u8> {
-    if matches!(q.form_id, HOUSE | INDEPENDENT | CONTROLLER)
+    if matches!(q.form_id, HOUSE | INDEPENDENT | CONTROLLER | LEGION_BATTLE)
         && (session.speaker_ref_id == LEGATE_LANIUS
             || session.speaker_base_id == GENERAL_OLIVER_BASE)
         && v.rpg.skill(crate::Skill::Speech) >= 100
@@ -357,10 +475,22 @@ pub(super) fn priority(
             return None;
         }
     }
+    if q.form_id == LEGION_BATTLE {
+        return match (session.speaker_base_id, info) {
+            (GENERAL_OLIVER_BASE, 0x0014_c606 | 0x0014_c604)
+                if v.rpg.skill(crate::Skill::Speech) >= 100 =>
+            {
+                Some(28)
+            }
+            (_, 0x0014_c60f) if session.speaker_ref_id == LEGATE_LANIUS => Some(28),
+            _ => Some(0),
+        };
+    }
     if speaker(q.form_id).is_none() {
         return Some(0);
     }
     match (session.speaker_ref_id, info) {
+        (HOUSE_SECURITRON, 0x0015_9b3d) | (YES_MAN_CAMP, 0x0017_9745) => Some(28),
         (0x15798c | 0x15798d, 0x157975)
             if active(v, q.form_id, 10) && v.rpg.skill(crate::Skill::Speech) >= 75 =>
         {
@@ -385,7 +515,7 @@ pub(super) fn priority(
 
 #[derive(Default)]
 pub(super) struct Receipt {
-    selected: Option<(i32, u32)>,
+    selected: Option<(i32, u32, u32)>,
     pending: Option<(i32, u32, u64)>,
     installed: bool,
     powered: bool,
@@ -406,8 +536,9 @@ impl super::Pilot {
             return Ok(());
         };
         let seen = &mut self.power;
-        if let Some((step, id)) = seen.selected.take() {
-            if previous.held(CONTROLLER_BUTTON_A) && !matches!(v.overlay, AppOverlay::MessageBox(_))
+        if let Some((step, id, message)) = seen.selected.take() {
+            if previous.held(CONTROLLER_BUTTON_A)
+                && !matches!(v.overlay, AppOverlay::MessageBox(m) if m.record_id == Some(message))
             {
                 println!(
                     "[power] f={frame} {} QOBJ={step} control={id:08X} actor={actor:08X} ITXT=1",
@@ -418,9 +549,9 @@ impl super::Pilot {
         }
         match v.overlay {
             AppOverlay::MessageBox(m) => {
-                if let Some((step, id, row)) = offer(v, q, m)? {
+                if let Some((step, id, message, row)) = offer(v, q, m)? {
                     if m.selected == row {
-                        seen.selected = Some((step, id));
+                        seen.selected = Some((step, id, message));
                     }
                 }
             }
@@ -571,4 +702,16 @@ pub(super) fn check(esm: &crate::EsmIndex) {
         assert!(super::super::variable(esm, INDEPENDENT, key).is_ok());
     }
     assert!(super::super::variable(esm, CONTROLLER, "iBattleState").is_ok());
+    for &rid in DAM_ROAD.iter().chain(LEGATE_CAMP_ROAD) {
+        assert!(
+            esm.persistent_positions.contains_key(&rid),
+            "Dam/Legate Camp road marker {rid:08X} missing from persistent_positions"
+        );
+    }
+    for rid in [LEGATE_CAMP_EXT_GATE, LEGATE_CAMP_GATE, LEGATE_END_TRIGGER] {
+        assert!(
+            esm.persistent_positions.contains_key(&rid),
+            "Battle landmark {rid:08X} missing from persistent_positions"
+        );
+    }
 }

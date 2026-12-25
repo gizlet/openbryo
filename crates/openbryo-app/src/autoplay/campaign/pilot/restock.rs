@@ -47,10 +47,11 @@ fn stimpak_count(v: &View<'_>) -> u32 {
 }
 
 fn pre_battle_return(v: &View<'_>, q: &QuestRecord, idx: i32) -> bool {
-    matches!(
+    (matches!(
         (q.edid.as_str(), idx),
         ("VMQHouse7", 78) | ("VMQYesMan03", 90) | ("VMQ05", 65)
-    ) && active(v, q.form_id, idx)
+    ) || (q.edid == "VMQ02" && matches!(idx, 100 | 110) && v.quest_done("VMQ03b")))
+        && active(v, q.form_id, idx)
 }
 
 fn next_unlooted(v: &View<'_>, ids: &[u32]) -> Option<u32> {
