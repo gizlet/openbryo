@@ -984,7 +984,7 @@ impl Pilot {
         }
         let in_vault_regulators = regulators::in_vault(v, q);
         if evacuating || in_vault_regulators {
-            if let Some(pad) = self.combat.emergency_stimpak(v, dt, 0.48) {
+            if let Some(pad) = self.combat.emergency_stimpak(v, dt, 0.45) {
                 return Ok(Some(pad));
             }
         }
@@ -1089,7 +1089,7 @@ impl Pilot {
         if matches!(goal, Goal::Reach(pos) if dist(w.player.foot_pos, pos) < 25.0) {
             self.waiting += dt;
             let wait_limit = if republic::grant::watching_arrival(v, q, rid) {
-                120.0
+                240.0
             } else {
                 30.0
             };

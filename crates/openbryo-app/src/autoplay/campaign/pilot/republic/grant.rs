@@ -384,6 +384,23 @@ pub(super) fn goal(v: &View<'_>, q: &QuestRecord) -> Result<Option<(u32, Goal)>,
                 }
             }
         }
+        let podium_pos = w
+            .scene
+            .markers
+            .iter()
+            .find(|m| m.form_id == PODIUM)
+            .map(|m| m.pos)
+            .or_else(|| {
+                v.esm
+                    .persistent_positions
+                    .get(&PODIUM)
+                    .copied()
+                    .map(super::super::Vec3::from_array)
+            });
+        if podium_pos.is_some_and(|p| super::dist(w.player.foot_pos, p) < 200.0) {
+            // Stand clear of President Kimball's actor capsule once near the podium.
+            return Ok(Some((PODIUM, Goal::Reach(w.player.foot_pos))));
+        }
         return Ok(approach(PODIUM));
     }
     Ok(None)
