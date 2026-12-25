@@ -12,15 +12,19 @@ const PEARL: u32 = 0x000f_f26b;
 const LOYAL: u32 = 0x000f_f26a;
 const VOLARE: u32 = 0x000f_f5df;
 const DOCTOR: u32 = 0x000f_f267;
-// Unowned, unlocked medical containers in Nellis rooms visited during Volare!
+// Unowned, unlocked medical and armory containers in Nellis rooms visited during Volare!
 // (NellisMedHut, NellisSchool, NellisBarracks01, NellisHangar2).
-const NELLIS_ROOM_SUPPLIES: [(u32, u32); 6] = [
+const NELLIS_ROOM_SUPPLIES: [(u32, u32); 10] = [
     (0x0010_5177, 0x0010_51d1),
     (0x0010_5177, 0x0010_51b3),
     (0x0010_55c5, 0x0017_a6a2),
     (0x0010_2195, 0x0010_21cf),
+    (0x0010_2195, 0x0010_840a),
     (0x0010_5238, 0x0010_5478),
     (0x0010_5238, 0x0010_5461),
+    (0x0010_5238, 0x0010_845e),
+    (0x0010_5238, 0x0010_5717),
+    (0x0010_5238, 0x0010_5716),
 ];
 const PETE: u32 = 0x000f_f26c;
 // (actor, successful prompt, minimum Medicine). Low-skill attempts use

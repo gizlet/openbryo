@@ -954,7 +954,7 @@ impl RadiantAiState {
                     }
                     let scene_door = scene.doors.iter().find(|d| d.form_id == hop.door_ref_id);
                     let door_goal = scene_door
-                        .map(|d| d.pos)
+                        .map(|d| Self::door_approach_pos(d, scene))
                         .unwrap_or(hop.door_pos);
                     let door_sound = scene_door.and_then(|d| d.open_sound_path.clone());
                     let walk_speed = if pack_type == PACK_TYPE_FLEE_NOT_COMBAT {
@@ -1089,8 +1089,18 @@ impl RadiantAiState {
                             .unwrap_or(rt.home_pos)
                     };
                     // Furniture meshes carry solid Havok/visual collision & NavMesh carve-outs,
-                    // so Gamebryo actors enter furniture markers from ~88u in front of the seat!
-                    let arrive_dist = if target_furn_id.is_some() { 92.0 } else { 36.0 };
+                    // so Gamebryo actors enter furniture markers from ~92u in front of the seat.
+                    // Travel packages with an authored `PLDT` radius (`radius > 0`, e.g. 256u
+                    // around another actor) complete once within that radius on the same floor.
+                    let loc_radius = chosen_pack
+                        .and_then(|p| p.location)
+                        .filter(|l| l.loc_type == 0 && l.radius > 0)
+                        .map_or(0.0, |l| l.radius as f32);
+                    let arrive_dist = if target_furn_id.is_some() {
+                        92.0
+                    } else {
+                        36.0_f32.max(loc_radius)
+                    };
                     let arrived = self.step_travel_or_escort(
                         i,
                         dt,
@@ -1591,10 +1601,11 @@ impl RadiantAiState {
                 {
                     continue;
                 }
-                let to_door = self.navmesh.find_path(actor_pos, d.pos);
+                let approach = Self::door_approach_pos(d, scene);
+                let to_door = self.navmesh.find_path(actor_pos, approach);
                 let door_ok = to_door
                     .last()
-                    .is_some_and(|&end| end.sub(d.pos).length() <= 220.0);
+                    .is_some_and(|&end| end.sub(approach).length() <= 220.0);
                 if !door_ok {
                     continue;
                 }
@@ -1605,7 +1616,7 @@ impl RadiantAiState {
                 if !exit_ok {
                     continue;
                 }
-                let cost = actor_pos.sub(d.pos).length() + d.dest_pos.sub(goal_pos).length();
+                let cost = actor_pos.sub(approach).length() + d.dest_pos.sub(goal_pos).length();
                 if best.as_ref().is_none_or(|(b, _)| cost < *b) {
                     best = Some((cost, hop));
                 }
@@ -1614,6 +1625,22 @@ impl RadiantAiState {
         }
         let hops = graph.find_portal_path_nodes(cur_node, node, Some(actor_pos), pos)?;
         hops.into_iter().next()
+    }
+
+    /// Authored navmesh standing spot in front of an `XTEL` door. When the reciprocal door
+    /// is also in `scene.doors` (e.g. a same-world vertical ladder), its `XTEL` destination
+    /// is the exact Gamebryo teleport marker on the walkway navmesh rather than the mesh origin.
+    fn door_approach_pos(d: &crate::scene::DoorInstance, scene: &Scene) -> Vec3 {
+        if d.dest_door_ref_id != 0 {
+            if let Some(recip) = scene
+                .doors
+                .iter()
+                .find(|r| r.form_id == d.dest_door_ref_id && r.dest_door_ref_id == d.form_id)
+            {
+                return recip.dest_pos;
+            }
+        }
+        d.pos
     }
 
     fn resolve_ref_position(
@@ -1664,7 +1691,8 @@ impl RadiantAiState {
         collider: &SpatialCollider,
     ) -> bool {
         let dist_to_goal = horiz_dist(rt.pos, goal);
-        if dist_to_goal <= arrival_radius {
+        let z_ok = arrival_radius <= 92.0 || (rt.pos.z - goal.z).abs() <= 160.0;
+        if dist_to_goal <= arrival_radius && z_ok {
             self.actors[actor_idx].clear_path();
             self.actors[actor_idx].waiting_for_player = false;
             rt.state = ActorAiState::Idle;

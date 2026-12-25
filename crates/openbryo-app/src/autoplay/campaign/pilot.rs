@@ -953,12 +953,22 @@ impl Pilot {
         // Once the reactor alarm sounds, head straight for the stairs.
         // Chasing the alarm reinforcements leaves the player exposed in the hall.
         let evacuating = is_evacuating(v, q);
-        // Re-equip the best protective armor after scripted gear confiscation
-        // (such as Hidden Valley's strip container) returns the player's items.
-        if !evacuating
-            && v.rpg.equipped_armor.is_none()
-            && !w.director.player_controls.pipboy_disabled
-        {
+        // Equip or upgrade to the best non-disguise protective armor (e.g. after
+        // Hidden Valley's strip locker returns gear or after looting Combat Armor).
+        if !evacuating && !w.director.player_controls.pipboy_disabled {
+            let current_dt = v
+                .rpg
+                .equipped_armor
+                .and_then(|id| {
+                    let armor = v.esm.armors.get(&id)?;
+                    Some(
+                        armor.dt
+                            * v.rpg
+                                .gmst
+                                .armor_condition_dt_mult(v.rpg.item_condition(id)),
+                    )
+                })
+                .unwrap_or(0.0);
             let best_armor = v
                 .rpg
                 .inventory
@@ -977,9 +987,13 @@ impl Pilot {
                     (eff_dt > 0.0).then_some((item.form_id, eff_dt))
                 })
                 .max_by(|a, b| a.1.total_cmp(&b.1));
-            if let Some((armor_id, _)) = best_armor {
-                self.equip_item = Some(armor_id);
-                return Ok(Some(InputFrame::press(CONTROLLER_BUTTON_B)));
+            if let Some((armor_id, eff_dt)) = best_armor {
+                if v.rpg.equipped_armor != Some(armor_id)
+                    && (v.rpg.equipped_armor.is_none() || eff_dt > current_dt + 2.0)
+                {
+                    self.equip_item = Some(armor_id);
+                    return Ok(Some(InputFrame::press(CONTROLLER_BUTTON_B)));
+                }
             }
         }
         let in_vault_regulators = regulators::in_vault(v, q);

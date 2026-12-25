@@ -127,6 +127,8 @@ pub(super) struct Checkpoint {
     speech: i32,
     explosives: i32,
     reported: i32,
+    assassin: i32,
+    sharpshooter: i32,
     fleeing: bool,
     security: [bool; 4],
     loss: [bool; 4],
@@ -184,6 +186,8 @@ pub(super) fn observe(
             .ok_or("Missing speech sequence")? as i32,
         explosives: mission(v, "iVertibirdBombActive")?,
         reported: mission(v, "iLegionSniperReported")?,
+        assassin: mission(v, "AssassinAttack")?,
+        sharpshooter: mission(v, "SharpshooterAttack")?,
         fleeing: mission(v, "iKimballFlee")? != 0,
         security: actors.map(|a| v.rpg.is_ref_enabled(v.esm, a)),
         loss: actors.map(|a| v.rpg.dead_actors.contains(&a)),
@@ -204,7 +208,7 @@ pub(super) fn observe(
     };
     if last.as_ref() != Some(&sample) {
         println!(
-            "[protection] f={frame} room={} stage={stage} completed={} stopped={} failed={} outcome={} reports={:?} objective={:?} event={} location={} assignment={} roof={} flight={} speech={} explosives={} reported={} fleeing={} security={:?} loss={:?} info={:X?} line={:X?} repair={} hp={:.0}/{:.0}",
+            "[protection] f={frame} room={} stage={stage} completed={} stopped={} failed={} outcome={} reports={:?} objective={:?} event={} location={} assignment={} roof={} flight={} speech={} explosives={} reported={} assassin={} sharp={} fleeing={} security={:?} loss={:?} info={:X?} line={:X?} repair={} hp={:.0}/{:.0}",
             w.current_cell,
             sample.completed,
             sample.stopped,
@@ -220,6 +224,8 @@ pub(super) fn observe(
             sample.speech,
             sample.explosives,
             sample.reported,
+            sample.assassin,
+            sample.sharpshooter,
             sample.fleeing,
             sample.security,
             sample.loss,
