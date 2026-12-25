@@ -14,20 +14,16 @@ const VOLARE: u32 = 0x000f_f5df;
 const DOCTOR: u32 = 0x000f_f267;
 // Unowned, unlocked medical and armory containers in Nellis rooms visited during Volare!
 // (NellisMedHut, NellisSchool, NellisBarracks01, NellisHangar1/1b, NellisHangar2).
-const NELLIS_ROOM_SUPPLIES: [(u32, u32); 18] = [
+const NELLIS_ROOM_SUPPLIES: [(u32, u32); 14] = [
     (0x0010_5177, 0x0010_51d1),
     (0x0010_5177, 0x0010_51b3),
     (0x0010_55c5, 0x0017_a6a2),
     (0x0010_2195, 0x0010_21cf),
     (0x0010_2195, 0x0010_840a),
     (0x000f_fcaf, 0x0010_0d27),
-    (0x000f_fcaf, 0x0010_0d4e),
     (0x000f_fcaf, 0x0010_1174),
-    (0x000f_fcaf, 0x0010_1195),
     (0x0010_8cba, 0x0010_8d0d),
-    (0x0010_8cba, 0x0010_8d34),
     (0x0010_8cba, 0x0010_8ee7),
-    (0x0010_8cba, 0x0010_8f08),
     (0x0010_5238, 0x0010_5478),
     (0x0010_5238, 0x0010_5461),
     (0x0010_5238, 0x0010_845e),
