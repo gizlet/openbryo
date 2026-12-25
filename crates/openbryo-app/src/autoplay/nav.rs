@@ -240,7 +240,7 @@ impl Nav {
         };
         let mut pad = InputFrame::default();
         let distance = match goal {
-            Goal::Activator(i) => {
+            Goal::Activator(i) if dist(s.activators[i].aabb.min, s.activators[i].aabb.max) > 180.0 => {
                 let b = s.activators[i].aabb;
                 let dx = (foot.x - b.max.x).max(b.min.x - foot.x).max(0.0);
                 let dy = (foot.y - b.max.y).max(b.min.y - foot.y).max(0.0);
