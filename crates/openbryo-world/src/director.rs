@@ -4580,8 +4580,27 @@ impl ScriptDirector {
             }
         }
         for actor_ref in rep.evaluate_package_refs {
+            let script_pkg = crate::radiant::script_package(rpg, actor_ref);
             if let Some(idx) = scene.actors.iter().position(|a| a.form_id == actor_ref) {
-                radiant.evaluate_package_now(idx);
+                if radiant.evaluate_package_clear_script_override(idx, script_pkg, esm) {
+                    rpg.script_locals
+                        .remove(&(actor_ref, crate::radiant::SCRIPT_PACKAGE_SLOT));
+                    if let Some(pl) = rpg.world_actors.placements.get_mut(&actor_ref) {
+                        pl.active_pack_id = None;
+                    }
+                }
+            } else if let Some(pid) = script_pkg {
+                let must_complete = esm
+                    .packages
+                    .get(&pid)
+                    .is_some_and(|p| p.flags & 0x0000_0004 != 0);
+                if !must_complete {
+                    rpg.script_locals
+                        .remove(&(actor_ref, crate::radiant::SCRIPT_PACKAGE_SLOT));
+                    if let Some(pl) = rpg.world_actors.placements.get_mut(&actor_ref) {
+                        pl.active_pack_id = None;
+                    }
+                }
             }
         }
         for cmd in rep.look_commands {

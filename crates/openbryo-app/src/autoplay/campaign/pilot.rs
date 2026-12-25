@@ -578,18 +578,25 @@ impl Pilot {
                     republic::MEETING_SPEECH + 2
                 };
                 let pre_guns = if plan.route == Route::Legion { 75 } else { 0 };
+                let post_med = match plan.route {
+                    Route::YesMan => 100,
+                    Route::Legion => 75,
+                    _ => 0,
+                };
                 for (skill, needed) in [
                     (Skill::Speech, speech),
                     (Skill::Science, science),
                     (Skill::Medicine, medicine),
                     // Gomorrah needs Speech 80 (keep a 2-point margin against minor
                     // debuffs); Legion skips Gomorrah and invests in Guns 75 before
-                    // Hidden Valley Ranger Dobson, then caps Speech 100 for Hoover Dam.
+                    // Hidden Valley Ranger Dobson, then Medicine 75 for Caesar and
+                    // Speech 100 for Hoover Dam. Yes Man caps Medicine 100 for Dam Stimpaks.
                     (Skill::Speech, mid_speech),
                     (Skill::Science, 100),
                     (Skill::Repair, repair_target),
                     (Skill::Guns, pre_guns),
                     (Skill::Speech, 100),
+                    (Skill::Medicine, post_med),
                     (Skill::Guns, 100),
                 ] {
                     let i = skill.index();
@@ -1002,7 +1009,7 @@ impl Pilot {
         let in_vault_regulators = regulators::in_vault(v, q);
         if evacuating || in_vault_regulators {
             let stim_thresh = if evacuating && !w.scene.is_interior {
-                0.65
+                0.55
             } else {
                 0.45
             };

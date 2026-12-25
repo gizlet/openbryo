@@ -634,6 +634,34 @@ impl RadiantAiState {
         }
     }
 
+    /// Per GECK `EvaluatePackage` (`evp`) semantics, clear an `AddScriptPackage` override
+    /// unless it carries `Must Complete` (`flags & 0x0004`) and has not yet completed.
+    /// Returns `true` if a script-package override was cleared.
+    pub fn evaluate_package_clear_script_override(
+        &mut self,
+        actor_idx: usize,
+        script_pkg: Option<u32>,
+        esm: &EsmIndex,
+    ) -> bool {
+        let mut cleared_override = false;
+        if let Some(st) = self.actors.get_mut(actor_idx) {
+            if let Some(pid) = st.override_pack_id.or(script_pkg) {
+                let must_complete = esm
+                    .packages
+                    .get(&pid)
+                    .is_some_and(|p| p.flags & 0x0000_0004 != 0);
+                if !must_complete || st.pack_done_emitted {
+                    st.override_pack_id = None;
+                    cleared_override = true;
+                }
+            }
+            st.clear_path();
+            st.pause_timer = 0.0;
+            st.forcegreet_done = false;
+        }
+        cleared_override
+    }
+
     /// Reset movement and patrol progress after a script teleports an actor (`MoveTo` / `PositionCell`).
     pub fn on_actor_moved(&mut self, actor_idx: usize) {
         if let Some(st) = self.actors.get_mut(actor_idx) {
