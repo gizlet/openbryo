@@ -12,9 +12,16 @@ const PEARL: u32 = 0x000f_f26b;
 const LOYAL: u32 = 0x000f_f26a;
 const VOLARE: u32 = 0x000f_f5df;
 const DOCTOR: u32 = 0x000f_f267;
-const CLINIC_CELL: u32 = 0x0010_5177;
-// Unowned, unlocked medical containers inside Nellis Medical Station.
-const CLINIC_SUPPLIES: [u32; 2] = [0x0010_51d1, 0x0010_51b3];
+// Unowned, unlocked medical containers in Nellis rooms visited during Volare!
+// (NellisMedHut, NellisSchool, NellisBarracks01, NellisHangar2).
+const NELLIS_ROOM_SUPPLIES: [(u32, u32); 6] = [
+    (0x0010_5177, 0x0010_51d1),
+    (0x0010_5177, 0x0010_51b3),
+    (0x0010_55c5, 0x0017_a6a2),
+    (0x0010_2195, 0x0010_21cf),
+    (0x0010_5238, 0x0010_5478),
+    (0x0010_5238, 0x0010_5461),
+];
 const PETE: u32 = 0x000f_f26c;
 // (actor, successful prompt, minimum Medicine). Low-skill attempts use
 // different messages and are never treated as valid operations.
@@ -329,6 +336,21 @@ impl Nellis {
         let offered = v
             .rpg
             .eligible_quest_targets(v.esm, task, w.scene.cell_form_id);
+        let room_supply = w.scene.cell_form_id.and_then(|cell| {
+            NELLIS_ROOM_SUPPLIES.iter().find_map(|&(scell, cid)| {
+                (scell == cell
+                    && w.scene
+                        .containers
+                        .iter()
+                        .any(|c| c.form_id == cid && c.lock.is_none())
+                    && !v
+                        .rpg
+                        .container_contents
+                        .get(&cid)
+                        .is_some_and(Vec::is_empty))
+                .then_some(cid)
+            })
+        });
         let rid = match objective {
             25 => {
                 let side = v
@@ -342,21 +364,6 @@ impl Nellis {
                         && local(v, actor, "BoomerHealed") == Some(0.)
                         && !v.rpg.dead_actors.contains(&actor)
                 });
-                let clinic_supply = (w.scene.cell_form_id == Some(CLINIC_CELL))
-                    .then(|| {
-                        CLINIC_SUPPLIES.iter().copied().find(|&cid| {
-                            w.scene
-                                .containers
-                                .iter()
-                                .any(|c| c.form_id == cid && c.lock.is_none())
-                                && !v
-                                    .rpg
-                                    .container_contents
-                                    .get(&cid)
-                                    .is_some_and(Vec::is_empty)
-                        })
-                    })
-                    .flatten();
                 if offered.contains(&DOCTOR)
                     && v.rpg
                         .script_locals
@@ -370,7 +377,7 @@ impl Nellis {
                     next_patient.filter(|_| offered.contains(&DOCTOR))
                 {
                     patient
-                } else if let Some(supply) = clinic_supply {
+                } else if let Some(supply) = room_supply {
                     supply
                 } else if offered.contains(&PETE) {
                     PETE
@@ -382,7 +389,13 @@ impl Nellis {
                     ));
                 }
             }
-            30 | 35 | 42 | 43 | 55 => return Ok(offered.into_iter().find_map(approach)),
+            30 | 35 | 42 | 43 | 55 => {
+                if let Some(supply) = room_supply {
+                    supply
+                } else {
+                    return Ok(offered.into_iter().find_map(approach));
+                }
+            }
             40 | 45 | 50 => return self.lake.goal(v, story.form_id, objective, &offered),
             _ => return Ok(None),
         };

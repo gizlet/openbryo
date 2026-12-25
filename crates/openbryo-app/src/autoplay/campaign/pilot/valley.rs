@@ -30,6 +30,7 @@ const DOWN: u32 = 0xd77d4;
 const STAIRS: u32 = 0xe298c;
 const COMMAND: u32 = 0xd7505;
 const ELDER: u32 = 0xe2f87;
+const SUPER_SLEDGE: u32 = 0x166b79;
 const UP: u32 = 0xd77d5;
 const CAMP: u32 = 0xe508b;
 const RANGER: u32 = 0xacd6f;
@@ -322,6 +323,14 @@ impl Road {
             Some(HALL) => clinic_prep_target(v, task, reported, armed(v), self.clinic_stocked())
                 .unwrap_or(if leave { STAIRS } else { DOWN }),
             Some(COMMAND) if leave => UP,
+            Some(COMMAND)
+                if active(v, SIDE, 1)
+                    && q.edid == "VMQ02"
+                    && !v.rpg.destroyed_refs.contains(&SUPER_SLEDGE)
+                    && w.scene.world_items.iter().any(|it| it.form_id == SUPER_SLEDGE) =>
+            {
+                SUPER_SLEDGE
+            }
             Some(COMMAND) if active(v, SIDE, 1) || active(v, SIDE, 9) => ELDER,
             Some(COMMAND) if ranger => return wait(ELDER),
             Some(COMMAND) if task == Task::Resolve && reported => PANEL,

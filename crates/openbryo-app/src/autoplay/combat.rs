@@ -39,13 +39,16 @@ pub(super) fn has_ranged_ammo(v: &View<'_>) -> bool {
 fn melee_ready(v: &View<'_>) -> bool {
     let r = v.rpg;
     if let Some(id) = r.equipped_weapon {
-        if !v
-            .esm
-            .weapons
-            .get(&id)
-            .is_some_and(|w| w.is_melee() && !w.is_explosive())
-        {
+        let Some(w) = v.esm.weapons.get(&id) else {
             return false;
+        };
+        if !w.is_melee() || w.is_explosive() {
+            return false;
+        }
+        // Keep heavy melee weapons (e.g. Super Sledge, dmg 70) equipped against high-DT foes
+        // even when carrying low-damage sidearm ammo.
+        if w.base_damage >= 50 {
+            return true;
         }
     }
     !r.inventory.iter().any(|it| {

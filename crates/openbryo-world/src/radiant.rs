@@ -12,7 +12,8 @@ use openbryo_formats::esm::{
     eval_conditions_with_esm, strip_dialogue_stage_tags, CompiledScript, EsmIndex, PackageRecord,
     PACK_TYPE_ACCOMPANY, PACK_TYPE_DIALOGUE, PACK_TYPE_EAT, PACK_TYPE_ESCORT,
     PACK_TYPE_FLEE_NOT_COMBAT, PACK_TYPE_FOLLOW, PACK_TYPE_GUARD, PACK_TYPE_PATROL,
-    FurnitureKind, PACK_TYPE_SANDBOX, PACK_TYPE_SLEEP, PACK_TYPE_TRAVEL, PACK_TYPE_USE_ITEM_AT, PACK_TYPE_WANDER,
+    FurnitureKind, PACK_TYPE_SANDBOX, PACK_TYPE_SLEEP, PACK_TYPE_TRAVEL, PACK_TYPE_USE_ITEM_AT,
+    PACK_TYPE_USE_WEAPON, PACK_TYPE_WANDER,
 };
 use openbryo_formats::math::Vec3;
 
@@ -365,6 +366,16 @@ pub struct PatrolArrival {
     pub marker_ref_id: u32,
 }
 
+/// A `PACK_TYPE_USE_WEAPON` (type 16) package reached its firing position and fired at its
+/// authored `PTD2` actor target (e.g., Legion Assassin Sniper / NCR Sharpshooter on Hoover Dam).
+#[derive(Clone, Copy, Debug)]
+pub struct UseWeaponHitEvent {
+    pub shooter_ref_id: u32,
+    pub shooter_base_id: u32,
+    pub target_ref_id: u32,
+    pub pack_id: u32,
+}
+
 /// Output events emitted from a single `RadiantAiState::step` call.
 #[derive(Clone, Debug, Default)]
 pub struct RadiantTickEvents {
@@ -374,6 +385,8 @@ pub struct RadiantTickEvents {
     pub dialogue_packages: Vec<ForceGreetEvent>,
     pub package_scripts: Vec<PackageScriptEvent>,
     pub patrol_arrivals: Vec<PatrolArrival>,
+    /// Scripted `PACK_TYPE_USE_WEAPON` hits dispatched to `OnHit` by the director.
+    pub use_weapon_hits: Vec<UseWeaponHitEvent>,
     /// Actor `SCRI` package lifecycle transitions (`OnPackageStart`, `OnPackageDone`, `OnPackageEnd`, `OnPackageChange`).
     pub package_lifecycle: Vec<PackageLifecycleEvent>,
     /// Cross-cell `XTEL` door crossings executed by Radiant AI NPCs walking out of the current scene.
@@ -495,7 +508,10 @@ impl RadiantActorState {
             return;
         }
         self.pack_done_emitted = true;
-        if matches!(pack.package_type, PACK_TYPE_TRAVEL | PACK_TYPE_ESCORT | PACK_TYPE_PATROL) {
+        if matches!(
+            pack.package_type,
+            PACK_TYPE_TRAVEL | PACK_TYPE_ESCORT | PACK_TYPE_PATROL | PACK_TYPE_USE_WEAPON
+        ) {
             if let Some(script) = &pack.on_end_script {
                 events.package_scripts.push(PackageScriptEvent {
                     actor_ref_id: actor.form_id,
@@ -1013,6 +1029,51 @@ impl RadiantAiState {
                         self.step_patrol(i, dt, pack, actor, rt, scene, esm, rpg, &mut events);
                     }
                 }
+                PACK_TYPE_USE_WEAPON => {
+                    if let Some(pack) = chosen_pack {
+                        let dest = if pack.location.is_some_and(|l| l.loc_type == 2) {
+                            self.actors[i].package_origin
+                        } else {
+                            self.resolve_ref_position(loc_ref_id, &actor_positions, scene)
+                                .or_else(|| Self::persistent_travel_goal(pack, scene, esm))
+                                .unwrap_or(rt.pos)
+                        };
+                        let arrived = self.step_travel_or_escort(
+                            i,
+                            dt,
+                            dest,
+                            false,
+                            player_foot_pos,
+                            120.0,
+                            48.0,
+                            actor,
+                            rt,
+                            &scene.collider,
+                        );
+                        if arrived && !self.actors[i].pack_done_emitted {
+                            if let Some(target) = pack
+                                .target
+                                .filter(|t| t.target_type == 0 && t.target_id != 0 && t.target_id != PLAYER_REF_ID)
+                            {
+                                if let Some(tpos) = self.resolve_ref_position(Some(target.target_id), &actor_positions, scene) {
+                                    rt.yaw_rad = actor_facing_yaw_rad(
+                                        tpos.x - rt.pos.x,
+                                        tpos.y - rt.pos.y,
+                                        actor.is_creature,
+                                    );
+                                    rt.update_aabb_public(actor);
+                                }
+                                events.use_weapon_hits.push(UseWeaponHitEvent {
+                                    shooter_ref_id: actor.form_id,
+                                    shooter_base_id: actor.base_id,
+                                    target_ref_id: target.target_id,
+                                    pack_id: pack.form_id,
+                                });
+                            }
+                            self.actors[i].finish_route(actor, Some(pack), &mut events);
+                        }
+                    }
+                }
                 PACK_TYPE_TRAVEL | PACK_TYPE_GUARD | PACK_TYPE_USE_ITEM_AT => {
                     let target_furn_id = loc_ref_id
                         .filter(|&id| self.is_furniture_ref(id, scene))
@@ -1369,7 +1430,12 @@ impl RadiantAiState {
     /// A travel marker beyond the streaming window is still reachable on foot.
     /// Never mix coordinates from another world or an interior with this scene.
     fn persistent_travel_goal(pack: &PackageRecord, scene: &Scene, esm: &EsmIndex) -> Option<Vec3> {
-        if scene.is_interior || !matches!(pack.package_type, PACK_TYPE_TRAVEL | PACK_TYPE_ESCORT | PACK_TYPE_DIALOGUE) {
+        if scene.is_interior
+            || !matches!(
+                pack.package_type,
+                PACK_TYPE_TRAVEL | PACK_TYPE_ESCORT | PACK_TYPE_DIALOGUE | PACK_TYPE_USE_WEAPON
+            )
+        {
             return None;
         }
         let loc = pack.location.filter(|loc| loc.loc_type == 0 && loc.loc_id != 0)?;

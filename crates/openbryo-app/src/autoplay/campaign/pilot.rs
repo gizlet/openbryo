@@ -982,6 +982,16 @@ impl Pilot {
                 return Ok(Some(InputFrame::press(CONTROLLER_BUTTON_B)));
             }
         }
+        // Equip the unowned Super Sledge picked up in Hidden Valley before engaging
+        // armored Ranger Dobson (`DT=15`) in Hidden Valley Bunker 2.
+        if w.scene.cell_form_id == Some(0x000e_508b)
+            && !w.director.player_controls.pipboy_disabled
+            && v.rpg.item_count(0x0000_4352) > 0
+            && v.rpg.equipped_weapon != Some(0x0000_4352)
+        {
+            self.equip_item = Some(0x0000_4352);
+            return Ok(Some(InputFrame::press(CONTROLLER_BUTTON_B)));
+        }
         let in_vault_regulators = regulators::in_vault(v, q);
         if evacuating || in_vault_regulators {
             if let Some(pad) = self.combat.emergency_stimpak(v, dt, 0.45) {

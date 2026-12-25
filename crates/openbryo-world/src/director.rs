@@ -1672,6 +1672,36 @@ impl ScriptDirector {
             }
             out.portal_transitions.push(tr.clone());
         }
+        // 2d. Dispatch scripted `PACK_TYPE_USE_WEAPON` (type 16) shots to `OnHit` on live NPC targets.
+        for shot in &events.use_weapon_hits {
+            if !rpg.is_ref_enabled(esm, shot.shooter_ref_id)
+                || rpg.dead_actors.contains(&shot.shooter_ref_id)
+            {
+                continue;
+            }
+            if let Some(tidx) = scene.actors.iter().position(|a| a.form_id == shot.target_ref_id) {
+                if runtimes
+                    .get(tidx)
+                    .is_some_and(|rt| rt.is_alive_active())
+                {
+                    let target_base = scene.actors[tidx].base_id;
+                    let sub = self.on_hit(
+                        shot.target_ref_id,
+                        target_base,
+                        shot.shooter_ref_id,
+                        None,
+                        scene,
+                        esm,
+                        rpg,
+                        radiant,
+                        runtimes,
+                        player_pos,
+                        hour,
+                    );
+                    out.merge(sub);
+                }
+            }
+        }
         // A concrete Conversation to Player opens its DIAL as an interactive
         // menu. NPC conversations and Say To use the existing scene player.
         for event in &events.dialogue_packages {

@@ -2455,6 +2455,7 @@ pub const PACK_TYPE_SANDBOX: u8 = 12;
 pub const PACK_TYPE_PATROL: u8 = 13;
 pub const PACK_TYPE_GUARD: u8 = 14;
 pub const PACK_TYPE_DIALOGUE: u8 = 15;
+pub const PACK_TYPE_USE_WEAPON: u8 = 16;
 
 /// `PACK` `PSDT` schedule subrecord.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
