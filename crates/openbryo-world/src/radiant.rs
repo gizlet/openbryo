@@ -618,6 +618,18 @@ impl RadiantAiState {
         }
     }
 
+    /// Reset movement and patrol progress after a script teleports an actor (`MoveTo` / `PositionCell`).
+    pub fn on_actor_moved(&mut self, actor_idx: usize) {
+        if let Some(st) = self.actors.get_mut(actor_idx) {
+            st.clear_path();
+            st.patrol_chain.clear();
+            st.patrol_cursor = 0;
+            st.patrol_dwell = None;
+            st.pause_timer = 0.0;
+            st.forcegreet_done = false;
+        }
+    }
+
     /// Set or clear an actor's continuous gaze target (`Look` / `StopLook`).
     pub fn set_look_target(&mut self, actor_idx: usize, target_ref_id: Option<u32>) {
         if let Some(st) = self.actors.get_mut(actor_idx) {
@@ -914,9 +926,11 @@ impl RadiantAiState {
             //     first hop's `XTEL` door (`dist <= 65u`), exit the current scene, and emit
             //     `PortalTransitionEvent` so `WorldActorRegistry` persists the actor in the destination!
             if let Some(pack) = chosen_pack {
-                if let Some(hop) = self.resolve_cross_cell_first_hop(pack, scene, rt.pos, esm, rpg) {
+                if let Some(hop) =
+                    self.resolve_cross_cell_first_hop(pack, actor, scene, rt.pos, esm, rpg)
+                {
                     if !self.navmesh.is_path_link_enabled(hop.door_ref_id)
-                        || !hop.available(scene, esm, rpg)
+                        || !hop.available_for_actor(actor.form_id, actor.base_id, scene, esm, rpg)
                     {
                         self.actors[i].clear_path();
                         rt.state = ActorAiState::Idle;
@@ -1358,11 +1372,56 @@ impl RadiantAiState {
         pos.iter().all(|x| x.is_finite()).then(|| Vec3::from_array(pos))
     }
 
+    /// Resolve a `PACK_TYPE_PATROL` starting marker in `scene` for `actor` at `actor_pos`.
+    /// When a patrol chain starts in another cell and continues into `scene` via `XLKR`
+    /// (for example, `VHDColonelMooreGotoPodiumPackage` after `VHDMooreTeleportTrigger` moves
+    /// Moore onto the observation deck), return the first reachable in-scene marker on that chain.
+    fn resolve_in_scene_patrol_seed(
+        &self,
+        pack: &PackageRecord,
+        actor: &ActorInstance,
+        actor_pos: Vec3,
+        scene: &Scene,
+        esm: &EsmIndex,
+    ) -> Option<usize> {
+        let seed_id = match pack.location {
+            Some(loc) if loc.loc_type == 0 && loc.loc_id != 0 => loc.loc_id,
+            Some(loc) if loc.loc_type == 6 => *esm.patrol.actor_links.get(&actor.form_id)?,
+            _ => return None,
+        };
+        if let Some(&idx) = self.marker_by_id.get(&seed_id) {
+            return Some(idx);
+        }
+        let mut cur = seed_id;
+        let mut seen = HashSet::new();
+        while cur != 0 && seen.insert(cur) {
+            if let Some(&idx) = self.marker_by_id.get(&cur) {
+                let m = &scene.markers[idx];
+                let reachable = if !self.navmesh.is_empty() {
+                    let path = self.navmesh.find_path(actor_pos, m.pos);
+                    path.last()
+                        .is_some_and(|&end| end.sub(m.pos).length() <= 160.0)
+                } else {
+                    (actor_pos.z - m.pos.z).abs() < 220.0
+                };
+                if reachable {
+                    return Some(idx);
+                }
+            }
+            let Some(&next) = esm.patrol.marker_links.get(&cur) else {
+                break;
+            };
+            cur = next;
+        }
+        None
+    }
+
     /// If `pack` targets a location in a DIFFERENT cell that is reachable through `self.portal_graph`,
     /// return the first `PortalHop` door to walk toward in `scene`!
     fn resolve_cross_cell_first_hop(
         &self,
         pack: &PackageRecord,
+        actor: &ActorInstance,
         scene: &Scene,
         actor_pos: Vec3,
         esm: &EsmIndex,
@@ -1380,7 +1439,15 @@ impl RadiantAiState {
                 | PACK_TYPE_FOLLOW
                 | PACK_TYPE_ACCOMPANY
                 | PACK_TYPE_GUARD
+                | PACK_TYPE_PATROL
         ) {
+            return None;
+        }
+        if pack.package_type == PACK_TYPE_PATROL
+            && self
+                .resolve_in_scene_patrol_seed(pack, actor, actor_pos, scene, esm)
+                .is_some()
+        {
             return None;
         }
         let graph = self.portal_graph.as_ref()?;
@@ -1653,9 +1720,9 @@ impl RadiantAiState {
             .is_some_and(|&v| v != 0.0);
         if self.actors[i].patrol_chain.is_empty() {
             let seed = match pack.location {
-                Some(loc) if loc.loc_type == 0 => self.marker_by_id.get(&loc.loc_id).copied(),
-                Some(loc) if loc.loc_type == 6 => esm.patrol.actor_links.get(&actor.form_id)
-                    .and_then(|id| self.marker_by_id.get(id)).copied(),
+                Some(loc) if matches!(loc.loc_type, 0 | 6) => {
+                    self.resolve_in_scene_patrol_seed(pack, actor, rt.pos, scene, esm)
+                }
                 Some(loc) if matches!(loc.loc_type, 2 | 3) => {
                     let pos = if loc.loc_type == 2 { self.actors[i].package_origin } else { rt.home_pos };
                     self.patrol_indices.iter().copied().filter(|&idx| {

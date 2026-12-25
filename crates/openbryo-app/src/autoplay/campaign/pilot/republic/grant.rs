@@ -90,10 +90,17 @@ pub(in super::super) fn outbound(v: &View<'_>, q: &QuestRecord) -> bool {
         && active(v, PROTECTION, 10)
 }
 
-/// Watching Bear Force One fly in and land at the podium during `VMQ03a QOBJ 20`
-/// spans the full NIF landing sequence plus Colonel Moore's intro and bomber approach.
+/// Watching Bear Force One fly in and land at the podium during `VMQ03a QOBJ 20`,
+/// or waiting by Ranger Grant during `VMQ03a QOBJ 60` until Colonel Moore starts
+/// the speech (`iKimballStage >= 2`) and unlocks Grant's bomb-report dialogue.
 pub(in super::super) fn watching_arrival(v: &View<'_>, q: &QuestRecord, rid: u32) -> bool {
-    rid == PODIUM && duty(v, q) && active(v, PROTECTION, 20)
+    if !duty(v, q) {
+        return false;
+    }
+    (rid == PODIUM && active(v, PROTECTION, 20))
+        || (rid == GRANT
+            && active(v, PROTECTION, 60)
+            && get_quest_var(v.esm, v.rpg, SPEECH, "iKimballStage").unwrap_or(0.) < 2.)
 }
 
 fn task(v: &View<'_>) -> Option<i32> {
@@ -291,6 +298,22 @@ pub(super) fn goal(v: &View<'_>, q: &QuestRecord) -> Result<Option<(u32, Goal)>,
         if step == 60 && mission(v, "iVertibirdBombActive")? == 2 {
             if let Some(exit) = ladder(v, false)? {
                 return Ok(Some(exit));
+            }
+            if get_quest_var(v.esm, v.rpg, SPEECH, "iKimballStage").unwrap_or(0.) < 2. {
+                // Ranger Grant's `GREETING` (`0x1401E5`: "Come back in a minute") blocks
+                // bomb reports until Colonel Moore reaches the podium and sets `iKimballStage = 2`.
+                if let Some(rt) = w
+                    .runtimes
+                    .iter()
+                    .find(|rt| rt.form_id == GRANT && rt.is_alive_active())
+                {
+                    let dest = if super::dist(w.player.foot_pos, rt.pos) > 220.0 {
+                        rt.pos
+                    } else {
+                        w.player.foot_pos
+                    };
+                    return Ok(Some((GRANT, Goal::Reach(dest))));
+                }
             }
         }
         if q.edid == "VMQYesMan03"

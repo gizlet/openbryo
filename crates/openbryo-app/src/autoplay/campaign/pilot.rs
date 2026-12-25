@@ -984,7 +984,7 @@ impl Pilot {
         }
         let in_vault_regulators = regulators::in_vault(v, q);
         if evacuating || in_vault_regulators {
-            if let Some(pad) = self.combat.emergency_stimpak(v, dt, 0.62) {
+            if let Some(pad) = self.combat.emergency_stimpak(v, dt, 0.48) {
                 return Ok(Some(pad));
             }
         }
@@ -1243,13 +1243,14 @@ impl Pilot {
         if matches!(goal, Goal::Shoot(_)) {
             // Town raids and street ambushes can exhaust the player in a few
             // seconds. Spend earned AP only for an offered, viable shot.
+            let in_ranger_bunker = w.scene.cell_form_id == Some(0x000e_508b);
             let under_fire = (fort_bound
                 || recruiting
                 || matches!(
                     q.edid.as_str(),
                     "VMS16" | "VMS16b" | "VMQTops" | "VMS23" | "VMQ02"
                 ))
-                && v.rpg.hp < v.rpg.max_hp * 0.8
+                && (in_ranger_bunker || v.rpg.hp < v.rpg.max_hp * 0.8)
                 && v.rpg
                     .equipped_weapon_ammo_status(v.esm)
                     .is_some_and(|(_, clip, _, _)| clip > 0);

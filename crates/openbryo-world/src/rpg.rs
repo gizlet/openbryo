@@ -3399,6 +3399,31 @@ impl RpgState {
             .unwrap_or(0)
     }
 
+    /// Read-only check whether a non-player actor holds `item_id` (e.g., door key granted
+    /// via `AddItem` into `actor_loot` or authored on the base `NPC_` inventory).
+    pub fn actor_has_item(
+        &self,
+        esm: &EsmIndex,
+        actor_ref_id: u32,
+        actor_base_id: u32,
+        item_id: u32,
+    ) -> bool {
+        if item_id == 0 {
+            return false;
+        }
+        if let Some(inv) = self.actor_loot.get(&actor_ref_id) {
+            return inv.iter().any(|it| it.form_id == item_id && it.count > 0);
+        }
+        if let Some(st) = self.world_snapshot.actors.get(&actor_ref_id) {
+            if st.items.iter().any(|&(id, cnt)| id == item_id && cnt > 0) {
+                return true;
+            }
+        }
+        esm.npcs
+            .get(&actor_base_id)
+            .is_some_and(|npc| npc.item_counts.iter().any(|&(id, cnt)| id == item_id && cnt > 0))
+    }
+
     /// Equipped items of a non-player actor (`EquipItem` overrides, else its `CNTO` weapon).
     pub fn ref_equipped(&self, ref_id: u32) -> Vec<u32> {
         self.actor_equipped

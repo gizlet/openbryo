@@ -104,13 +104,34 @@ impl PortalHop {
     /// Authored XLOC is available for loaded doors. Script locks and disabled
     /// links also apply to unloaded hops in the offscreen simulation.
     pub(crate) fn available(&self, scene: &Scene, esm: &EsmIndex, rpg: &RpgState) -> bool {
+        self.available_for_actor(0, 0, scene, esm, rpg)
+    }
+
+    /// Same as `available`, but allows an NPC carrying a door's authored `XLOC` key
+    /// (such as Colonel Moore after `VHDColonelMooreREF.additem VHDKimballVisitKey 1`)
+    /// to pass through that keyed door.
+    pub(crate) fn available_for_actor(
+        &self,
+        actor_ref_id: u32,
+        actor_base_id: u32,
+        scene: &Scene,
+        esm: &EsmIndex,
+        rpg: &RpgState,
+    ) -> bool {
         let id = self.door_ref_id;
         let lock = scene.doors.iter().find(|d| d.form_id == id).and_then(|d| d.lock);
+        let passable_lock = match rpg.effective_lock(id, lock) {
+            None => true,
+            Some(l) if actor_ref_id != 0 => l
+                .key_form_id
+                .is_some_and(|k| rpg.actor_has_item(esm, actor_ref_id, actor_base_id, k)),
+            Some(_) => false,
+        };
         !rpg.disabled_path_links.contains(&id)
             && !rpg.destroyed_refs.contains(&id)
             && rpg.is_ref_enabled(esm, id)
             && rpg.is_ref_enabled(esm, self.dest_door_ref_id)
-            && rpg.effective_lock(id, lock).is_none()
+            && passable_lock
     }
 }
 

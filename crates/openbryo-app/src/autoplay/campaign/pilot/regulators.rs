@@ -20,9 +20,9 @@ pub(super) fn evacuating(v: &View<'_>, q: &QuestRecord) -> bool {
 
 /// Preserve limited post-Tops firearm rounds for the three vault cooling
 /// regulators and hostile Hidden Valley Ranger Dobson: ignore optional vault
-/// turrets/Securitrons on QOBJ 5, and during exterior Legion approaches only
-/// engage hostiles closing within melee range.
-pub(super) fn ignore_threat(v: &View<'_>, q: &QuestRecord, threat_dist: f32) -> bool {
+/// turrets/Securitrons on QOBJ 5, and skip optional exterior wildlife on
+/// Legion travel legs (`VMQ02 QOBJ 1|20|70`).
+pub(super) fn ignore_threat(v: &View<'_>, q: &QuestRecord, _threat_dist: f32) -> bool {
     if q.form_id != LEGION {
         return false;
     }
@@ -30,7 +30,7 @@ pub(super) fn ignore_threat(v: &View<'_>, q: &QuestRecord, threat_dist: f32) -> 
         return true;
     }
     let exterior = v.world.is_some_and(|w| !w.scene.is_interior);
-    exterior && (active(v, LEGION, 1) || active(v, LEGION, 20) || active(v, LEGION, 70)) && threat_dist > 220.0
+    exterior && (active(v, LEGION, 1) || active(v, LEGION, 20) || active(v, LEGION, 70))
 }
 
 pub(super) fn in_vault(v: &View<'_>, q: &QuestRecord) -> bool {

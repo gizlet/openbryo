@@ -9,7 +9,8 @@ use std::collections::HashMap;
 use std::path::Path;
 
 pub const FILE_NAME: &str = "patrol.bin";
-const MAGIC: &[u8; 8] = b"OBPAT01\0";
+const MAGIC_V1: &[u8; 8] = b"OBPAT01\0";
+const MAGIC: &[u8; 8] = b"OBPAT02\0";
 
 fn invalid() -> FormatError {
     FormatError::InvalidData("invalid or mismatched patrol.bin".into())
@@ -92,6 +93,14 @@ pub fn encode(esm: &EsmIndex) -> Result<Vec<u8>> {
             w.write_u32(0);
         }
     }
+    w.write_u32(count(esm.patrol.marker_links.len())?);
+    for (id, &target) in sorted(&esm.patrol.marker_links) {
+        if id == 0 || target == 0 {
+            return Err(invalid());
+        }
+        w.write_u32(id);
+        w.write_u32(target);
+    }
     let mut bytes = w.into_bytes();
     let crc = checksum(esm, &bytes);
     bytes.extend_from_slice(&crc.to_le_bytes());
@@ -104,9 +113,14 @@ fn decode(esm: &EsmIndex, bytes: &[u8]) -> Result<PatrolData> {
         return Err(invalid());
     }
     let mut r = BinReader::new(payload);
-    if r.read_slice(8)? != MAGIC {
+    let magic = r.read_slice(8)?;
+    let has_marker_links = if magic == MAGIC {
+        true
+    } else if magic == MAGIC_V1 {
+        false
+    } else {
         return Err(invalid());
-    }
+    };
     let mut patrol = PatrolData::default();
     for _ in 0..r.read_u32()? {
         let id = r.read_u32()?;
@@ -157,6 +171,15 @@ fn decode(esm: &EsmIndex, bytes: &[u8]) -> Result<PatrolData> {
             || patrol.actions.insert(id, action).is_some()
         {
             return Err(invalid());
+        }
+    }
+    if has_marker_links {
+        for _ in 0..r.read_u32()? {
+            let id = r.read_u32()?;
+            let target = r.read_u32()?;
+            if id == 0 || target == 0 || patrol.marker_links.insert(id, target).is_some() {
+                return Err(invalid());
+            }
         }
     }
     if r.remaining() != 0 {

@@ -1072,6 +1072,7 @@ impl ScriptDirector {
             } else if rt.state == ActorAiState::Inactive && rpg.is_ref_enabled(esm, id) {
                 rt.state = ActorAiState::Idle;
             }
+            radiant.on_actor_moved(i);
             radiant.evaluate_package_now(i);
         } else if here {
             self.pending_arrivals = true;

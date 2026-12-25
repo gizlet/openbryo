@@ -18,10 +18,7 @@ const WEST: u32 = 0x153fc7;
 const PLANT: u32 = 0x175d68;
 const ENTRY: u32 = 0x15423c;
 const SECOND_TOWER: u32 = 0x1699f6;
-const SECOND_TOWER_FIRST_AID: u32 = 0x169ab5;
 const THIRD_TOWER: u32 = 0x1699f5;
-const THIRD_TOWER_STIMPAKS: [u32; 2] = [0x169ac1, 0x169ac2];
-const THIRD_TOWER_FIRST_AID: u32 = 0x169ac3;
 const VAULT: u32 = 0x154238;
 
 // (objective, physical reference, base, MESG). All use original ITXT 1.
@@ -167,40 +164,11 @@ pub(super) fn goal(
     let Some(w) = v.world else { return Ok(None) };
     let approach = |id| target(v, id, false, false).map(|(g, _)| (id, g));
     let cell = w.scene.cell_form_id;
-    let needs_medical = v.rpg.hp < v.rpg.max_hp * 0.85
-        || v.rpg
-            .inventory
-            .iter()
-            .filter(|i| openbryo_world::rpg::is_engine_stimpak(v.esm, i.form_id))
-            .map(|i| i.count)
-            .sum::<u32>()
-            < 6;
     if step == 30 {
         if cell == Some(PLANT) && v.rpg.unlocked_refs.contains(&0x133899) {
             return Ok(approach(0x133899));
         }
         if cell == Some(THIRD_TOWER) {
-            if needs_medical {
-                for stim in THIRD_TOWER_STIMPAKS {
-                    if !v.rpg.destroyed_refs.contains(&stim)
-                        && w.scene.world_items.iter().any(|it| it.form_id == stim)
-                    {
-                        return Ok(approach(stim));
-                    }
-                }
-                if w.scene
-                    .containers
-                    .iter()
-                    .any(|c| c.form_id == THIRD_TOWER_FIRST_AID)
-                    && !v
-                        .rpg
-                        .container_contents
-                        .get(&THIRD_TOWER_FIRST_AID)
-                        .is_some_and(Vec::is_empty)
-                {
-                    return Ok(approach(THIRD_TOWER_FIRST_AID));
-                }
-            }
             return Ok(approach(0x130dea));
         }
         if !w.scene.is_interior && w.world_edid == "WastelandNV" {
@@ -235,19 +203,6 @@ pub(super) fn goal(
         ));
     }
     if step == 10 && cell == Some(SECOND_TOWER) {
-        if needs_medical
-            && w.scene
-                .containers
-                .iter()
-                .any(|c| c.form_id == SECOND_TOWER_FIRST_AID)
-            && !v
-                .rpg
-                .container_contents
-                .get(&SECOND_TOWER_FIRST_AID)
-                .is_some_and(Vec::is_empty)
-        {
-            return Ok(approach(SECOND_TOWER_FIRST_AID));
-        }
         return Ok(approach(0x13388f));
     }
     if step == 10 && cell == Some(PLANT) {

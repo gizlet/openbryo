@@ -606,6 +606,8 @@ pub struct PatrolData {
     pub repeatable: HashMap<u32, bool>,
     /// ACHR/ACRE::XLKR supplies the seed of a Near Linked Reference patrol.
     pub actor_links: HashMap<u32, u32>,
+    /// Non-actor `REFR::XLKR` links along patrol chains (including cross-cell links).
+    pub marker_links: HashMap<u32, u32>,
 }
 
 /// `REFR` `XLOC` lock metadata for locked doors and containers.
@@ -6959,6 +6961,33 @@ impl EsmIndex {
                 base_id, linked_ref_id: enable_idx.persistent_object_links.get(&id).copied(),
             }))
         }).collect();
+        // Retain only XLKR chains reachable from patrol packages or actor patrol seeds
+        // so cross-cell patrol routes stay resolvable even before the starting cell loads.
+        {
+            let mut seeds: Vec<u32> = packages
+                .values()
+                .filter(|p| p.package_type == PACK_TYPE_PATROL)
+                .filter_map(|p| p.location.filter(|l| l.loc_type == 0 && l.loc_id != 0).map(|l| l.loc_id))
+                .collect();
+            seeds.extend(enable_idx.patrol.actor_links.values().copied());
+            let mut visited = HashSet::new();
+            for seed in seeds {
+                let mut cur = seed;
+                while cur != 0 && visited.insert(cur) {
+                    let next = enable_idx
+                        .persistent_object_links
+                        .get(&cur)
+                        .or_else(|| enable_idx.temp_object_links.get(&cur))
+                        .copied();
+                    if let Some(target) = next {
+                        enable_idx.patrol.marker_links.insert(cur, target);
+                        cur = target;
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
         let door_bases = door_portals.iter().filter_map(|portal| {
             let id = portal.door_ref_id;
             let base = *enable_idx.persistent_ref_bases.get(&id)?;
@@ -13396,6 +13425,7 @@ fn index_plugin_cell_children_buf(
             let form_id = remapper.remap(raw_id);
             esm.patrol.actions.remove(&form_id);
             esm.patrol.actor_links.remove(&form_id);
+            esm.patrol.marker_links.remove(&form_id);
             esm.destruction_statics.remove(&form_id);
             esm.destruction_refs.remove(&form_id);
             if (flags & REC_FLAG_DELETED) != 0 {
@@ -13437,6 +13467,9 @@ fn index_plugin_cell_children_buf(
                     match &sub_sig {
                         b"XLKR" if !is_actor && sub_data.len() >= 4 => {
                             linked_ref_id = remapper.remap_nz(u32_le(sub_data));
+                            if let Some(link) = linked_ref_id {
+                                esm.patrol.marker_links.insert(form_id, link);
+                            }
                         }
                         b"XPPA" => index_patrol_action(&mut esm.patrol, form_id, &body, Some(remapper)),
                         b"XLKR" if is_actor && sub_data.len() >= 4 => {
@@ -14302,6 +14335,7 @@ struct RefEnableIndex {
     /// Persistent non-actor `REFR -> base` (pruned to merchant chests and XTEL doors).
     persistent_ref_bases: HashMap<u32, u32>,
     persistent_object_links: HashMap<u32, u32>,
+    temp_object_links: HashMap<u32, u32>,
     scratch: Vec<u8>,
 }
 
@@ -14347,7 +14381,7 @@ fn index_patrol_action(
 /// Reuse the temporary-reference XESP scan for patrol data and MSTT placements.
 fn index_temp_ref(
     flags: u32, raw: &[u8], form_id: u32, is_actor: bool, patrol: &mut PatrolData,
-    object_base: &mut Option<u32>,
+    temp_object_links: &mut HashMap<u32, u32>, object_base: &mut Option<u32>,
 ) -> Option<(u32, bool)> {
     let body = maybe_decompress(flags, raw).ok()?;
     let mut parent = None;
@@ -14355,6 +14389,11 @@ fn index_temp_ref(
         match &sig {
             b"NAME" if !is_actor && data.len() == 4 => *object_base = Some(u32_le(data)),
             b"XPPA" => index_patrol_action(patrol, form_id, &body, None),
+            b"XLKR" if !is_actor && data.len() >= 4 => {
+                if let Some(link) = remap_opt_nz(u32_le(data), None) {
+                    temp_object_links.insert(form_id, link);
+                }
+            }
             b"XLKR" if is_actor && data.len() >= 4 => {
                 if let Some(link) = remap_opt_nz(u32_le(data), None) {
                     patrol.actor_links.insert(form_id, link);
@@ -14593,7 +14632,7 @@ fn count_refs_in_child_grup(
                     let is_actor = &sig != b"REFR";
                     let mut base = None;
                     if let Some(link) = index_temp_ref(flags, &enable_idx.scratch, form_id, is_actor,
-                        &mut enable_idx.patrol, &mut base) {
+                        &mut enable_idx.patrol, &mut enable_idx.temp_object_links, &mut base) {
                         enable_idx.enable_parents.insert(form_id, link);
                     }
                     if let (Some(base_id), Some(cell_id)) = (base, cell_id) {
