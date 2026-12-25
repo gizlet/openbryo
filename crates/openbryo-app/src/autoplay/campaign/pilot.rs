@@ -977,7 +977,7 @@ impl Pilot {
         }
         let in_vault_regulators = regulators::in_vault(v, q);
         if evacuating || in_vault_regulators {
-            if let Some(pad) = self.combat.emergency_stimpak(v, dt, 0.75) {
+            if let Some(pad) = self.combat.emergency_stimpak(v, dt, 0.62) {
                 return Ok(Some(pad));
             }
         }

@@ -775,6 +775,44 @@ pub struct Scene {
 }
 
 impl Scene {
+    /// Sync animated `ACTI` interaction bounds (`aabb`) to their current
+    /// `PlayGroup` `NiControllerSequence` pose so moving scripted objects
+    /// (such as Bear Force One landing on the helipad) can be targeted where
+    /// they actually sit rather than at their static bind pose.
+    pub fn sync_object_group_bounds(&mut self, groups: &HashMap<u32, (u16, f32)>) {
+        if groups.is_empty() {
+            return;
+        }
+        for act in &mut self.activators {
+            let Some(&(group, elapsed)) = groups.get(&act.form_id) else {
+                continue;
+            };
+            let mut aabb = Aabb::EMPTY;
+            for b in &self.batches {
+                if b.material.visibility_ref != act.form_id {
+                    continue;
+                }
+                let Some(motion) = b.material.motion.as_deref() else {
+                    continue;
+                };
+                let Some(xf) = motion.sample(group, elapsed) else {
+                    continue;
+                };
+                let (min, max) = (b.aabb.min, b.aabb.max);
+                for x in [min.x, max.x] {
+                    for y in [min.y, max.y] {
+                        for z in [min.z, max.z] {
+                            aabb.expand(xf.transform_point(Vec3::new(x, y, z)));
+                        }
+                    }
+                }
+            }
+            if aabb.is_valid() {
+                act.aabb = aabb;
+            }
+        }
+    }
+
     /// Several interiors reuse a CELL water elevation far above the highest
     /// ceiling. Treat it as stale only with evidence from the built room, its
     /// collision and its navmesh. Keep separate placed PWAT volumes intact.

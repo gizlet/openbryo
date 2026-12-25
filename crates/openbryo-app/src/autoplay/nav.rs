@@ -189,10 +189,14 @@ impl Nav {
                 s.swing_doors[i].aabb.center(),
                 crate::DOOR_INTERACT_REACH - 30.0,
             ),
-            Goal::Activator(i) => (
-                s.activators[i].aabb.center(),
-                crate::ACTIVATOR_INTERACT_REACH - 30.0,
-            ),
+            Goal::Activator(i) => {
+                let bounds = s.activators[i].aabb;
+                let mut aim = bounds.center();
+                if dist(bounds.min, bounds.max) > 180.0 {
+                    aim.z = p.eye_pos().z.clamp(bounds.min.z, bounds.max.z);
+                }
+                (aim, crate::ACTIVATOR_INTERACT_REACH - 30.0)
+            }
             Goal::Furniture(i) => (
                 s.furniture[i].aabb.center(),
                 crate::FURNITURE_INTERACT_REACH - 30.0,
@@ -215,9 +219,19 @@ impl Nav {
             Goal::Shoot(pos) => {
                 if let Some(rt) = enemy {
                     let a = rt.world_aabb;
+                    let melee_only = view
+                        .rpg
+                        .equipped_weapon
+                        .and_then(|id| view.esm.weapons.get(&id))
+                        .is_some_and(|w| w.is_melee() && !w.is_explosive())
+                        && !super::combat::has_ranged_ammo(view);
                     (
                         Vec3::new(pos.x, pos.y, pos.z + 0.12 * (a.max.z - a.min.z)),
-                        crate::ACTOR_AIM_REACH,
+                        if melee_only {
+                            110.0
+                        } else {
+                            crate::ACTOR_AIM_REACH
+                        },
                     )
                 } else {
                     (pos, 400.0)
@@ -225,7 +239,15 @@ impl Nav {
             }
         };
         let mut pad = InputFrame::default();
-        let distance = dist(foot, target);
+        let distance = match goal {
+            Goal::Activator(i) => {
+                let b = s.activators[i].aabb;
+                let dx = (foot.x - b.max.x).max(b.min.x - foot.x).max(0.0);
+                let dy = (foot.y - b.max.y).max(b.min.y - foot.y).max(0.0);
+                dx.hypot(dy)
+            }
+            _ => dist(foot, target),
+        };
         let indoor = self.detours && s.is_interior;
         let base = match goal {
             Goal::Actor(i) | Goal::Follow(i) => w.runtimes[i].pos,
@@ -402,6 +424,20 @@ impl Nav {
         while self.index < self.path.len()
             && waypoint_reached(foot, self.path[self.index], 35.0, indoor)
         {
+            if indoor && self.index + 1 < self.path.len() && dist(foot, self.path[self.index]) > 14.0
+            {
+                let next = self.path[self.index + 1];
+                let eye_h = Vec3::new(foot.x, foot.y, foot.z + 40.0);
+                let delta = Vec3::new(next.x, next.y, next.z + 40.0).sub(eye_h);
+                let len = delta.length();
+                if len > 1.0
+                    && s.collider
+                        .raycast_distance(eye_h, delta.scale(1.0 / len), len.min(80.0))
+                        .is_some()
+                {
+                    break;
+                }
+            }
             self.index += 1;
         }
         if (!self.detours && enemy.is_none())

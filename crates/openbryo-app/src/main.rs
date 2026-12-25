@@ -17690,6 +17690,7 @@ fn main() {
                 radiant,
                 runtimes,
             );
+            scene.sync_object_group_bounds(&director.object_groups);
             dir_out.merge(rad_dir_out);
             dir_out.merge(interaction_events);
             // Scripted and physical TACT activations use the same dialogue menu.
