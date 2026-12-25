@@ -14943,6 +14943,7 @@ fn main() {
                         player.foot_pos,
                         hour,
                     );
+                    scene.sync_object_group_bounds(&director.object_groups);
                     *pending_world_events = Some(Box::new(entry));
                     apply_kf_animations(
                         scene,
@@ -15109,6 +15110,7 @@ fn main() {
                         player.foot_pos,
                         hour,
                     );
+                    scene.sync_object_group_bounds(&director.object_groups);
                     world_ambience.reset_for_cell(&mut audio);
                     *pending_world_events = Some(Box::new(dir_ft));
                     if let Some(qt) = rpg.on_entered_scene(&scene.name, &scene.display_name) {
@@ -16484,6 +16486,7 @@ fn main() {
                                             player.foot_pos,
                                             hour,
                                         );
+                                        scene.sync_object_group_bounds(&director.object_groups);
                                         world_ambience.reset_for_cell(&mut audio);
                                         interaction_events.merge(dir_door);
                                         if let Some(start) = transition_start {
@@ -17890,6 +17893,7 @@ fn main() {
                         player.foot_pos,
                         hour,
                     );
+                    scene.sync_object_group_bounds(&director.object_groups);
                     *pending_world_events = dir_out.merge_cell_entry(entry);
                     if with_fade {
                         scene_fade_timer = 0.35;

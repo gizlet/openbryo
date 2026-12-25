@@ -569,16 +569,23 @@ impl Pilot {
                 } else {
                     0
                 };
+                let mid_speech = if plan.route == Route::Legion {
+                    55
+                } else {
+                    republic::MEETING_SPEECH + 2
+                };
+                let pre_guns = if plan.route == Route::Legion { 75 } else { 0 };
                 for (skill, needed) in [
                     (Skill::Speech, speech),
                     (Skill::Science, science),
                     (Skill::Medicine, medicine),
-                    // Gomorrah needs Speech 80; keep a 2-point margin against minor
-                    // radiation or gear debuffs, then finish Science 100 and Repair 50
-                    // before pushing Speech to 100.
-                    (Skill::Speech, republic::MEETING_SPEECH + 2),
+                    // Gomorrah needs Speech 80 (keep a 2-point margin against minor
+                    // debuffs); Legion skips Gomorrah and invests in Guns 75 before
+                    // Hidden Valley Ranger Dobson, then caps Speech 100 for Hoover Dam.
+                    (Skill::Speech, mid_speech),
                     (Skill::Science, 100),
                     (Skill::Repair, repair_target),
+                    (Skill::Guns, pre_guns),
                     (Skill::Speech, 100),
                     (Skill::Guns, 100),
                 ] {
@@ -986,9 +993,10 @@ impl Pilot {
             i.count > 0 && openbryo_world::rpg::is_engine_stimpak(v.esm, i.form_id)
         });
         let urgent_aid = v.rpg.hp < v.rpg.max_hp * 0.65;
+        let food_threshold = if evacuating { 0.62 } else { 0.75 };
         if ((travelling || evacuating || in_vault_regulators || q.edid == "VMQTops")
             || (urgent_aid && !has_stimpak))
-            && v.rpg.hp < v.rpg.max_hp * 0.75
+            && v.rpg.hp < v.rpg.max_hp * food_threshold
             && aid_cooldown_ready(self.last_meal, evacuating, v.rpg.hp, v.rpg.max_hp)
             && !w.director.player_controls.pipboy_disabled
         {
@@ -1237,7 +1245,10 @@ impl Pilot {
             // seconds. Spend earned AP only for an offered, viable shot.
             let under_fire = (fort_bound
                 || recruiting
-                || matches!(q.edid.as_str(), "VMS16" | "VMS16b" | "VMQTops" | "VMS23"))
+                || matches!(
+                    q.edid.as_str(),
+                    "VMS16" | "VMS16b" | "VMQTops" | "VMS23" | "VMQ02"
+                ))
                 && v.rpg.hp < v.rpg.max_hp * 0.8
                 && v.rpg
                     .equipped_weapon_ammo_status(v.esm)

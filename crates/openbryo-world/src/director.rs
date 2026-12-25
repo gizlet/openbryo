@@ -2371,8 +2371,14 @@ impl ScriptDirector {
         self.greet_topics.clear();
         self.trigger_inside.clear();
         self.fired_onload.clear();
-        for id in self.object_groups.keys() { rpg.actor_anim_groups.remove(id); }
-        self.object_groups.clear();
+        self.object_groups.retain(|&id, _| {
+            let keep =
+                scene.activators.iter().any(|a| a.form_id == id) && rpg.is_ref_enabled(esm, id);
+            if !keep {
+                rpg.actor_anim_groups.remove(&id);
+            }
+            keep
+        });
         self.loaded_script_triggers.clear();
         self.pending_player_door = None;
         self.pending_talking_activator = None;
@@ -8919,6 +8925,20 @@ mod tests {
         assert!(
             dir.object_groups.get(&ACTI_REF).is_some_and(|&(g, t)| g == 6 && t >= 0.2),
             "object_groups must retain clamped pose after clip completes"
+        );
+
+        // Same-worldspace portal reload (e.g., Visitor Center roof ladder) keeps
+        // the animated activator's PlayGroup pose while entering a cell without it drops it.
+        dir.on_enter_cell(&scene, &esm, &mut rpg, &mut ai, &mut [], Vec3::ZERO, 12.0);
+        assert!(
+            dir.object_groups.contains_key(&ACTI_REF),
+            "on_enter_cell must retain object_groups when activator remains present & enabled"
+        );
+        let (_, other_cell) = empty_test_world();
+        dir.on_enter_cell(&other_cell, &esm, &mut rpg, &mut ai, &mut [], Vec3::ZERO, 12.0);
+        assert!(
+            !dir.object_groups.contains_key(&ACTI_REF),
+            "on_enter_cell must drop object_groups when entering a cell without that activator"
         );
     }
 }

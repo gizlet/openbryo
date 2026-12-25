@@ -510,7 +510,8 @@ impl Nav {
         {
             self.stationary += dt;
         }
-        if self.stationary > 1.5 || (self.detours && self.progress.stalled(foot, dt)) {
+        let stall_limit = if indoor { 0.75 } else { 1.5 };
+        if self.stationary > stall_limit || (self.detours && self.progress.stalled(foot, dt)) {
             self.stationary = 0.0;
             self.last_block = Some(foot);
             self.tries += 1;
@@ -521,13 +522,13 @@ impl Nav {
                 self.tries
             );
             match self.tries {
-                1 => pad.buttons = 1 << CONTROLLER_BUTTON_Y,
+                1 if !indoor => pad.buttons = 1 << CONTROLLER_BUTTON_Y,
                 // A blocked shot can be within weapon range but have no clear
                 // sight line. Walk around the obstacle instead of pushing closer.
-                2 | 3 if (self.detours || enemy.is_some()) && p.grounded => {
+                1 | 2 | 3 if (self.detours || enemy.is_some()) && p.grounded => {
                     let dest = if self.tries == 2 && !indoor {
                         target
-                    } else if self.tries == 2 {
+                    } else if self.tries <= 2 {
                         self.path
                             .iter()
                             .copied()
