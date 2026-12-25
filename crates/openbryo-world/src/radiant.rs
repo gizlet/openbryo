@@ -942,9 +942,15 @@ impl RadiantAiState {
             //     first hop's `XTEL` door (`dist <= 65u`), exit the current scene, and emit
             //     `PortalTransitionEvent` so `WorldActorRegistry` persists the actor in the destination!
             if let Some(pack) = chosen_pack {
-                if let Some(hop) =
-                    self.resolve_cross_cell_first_hop(pack, actor, scene, rt.pos, esm, rpg)
-                {
+                if let Some(hop) = self.resolve_cross_cell_first_hop(
+                    pack,
+                    actor,
+                    scene,
+                    rt.pos,
+                    &actor_positions,
+                    esm,
+                    rpg,
+                ) {
                     if !self.navmesh.is_path_link_enabled(hop.door_ref_id)
                         || !hop.available_for_actor(actor.form_id, actor.base_id, scene, esm, rpg)
                     {
@@ -1509,6 +1515,7 @@ impl RadiantAiState {
         actor: &ActorInstance,
         scene: &Scene,
         actor_pos: Vec3,
+        actor_positions: &[(u32, u32, Vec3, bool)],
         esm: &EsmIndex,
         rpg: &RpgState,
     ) -> Option<PortalHop> {
@@ -1545,6 +1552,26 @@ impl RadiantAiState {
                 return None;
             }
             (PortalNode::from_cell_id(esm, pl.cell_id)?, Some(Vec3::from_array(pl.pos)))
+        } else if let Some(loc) = pack.location.filter(|l| l.loc_type == 0 && l.loc_id != 0) {
+            // When `PLDT` names a living actor (e.g. `VHDKimballMPGotoKimballPackage` targeting
+            // `VHDKimballREF`), resolve their live position instead of their stale ESM editor spawn.
+            if let Some(&(_, _, live_pos, alive)) = actor_positions
+                .iter()
+                .find(|&&(fid, bid, _, _)| fid == loc.loc_id || bid == loc.loc_id)
+            {
+                if !alive {
+                    return None;
+                }
+                (cur_node, Some(live_pos))
+            } else if let Some(pl) = rpg.world_actors.get(loc.loc_id) {
+                if pl.is_dead || !rpg.is_ref_enabled(esm, loc.loc_id) {
+                    return None;
+                }
+                (PortalNode::from_cell_id(esm, pl.cell_id)?, Some(Vec3::from_array(pl.pos)))
+            } else {
+                let dest = graph.resolve_package_destination(pack, esm)?;
+                (dest.node, dest.pos)
+            }
         } else {
             let dest = graph.resolve_package_destination(pack, esm)?;
             (dest.node, dest.pos)
