@@ -12,6 +12,9 @@ const PEARL: u32 = 0x000f_f26b;
 const LOYAL: u32 = 0x000f_f26a;
 const VOLARE: u32 = 0x000f_f5df;
 const DOCTOR: u32 = 0x000f_f267;
+const CLINIC_CELL: u32 = 0x0010_5177;
+// Unowned, unlocked medical containers inside Nellis Medical Station.
+const CLINIC_SUPPLIES: [u32; 2] = [0x0010_51d1, 0x0010_51b3];
 const PETE: u32 = 0x000f_f26c;
 // (actor, successful prompt, minimum Medicine). Low-skill attempts use
 // different messages and are never treated as valid operations.
@@ -339,6 +342,21 @@ impl Nellis {
                         && local(v, actor, "BoomerHealed") == Some(0.)
                         && !v.rpg.dead_actors.contains(&actor)
                 });
+                let clinic_supply = (w.scene.cell_form_id == Some(CLINIC_CELL))
+                    .then(|| {
+                        CLINIC_SUPPLIES.iter().copied().find(|&cid| {
+                            w.scene
+                                .containers
+                                .iter()
+                                .any(|c| c.form_id == cid && c.lock.is_none())
+                                && !v
+                                    .rpg
+                                    .container_contents
+                                    .get(&cid)
+                                    .is_some_and(Vec::is_empty)
+                        })
+                    })
+                    .flatten();
                 if offered.contains(&DOCTOR)
                     && v.rpg
                         .script_locals
@@ -352,6 +370,8 @@ impl Nellis {
                     next_patient.filter(|_| offered.contains(&DOCTOR))
                 {
                     patient
+                } else if let Some(supply) = clinic_supply {
+                    supply
                 } else if offered.contains(&PETE) {
                     PETE
                 } else if offered.contains(&RAQUEL) {

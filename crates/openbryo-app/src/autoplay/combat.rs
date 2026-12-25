@@ -114,7 +114,7 @@ impl Combat {
         dt: f32,
         threat: Option<u32>,
     ) -> Result<InputFrame, String> {
-        if let Some(pad) = self.emergency_stimpak(v, dt, 0.45) {
+        if let Some(pad) = self.emergency_stimpak(v, dt, 0.6) {
             return Ok(pad);
         }
         let r = v.rpg;

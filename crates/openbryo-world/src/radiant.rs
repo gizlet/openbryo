@@ -958,15 +958,24 @@ impl RadiantAiState {
                         rt,
                         &scene.collider,
                     );
-                    if (arrived || horiz_dist(rt.pos, door_goal) <= 65.0)
-                        && (rt.pos.z - door_goal.z).abs() <= 96.0
-                    {
+                    let door_z_ok = scene_door.is_some_and(|d| {
+                        rt.pos.z >= d.aabb.min.z - 96.0 && rt.pos.z <= d.aabb.max.z + 96.0
+                    }) || (rt.pos.z - door_goal.z).abs() <= 96.0;
+                    if (arrived || horiz_dist(rt.pos, door_goal) <= 65.0) && door_z_ok {
                         self.actors[i].clear_path();
                         self.actors[i].is_seated = false;
                         self.actors[i].seated_furniture_ref_id = None;
                         self.actors[i].claimed_furniture_idx = None;
                         rt.current_furniture_ref_id = None;
-                        rt.state = ActorAiState::Inactive;
+                        let same_node = PortalNode::from_scene(scene, esm) == Some(hop.to_node);
+                        if same_node {
+                            rt.pos = hop.dest_pos;
+                            rt.yaw_rad = hop.dest_yaw_rad;
+                            rt.state = ActorAiState::Idle;
+                            rt.update_aabb_public(actor);
+                        } else {
+                            rt.state = ActorAiState::Inactive;
+                        }
                         events.portal_transitions.push(PortalTransitionEvent {
                             actor_idx: i,
                             actor_ref_id: actor.form_id,
@@ -1465,7 +1474,77 @@ impl RadiantAiState {
             (dest.node, dest.pos)
         };
         if node == cur_node {
-            return None;
+            // Same-world/same-cell vertical `XTEL` portals (such as ladders or lifts
+            // connecting disconnected navmesh islands, e.g. Hoover Dam deck <-> helipad roof).
+            let goal_pos = pos?;
+            if self.navmesh.is_empty() {
+                return None;
+            }
+            let direct = self.navmesh.find_path(actor_pos, goal_pos);
+            if direct
+                .last()
+                .is_some_and(|&end| end.sub(goal_pos).length() <= 200.0)
+            {
+                return None;
+            }
+            let mut best: Option<(f32, PortalHop)> = None;
+            for d in &scene.doors {
+                if d.dest_door_ref_id == 0 {
+                    continue;
+                }
+                let Some(&owner) = esm.door_owners.get(&d.dest_door_ref_id) else {
+                    continue;
+                };
+                if PortalNode::from_owner(esm, owner) != Some(cur_node) {
+                    continue;
+                }
+                let dest_cell_id = match cur_node {
+                    PortalNode::InteriorCell(cid) => cid,
+                    PortalNode::Worldspace(wid) => scene.cell_form_id.unwrap_or(wid),
+                };
+                let dest_world_edid = match &d.dest_target {
+                    Some(crate::scene::DoorCellTarget::Exterior { world_edid, .. }) => {
+                        world_edid.clone()
+                    }
+                    _ => String::new(),
+                };
+                let hop = PortalHop {
+                    door_ref_id: d.form_id,
+                    door_pos: d.pos,
+                    from_node: cur_node,
+                    to_node: cur_node,
+                    dest_door_ref_id: d.dest_door_ref_id,
+                    dest_cell_id,
+                    dest_cell_name: d.dest_cell_name.clone(),
+                    dest_world_edid,
+                    dest_pos: d.dest_pos,
+                    dest_yaw_rad: d.dest_rot[2],
+                };
+                if !self.navmesh.is_path_link_enabled(hop.door_ref_id)
+                    || !hop.available_for_actor(actor.form_id, actor.base_id, scene, esm, rpg)
+                {
+                    continue;
+                }
+                let to_door = self.navmesh.find_path(actor_pos, d.pos);
+                let door_ok = to_door
+                    .last()
+                    .is_some_and(|&end| end.sub(d.pos).length() <= 220.0);
+                if !door_ok {
+                    continue;
+                }
+                let from_exit = self.navmesh.find_path(d.dest_pos, goal_pos);
+                let exit_ok = from_exit
+                    .last()
+                    .is_some_and(|&end| end.sub(goal_pos).length() <= 200.0);
+                if !exit_ok {
+                    continue;
+                }
+                let cost = actor_pos.sub(d.pos).length() + d.dest_pos.sub(goal_pos).length();
+                if best.as_ref().is_none_or(|(b, _)| cost < *b) {
+                    best = Some((cost, hop));
+                }
+            }
+            return best.map(|(_, hop)| hop);
         }
         let hops = graph.find_portal_path_nodes(cur_node, node, Some(actor_pos), pos)?;
         hops.into_iter().next()

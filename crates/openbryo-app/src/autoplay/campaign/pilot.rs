@@ -1087,12 +1087,11 @@ impl Pilot {
         let rid = gomorrah::owner(v, goal).unwrap_or(rid);
         let key = (id, obj.map_or(-1, |o| o.index), rid);
         if matches!(goal, Goal::Reach(pos) if dist(w.player.foot_pos, pos) < 25.0) {
-            self.waiting += dt;
-            let wait_limit = if republic::grant::watching_arrival(v, q, rid) {
-                240.0
-            } else {
-                30.0
-            };
+            let watching = republic::grant::watching_arrival(v, q, rid);
+            if !(watching && w.director.current_scene_line.is_some()) {
+                self.waiting += dt;
+            }
+            let wait_limit = if watching { 300.0 } else { 30.0 };
             if self.waiting > wait_limit {
                 return Err(format!("Reached {} QOBJ={} marker {rid:08X} without an interaction or quest transition", q.edid,key.1));
             }
