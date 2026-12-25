@@ -44,6 +44,7 @@ pub(super) fn crossing(v: &View<'_>, q: &QuestRecord) -> bool {
                 || active(v, q.form_id, 20)
                 || active(v, q.form_id, 25)
                 || active(v, q.form_id, 30)
+                || active(v, q.form_id, 40)
         }
         "VHDLegionBattle" => {
             (active(v, q.form_id, 10) || active(v, q.form_id, 20)) && !active(v, q.form_id, 30)

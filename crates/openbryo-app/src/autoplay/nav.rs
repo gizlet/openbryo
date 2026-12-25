@@ -223,11 +223,8 @@ impl Nav {
                         .rpg
                         .equipped_weapon
                         .and_then(|id| view.esm.weapons.get(&id))
-                        .is_some_and(|w| {
-                            w.is_melee()
-                                && !w.is_explosive()
-                                && (w.base_damage >= 50 || !super::combat::has_ranged_ammo(view))
-                        });
+                        .is_some_and(|w| w.is_melee() && !w.is_explosive())
+                        && !super::combat::has_ranged_ammo(view);
                     (
                         Vec3::new(pos.x, pos.y, pos.z + 0.12 * (a.max.z - a.min.z)),
                         if melee_only {

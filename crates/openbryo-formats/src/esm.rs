@@ -13042,7 +13042,23 @@ fn apply_packages_plugin(
                     location = Some(PackageLocation::parse(sub_data, Some(remapper)));
                 }
                 b"PLD2" => alternate.record(sub_data, Some(remapper)),
-                b"PTDT" | b"PTD2" if sub_data.len() >= 12 && target.is_none() => {
+                b"PTDT" if sub_data.len() >= 12 && target.is_none() => {
+                    let target_type = i32_le(&sub_data[0..4]);
+                    let raw_tid = u32_le(&sub_data[4..8]);
+                    let target_id = if matches!(target_type, 0 | 1) && raw_tid != 0 {
+                        remapper.remap(raw_tid)
+                    } else {
+                        raw_tid
+                    };
+                    target = Some(PackageTarget {
+                        target_type,
+                        target_id,
+                        count_or_dist: i32_le(&sub_data[8..12]),
+                    });
+                }
+                b"PTD2" if sub_data.len() >= 12 => {
+                    // In `PACK_TYPE_USE_WEAPON` packages, `PTDT` names the weapon (`ObjectID`)
+                    // and `PTD2` names the target actor (`SpecificRef`), so `PTD2` supersedes `PTDT`.
                     let target_type = i32_le(&sub_data[0..4]);
                     let raw_tid = u32_le(&sub_data[4..8]);
                     let target_id = if matches!(target_type, 0 | 1) && raw_tid != 0 {
@@ -18751,7 +18767,16 @@ fn parse_packages_buf(
                     location = Some(PackageLocation::parse(sub_data, None));
                 }
                 b"PLD2" => alternate.record(sub_data, None),
-                b"PTDT" | b"PTD2" if sub_data.len() >= 12 && target.is_none() => {
+                b"PTDT" if sub_data.len() >= 12 && target.is_none() => {
+                    target = Some(PackageTarget {
+                        target_type: i32_le(&sub_data[0..4]),
+                        target_id: u32_le(&sub_data[4..8]),
+                        count_or_dist: i32_le(&sub_data[8..12]),
+                    });
+                }
+                b"PTD2" if sub_data.len() >= 12 => {
+                    // In `PACK_TYPE_USE_WEAPON` packages, `PTDT` names the weapon (`ObjectID`)
+                    // and `PTD2` names the target actor (`SpecificRef`), so `PTD2` supersedes `PTDT`.
                     target = Some(PackageTarget {
                         target_type: i32_le(&sub_data[0..4]),
                         target_id: u32_le(&sub_data[4..8]),
@@ -25681,6 +25706,51 @@ mod tests {
         assert!(PackageDialogue::parse(&[0; 19], None).is_err());
         assert!(parse_packages_buf(&rec(b"PACK", 0, id, &body(91, 2)), &mut packages,
             &mut patrol, &mut dialogues, &mut areas).is_err());
+    }
+
+    #[test]
+    fn use_weapon_pack_prefers_ptd2_actor_target_over_ptdt_weapon() {
+        let mut pkdt = Vec::new();
+        pkdt.extend_from_slice(&0x0480_3004u32.to_le_bytes());
+        pkdt.push(PACK_TYPE_USE_WEAPON);
+        pkdt.extend_from_slice(&[0u8; 7]);
+        let mut ptdt = Vec::new();
+        ptdt.extend_from_slice(&1i32.to_le_bytes()); // ObjectID: weapon
+        ptdt.extend_from_slice(&0x0000_4353u32.to_le_bytes());
+        ptdt.extend_from_slice(&1i32.to_le_bytes());
+        let mut ptd2 = Vec::new();
+        ptd2.extend_from_slice(&0i32.to_le_bytes()); // SpecificRef: actor target
+        ptd2.extend_from_slice(&0x0012_fcd4u32.to_le_bytes());
+        ptd2.extend_from_slice(&0i32.to_le_bytes());
+        let body = [
+            sub(b"EDID", b"VHDLegionAssassinKillGuardPackage\0"),
+            sub(b"PKDT", &pkdt),
+            sub(b"PTDT", &ptdt),
+            sub(b"PTD2", &ptd2),
+        ]
+        .concat();
+        let mut packages = HashMap::new();
+        let mut patrol = PatrolData::default();
+        let mut dialogues = HashMap::new();
+        let mut areas = HashMap::new();
+        parse_packages_buf(
+            &rec(b"PACK", 0, 0x0013_4ff7, &body),
+            &mut packages,
+            &mut patrol,
+            &mut dialogues,
+            &mut areas,
+        )
+        .unwrap();
+        let pack = &packages[&0x0013_4ff7];
+        assert_eq!(pack.package_type, PACK_TYPE_USE_WEAPON);
+        assert_eq!(
+            pack.target,
+            Some(PackageTarget {
+                target_type: 0,
+                target_id: 0x0012_fcd4,
+                count_or_dist: 0,
+            })
+        );
     }
 
     #[test]
