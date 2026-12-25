@@ -993,7 +993,7 @@ impl Pilot {
             i.count > 0 && openbryo_world::rpg::is_engine_stimpak(v.esm, i.form_id)
         });
         let urgent_aid = v.rpg.hp < v.rpg.max_hp * 0.65;
-        let food_threshold = if evacuating { 0.62 } else { 0.75 };
+        let food_threshold = 0.75;
         if ((travelling || evacuating || in_vault_regulators || q.edid == "VMQTops")
             || (urgent_aid && !has_stimpak))
             && v.rpg.hp < v.rpg.max_hp * food_threshold
