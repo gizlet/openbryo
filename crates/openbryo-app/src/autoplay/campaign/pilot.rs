@@ -919,7 +919,10 @@ impl Pilot {
                 || recruiting
                 || matches!(
                     (q.edid.as_str(), obj.map(|o| o.index)),
-                    ("VMQ01", Some(40 | 50)) | ("VMQTops", Some(10)) | ("VMQYesMan02", Some(40))
+                    ("VMQ01", Some(40 | 50))
+                        | ("VMQTops", Some(10))
+                        | ("VMQYesMan02", Some(40))
+                        | ("VMQ05", Some(20))
                 ));
         // Once the reactor alarm sounds, head straight for the stairs.
         // Chasing the alarm reinforcements leaves the player exposed in the hall.
@@ -983,9 +986,13 @@ impl Pilot {
                     && a.is_alive_active()
                     && (!travelling
                         || (self.highway_leg >= 3
-                            && super::super::combat::has_ranged_ammo(v)
                             && visible(a)
-                            && dist(a.pos, w.player.foot_pos) < 850.0))
+                            && dist(a.pos, w.player.foot_pos)
+                                < if super::super::combat::has_ranged_ammo(v) {
+                                    850.0
+                                } else {
+                                    240.0
+                                }))
                     && dist(a.pos, w.player.foot_pos) < if sneak { 1500. } else { 1000. }
                     && (!(sneak || return_walk) || visible(a))
             })

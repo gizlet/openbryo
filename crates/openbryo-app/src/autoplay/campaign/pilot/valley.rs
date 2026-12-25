@@ -44,6 +44,12 @@ pub(super) const SCHULER_BASE: u32 = 0xe27e6;
 #[cfg(test)]
 const SCHULER_CHEST: u32 = 0x16a236;
 const FIRST_AID_KITS: &[u32] = &[0xda3f9, 0xda435];
+const TURRET_PANEL: u32 = 0xda3d1;
+const TURRET_MENU: u32 = 0x166b51;
+const TURRET_SUB: u32 = 0x166b52;
+const TURRET_ALLOW: u32 = 0x166b53;
+const TURRET_FACTION: u32 = 0x166b4e;
+const BOS_FACTION: u32 = 0x1d3fe;
 
 #[derive(PartialEq, Eq, Debug, Clone, Copy)]
 enum Task {
@@ -128,6 +134,13 @@ fn clinic_prep_needed(task: Task, reported: bool, leave: bool) -> bool {
     task == Task::Resolve && reported && !leave
 }
 
+fn turrets_reprogrammed(v: &View<'_>) -> bool {
+    v.rpg
+        .faction_runtime
+        .reaction(Some(v.esm), TURRET_FACTION, BOS_FACTION)
+        == openbryo_formats::factions::REACTION_ENEMY
+}
+
 fn clinic_prep_target(
     v: &View<'_>,
     task: Task,
@@ -161,6 +174,15 @@ fn clinic_prep_target(
             .any(|(a, rt)| a.form_id == SCHULER && rt.is_alive_active() && !rt.hostile)
     {
         return Some(SCHULER);
+    }
+    if !turrets_reprogrammed(v)
+        && v.rpg.skill(crate::Skill::Science) >= 75
+        && w.scene
+            .terminals
+            .iter()
+            .any(|t| t.form_id == TURRET_PANEL && t.base_id == TURRET_MENU)
+    {
+        return Some(TURRET_PANEL);
     }
     None
 }
@@ -327,6 +349,52 @@ pub(super) fn controls(
     let AppOverlay::Terminal(term) = v.overlay else {
         return Ok(None);
     };
+    if term.terminal_ref_id == TURRET_PANEL {
+        if !goal.is_some_and(|(id, i, rid)| {
+            id == q.form_id && rid == TURRET_PANEL && mission(v, q, i) == Some(Task::Resolve)
+        }) || !v.world.is_some_and(|w| {
+            w.scene.cell_form_id == Some(HALL)
+                && w.scene
+                    .terminals
+                    .iter()
+                    .any(|t| t.form_id == TURRET_PANEL && t.base_id == TURRET_MENU)
+        }) {
+            return Err("Hidden Valley turret terminal outside the active assignment".into());
+        }
+        if !term.unlocked {
+            return weather::play_words(term).map(Some);
+        }
+        if turrets_reprogrammed(v) {
+            return Ok(Some(InputFrame::press(CONTROLLER_BUTTON_B)));
+        }
+        let page = v
+            .esm
+            .terminals
+            .get(&term.menu_id)
+            .ok_or("Unknown turret terminal page")?;
+        let choice = term
+            .entry_indices
+            .iter()
+            .position(|&i| {
+                page.items.get(i).is_some_and(|item| match term.menu_id {
+                    TURRET_MENU => item.sub_menu_id == Some(TURRET_SUB),
+                    TURRET_SUB => item.sub_menu_id == Some(TURRET_ALLOW),
+                    TURRET_ALLOW => {
+                        item.result_refs.contains(&TURRET_FACTION)
+                            && scda_calls_function(&item.result_script, FN_SET_ENEMY)
+                    }
+                    _ => false,
+                })
+            })
+            .ok_or("No visible turret targeting command on the current terminal page")?;
+        if term.selected_entry == choice {
+            println!(
+                "[valley] console={TURRET_PANEL:08X} page={:08X} row={choice}",
+                term.menu_id
+            );
+        }
+        return Ok(Some(row(term.selected_entry, choice, CONTROLLER_BUTTON_A)));
+    }
     if term.terminal_ref_id != PANEL {
         return Ok(None);
     }
@@ -499,5 +567,23 @@ pub(super) fn check(esm: &crate::EsmIndex) {
         .items
         .iter()
         .any(|item| item.result_refs.contains(&DIALOGUE)
+            && scda_calls_function(&item.result_script, FN_SET_ENEMY)));
+    let turrets = &esm.terminals[&TURRET_MENU];
+    assert_eq!(
+        openbryo_world::gameplay::required_science_skill(turrets.difficulty),
+        75
+    );
+    assert!(turrets
+        .items
+        .iter()
+        .any(|m| m.sub_menu_id == Some(TURRET_SUB)));
+    assert!(esm.terminals[&TURRET_SUB]
+        .items
+        .iter()
+        .any(|m| m.sub_menu_id == Some(TURRET_ALLOW)));
+    assert!(esm.terminals[&TURRET_ALLOW]
+        .items
+        .iter()
+        .any(|item| item.result_refs.contains(&TURRET_FACTION)
             && scda_calls_function(&item.result_script, FN_SET_ENEMY)));
 }
