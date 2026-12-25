@@ -507,7 +507,11 @@ impl Pilot {
                 }
                 return Ok(Some(row(pb.item_selected, index, CONTROLLER_BUTTON_A)));
             }
-            AppOverlay::PipBoy(pb) if !plan.route.local() && v.rpg.has_pending_level_up() => {
+            AppOverlay::PipBoy(pb)
+                if !plan.route.local()
+                    && v.rpg.has_pending_level_up()
+                    && !is_evacuating(v, &v.esm.quests[&id]) =>
+            {
                 let button = if pb.tab == crate::PipBoyTab::Stats {
                     CONTROLLER_BUTTON_A
                 } else {
@@ -536,8 +540,7 @@ impl Pilot {
                     &q.edid,
                     q.edid == "VMQ05"
                         || takeover::prepare(v, q)
-                        || (q.edid == "VMQ02"
-                            && v.rpg.completed_objectives.contains(&(0x129d14, 7))),
+                        || (q.edid == "VMQ02" && v.rpg.quest_stage(0x129d14) >= 5),
                     recruiting(v, q),
                 );
                 let inspection = republic::grant::train(&q.edid, |i| active(v, id, i));
@@ -980,6 +983,7 @@ impl Pilot {
                     && a.is_alive_active()
                     && (!travelling
                         || (self.highway_leg >= 3
+                            && super::super::combat::has_ranged_ammo(v)
                             && visible(a)
                             && dist(a.pos, w.player.foot_pos) < 850.0))
                     && dist(a.pos, w.player.foot_pos) < if sneak { 1500. } else { 1000. }

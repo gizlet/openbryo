@@ -41,6 +41,7 @@ const CONFIRM: u32 = 0x1645e0;
 const BLAST: u32 = 0x160091;
 pub(super) const SCHULER: u32 = 0xe2808;
 pub(super) const SCHULER_BASE: u32 = 0xe27e6;
+#[cfg(test)]
 const SCHULER_CHEST: u32 = 0x16a236;
 const FIRST_AID_KITS: &[u32] = &[0xda3f9, 0xda435];
 

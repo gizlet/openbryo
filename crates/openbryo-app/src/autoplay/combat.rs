@@ -12,6 +12,28 @@ pub(super) struct Combat {
     shot_wait: f32,
 }
 
+pub(super) fn has_ranged_ammo(v: &View<'_>) -> bool {
+    let r = v.rpg;
+    r.inventory.iter().any(|it| {
+        let Some(w) = v.esm.weapons.get(&it.form_id) else {
+            return false;
+        };
+        if it.count == 0
+            || w.is_melee()
+            || w.is_explosive()
+            || is_thrown(w)
+            || is_scripted_device(v.esm, w)
+        {
+            return false;
+        }
+        let clip = r.ammo_in_clip.get(&it.form_id).copied().unwrap_or_default();
+        let spare = r
+            .active_weapon_ammo_id(v.esm, it.form_id)
+            .map_or(0, |id| r.item_count(id));
+        clip.saturating_add(spare) >= rounds_per_attack(w).max(1)
+    })
+}
+
 // Prefer a firearm with enough rounds for a shot. The ordinary weapon cycle
 // includes an empty slot, so keep cycling past it if a blade is available.
 fn melee_ready(v: &View<'_>) -> bool {
