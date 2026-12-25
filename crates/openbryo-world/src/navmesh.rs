@@ -603,26 +603,31 @@ impl NavMeshGraph {
         corridor.reverse();
 
         // Extract shared portal segments between consecutive corridor triangles.
-        // Pinch to the portal midpoint across elevation changes (and at the mouth
-        // of a staircase) so 2D XY funnel string-pulling cannot shortcut across
-        // stair railings or multi-story switchbacks, while keeping flat corridors unchanged.
+        // In interior cells (`external_links_stitched == 0`), pinch to the portal
+        // midpoint on steep staircase edges (`dz > 28` and `slope > 0.42`) and the
+        // stair mouth immediately preceding them, so 2D XY funnel string-pulling
+        // cannot shortcut across stair railings or switchbacks while leaving
+        // exterior hills and flat corridors completely unchanged.
         let mut portals: Vec<(Vec3, Vec3)> = Vec::with_capacity(corridor.len() + 1);
         portals.push((start_proj, start_proj));
-        let mut slice_z = start_proj.z;
+        let interior_stairs = self.external_links_stitched == 0;
+        let is_steep_stair = |a: usize, b: usize| -> bool {
+            let ca = self.triangles[a].centroid;
+            let cb = self.triangles[b].centroid;
+            let dz = (cb.z - ca.z).abs();
+            dz > 28.0 && dz > dist_2d(ca, cb) * 0.42
+        };
         for idx in 0..corridor.len().saturating_sub(1) {
             let t0 = corridor[idx];
             let t1 = corridor[idx + 1];
-            let z0 = self.triangles[t0].centroid.z;
-            let z1 = self.triangles[t1].centroid.z;
-            let upcoming_stair = corridor
-                .get(idx + 2)
-                .is_some_and(|&t2| (self.triangles[t2].centroid.z - z1).abs() > 12.0);
-            let stair_transition =
-                (z1 - z0).abs() > 12.0 || (z1 - slice_z).abs() > 48.0 || upcoming_stair;
+            let stair_pinch = interior_stairs
+                && (is_steep_stair(t0, t1)
+                    || corridor
+                        .get(idx + 2)
+                        .is_some_and(|&t2| is_steep_stair(t1, t2)));
             if let Some((left, right)) = self.shared_portal_edge(t0, t1) {
-                if stair_transition {
+                if stair_pinch {
                     let mid = left.add(right).scale(0.5);
-                    slice_z = z1;
                     portals.push((mid, mid));
                 } else {
                     portals.push((left, right));
@@ -632,7 +637,6 @@ impl NavMeshGraph {
                     .centroid
                     .add(self.triangles[t1].centroid)
                     .scale(0.5);
-                slice_z = z1;
                 portals.push((mid, mid));
             }
         }
