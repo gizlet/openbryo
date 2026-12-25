@@ -952,6 +952,8 @@ pub struct ScriptDirector {
     pub current_scene_line: Option<ActiveSceneLine>,
     /// Queued follow-up `Say`/`SayTo` scene lines.
     pub scene_queue: VecDeque<ActiveSceneLine>,
+    /// Silent `Say`/`SayTo` calls with zero matching `INFO`s that still fire `Begin SayToDone`.
+    silent_say_to_done: VecDeque<(u32, u32, Option<u32>, u32)>,
     /// Queued `ShowMessage` `MESG` FormIDs waiting for UI modal/toast presentation.
     pub pending_mesg_queue: VecDeque<(u32, Option<u32>)>,
     /// Placed reference or quest that issued the active MESG. Multiple
@@ -2432,6 +2434,7 @@ impl ScriptDirector {
         self.stop_trespass(PLAYER_REF_ID, rpg);
         self.current_scene_line = None;
         self.scene_queue.clear();
+        self.silent_say_to_done.clear();
         self.sample_dialogue(rpg, None);
 
         // XPRM references that are not persistent are recreated when their cell
@@ -3564,6 +3567,47 @@ impl ScriptDirector {
             self.scene_queue.push_back(line);
             true
         } else {
+            // Gamebryo still dispatches `Begin SayToDone <topic>` when a `Say`/`SayTo`
+            // has zero matching `INFO`s (e.g., skipped faction slides in `NarratorScript`).
+            if matches!(req.kind, SayKind::Say | SayKind::SayTo) {
+                let speaker_base_id = scene
+                    .actors
+                    .iter()
+                    .find(|a| a.form_id == req.speaker_ref_id)
+                    .map(|a| a.base_id)
+                    .or_else(|| {
+                        scene
+                            .activators
+                            .iter()
+                            .find(|a| {
+                                a.form_id == req.speaker_ref_id
+                                    && esm.talking_activators.contains_key(&a.base_id)
+                            })
+                            .map(|a| a.base_id)
+                    })
+                    .or_else(|| esm.persistent_actors.get(&req.speaker_ref_id).map(|p| p.base_id))
+                    .or_else(|| {
+                        esm.npcs
+                            .contains_key(&req.speaker_ref_id)
+                            .then_some(req.speaker_ref_id)
+                    });
+                if let Some(base_id) = speaker_base_id {
+                    if esm
+                        .resolve_object_script(base_id)
+                        .and_then(|sid| esm.scripts.get(&sid))
+                        .is_some_and(|sc| {
+                            inspect_scda_blocks(&sc.bytecode).contains(&BLOCK_SAY_TO_DONE)
+                        })
+                    {
+                        self.silent_say_to_done.push_back((
+                            req.speaker_ref_id,
+                            base_id,
+                            req.target_ref_id,
+                            req.topic_id,
+                        ));
+                    }
+                }
+            }
             false
         }
     }
@@ -3707,9 +3751,45 @@ impl ScriptDirector {
         hour: f32,
         out: &mut DirectorTickOutput,
     ) {
-        if self.current_scene_line.is_none() {
+        let mut silent_hops = 0u32;
+        while self.current_scene_line.is_none() {
             if let Some(next) = self.scene_queue.pop_front() {
                 self.current_scene_line = Some(next);
+                break;
+            }
+            if silent_hops >= 64 {
+                break;
+            }
+            let Some((spk_ref, spk_base, target_ref, topic_id)) =
+                self.silent_say_to_done.pop_front()
+            else {
+                break;
+            };
+            silent_hops += 1;
+            if let Some(sid) = esm.resolve_object_script(spk_base) {
+                if let Some(sc) = esm.scripts.get(&sid) {
+                    let self_pos = self
+                        .find_ref_pos(spk_ref, scene, runtimes)
+                        .unwrap_or(player_pos);
+                    let ctx = self.build_context(
+                        spk_ref,
+                        spk_ref,
+                        spk_base,
+                        self_pos.to_array(),
+                        player_pos,
+                        scene,
+                        runtimes,
+                        hour,
+                        0.0,
+                        Some(BLOCK_SAY_TO_DONE),
+                        Some(topic_id),
+                        None,
+                        target_ref.unwrap_or(PLAYER_REF_ID),
+                        None,
+                    );
+                    let rep = ScriptVm::execute_script_record(sc, esm, rpg, ctx);
+                    self.apply_report(rep, scene, esm, rpg, radiant, runtimes, player_pos, hour, out);
+                }
             }
         }
 
@@ -3897,8 +3977,10 @@ impl ScriptDirector {
                 self.enqueue_say_request(req, scene, esm, rpg);
             }
 
-            // Immediately start the next queued line on the same tick for zero-gap cadence
-            if self.current_scene_line.is_none() && !self.scene_queue.is_empty() {
+            // Immediately start the next queued line (or skip silent SayToDone hops) on the same tick
+            if self.current_scene_line.is_none()
+                && (!self.scene_queue.is_empty() || !self.silent_say_to_done.is_empty())
+            {
                 self.step_scene_dialogue(0.0, scene, esm, rpg, radiant, runtimes, player_pos, hour, out);
             }
         }
@@ -9005,5 +9087,99 @@ mod tests {
             !dir.object_groups.contains_key(&ACTI_REF),
             "on_enter_cell must drop object_groups when entering a cell without that activator"
         );
+    }
+
+    #[test]
+    fn silent_say_to_still_fires_say_to_done_to_advance_slideshow() {
+        use crate::script::{FN_EXIT_GAME, FN_SAY_TO};
+        let (_, mut scene) = empty_test_world();
+        let mut db = DialogueDatabase::default();
+        // Topics 71 and 73 have audible INFOs; topic 72 has zero matching INFOs
+        // (like `VEndingFollowers` when Julie is alive on the Mr. House route).
+        for (idx, topic_id) in [71u32, 73u32].into_iter().enumerate() {
+            db.topic_infos.insert(topic_id, vec![idx]);
+            db.infos.push(DialogueInfo {
+                form_id: topic_id + 100,
+                dial_id: topic_id,
+                quest_id: 0,
+                flags: 0,
+                prev_info_id: None,
+                prompt_override: None,
+                responses: vec![format!("Slide {topic_id}")],
+                response_numbers: vec![1],
+                response_sound_id: None,
+                conditions: vec![],
+                linked_topics: vec![],
+                follow_up_infos: vec![],
+                add_topics: vec![],
+                speaker_id: Some(503),
+                result_scripts: vec![],
+                end_scripts: vec![],
+            });
+        }
+        let mut esm = crate::rpg::test_dialogue_esm(db);
+        let mut npc = crate::combat::test_support::npc(503, &[], 0, false, None);
+        npc.script_id = Some(601);
+        esm.npcs.insert(503, npc);
+        let narrator = 0x0300_0201;
+        scene
+            .actors
+            .push(make_actor(narrator, 503, "Narrator", Vec3::ZERO));
+
+        let say_to = |slot| statement(FN_SAY_TO, &[3, 0, b'r', 1, 0, b'r', slot, 0, b'n', 1, 0, 0, 0]);
+        let exit_game = statement(FN_EXIT_GAME, &[0, 0]);
+        let bytecode = [
+            event_block(BLOCK_SAY_TO_DONE, &[1, 0, b'r', 2, 0], &say_to(3)),
+            event_block(BLOCK_SAY_TO_DONE, &[1, 0, b'r', 3, 0], &say_to(4)),
+            event_block(BLOCK_SAY_TO_DONE, &[1, 0, b'r', 4, 0], &exit_game),
+        ]
+        .concat();
+        esm.scripts.insert(
+            601,
+            ScriptRecord {
+                form_id: 601,
+                edid: "NarratorScript".into(),
+                script_type: 0,
+                ref_count: 4,
+                compiled_size: bytecode.len() as u32,
+                var_count: 0,
+                bytecode,
+                vars: vec![],
+                refs: vec![PLAYER_REF_ID, 71, 72, 73],
+            },
+        );
+
+        let mut rpg = RpgState::default();
+        let mut ai = RadiantAiState::new(&scene, &esm);
+        let mut live = ActorRuntime::from_scene_actors(&scene.actors, &rpg);
+        let mut dir = ScriptDirector::new();
+
+        assert!(dir.enqueue_say_request(
+            SayRequest {
+                kind: SayKind::SayTo,
+                speaker_ref_id: narrator,
+                target_ref_id: Some(PLAYER_REF_ID),
+                topic_id: 71,
+            },
+            &scene,
+            &esm,
+            &rpg,
+        ));
+
+        let mut spoken = Vec::new();
+        let mut exited = false;
+        for _ in 0..100 {
+            let out = dir.step(0.1, 12.0, Vec3::X, &scene, &esm, &mut rpg, &mut ai, &mut live);
+            for speech in out.speech_starts {
+                spoken.push(speech.topic_id);
+                dir.sync_speech_audio(speech.info_form_id, speech.response_num, 0.3);
+            }
+            if out.request_exit_game {
+                exited = true;
+                break;
+            }
+        }
+        assert_eq!(spoken, vec![71, 73]);
+        assert!(exited, "silent middle SayTo (72) must fire SayToDone and reach conclusion");
     }
 }

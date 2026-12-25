@@ -135,7 +135,7 @@ fn best_healing_aid(v: &View<'_>, evacuating: bool) -> Option<u32> {
                 && v.esm
                     .alchs
                     .get(&i.form_id)
-                    .is_some_and(|a| a.heal_hp > 0.0)
+                    .is_some_and(|a| a.heal_hp > 0.0 && a.addiction_id.is_none())
         })
         .max_by(|a, b| {
             let ha = v.esm.alchs.get(&a.form_id).map_or(0.0, |x| x.heal_hp);
@@ -634,17 +634,21 @@ impl Pilot {
                 } else {
                     republic::MEETING_SPEECH + 2
                 };
-                let pre_science = if plan.route == Route::YesMan { 0 } else { 100 };
-                let pre_guns = if plan.route == Route::Legion { 75 } else { 0 };
-                let pre_med = if plan.route == Route::Legion { 75 } else { 0 };
+                let pre_science = if matches!(plan.route, Route::YesMan | Route::Legion) {
+                    0
+                } else {
+                    100
+                };
+                let pre_guns = if plan.route == Route::Legion { 60 } else { 0 };
+                let pre_med = if plan.route == Route::Legion { 77 } else { 0 };
                 let post_med = if plan.route == Route::YesMan { 100 } else { 0 };
                 for (skill, needed) in [
                     (Skill::Speech, speech),
                     (Skill::Science, science),
                     (Skill::Medicine, medicine),
                     // Gomorrah needs Speech 80 (keep a 2-point margin against minor
-                    // debuffs); Legion skips Gomorrah and invests in Guns 75 before
-                    // Hidden Valley Ranger Dobson, then Medicine 75 for Caesar's
+                    // debuffs); Legion skips Gomorrah and invests in Guns 60 before
+                    // Hidden Valley Ranger Dobson, then Medicine 77 for Caesar's
                     // surgery (`VMS35`) before Speech 100 for Hoover Dam. Yes Man
                     // caps Speech 100 before Science 100 / Medicine 100 so level 10
                     // clears Lanius and Oliver peacefully before Dam Stimpaks.

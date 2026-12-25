@@ -2967,13 +2967,10 @@ pub(crate) fn emit_refr(
         && &base.sig == b"ACTI"
         && base.script_id.is_some()
         && !base.full_name.trim().is_empty();
-    let xesp_scripted_door = !initially_enabled
-        && refr.xtel.is_some()
-        && refr.enable_parent_id.is_some();
     let script_visible = !initially_enabled
         && (esm.scripted_disabled_refs.contains_key(&refr.form_id)
             || xesp_scripted_acti
-            || xesp_scripted_door);
+            || refr.xtel.is_some());
     if !initially_enabled && !script_visible && !is_pickable && static_sink.is_none() {
         return None;
     }

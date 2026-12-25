@@ -20214,7 +20214,10 @@ fn parse_cell_children_buf(
             b"REFR" => {
                 let body = maybe_decompress(flags, &buf[pos + 24..pos + 24 + size])?;
                 if let Some(refr) = parse_refr(form_id, init_disabled, &body, remapper) {
-                    if init_disabled && refr.primitive.is_none() && refr.enable_parent_id.is_none()
+                    if init_disabled
+                        && refr.primitive.is_none()
+                        && refr.enable_parent_id.is_none()
+                        && refr.xtel.is_none()
                         && !scripted_disabled.contains_key(&form_id)
                     {
                         if is_overlay {
