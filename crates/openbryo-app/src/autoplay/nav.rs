@@ -424,20 +424,6 @@ impl Nav {
         while self.index < self.path.len()
             && waypoint_reached(foot, self.path[self.index], 35.0, indoor)
         {
-            if indoor && self.index + 1 < self.path.len() && dist(foot, self.path[self.index]) > 14.0
-            {
-                let next = self.path[self.index + 1];
-                let eye_h = Vec3::new(foot.x, foot.y, foot.z + 40.0);
-                let delta = Vec3::new(next.x, next.y, next.z + 40.0).sub(eye_h);
-                let len = delta.length();
-                if len > 1.0
-                    && s.collider
-                        .raycast_distance(eye_h, delta.scale(1.0 / len), len.min(80.0))
-                        .is_some()
-                {
-                    break;
-                }
-            }
             self.index += 1;
         }
         if (!self.detours && enemy.is_none())
