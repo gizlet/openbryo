@@ -1533,7 +1533,8 @@ impl RpgState {
             self.hp = self.max_hp;
             return (0.0, false);
         }
-        let scaled = amount.max(0.0) * self.cached_perk_mods.incoming_damage_mult;
+        let dr_mult = 1.0 - self.player_dr(esm) / 100.0;
+        let scaled = amount.max(0.0) * dr_mult * self.cached_perk_mods.incoming_damage_mult;
         let hp_dmg = self.apply_player_damage(scaled);
         if hp_dmg > 0.0 {
             let _ = degrade_armor_condition(esm, self);
@@ -1899,6 +1900,13 @@ impl RpgState {
             + self.cached_stat_mods.dt_bonus
             - if self.has_trait(Trait::Kamikaze) { 2.0 } else { 0.0 })
             .max(0.0)
+    }
+
+    /// Effective Damage Resistance (`0..=fMaxArmorRating`, default `85.0`) from
+    /// active `AV 18` (`DamageResist`) effects such as `Med-X` (`+25% DR`).
+    pub fn player_dr(&self, esm: &EsmIndex) -> f32 {
+        let cap = esm.gmst_float("fMaxArmorRating", 85.0).clamp(0.0, 100.0);
+        self.cached_stat_mods.dr_bonus.clamp(0.0, cap)
     }
 
     /// Effective skill value (`0..=100`) combining effective SPECIAL + GMST Tag bonus + Trait modifiers +
@@ -9607,5 +9615,23 @@ mod tests {
             step_mag > 0.35 && step_mag < 0.65,
             "combat yaw should slerp smoothly (~0.475 rad), got {step_mag}"
         );
+    }
+
+    #[test]
+    fn med_x_damage_resist_av18_mitigates_weapon_hits_and_caps_at_gmst() {
+        let esm = test_dialogue_esm(Default::default());
+        let mut rpg = RpgState::default();
+        rpg.hp = 200.0;
+        rpg.max_hp = 200.0;
+        // Apply +25% DamageResist (AV 18, as on Med-X `ChemIncDmgResistPsycho`).
+        rpg.cached_stat_mods.apply_av_delta(18, 25.0);
+        assert!((rpg.player_dr(&esm) - 25.0).abs() < 1e-4);
+        let (dmg, _) = rpg.apply_weapon_hit(&esm, 100.0, Limb::Torso, 1.0);
+        assert!((dmg - 75.0).abs() < 1e-3, "expected 75 dmg with 25% DR, got {dmg}");
+        // Excessive DR caps at fMaxArmorRating (85%).
+        rpg.cached_stat_mods.apply_av_delta(18, 90.0);
+        assert!((rpg.player_dr(&esm) - 85.0).abs() < 1e-4);
+        let (capped, _) = rpg.apply_weapon_hit(&esm, 100.0, Limb::Torso, 1.0);
+        assert!((capped - 15.0).abs() < 1e-3, "expected 15 dmg at 85% DR cap, got {capped}");
     }
 }

@@ -182,6 +182,8 @@ fn clinic_sell_candidate(
                 let low = alch.edid.to_ascii_lowercase();
                 alch.heal_hp <= 0.0
                     && !openbryo_world::rpg::is_engine_stimpak(v.esm, fid)
+                    && fid != restock::MED_X
+                    && fid != restock::BUFFOUT
                     && !low.contains("rad")
                     && !low.contains("radio")
             } else if let Some(armor) = v.esm.armors.get(&fid) {
@@ -201,6 +203,8 @@ fn clinic_sell_candidate(
                     .map_or(0, |ammo| v.rpg.item_count(ammo));
                 if weap.is_melee() {
                     v.rpg.equipped_weapon.is_some()
+                } else if weap.is_explosive() {
+                    true
                 } else {
                     clip.saturating_add(spare) == 0
                         || v.rpg.equipped_weapon.is_some_and(|eq| eq != fid)
@@ -249,6 +253,15 @@ fn select_barter_aid(
             })
             .max_by(|a, b| a.1.total_cmp(&b.1))
         {
+            return Some(i);
+        }
+        // Buy up to 2 Med-X / Buffout for Hoover Dam protection if affordable.
+        if let Some(i) = stock.iter().enumerate().find_map(|(i, item)| {
+            let wanted = (item.form_id == restock::MED_X || item.form_id == restock::BUFFOUT)
+                && v.rpg.item_count(item.form_id) < 2;
+            let price = session.buy_price(v.esm, v.rpg, item.form_id);
+            (wanted && item.count > 0 && price > 0 && price <= budget).then_some(i)
+        }) {
             return Some(i);
         }
     }
@@ -1019,9 +1032,33 @@ impl Pilot {
             }
         }
         let in_vault_regulators = regulators::in_vault(v, q);
+        if dam::crossing(v, q) && !w.director.player_controls.pipboy_disabled {
+            let battle_chem = if v.rpg.item_count(restock::MED_X) > 0
+                && v.rpg.player_dr(v.esm) < 1.0
+            {
+                Some(restock::MED_X)
+            } else if v.rpg.item_count(restock::BUFFOUT) > 0
+                && v.rpg.cached_stat_mods.max_hp_bonus < 1.0
+            {
+                Some(restock::BUFFOUT)
+            } else {
+                None
+            };
+            if let Some(chem) = battle_chem {
+                self.heal_item = Some(chem);
+                println!(
+                    "[route] battle chem {chem:08X} hp={:.0}/{:.0} dr={:.0} dt={:.1}",
+                    v.rpg.hp,
+                    v.rpg.max_hp,
+                    v.rpg.player_dr(v.esm),
+                    v.rpg.player_dt(v.esm)
+                );
+                return Ok(Some(InputFrame::press(CONTROLLER_BUTTON_B)));
+            }
+        }
         if evacuating || in_vault_regulators {
             let stim_thresh = if dam::east_dam(v, q) && !w.scene.is_interior {
-                0.55
+                0.78
             } else {
                 0.45
             };

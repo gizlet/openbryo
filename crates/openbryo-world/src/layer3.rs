@@ -462,6 +462,7 @@ pub struct ActorStatModifiers {
     pub special_delta: [i32; 7],
     pub skill_delta: [i32; 13],
     pub dt_bonus: f32,
+    pub dr_bonus: f32,
     pub carry_weight_bonus: f32,
     pub rad_resist_bonus: f32,
     pub max_hp_bonus: f32,
@@ -478,6 +479,7 @@ impl ActorStatModifiers {
             self.skill_delta[i] += other.skill_delta[i];
         }
         self.dt_bonus += other.dt_bonus;
+        self.dr_bonus += other.dr_bonus;
         self.carry_weight_bonus += other.carry_weight_bonus;
         self.rad_resist_bonus += other.rad_resist_bonus;
         self.max_hp_bonus += other.max_hp_bonus;
@@ -494,6 +496,7 @@ impl ActorStatModifiers {
             13 => self.carry_weight_bonus += delta,
             14 => self.crit_chance_bonus += delta,
             16 => self.max_hp_bonus += delta,
+            18 => self.dr_bonus += delta,
             20 => self.rad_resist_bonus += delta,
             76 => self.dt_bonus += delta,
             _ => {
