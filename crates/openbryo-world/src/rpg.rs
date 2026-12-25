@@ -3513,6 +3513,23 @@ impl RpgState {
         (xl, xloc.is_some())
     }
 
+    /// Authentic Gamebryo two-sided `XTEL` load-door behavior: traversing an unlocked
+    /// load door opens the physical door from both sides, clearing an unscripted `XLOC`
+    /// lock on its partner `dest_door_ref_id` while respecting explicit runtime `Lock`
+    /// overrides in `script_locals` slot `0xFF04`.
+    pub fn on_traverse_unlocked_portal(&mut self, dest_door_ref_id: u32) {
+        if dest_door_ref_id == 0 {
+            return;
+        }
+        let runtime_locked = self
+            .script_locals
+            .get(&(dest_door_ref_id, 0xFF04))
+            .is_some_and(|&v| v >= 1.0);
+        if !runtime_locked {
+            self.unlocked_refs.insert(dest_door_ref_id);
+        }
+    }
+
     /// Deterministic per-epoch `GetRandomPercent` roll (`0..=99`) for `salt`.
     pub fn random_percent_for(&self, salt: u32) -> f32 {
         let mut x = self.rng_seed ^ self.rng_epoch.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ ((salt as u64) << 21);
@@ -9696,5 +9713,29 @@ mod tests {
         // Removing the clothing must leave permanent Speech at 100.
         rpg.cached_stat_mods.skill_delta[idx] = 0;
         assert_eq!(rpg.skill(Skill::Speech), 100);
+    }
+
+    #[test]
+    fn traversing_unlocked_xtel_portal_unlocks_asymmetric_partner_unless_script_locked() {
+        let mut rpg = RpgState::default();
+        let xloc = Some(openbryo_formats::esm::LockData {
+            level: 50,
+            key_form_id: None,
+            flags: 0,
+        });
+        // Asymmetric XTEL partner (e.g., New Vegas Medical Clinic exit 0x000ED1AA) starts locked by XLOC.
+        assert!(rpg.effective_lock(0x000E_D1AA, xloc).is_some());
+        rpg.on_traverse_unlocked_portal(0x000E_D1AA);
+        assert!(
+            rpg.effective_lock(0x000E_D1AA, xloc).is_none(),
+            "traversing unlocked partner portal must unlock unscripted XLOC side"
+        );
+        // An explicit runtime script `Lock` (slot 0xFF04) must remain respected.
+        rpg.script_locals.insert((0x000E_D1AB, 0xFF04), 256.0);
+        rpg.on_traverse_unlocked_portal(0x000E_D1AB);
+        assert!(
+            rpg.effective_lock(0x000E_D1AB, xloc).is_some(),
+            "runtime script Lock must not be cleared by portal traversal"
+        );
     }
 }

@@ -86,7 +86,7 @@ pub(super) fn east_dam(v: &View<'_>, q: &QuestRecord) -> bool {
                     .is_some_and(|w| !w.scene.is_interior && w.world_edid == "WastelandNV")
         }
         "vHDBattleController" => {
-            active(v, q.form_id, 10)
+            (active(v, q.form_id, 10) || active(v, q.form_id, 45))
                 && v.world
                     .is_some_and(|w| !w.scene.is_interior && w.world_edid == "WastelandNV")
         }
@@ -108,7 +108,8 @@ pub(super) fn crossing(v: &View<'_>, q: &QuestRecord) -> bool {
             (active(v, q.form_id, 10) || active(v, q.form_id, 20)) && !active(v, q.form_id, 30)
         }
         "vHDBattleController" => {
-            active(v, q.form_id, 10) && (w.scene.is_interior || w.world_edid == "WastelandNV")
+            (active(v, q.form_id, 10) || active(v, q.form_id, 45))
+                && (w.scene.is_interior || w.world_edid == "WastelandNV")
         }
         _ => false,
     }

@@ -16336,6 +16336,7 @@ fn main() {
                                 );
                             }
                             if let Some(dest_target) = &door.dest_target {
+                                rpg.on_traverse_unlocked_portal(door.dest_door_ref_id);
                                 let transition_start = (measure_route || args.bench_frames != 0).then(Instant::now);
                                 // Authentic Fallout Loading Screen artwork BEFORE blocking on scene load!
                                 let dest_lbl = if !door.dest_cell_name.is_empty() {
