@@ -1572,6 +1572,21 @@ impl ScriptDirector {
                 rpg.script_locals.remove(&(actor_ref_id, 0xFF12));
             }
         }
+        for &(actor_ref_id, pack_id) in &events.completed_script_packages {
+            if rpg
+                .script_locals
+                .get(&(actor_ref_id, crate::radiant::SCRIPT_PACKAGE_SLOT))
+                .is_some_and(|&v| v as u32 == pack_id)
+            {
+                rpg.script_locals
+                    .remove(&(actor_ref_id, crate::radiant::SCRIPT_PACKAGE_SLOT));
+                if let Some(pl) = rpg.world_actors.placements.get_mut(&actor_ref_id) {
+                    if pl.active_pack_id == Some(pack_id) {
+                        pl.active_pack_id = None;
+                    }
+                }
+            }
+        }
         for ps in &events.package_scripts {
             let pos = scene
                 .actors

@@ -389,6 +389,9 @@ pub struct RadiantTickEvents {
     pub use_weapon_hits: Vec<UseWeaponHitEvent>,
     /// Actor `SCRI` package lifecycle transitions (`OnPackageStart`, `OnPackageDone`, `OnPackageEnd`, `OnPackageChange`).
     pub package_lifecycle: Vec<PackageLifecycleEvent>,
+    /// `Must Complete` `AddScriptPackage` overrides popped on route completion so the
+    /// director clears `SCRIPT_PACKAGE_SLOT` before running `POEA`/`OnPackageDone`.
+    pub completed_script_packages: Vec<(u32, u32)>,
     /// Cross-cell `XTEL` door crossings executed by Radiant AI NPCs walking out of the current scene.
     pub portal_transitions: Vec<PortalTransitionEvent>,
     /// Furniture occupancy updates `(actor_ref_id, Option<furniture_ref_id>)` for `IsCurrentFurnitureRef`.
@@ -526,6 +529,15 @@ impl RadiantActorState {
             pack_id: pack.form_id,
             kind: PackageLifecycleKind::Done,
         });
+        // A `Must Complete` (`flags & 0x0004`) `AddScriptPackage` runs once to
+        // completion and then pops off the override stack so the actor resumes its
+        // scheduled `PKID` list (even if `evp` arrived before completion).
+        if pack.flags & 0x0000_0004 != 0 && self.override_pack_id == Some(pack.form_id) {
+            self.override_pack_id = None;
+            events
+                .completed_script_packages
+                .push((actor.form_id, pack.form_id));
+        }
     }
 
     fn clear_path(&mut self) {

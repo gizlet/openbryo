@@ -21,6 +21,7 @@ mod lucky38;
 mod nellis;
 mod regulators;
 mod republic;
+mod restock;
 mod side_bets;
 mod substation;
 mod takeover;
@@ -49,6 +50,7 @@ pub(super) struct Pilot {
     valley: valley::Road,
     valley_visit: valley::Visit,
     substation: substation::Visit,
+    restock: restock::Restock,
     power: dam::Receipt,
     terrace: ultra_luxe::Approach,
     house_investigation: republic::omertas::Investigation,
@@ -376,7 +378,8 @@ impl Pilot {
                 if ((!self.bought_supplies
                     && v.esm.quests[&id].edid == "VMQ01"
                     && (active(v, id, 34) || active(v, id, 30)))
-                    || (!self.valley.clinic_stocked() && s.speaker_ref_id == valley::SCHULER))
+                    || (!self.valley.clinic_stocked() && s.speaker_ref_id == valley::SCHULER)
+                    || self.restock.bartering(s.speaker_ref_id))
                     && !s.has_more_pages() =>
             {
                 if let Some(i) = s.choices.iter().position(|c| {
@@ -397,11 +400,14 @@ impl Pilot {
                 }
                 if s.speaker_ref_id == valley::SCHULER {
                     self.valley.finish_clinic();
+                } else {
+                    self.restock.finish_speaker(s.speaker_ref_id);
                 }
                 return conversation(v, plan, id, s).map(Some);
             }
             AppOverlay::Barter { session, .. } => {
-                let clinic = session.merchant_base_id == valley::SCHULER_BASE;
+                let clinic = session.merchant_base_id == valley::SCHULER_BASE
+                    || self.restock.is_doctor_base(session.merchant_base_id);
                 if clinic {
                     if let Some(i) = clinic_sell_candidate(v, session) {
                         if session.active_pane != openbryo_world::gameplay::BarterPane::Player {
@@ -421,7 +427,7 @@ impl Pilot {
                 }
                 let stock = session.merchant_stock(v.rpg);
                 // Keep the King's school admission fee in reserve on the NCR run
-                // until after Goodsprings; at Hidden Valley clinic spend freely.
+                // until after Goodsprings; at medical clinics spend freely.
                 let budget = if clinic || plan.route != Route::Ncr {
                     v.rpg.caps
                 } else {
@@ -443,11 +449,17 @@ impl Pilot {
                     .filter(|item| openbryo_world::rpg::is_engine_stimpak(v.esm, item.form_id))
                     .map(|i| i.count)
                     .sum();
-                if clinic {
+                if session.merchant_base_id == valley::SCHULER_BASE {
                     self.valley.finish_clinic();
                     println!(
                         "[route] clinic supplies caps={} stimpaks={}",
                         v.rpg.caps, stimpaks
+                    );
+                } else if self.restock.is_doctor_base(session.merchant_base_id) {
+                    self.restock.finish_base(session.merchant_base_id);
+                    println!(
+                        "[route] doctor restock {:08X} caps={} stimpaks={}",
+                        session.merchant_base_id, v.rpg.caps, stimpaks
                     );
                 } else {
                     self.bought_supplies = true;
@@ -578,23 +590,22 @@ impl Pilot {
                     republic::MEETING_SPEECH + 2
                 };
                 let pre_guns = if plan.route == Route::Legion { 75 } else { 0 };
-                let post_med = match plan.route {
-                    Route::YesMan => 100,
-                    Route::Legion => 75,
-                    _ => 0,
-                };
+                let pre_med = if plan.route == Route::Legion { 75 } else { 0 };
+                let post_med = if plan.route == Route::YesMan { 100 } else { 0 };
                 for (skill, needed) in [
                     (Skill::Speech, speech),
                     (Skill::Science, science),
                     (Skill::Medicine, medicine),
                     // Gomorrah needs Speech 80 (keep a 2-point margin against minor
                     // debuffs); Legion skips Gomorrah and invests in Guns 75 before
-                    // Hidden Valley Ranger Dobson, then Medicine 75 for Caesar and
-                    // Speech 100 for Hoover Dam. Yes Man caps Medicine 100 for Dam Stimpaks.
+                    // Hidden Valley Ranger Dobson, then Medicine 75 for Caesar's
+                    // surgery (`VMS35`) before Speech 100 for Hoover Dam. Yes Man
+                    // caps Medicine 100 after Speech 100 for Dam Stimpaks.
                     (Skill::Speech, mid_speech),
                     (Skill::Science, 100),
                     (Skill::Repair, repair_target),
                     (Skill::Guns, pre_guns),
+                    (Skill::Medicine, pre_med),
                     (Skill::Speech, 100),
                     (Skill::Medicine, post_med),
                     (Skill::Guns, 100),
@@ -953,6 +964,7 @@ impl Pilot {
             && (fort_bound
                 || valley_bound
                 || recruiting
+                || self.restock.travelling(v, q, obj.map_or(-1, |o| o.index))
                 || matches!(
                     (q.edid.as_str(), obj.map(|o| o.index)),
                     ("VMQ01", Some(40 | 50))
@@ -1008,7 +1020,7 @@ impl Pilot {
         }
         let in_vault_regulators = regulators::in_vault(v, q);
         if evacuating || in_vault_regulators {
-            let stim_thresh = if evacuating && !w.scene.is_interior {
+            let stim_thresh = if dam::east_dam(v, q) && !w.scene.is_interior {
                 0.55
             } else {
                 0.45
@@ -1183,8 +1195,12 @@ impl Pilot {
             }
         }
         if threat.is_none() && lake_input.is_none() {
-            let marker = match (q.edid.as_str(), obj.map(|o| o.index), rid) {
-                _ if debrief::gate(v, q) => Some(debrief::STRIP_GATE),
+            let restock_idx = obj.map_or(-1, |o| o.index);
+            let marker = if self.restock.is_active(v, q, restock_idx) {
+                self.restock.fast_travel_marker(v, q, restock_idx)
+            } else {
+                match (q.edid.as_str(), obj.map(|o| o.index), rid) {
+                    _ if debrief::gate(v, q) => Some(debrief::STRIP_GATE),
                 (_, _, valley::SPRING) if valley_bound && !self.valley.on_bend(rid) => Some(rid),
                 ("VMQHouse7", Some(76), substation::TRADING_POST)
                 | ("VMQYesMan03", Some(77 | 80), substation::TRADING_POST)
@@ -1242,6 +1258,7 @@ impl Pilot {
                     Some(0x0015_ec3f)
                 }
                 _ => None,
+                }
             };
             if let Some(pad) = marker.and_then(|m| self.returns.request(v, m)) {
                 return Ok(Some(pad));
@@ -1533,6 +1550,7 @@ pub(super) fn check_route_metadata(esm: &crate::EsmIndex) {
     valley::check(esm);
     substation::check(esm);
     dam::check(esm);
+    restock::check(esm);
     side_bets::check(esm);
     ultra_luxe::check(esm);
     let graph = CellPortalGraph::from_esm(esm);

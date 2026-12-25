@@ -36,6 +36,11 @@ fn speaker(quest: u32) -> Option<(u32, u8)> {
     }
 }
 
+pub(super) fn east_dam(v: &View<'_>, q: &QuestRecord) -> bool {
+    matches!(q.edid.as_str(), "VHDHouseBattle" | "VHDIndependentBattle")
+        && active(v, q.form_id, 40)
+}
+
 pub(super) fn crossing(v: &View<'_>, q: &QuestRecord) -> bool {
     let Some(w) = v.world else { return false };
     match q.edid.as_str() {
