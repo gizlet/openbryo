@@ -185,12 +185,13 @@ fn clinic_sell_candidate(
             } else if let Some(armor) = v.esm.armors.get(&fid) {
                 let low = armor.edid.to_ascii_lowercase();
                 equipped_dt > 0.0
-                    && armor.dt < equipped_dt
+                    && armor.dt <= equipped_dt
                     && !low.contains("pipboy")
                     && !low.contains("rebreather")
             } else if let Some(weap) = v.esm.weapons.get(&fid) {
-                // Sell unequipped weapons with no usable ammo (or spare melee weapons)
-                // when raising caps for clinic Stimpaks.
+                // Sell unequipped weapons with no usable ammo (or spare melee weapons,
+                // or extra firearms when carrying multiple ranged weapons) when raising
+                // caps for clinic Stimpaks.
                 let clip = v.rpg.ammo_in_clip.get(&fid).copied().unwrap_or_default();
                 let spare = v
                     .rpg
@@ -200,6 +201,7 @@ fn clinic_sell_candidate(
                     v.rpg.equipped_weapon.is_some()
                 } else {
                     clip.saturating_add(spare) == 0
+                        || v.rpg.equipped_weapon.is_some_and(|eq| eq != fid)
                 }
             } else if v.esm.ammos.contains_key(&fid) {
                 let active_ammo = v
@@ -238,9 +240,10 @@ fn select_barter_aid(
                 let aid = v.esm.alchs.get(&item.form_id)?;
                 let price = session.buy_price(v.esm, v.rpg, item.form_id);
                 (item.count > 0
+                    && price > 0
                     && price <= budget
                     && openbryo_world::rpg::is_engine_stimpak(v.esm, item.form_id))
-                .then_some((i, aid.heal_hp))
+                .then_some((i, aid.heal_hp / price as f32))
             })
             .max_by(|a, b| a.1.total_cmp(&b.1))
         {
@@ -998,7 +1001,12 @@ impl Pilot {
         }
         let in_vault_regulators = regulators::in_vault(v, q);
         if evacuating || in_vault_regulators {
-            if let Some(pad) = self.combat.emergency_stimpak(v, dt, 0.45) {
+            let stim_thresh = if evacuating && !w.scene.is_interior {
+                0.65
+            } else {
+                0.45
+            };
+            if let Some(pad) = self.combat.emergency_stimpak(v, dt, stim_thresh) {
                 return Ok(Some(pad));
             }
         }

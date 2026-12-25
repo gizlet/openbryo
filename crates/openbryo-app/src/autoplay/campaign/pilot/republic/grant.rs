@@ -207,8 +207,38 @@ pub(super) fn observe(
             .map(|l| (l.info_form_id, l.response_num)),
     };
     if last.as_ref() != Some(&sample) {
+        let sniper_diag = w
+            .scene
+            .actors
+            .iter()
+            .enumerate()
+            .find(|(_, a)| a.form_id == SNIPER)
+            .map(|(idx, _)| {
+                let rt = &w.runtimes[idx];
+                let pack = w.radiant.actor_snapshot(idx).and_then(|s| s.active_pack_id);
+                format!(
+                    "in_scene({:?},[{:.0},{:.0},{:.0}],pack={pack:X?})",
+                    rt.state, rt.pos.x, rt.pos.y, rt.pos.z
+                )
+            })
+            .unwrap_or_else(|| "absent".to_string());
+        let kimball_diag = w
+            .scene
+            .actors
+            .iter()
+            .enumerate()
+            .find(|(_, a)| a.form_id == KIMBALL)
+            .map(|(idx, _)| {
+                let rt = &w.runtimes[idx];
+                let pack = w.radiant.actor_snapshot(idx).and_then(|s| s.active_pack_id);
+                format!(
+                    "in_scene({:?},[{:.0},{:.0},{:.0}],pack={pack:X?})",
+                    rt.state, rt.pos.x, rt.pos.y, rt.pos.z
+                )
+            })
+            .unwrap_or_else(|| "absent".to_string());
         println!(
-            "[protection] f={frame} room={} stage={stage} completed={} stopped={} failed={} outcome={} reports={:?} objective={:?} event={} location={} assignment={} roof={} flight={} speech={} explosives={} reported={} assassin={} sharp={} fleeing={} security={:?} loss={:?} info={:X?} line={:X?} repair={} hp={:.0}/{:.0}",
+            "[protection] f={frame} room={} stage={stage} completed={} stopped={} failed={} outcome={} reports={:?} objective={:?} event={} location={} assignment={} roof={} flight={} speech={} explosives={} reported={} assassin={} sharp={} fleeing={} security={:?} loss={:?} sniper={sniper_diag} kimball={kimball_diag} info={:X?} line={:X?} repair={} hp={:.0}/{:.0}",
             w.current_cell,
             sample.completed,
             sample.stopped,
