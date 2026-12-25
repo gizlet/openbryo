@@ -454,8 +454,9 @@ impl NavMeshGraph {
             // fallback search, while keeping the current ramp or stair tread.
             if dz > crate::physics::PLAYER_STEP_HEIGHT {
                 if let Some((d2, edge, q)) = best_near {
-                    if (q.z - pos.z).abs() <= crate::physics::PLAYER_STEP_HEIGHT
-                        && d2 <= 384.0 * 384.0 && d2 < weighted_dist_sq(pos, p)
+                    if (q.z - pos.z).abs() + crate::physics::PLAYER_STEP_HEIGHT < dz
+                        && d2 <= 384.0 * 384.0
+                        && d2 < weighted_dist_sq(pos, p)
                     {
                         return Some((edge, q));
                     }
@@ -931,6 +932,11 @@ mod tests {
         let higher = NavMeshGraph::from_records(&[surface(11, 0., 0.), surface(12, 128., 32.)]);
         let (_, p) = higher.find_nearest_triangle(Vec3::new(90., 0., 0.)).unwrap();
         assert_eq!(p, Vec3::new(90., 0., 32.));
+        // An upper-floor doorway/activator center (~88u above the upper floor,
+        // 360u above an overlapping lower floor) still snaps to the upper floor edge.
+        let deck = NavMeshGraph::from_records(&[surface(11, 128., 7662.), surface(12, 0., 7934.)]);
+        let (_, p) = deck.find_nearest_triangle(Vec3::new(24., 0., 8022.)).unwrap();
+        assert_eq!(p, Vec3::new(0., 0., 7934.));
     }
 
     #[test]

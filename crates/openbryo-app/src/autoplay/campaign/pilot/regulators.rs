@@ -18,6 +18,15 @@ pub(super) fn evacuating(v: &View<'_>, q: &QuestRecord) -> bool {
         && v.world.is_some_and(|w| w.scene.cell_form_id == Some(VAULT))
 }
 
+/// Preserve limited post-Tops firearm rounds for the three vault cooling
+/// regulators instead of spending them on optional roadside or turret fights.
+pub(super) fn conserving_ammo(v: &View<'_>, q: &QuestRecord) -> bool {
+    q.form_id == LEGION
+        && (active(v, LEGION, 1)
+            || (active(v, LEGION, 5)
+                && v.world.is_some_and(|w| w.scene.cell_form_id == Some(VAULT))))
+}
+
 #[derive(Default)]
 pub(super) struct Observation {
     last: Option<([u8; 3], u8, bool)>,

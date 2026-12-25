@@ -364,6 +364,12 @@ impl Nav {
             }
         }
         self.age += dt;
+        let nav_goal = match goal {
+            Goal::Actor(i) | Goal::Follow(i) => w.runtimes[i].pos,
+            Goal::Door(i) => Vec3::new(target.x, target.y, s.doors[i].pos.z),
+            Goal::SwingDoor(i) => Vec3::new(target.x, target.y, s.swing_doors[i].pos.z),
+            _ => target,
+        };
         if !find_path {
             self.path.clear();
             self.planned = None;
@@ -371,23 +377,23 @@ impl Nav {
         } else if self.age > 1.25
             || self
                 .planned
-                .is_none_or(|g| dist(g, target) > 48.0 || !within_floor(g, target, indoor))
+                .is_none_or(|g| dist(g, nav_goal) > 48.0 || !within_floor(g, nav_goal, indoor))
         {
-            self.path = self.graph.find_path(foot, target);
+            self.path = self.graph.find_path(foot, nav_goal);
             self.index = if self.detours && !s.is_interior && self.recoveries > 0 {
                 let previous = self
                     .resume
-                    .filter(|_| self.planned.is_some_and(|g| dist(g, target) < 48.0));
+                    .filter(|_| self.planned.is_some_and(|g| dist(g, nav_goal) < 48.0));
                 detour::rejoin(foot, &self.path, previous)
             } else {
                 0
             };
-            self.planned = Some(target);
+            self.planned = Some(nav_goal);
             self.age = 0.0;
             self.repaths += 1;
             if self.repaths < 8 || self.tries > 0 {
                 println!(
-                    "[nav] {goal:?} from {foot:?} to {target:?} path[{}] {:?}",
+                    "[nav] {goal:?} from {foot:?} to {nav_goal:?} path[{}] {:?}",
                     self.path.len(),
                     &self.path[..self.path.len().min(6)]
                 );
@@ -497,8 +503,15 @@ impl Nav {
                 // A blocked shot can be within weapon range but have no clear
                 // sight line. Walk around the obstacle instead of pushing closer.
                 2 | 3 if (self.detours || enemy.is_some()) && p.grounded => {
-                    let dest = if self.tries == 2 {
+                    let dest = if self.tries == 2 && !indoor {
                         target
+                    } else if self.tries == 2 {
+                        self.path
+                            .iter()
+                            .copied()
+                            .skip(self.index)
+                            .find(|&p| dist(foot, p) > 120.0)
+                            .unwrap_or(waypoint)
                     } else {
                         self.path
                             .iter()
@@ -510,6 +523,9 @@ impl Nav {
                     self.bypass = self.approach.reverse(foot);
                     if self.bypass.is_empty() {
                         self.bypass = detour::around(&s.collider, foot, dest);
+                        if self.bypass.is_empty() && indoor && dist(dest, target) > 48.0 {
+                            self.bypass = detour::around(&s.collider, foot, target);
+                        }
                     }
                     println!(
                         "[nav] collision detour {} steps towards {dest:?}",

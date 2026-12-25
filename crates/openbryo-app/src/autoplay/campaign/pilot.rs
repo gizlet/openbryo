@@ -975,7 +975,8 @@ impl Pilot {
                 return Ok(Some(InputFrame::press(CONTROLLER_BUTTON_B)));
             }
         }
-        if evacuating {
+        let conserving_vault_ammo = regulators::conserving_ammo(v, q);
+        if evacuating || conserving_vault_ammo {
             if let Some(pad) = self.combat.emergency_stimpak(v, dt, 0.75) {
                 return Ok(Some(pad));
             }
@@ -985,7 +986,8 @@ impl Pilot {
             i.count > 0 && openbryo_world::rpg::is_engine_stimpak(v.esm, i.form_id)
         });
         let urgent_aid = v.rpg.hp < v.rpg.max_hp * 0.65;
-        if ((travelling || evacuating || q.edid == "VMQTops") || (urgent_aid && !has_stimpak))
+        if ((travelling || evacuating || conserving_vault_ammo || q.edid == "VMQTops")
+            || (urgent_aid && !has_stimpak))
             && v.rpg.hp < v.rpg.max_hp * 0.75
             && aid_cooldown_ready(self.last_meal, evacuating, v.rpg.hp, v.rpg.max_hp)
             && !w.director.player_controls.pipboy_disabled
@@ -1003,6 +1005,7 @@ impl Pilot {
             .iter()
             .filter(|a| {
                 !evacuating
+                    && !conserving_vault_ammo
                     && !approach_security
                     && !crossfire
                     && (a.hostile || self.office.assailant(v, a.form_id))
