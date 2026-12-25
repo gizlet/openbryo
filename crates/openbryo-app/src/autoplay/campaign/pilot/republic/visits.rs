@@ -1,6 +1,6 @@
 //! Roads between the three speakers in Oh My Papa. Use the wide southern
 //! pass to approach the encampment from outside the quarry.
-use super::{dist, landmark, Goal, Vec3, View, CANYON, JACK, MELISSA, PAPA, WEST_ROAD};
+use super::{dist, landmark, near_landmark, Goal, Vec3, View, CANYON, JACK, MELISSA, PAPA, WEST_ROAD};
 
 pub(super) const GOODSPRINGS: u32 = 0x000c_df51;
 pub(super) const MEMORIAL: u32 = 0x0016_7d9a;
@@ -71,7 +71,7 @@ impl Visits {
             return Ok(None);
         }
         let foot = w.player.foot_pos;
-        let near = |id| landmark(v.esm, id).map(|p| dist(p, foot) < 2200.);
+        let near = |id| near_landmark(v.esm, id, foot, 2200.);
         let (route, leg) = match (step, who) {
             (30, JACK) => (LAB, &mut self.lab),
             (40, MELISSA) if self.ridge.is_some() || near(GOODSPRINGS)? => {

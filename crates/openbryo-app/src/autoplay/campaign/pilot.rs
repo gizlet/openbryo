@@ -148,17 +148,20 @@ fn best_healing_aid(v: &View<'_>, evacuating: bool) -> Option<u32> {
 fn clinic_sell_candidate(
     v: &View<'_>,
     session: &openbryo_world::gameplay::BarterSession,
+    reserve: u32,
+    usanagi_bag_needed: bool,
 ) -> Option<usize> {
     let merchant_caps = session.merchant_caps(v.rpg);
     if merchant_caps == 0 {
         return None;
     }
+    let avail_budget = v.rpg.caps.saturating_sub(reserve);
     let needs_stimpak_caps = session.merchant_stock(v.rpg).iter().any(|item| {
         item.count > 0
             && (openbryo_world::rpg::is_engine_stimpak(v.esm, item.form_id)
                 || (item.form_id == caesar::DOCTOR_BAG
                     && v.rpg.item_count(caesar::DOCTOR_BAG) == 0))
-            && session.buy_price(v.esm, v.rpg, item.form_id) > v.rpg.caps
+            && session.buy_price(v.esm, v.rpg, item.form_id) > avail_budget
     });
     if !needs_stimpak_caps {
         return None;
@@ -169,6 +172,13 @@ fn clinic_sell_candidate(
         .and_then(|id| v.esm.armors.get(&id))
         .map(|a| a.dt)
         .unwrap_or(0.0);
+    let stimpaks_owned: u32 = v
+        .rpg
+        .inventory
+        .iter()
+        .filter(|item| openbryo_world::rpg::is_engine_stimpak(v.esm, item.form_id))
+        .map(|i| i.count)
+        .sum();
     v.rpg
         .inventory
         .iter()
@@ -184,13 +194,16 @@ fn clinic_sell_candidate(
             }
             let surplus = if let Some(alch) = v.esm.alchs.get(&fid) {
                 let low = alch.edid.to_ascii_lowercase();
-                alch.heal_hp <= 0.0
+                (alch.heal_hp <= 0.0
                     && !openbryo_world::rpg::is_engine_stimpak(v.esm, fid)
                     && fid != restock::MED_X
                     && fid != restock::BUFFOUT
                     && fid != caesar::DOCTOR_BAG
                     && !low.contains("rad")
-                    && !low.contains("radio")
+                    && !low.contains("radio"))
+                    || (usanagi_bag_needed
+                        && stimpaks_owned > 4
+                        && openbryo_world::rpg::is_engine_stimpak(v.esm, fid))
             } else if let Some(armor) = v.esm.armors.get(&fid) {
                 let low = armor.edid.to_ascii_lowercase();
                 equipped_dt > 0.0
@@ -447,11 +460,31 @@ impl Pilot {
                 return conversation(v, plan, id, s).map(Some);
             }
             AppOverlay::Barter { session, .. } => {
+                let at_usanagi = self.caesar.is_usanagi_base(session.merchant_base_id);
                 let clinic = session.merchant_base_id == valley::SCHULER_BASE
                     || self.restock.is_doctor_base(session.merchant_base_id)
-                    || self.caesar.is_usanagi_base(session.merchant_base_id);
+                    || at_usanagi;
+                // Keep enough caps in reserve on Legion until a Doctor's Bag is
+                // owned for Caesar's tumor surgery (`VMS35`).
+                let legion_bag_reserve = if plan.route == Route::Legion
+                    && !at_usanagi
+                    && v.rpg.item_count(caesar::DOCTOR_BAG) == 0
+                {
+                    100
+                } else {
+                    0
+                };
+                let usanagi_bag_needed = at_usanagi
+                    && v.rpg.item_count(caesar::DOCTOR_BAG) == 0
+                    && session.merchant_stock(v.rpg).iter().any(|item| {
+                        item.form_id == caesar::DOCTOR_BAG
+                            && item.count > 0
+                            && session.buy_price(v.esm, v.rpg, item.form_id) > v.rpg.caps
+                    });
                 if clinic {
-                    if let Some(i) = clinic_sell_candidate(v, session) {
+                    if let Some(i) =
+                        clinic_sell_candidate(v, session, legion_bag_reserve, usanagi_bag_needed)
+                    {
                         if session.active_pane != openbryo_world::gameplay::BarterPane::Player {
                             return Ok(Some(InputFrame::press(CONTROLLER_BUTTON_DPAD_LEFT)));
                         }
@@ -469,12 +502,16 @@ impl Pilot {
                 }
                 let stock = session.merchant_stock(v.rpg);
                 // Keep the King's school admission fee in reserve on the NCR run
-                // until after Goodsprings; at medical clinics spend freely.
-                let budget = if clinic || plan.route != Route::Ncr {
-                    v.rpg.caps
+                // until after Goodsprings, and keep a Doctor's Bag reserve on
+                // Legion until acquired.
+                let reserve = if legion_bag_reserve > 0 {
+                    legion_bag_reserve
+                } else if clinic || plan.route != Route::Ncr {
+                    0
                 } else {
-                    v.rpg.caps.saturating_sub(kings::ADMISSION)
+                    kings::ADMISSION
                 };
+                let budget = v.rpg.caps.saturating_sub(reserve);
                 if let Some(i) = select_barter_aid(v, session, budget, clinic) {
                     if session.merchant_selected == i {
                         println!(

@@ -116,6 +116,19 @@ fn landmark(esm: &crate::EsmIndex, id: u32) -> Result<Vec3, String> {
         .ok_or_else(|| format!("Missing dam road landmark {id:08X}"))
 }
 
+pub(super) fn near_landmark(
+    esm: &crate::EsmIndex,
+    id: u32,
+    foot: Vec3,
+    radius: f32,
+) -> Result<bool, String> {
+    let m = esm
+        .find_map_marker_by_id(id)
+        .ok_or_else(|| format!("Missing dam road landmark {id:08X}"))?;
+    Ok(dist(foot, Vec3::from_array(m.pos)) <= radius
+        || dist(foot, Vec3::from_array(m.fast_travel_pos())) <= radius)
+}
+
 fn road_bend(
     esm: &crate::EsmIndex,
     foot: Vec3,
@@ -123,7 +136,7 @@ fn road_bend(
     state: &mut Option<usize>,
     label: &str,
 ) -> Result<Option<(u32, Goal)>, String> {
-    if state.is_none() && dist(foot, landmark(esm, route[0].0)?) > 2200. {
+    if state.is_none() && !near_landmark(esm, route[0].0, foot, 2200.)? {
         return Ok(None);
     }
     let leg = state.get_or_insert(0);

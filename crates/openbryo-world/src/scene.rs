@@ -85,6 +85,16 @@ impl NifCache {
         }
     }
 
+    pub fn ensure_loaded(&mut self, vfs: &Vfs, path: &str) {
+        if !self.entries.contains_key(path) {
+            let parsed = vfs
+                .read(path)
+                .ok()
+                .and_then(|bytes| parse_nif(&bytes).ok());
+            self.insert(path.to_string(), parsed);
+        }
+    }
+
     pub fn ensure_door_model(&mut self, vfs: &Vfs, path: &str) {
         if !self.door_models.contains_key(path) {
             let parsed = vfs
@@ -196,7 +206,15 @@ impl NifCache {
     }
 
     /// Decode any uncached NIF paths in parallel across up to 4 worker threads (zero external deps).
+    /// Existing hits in `paths` are touched before insertion and pinned against eviction for this
+    /// batch so a full cache never evicts meshes needed by the cell currently being built.
     pub fn preload_parallel(&mut self, vfs: &Vfs, paths: &[String]) -> usize {
+        for p in paths {
+            if let Some(entry) = self.entries.get_mut(p.as_str()) {
+                self.clock += 1;
+                entry.0 = self.clock;
+            }
+        }
         let missing: Vec<&String> = paths
             .iter()
             .filter(|p| !self.entries.contains_key(p.as_str()))
@@ -253,7 +271,27 @@ impl NifCache {
             if parsed.is_none() {
                 failed += 1;
             }
-            self.insert(path, parsed);
+            self.clock += 1;
+            let tick = self.clock;
+            self.entries.insert(path, (tick, parsed));
+        }
+        if self.entries.len() > NIF_CACHE_MAX_ENTRIES {
+            let pinned: HashSet<&str> = paths.iter().map(String::as_str).collect();
+            let remove_count = self
+                .entries
+                .len()
+                .saturating_sub(NIF_CACHE_MAX_ENTRIES)
+                .max(self.entries.len() / 5);
+            let mut ages: Vec<(u64, String)> = self
+                .entries
+                .iter()
+                .filter(|(k, _)| !pinned.contains(k.as_str()))
+                .map(|(k, (t, _))| (*t, k.clone()))
+                .collect();
+            ages.sort_unstable_by_key(|(t, _)| *t);
+            for (_, k) in ages.into_iter().take(remove_count) {
+                self.entries.remove(&k);
+            }
         }
         failed
     }
@@ -2981,6 +3019,7 @@ pub(crate) fn emit_refr(
         return None;
     }
 
+    nif_cache.ensure_loaded(vfs, model_path);
     let is_swing_door = &base.sig == b"DOOR" && refr.xtel.is_none() && initially_enabled;
     if is_swing_door {
         nif_cache.ensure_door_model(vfs, model_path);
@@ -4054,5 +4093,32 @@ mod tests {
         let mid = sd.world_aabb_at(0.5);
         assert!(swept.min.x <= mid.min.x + 1e-3 && swept.max.x >= mid.max.x - 1e-3);
         assert!(swept.min.y <= mid.min.y + 1e-3 && swept.max.y >= mid.max.y - 1e-3);
+    }
+
+    #[test]
+    fn nif_cache_preload_parallel_never_evicts_active_cell_hits() {
+        let mut cache = NifCache::new();
+        let active_hit = "meshes\\clutter\\health\\firstaidkit01.nif".to_string();
+        cache.insert(active_hit.clone(), None);
+        for i in 1..NIF_CACHE_MAX_ENTRIES {
+            cache.insert(format!("meshes\\filler\\prop_{i:04}.nif"), None);
+        }
+        assert_eq!(cache.len(), NIF_CACHE_MAX_ENTRIES);
+
+        let vfs = Vfs::empty();
+        let batch = vec![
+            active_hit.clone(),
+            "meshes\\clinic\\wall_new_01.nif".to_string(),
+            "meshes\\clinic\\wall_new_02.nif".to_string(),
+        ];
+        cache.preload_parallel(&vfs, &batch);
+
+        assert!(
+            cache.contains(&active_hit),
+            "oldest entry reused by the active cell must stay cached during preload_parallel"
+        );
+        assert!(cache.contains("meshes\\clinic\\wall_new_01.nif"));
+        assert!(cache.contains("meshes\\clinic\\wall_new_02.nif"));
+        assert!(cache.len() <= NIF_CACHE_MAX_ENTRIES);
     }
 }
