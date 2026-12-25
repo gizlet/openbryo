@@ -302,7 +302,7 @@ impl FactionRuntime {
                 if rank(r) > rank(best) { best = r; }
             }
         }
-        if implicit_ally && !scripted { REACTION_ALLY } else { best }
+        if implicit_ally && !scripted && best == REACTION_NEUTRAL { REACTION_ALLY } else { best }
     }
 
     /// Apply `SetEnemy f1 f2 [f1to2 f2to1]` (`0 = Enemy`, `1 = Neutral`).
@@ -542,6 +542,78 @@ mod tests {
         assert_eq!(relation(&rt, &a, &b), REACTION_FRIEND);
         rt.set_ally(30, 30, false, false);
         assert_eq!(relation(&rt, &a, &b), REACTION_ALLY);
+    }
+
+    #[test]
+    fn shared_idle_faction_does_not_hide_authored_enemy_reaction() {
+        use crate::esm::{EsmIndex, FactionReaction, FactionRecord};
+        let mut esm = EsmIndex::from_parts(
+            std::path::PathBuf::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            Vec::new(),
+            Vec::new(),
+            HashMap::new(),
+            None,
+            None,
+        );
+        const NCR: u32 = 0x000A_46E7;
+        const KHANS: u32 = 0x000E_78C5;
+        const GENERAL_IDLE: u32 = 0x0007_11A6;
+        esm.faction_records.insert(
+            NCR,
+            FactionRecord {
+                form_id: NCR,
+                edid: "NCRFactionNV".into(),
+                full_name: "NCR".into(),
+                flags: 0,
+                reactions: vec![
+                    FactionReaction { faction_id: NCR, modifier: 0, group_combat_reaction: u32::from(REACTION_ALLY) },
+                    FactionReaction { faction_id: KHANS, modifier: 0, group_combat_reaction: u32::from(REACTION_ENEMY) },
+                ],
+            },
+        );
+        esm.faction_records.insert(
+            GENERAL_IDLE,
+            FactionRecord {
+                form_id: GENERAL_IDLE,
+                edid: "GeneralIdleFaction".into(),
+                full_name: String::new(),
+                flags: 0,
+                reactions: vec![],
+            },
+        );
+        let rt = FactionRuntime::default();
+        let ranger = [(NCR, 0), (GENERAL_IDLE, 0)];
+        let khan = [(KHANS, 0), (GENERAL_IDLE, 0)];
+        assert_eq!(
+            rt.reaction_between(Some(&esm), &ranger, &khan),
+            REACTION_ENEMY,
+            "shared dialogue/idle faction must not override authored XNAM Enemy reaction"
+        );
+        let trooper = [(NCR, 0), (GENERAL_IDLE, 0)];
+        assert_eq!(rt.reaction_between(Some(&esm), &ranger, &trooper), REACTION_ALLY);
     }
 
     #[test]

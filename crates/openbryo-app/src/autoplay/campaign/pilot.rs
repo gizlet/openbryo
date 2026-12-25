@@ -201,6 +201,12 @@ fn clinic_sell_candidate(
                 } else {
                     clip.saturating_add(spare) == 0
                 }
+            } else if v.esm.ammos.contains_key(&fid) {
+                let active_ammo = v
+                    .rpg
+                    .equipped_weapon
+                    .and_then(|wid| v.rpg.active_weapon_ammo_id(v.esm, wid));
+                active_ammo != Some(fid)
             } else if v.esm.miscs.contains_key(&fid) {
                 // Keep Caps (0xF) and Bobby Pins (0xA).
                 fid != 0x0000_000f && fid != 0x0000_000a
@@ -567,10 +573,10 @@ impl Pilot {
                     (Skill::Speech, speech),
                     (Skill::Science, science),
                     (Skill::Medicine, medicine),
-                    // Gomorrah needs Speech 80. Keep remaining points for the
-                    // Hidden Valley terminal (Science 100) and Grant's aircraft
-                    // search (Repair 50) before pushing Speech to 100.
-                    (Skill::Speech, republic::MEETING_SPEECH),
+                    // Gomorrah needs Speech 80; keep a 2-point margin against minor
+                    // radiation or gear debuffs, then finish Science 100 and Repair 50
+                    // before pushing Speech to 100.
+                    (Skill::Speech, republic::MEETING_SPEECH + 2),
                     (Skill::Science, 100),
                     (Skill::Repair, repair_target),
                     (Skill::Speech, 100),
@@ -952,6 +958,10 @@ impl Pilot {
                 .iter()
                 .filter(|item| item.count > 0)
                 .filter_map(|item| {
+                    if openbryo_world::stage2::resolve_armor_disguise(v.esm, item.form_id).is_some()
+                    {
+                        return None;
+                    }
                     let armor = v.esm.armors.get(&item.form_id)?;
                     let eff_dt = armor.dt
                         * v.rpg
@@ -1239,7 +1249,13 @@ impl Pilot {
                 self.vats_wait = 3.0;
                 return Ok(Some(InputFrame::press(CONTROLLER_BUTTON_RIGHTSHOULDER)));
             }
-            pad = self.combat.engage(v, pad, dt, threat.map(|(id, _)| id))?;
+            let melee_target = threat.map(|(id, _)| id).or_else(|| {
+                w.runtimes
+                    .iter()
+                    .any(|a| a.form_id == rid && a.is_alive_active())
+                    .then_some(rid)
+            });
+            pad = self.combat.engage(v, pad, dt, melee_target)?;
         }
         if (travelling || evacuating || approach_security)
             && pad.ly < -0.65
