@@ -432,6 +432,14 @@ impl Pilot {
                 if s.speaker_ref_id == valley::SCHULER {
                     self.valley.finish_clinic();
                 } else if s.speaker_ref_id == caesar::USANAGI {
+                    if let Some(i) = s.choices.iter().position(|c| {
+                        v.available_topic(s, c.dial_id)
+                            && c.info_idx
+                                .and_then(|index| v.esm.dialogue().infos.get(index))
+                                .is_some_and(|info| info.form_id == caesar::USANAGI_STORE_INFO)
+                    }) {
+                        return Ok(Some(row(s.selected, i, CONTROLLER_BUTTON_A)));
+                    }
                     self.caesar.finish_usanagi();
                 } else {
                     self.restock.finish_speaker(s.speaker_ref_id);

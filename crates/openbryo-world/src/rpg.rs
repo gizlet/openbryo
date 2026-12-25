@@ -7744,7 +7744,7 @@ mod tests {
         let marker = openbryo_formats::esm::MapMarkerRecord {
             form_id: 101, edid: "MarkerA".into(), full_name: "Goodsprings Source".into(),
             world_id: 33, world_edid: "OtherWorld".into(), pos: [12.0, -4.0, 8.0],
-            rot_z: 0.0, flags: 0, marker_type: 4,
+            rot_z: 0.0, travel_pos: None, travel_rot_z: None, flags: 0, marker_type: 4,
         };
         let mut duplicate = marker.clone();
         duplicate.form_id = 102;

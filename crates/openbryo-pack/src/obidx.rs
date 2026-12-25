@@ -38,6 +38,8 @@ const OBIDX_MAGIC: &[u8; 8] = b"OBIDX01\0";
 // Optional suffix. Original v33 readers stop after RACE flags, and packs
 // produced before this extension have no remaining bytes at that point.
 const EMOTION_MAGIC: &[u8; 8] = b"OBEMO01\0";
+// Optional suffix for MapMarker XLKR fast-travel heading coordinates.
+const LANDING_MAGIC: &[u8; 8] = b"OBLND01\0";
 
 /// Encode an `EsmIndex` (including its full `DialogueDatabase`) into `index.obidx` bytes.
 pub fn encode_esm_index(esm: &EsmIndex) -> Vec<u8> {
@@ -1878,6 +1880,22 @@ pub fn encode_esm_index(esm: &EsmIndex) -> Vec<u8> {
             w.write_u8(emotion.kind);
             w.write_i32(emotion.value);
             w.write_u8(u8::from(emotion.use_animation));
+        }
+    }
+    let mut landings: Vec<(u32, [f32; 3], Option<f32>)> = esm
+        .map_markers
+        .iter()
+        .filter_map(|mm| mm.travel_pos.map(|p| (mm.form_id, p, mm.travel_rot_z)))
+        .collect();
+    if !landings.is_empty() {
+        landings.sort_by_key(|&(id, _, _)| id);
+        w.write_bytes(LANDING_MAGIC);
+        w.write_u32(landings.len() as u32);
+        for (id, pos, rot_z) in landings {
+            w.write_u32(id);
+            w.write_f32x3(pos);
+            w.write_u8(u8::from(rot_z.is_some()));
+            w.write_f32(rot_z.unwrap_or(0.0));
         }
     }
     w.into_bytes()
@@ -4061,6 +4079,8 @@ pub fn decode_esm_index(bytes: &[u8], fallback_esm_path: PathBuf) -> Result<EsmI
             world_edid: r.read_str()?,
             pos: r.read_f32x3()?,
             rot_z: r.read_f32()?,
+            travel_pos: None,
+            travel_rot_z: None,
             flags: r.read_u8()?,
             marker_type: r.read_u16()?,
         });
@@ -5259,8 +5279,19 @@ pub fn decode_esm_index(bytes: &[u8], fallback_esm_path: PathBuf) -> Result<EsmI
                 }
             }
         }
-        if r.remaining() != 0 {
-            read_emotions(&mut r, &mut dialogue)?;
+        let mut saw_emotions = false;
+        let mut saw_landings = false;
+        while r.remaining() != 0 {
+            let tag = r.read_array::<8>()?;
+            if &tag == EMOTION_MAGIC && !saw_emotions {
+                saw_emotions = true;
+                read_emotions_body(&mut r, &mut dialogue)?;
+            } else if &tag == LANDING_MAGIC && !saw_landings {
+                saw_landings = true;
+                read_map_marker_landings_body(&mut r, &mut map_markers)?;
+            } else {
+                return Err(FormatError::InvalidData("invalid obidx trailing section".into()));
+            }
         }
     }
     let mut esm = EsmIndex::from_parts(
@@ -5375,14 +5406,11 @@ pub fn decode_esm_index(bytes: &[u8], fallback_esm_path: PathBuf) -> Result<EsmI
     Ok(esm)
 }
 
-fn read_emotions(r: &mut BinReader<'_>, dialogue: &mut DialogueDatabase) -> Result<()> {
+fn read_emotions_body(r: &mut BinReader<'_>, dialogue: &mut DialogueDatabase) -> Result<()> {
     use openbryo_formats::esm::DialogueEmotion;
     let invalid = || FormatError::InvalidData("invalid dialogue emotion table".into());
-    if &r.read_array::<8>()? != EMOTION_MAGIC {
-        return Err(invalid());
-    }
     let count = r.read_u32()? as usize;
-    if count.checked_mul(11) != Some(r.remaining()) {
+    if count.checked_mul(11).is_none_or(|n| n > r.remaining()) {
         return Err(invalid());
     }
     let responses: HashSet<_> = dialogue.infos.iter().flat_map(|info| {
@@ -5400,6 +5428,42 @@ fn read_emotions(r: &mut BinReader<'_>, dialogue: &mut DialogueDatabase) -> Resu
         if dialogue.emotions.insert(key, emotion).is_some() {
             return Err(invalid());
         }
+    }
+    Ok(())
+}
+
+fn read_map_marker_landings_body(
+    r: &mut BinReader<'_>,
+    map_markers: &mut [MapMarkerRecord],
+) -> Result<()> {
+    let invalid = || FormatError::InvalidData("invalid map marker landing table".into());
+    let count = r.read_u32()? as usize;
+    if count > map_markers.len() || count.checked_mul(21).is_none_or(|n| n > r.remaining()) {
+        return Err(invalid());
+    }
+    let index: HashMap<u32, usize> = map_markers
+        .iter()
+        .enumerate()
+        .map(|(i, m)| (m.form_id, i))
+        .collect();
+    let mut seen = HashSet::with_capacity(count);
+    for _ in 0..count {
+        let id = r.read_u32()?;
+        let pos = r.read_f32x3()?;
+        let has_rot = r.read_u8()?;
+        let rot_z = r.read_f32()?;
+        if has_rot > 1
+            || !pos.iter().all(|v| v.is_finite())
+            || !rot_z.is_finite()
+            || !seen.insert(id)
+        {
+            return Err(invalid());
+        }
+        let Some(&idx) = index.get(&id) else {
+            return Err(invalid());
+        };
+        map_markers[idx].travel_pos = Some(pos);
+        map_markers[idx].travel_rot_z = (has_rot != 0).then_some(rot_z);
     }
     Ok(())
 }
@@ -6778,6 +6842,8 @@ mod tests {
                 world_edid: "WastelandNV".into(),
                 pos: [-56752.0, -52992.0, 5824.0],
                 rot_z: 0.75,
+                travel_pos: Some([-56000.0, -52100.0, 5800.0]),
+                travel_rot_z: Some(1.25),
                 flags: 0x03,
                 marker_type: 1,
             },
@@ -6789,6 +6855,8 @@ mod tests {
                 world_edid: "WastelandNV".into(),
                 pos: [22205.0, -32624.0, 7057.0],
                 rot_z: 1.5,
+                travel_pos: None,
+                travel_rot_z: None,
                 flags: 0x01,
                 marker_type: 3,
             },
@@ -6812,7 +6880,10 @@ mod tests {
         assert_eq!(dec.map_markers.len(), 2);
         assert_eq!(dec.map_markers[0].full_name, "普里姆");
         assert_eq!(dec.map_markers[0].marker_type, 1);
+        assert_eq!(dec.map_markers[0].travel_pos, Some([-56000.0, -52100.0, 5800.0]));
+        assert_eq!(dec.map_markers[0].travel_rot_z, Some(1.25));
         assert_eq!(dec.map_markers[1].full_name, "诺瓦克");
+        assert_eq!(dec.map_markers[1].travel_pos, None);
         assert_eq!(dec.map_markers[1].grid(), (5, -8));
         let _ = &mut esm;
     }

@@ -80,28 +80,62 @@ pub(super) fn next_briefing(v: &View<'_>, q: &QuestRecord) -> bool {
             && status("BoSQuest") == Some(0.))
 }
 
+pub(super) fn returning_to_caesar(v: &View<'_>, q: &QuestRecord) -> bool {
+    if q.form_id != INVITATION
+        || v.rpg.dead_actors.contains(&CAESAR)
+        || v.rpg.failed_quests.contains(&INVITATION)
+        || v.rpg.stopped_quests.contains(&INVITATION)
+    {
+        return false;
+    }
+    let live = |task| active(v, INVITATION, task);
+    live(15)
+        || live(25)
+        || live(55)
+        || live(60)
+        || live(75)
+        || live(85)
+        || (live(90) && v.rpg.item_count(super::caesar::SURGICAL_TOOLS) > 0)
+        || (live(100) && v.quest_done("VMQ03b"))
+        || live(110)
+        || (live(120) && !v.rpg.said_infos.contains(&0x0016_3c01))
+}
+
 impl Visit {
     pub(super) fn goal(
         &mut self,
         v: &View<'_>,
         q: &QuestRecord,
     ) -> Result<Option<(u32, Goal)>, String> {
-        if !meeting(v, q) && !next_briefing(v, q) {
+        let in_fort_ext = v.world.is_some_and(|w| {
+            !w.scene.is_interior && w.world_edid == "WastelandNV" && travel::arrived_at_fort(v)
+        });
+        if !in_fort_ext {
+            self.approach = 0;
+            self.camp = 0;
+        }
+        let initial = meeting(v, q);
+        let briefing = next_briefing(v, q);
+        let returning = returning_to_caesar(v, q);
+        if !initial && !briefing && !returning {
             return Ok(None);
         }
         let w = v.world.ok_or("Missing world at the Fort")?;
         let rid = if w.world_edid == "TheFortWorld" {
+            if !initial && !briefing {
+                return Ok(None);
+            }
             CAESAR
-        } else if !w.scene.is_interior
-            && w.world_edid == "WastelandNV"
-            && travel::arrived_at_fort(v)
-        {
+        } else if in_fort_ext {
             let inside = get_quest_var(v.esm, v.rpg, FORT, "bPlayerInside")
                 .ok_or("Missing main camp gate status")?
                 == 1.;
             // Wait at the dock for the forced conversation and inventory
-            // script to finish. The usual no-progress guard remains active.
-            if !inside && get_quest_var(v.esm, v.rpg, STORAGE, "bFortEquipmentStored") != Some(1.) {
+            // script to finish on the initial arrival.
+            if initial
+                && !inside
+                && get_quest_var(v.esm, v.rpg, STORAGE, "bFortEquipmentStored") != Some(1.)
+            {
                 return Ok(Some((STORAGE, Goal::Reach(w.player.foot_pos))));
             }
             let (marker, path, leg, door) = if inside {

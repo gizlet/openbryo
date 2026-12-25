@@ -610,12 +610,14 @@ pub fn validate_fast_travel_from_world(
     } else {
         marker.world_edid.clone()
     };
+    let land_pos = marker.fast_travel_pos();
+    let land_rot_z = marker.fast_travel_rot_z();
     let grid = (
-        (marker.pos[0] / CELL_SIZE).floor() as i32,
-        (marker.pos[1] / CELL_SIZE).floor() as i32,
+        (land_pos[0] / CELL_SIZE).floor() as i32,
+        (land_pos[1] / CELL_SIZE).floor() as i32,
     );
     let mut from_xy = [player_pos.x, player_pos.y];
-    let mut to_xy = [marker.pos[0], marker.pos[1]];
+    let mut to_xy = [land_pos[0], land_pos[1]];
     if let (Some(cw), Some(dw)) = (cur_world, esm.find_world(&world_edid)) {
         if cw.form_id != dw.form_id {
             if let Some(p) = esm.project_world_pos_to_ancestor(cw, dw.form_id, from_xy) {
@@ -640,8 +642,8 @@ pub fn validate_fast_travel_from_world(
         marker_id: marker.form_id,
         name,
         world_edid,
-        pos: Vec3::from_array(marker.pos),
-        yaw_deg: marker.rot_z.to_degrees().rem_euclid(360.0),
+        pos: Vec3::from_array(land_pos),
+        yaw_deg: land_rot_z.to_degrees().rem_euclid(360.0),
         grid,
         cell_spec: format!("{},{}", grid.0, grid.1),
         travel_hours,
@@ -729,6 +731,8 @@ mod tests {
                 world_edid: "WastelandNV".into(),
                 pos: [-70992.0, 2560.0, 9344.0],
                 rot_z: 0.0,
+                travel_pos: None,
+                travel_rot_z: None,
                 flags: 0,
                 marker_type: 3,
             },
@@ -740,6 +744,8 @@ mod tests {
                 world_edid: "WastelandNV".into(),
                 pos: [-56752.0, -52992.0, 5824.0],
                 rot_z: 0.5,
+                travel_pos: None,
+                travel_rot_z: None,
                 flags: 0x01, // Visible only, not yet discovered
                 marker_type: 1,
             },
@@ -751,6 +757,8 @@ mod tests {
                 world_edid: "WastelandNV".into(),
                 pos: [22205.0, -32624.0, 7057.0],
                 rot_z: 1.0,
+                travel_pos: None,
+                travel_rot_z: None,
                 flags: 0x03, // Visible + CanTravelTo
                 marker_type: 3,
             },
@@ -952,5 +960,25 @@ mod tests {
         )
         .expect("cross-world fast travel from Strip to MainWorld allowed");
         assert_eq!(dest.world_edid, "MainWorld");
+    }
+
+    #[test]
+    fn fast_travel_lands_at_xlkr_heading_while_keeping_marker_pin_pos() {
+        let mut esm = sample_esm();
+        esm.map_markers[2].travel_pos = Some([95607.0, 38331.0, 5744.0]);
+        esm.map_markers[2].travel_rot_z = Some(5.27);
+        let rpg = RpgState::new_game(&esm);
+        let dest = validate_fast_travel(
+            &esm,
+            &rpg,
+            esm.map_markers[2].form_id,
+            Vec3::ZERO,
+            false,
+            false,
+        )
+        .expect("Novac marker is initially fast-travelable");
+        assert_eq!(dest.pos, Vec3::new(95607.0, 38331.0, 5744.0));
+        assert_eq!(dest.grid, (23, 9));
+        assert!((dest.yaw_deg - 5.27f32.to_degrees().rem_euclid(360.0)).abs() < 1e-3);
     }
 }

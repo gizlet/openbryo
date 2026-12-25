@@ -10,6 +10,7 @@ const VMQ02: u32 = 0x0012_9d14;
 const VMS35: u32 = 0x0012_52d6;
 const VMQ03B: u32 = 0x0013_1f09;
 const CAESAR: u32 = 0x0012_1ff0;
+const LUCIUS: u32 = 0x0011_fc9e;
 const LANIUS: u32 = 0x0013_7a9d;
 
 pub(super) const CLINIC_MARKER: u32 = 0x000f_05db;
@@ -20,8 +21,9 @@ const CLINIC_EXT_DOOR: u32 = 0x000f_9dcc;
 const CLINIC_INT_EXIT: u32 = 0x000e_d1aa;
 pub(super) const USANAGI: u32 = 0x000e_d4dd;
 pub(super) const USANAGI_BASE: u32 = 0x000e_c7a3;
+pub(super) const USANAGI_STORE_INFO: u32 = 0x0014_ccd8;
 const SURGICAL_TOOLBOX: u32 = 0x0015_7377;
-const SURGICAL_TOOLS: u32 = 0x0015_7249;
+pub(super) const SURGICAL_TOOLS: u32 = 0x0015_7249;
 const CLINIC_CABINET: u32 = 0x0017_a6ff;
 pub(super) const DOCTOR_BAG: u32 = 0x000c_b05c;
 const COMA_MSG: u32 = 0x0015_7247;
@@ -198,6 +200,12 @@ impl Caesar {
                 }
                 return Ok(approach(CLINIC_EXT_DOOR));
             }
+            if !w.scene.is_interior
+                && w.world_edid == "WastelandNV"
+                && super::travel::arrived_at_fort(v)
+            {
+                return Ok(None);
+            }
             return Ok(approach(CAESAR));
         }
 
@@ -306,6 +314,10 @@ pub(super) fn priority(v: &View<'_>, q: &QuestRecord, speaker: u32, info: u32) -
         // Caesar QOBJ 85: Medicine 50 -> Medicine 75 to start VMS35 surgery.
         (CAESAR, 0x0016_4579) if active(v, VMQ02, 85) => 28,
         (CAESAR, 0x0016_457e) if active(v, VMQ02, 85) => 29,
+        // Usanagi: ask about medical supplies to unlock ShowBarterMenu.
+        (USANAGI, USANAGI_STORE_INFO) if active(v, VMQ02, 90) => 28,
+        // Lucius when Caesar is in a coma: affirm we will perform the surgery.
+        (LUCIUS, 0x0016_4bc1 | 0x0016_4bb8) if active(v, VMQ02, 90) => 28,
         // Caesar QOBJ 90 after curing tumor -> assign VMQ03b Arizona Killer.
         (CAESAR, 0x0014_4607) if v.quest_done("VMS35") => 29,
         // Cato Hostilius VMQ03b: brief -> rest till morning -> NCR disguise -> start speech.

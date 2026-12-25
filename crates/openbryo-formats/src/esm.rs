@@ -5927,6 +5927,10 @@ pub struct MapMarkerRecord {
     pub world_edid: String,
     pub pos: [f32; 3],
     pub rot_z: f32,
+    /// Authentic Gamebryo fast-travel landing position resolved from `REFR::XLKR` (`XMarkerHeading`).
+    pub travel_pos: Option<[f32; 3]>,
+    /// Authentic Gamebryo fast-travel landing yaw (radians) resolved from `REFR::XLKR`.
+    pub travel_rot_z: Option<f32>,
     /// `FNAM` flags: bit 0 = visible, bit 1 = can travel to, bit 2 = show-all hidden.
     pub flags: u8,
     /// `TNAM` icon type (0=None, 1=City, 2=Settlement, 3=Encampment, 4=NaturalLandmark,
@@ -5936,6 +5940,17 @@ pub struct MapMarkerRecord {
 }
 
 impl MapMarkerRecord {
+    /// Fast-travel landing coordinates (`XLKR` heading marker when authored, else `DATA`).
+    #[inline]
+    pub fn fast_travel_pos(&self) -> [f32; 3] {
+        self.travel_pos.unwrap_or(self.pos)
+    }
+
+    /// Fast-travel landing facing yaw in radians (`XLKR` heading marker when authored, else `DATA`).
+    #[inline]
+    pub fn fast_travel_rot_z(&self) -> f32 {
+        self.travel_rot_z.unwrap_or(self.rot_z)
+    }
     #[inline]
     pub fn is_initially_visible(&self) -> bool {
         (self.flags & MAP_MARKER_FLAG_VISIBLE) != 0
@@ -6951,8 +6966,14 @@ impl EsmIndex {
         for &aid in persistent_actors.keys() {
             needed_refs.insert(aid);
         }
-        for mm in &map_markers {
+        for mm in &mut map_markers {
             needed_refs.insert(mm.form_id);
+            if let Some(&xlkr) = enable_idx.persistent_object_links.get(&mm.form_id) {
+                if let Some(&p) = persistent_positions.get(&xlkr) {
+                    mm.travel_pos = Some(p);
+                    mm.travel_rot_z = enable_idx.persistent_rot_z.get(&xlkr).copied();
+                }
+            }
         }
         retain_scripted_placements(&mut enable_idx.disabled_candidates, &base_objects, &scripts);
         needed_refs.extend(enable_idx.disabled_candidates.keys().copied());
@@ -13646,7 +13667,14 @@ fn index_plugin_cell_children_buf(
                             existing.pos = sp;
                             existing.rot_z = ref_rot_z;
                         }
+                        if let Some(xlkr) = linked_ref_id {
+                            if let Some(&p) = esm.persistent_positions.get(&xlkr) {
+                                existing.travel_pos = Some(p);
+                            }
+                        }
                     } else if let Some(sp) = ref_pos {
+                        let travel_pos = linked_ref_id
+                            .and_then(|xlkr| esm.persistent_positions.get(&xlkr).copied());
                         esm.map_markers.push(MapMarkerRecord {
                             form_id,
                             edid: edid.clone(),
@@ -13655,6 +13683,8 @@ fn index_plugin_cell_children_buf(
                             world_edid: world_edid.unwrap_or_default().to_string(),
                             pos: sp,
                             rot_z: ref_rot_z,
+                            travel_pos,
+                            travel_rot_z: None,
                             flags: marker_flags.unwrap_or(0),
                             marker_type: marker_type.unwrap_or(0),
                         });
@@ -14352,6 +14382,7 @@ struct RefEnableIndex {
     /// Persistent non-actor `REFR -> base` (pruned to merchant chests and XTEL doors).
     persistent_ref_bases: HashMap<u32, u32>,
     persistent_object_links: HashMap<u32, u32>,
+    persistent_rot_z: HashMap<u32, f32>,
     temp_object_links: HashMap<u32, u32>,
     scratch: Vec<u8>,
 }
@@ -14871,6 +14902,7 @@ fn index_refr_headers_buf(
                                 let rz = f32_le(&sub_data[20..24]);
                                 if rz.is_finite() {
                                     ref_rot_z = rz;
+                                    enable_idx.persistent_rot_z.insert(form_id, rz);
                                 }
                             }
                         }
@@ -14938,6 +14970,8 @@ fn index_refr_headers_buf(
                             world_edid: w_edid,
                             pos: sp,
                             rot_z: ref_rot_z,
+                            travel_pos: None,
+                            travel_rot_z: None,
                             flags: marker_flags,
                             marker_type,
                         });
