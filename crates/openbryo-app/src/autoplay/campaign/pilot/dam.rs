@@ -26,6 +26,18 @@ const POWER_PLANT_03: u32 = 0x0013_ec23;
 const POWER_PLANT_02: u32 = 0x0014_4126;
 const LEGATE_LANIUS: u32 = 0x0013_7a9d;
 const GENERAL_OLIVER_BASE: u32 = 0x0013_00a9;
+const GENERAL_OLIVER_CAMP: u32 = 0x0014_83f1;
+const LEGATE_END_TRIGGER: u32 = 0x0014_83fc;
+const HOUSE_SECURITRON: u32 = 0x0015_a0bc;
+const YES_MAN_CAMP: u32 = 0x0015_54ea;
+// Authored ESM markers along the canyon road from Legate's Camp entrance gate
+// through the main gate and central plaza up to Lanius's ridge.
+const LEGATE_CAMP_ROAD: &[u32] = &[
+    0x0016_1e81, // VLegateCampSecuritronArmyMarker (102354, 18744)
+    0x0014_83f2, // vHDLegateCampOliverMarker       (103968, 18720)
+    0x0014_80b9, // VHDLegionLegateCampPreBattleEnableMarker (106144, 19152)
+    0x0014_38d7, // VLegateCampLegateRuleMarker03REF (108630, 20243)
+];
 
 // (objective, physical reference, base, MESG). All use original ITXT 1.
 const COMMANDS: [(i32, u32, u32, u32); 3] = [
@@ -186,33 +198,71 @@ pub(super) fn goal(
     let Some(w) = v.world else { return Ok(None) };
     let approach = |id| target(v, id, false, false).map(|(g, _)| (id, g));
     let cell = w.scene.cell_form_id;
+    let legate_camp_approach = |foot: super::Vec3| -> Option<(u32, Goal)> {
+        for &rid in LEGATE_CAMP_ROAD {
+            let pos = v
+                .esm
+                .persistent_positions
+                .get(&rid)
+                .copied()
+                .map(super::Vec3::from_array)?;
+            if foot.x < pos.x - 160.0 && super::dist(foot, pos) > 320.0 {
+                return Some((rid, Goal::Reach(pos)));
+            }
+        }
+        None
+    };
     // NCR Hoover Dam battle: follow the level-floor turbine corridor out of
     // Power Plant 04 -> 03 -> 02 -> 01, then cross the east dam to the
-    // same-worldspace Legate's Camp XTEL gate.
-    if q.form_id == CONTROLLER && step == 10 {
-        if cell == Some(POWER_PLANT_04) {
-            return Ok(approach(0x0013_f074));
+    // same-worldspace Legate's Camp XTEL gate and follow the camp road.
+    if q.form_id == CONTROLLER {
+        if step == 45 && !v.rpg.is_ref_enabled(v.esm, GENERAL_OLIVER_CAMP) {
+            return Ok(approach(LEGATE_END_TRIGGER));
         }
-        if cell == Some(POWER_PLANT_03) {
-            return Ok(approach(0x0014_42fb));
-        }
-        if cell == Some(POWER_PLANT_02) {
-            return Ok(approach(0x0014_4180));
-        }
-        if !w.scene.is_interior && w.world_edid == "WastelandNV" && w.player.foot_pos.x < 94_000.0 {
-            return Ok(approach(LEGATE_CAMP_EXT_GATE));
+        if step == 10 {
+            if cell == Some(POWER_PLANT_04) {
+                return Ok(approach(0x0013_f074));
+            }
+            if cell == Some(POWER_PLANT_03) {
+                return Ok(approach(0x0014_42fb));
+            }
+            if cell == Some(POWER_PLANT_02) {
+                return Ok(approach(0x0014_4180));
+            }
+            if !w.scene.is_interior && w.world_edid == "WastelandNV" {
+                if w.player.foot_pos.x < 94_000.0 {
+                    return Ok(approach(LEGATE_CAMP_EXT_GATE));
+                }
+                if let Some(wp) = legate_camp_approach(w.player.foot_pos) {
+                    return Ok(Some(wp));
+                }
+            }
         }
         return Ok(None);
     }
     if speaker(q.form_id).is_none() {
         return Ok(None);
     }
-    if step == 40
-        && !w.scene.is_interior
-        && w.world_edid == "WastelandNV"
-        && w.player.foot_pos.x < 94_000.0
-    {
-        return Ok(approach(LEGATE_CAMP_EXT_GATE));
+    if step == 50 && !v.rpg.is_ref_enabled(v.esm, GENERAL_OLIVER_CAMP) {
+        return Ok(approach(LEGATE_END_TRIGGER));
+    }
+    if step == 90 {
+        let finisher = if q.form_id == HOUSE {
+            HOUSE_SECURITRON
+        } else {
+            YES_MAN_CAMP
+        };
+        if let Some(wp) = approach(finisher) {
+            return Ok(Some(wp));
+        }
+    }
+    if step == 40 && !w.scene.is_interior && w.world_edid == "WastelandNV" {
+        if w.player.foot_pos.x < 94_000.0 {
+            return Ok(approach(LEGATE_CAMP_EXT_GATE));
+        }
+        if let Some(wp) = legate_camp_approach(w.player.foot_pos) {
+            return Ok(Some(wp));
+        }
     }
     if step == 30 {
         if cell == Some(PLANT) && v.rpg.unlocked_refs.contains(&0x133899) {

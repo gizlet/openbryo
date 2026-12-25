@@ -602,19 +602,37 @@ impl NavMeshGraph {
         }
         corridor.reverse();
 
-        // Extract shared portal segments between consecutive corridor triangles
+        // Extract shared portal segments between consecutive corridor triangles.
+        // Pinch to the portal midpoint across elevation changes (and at the mouth
+        // of a staircase) so 2D XY funnel string-pulling cannot shortcut across
+        // stair railings or multi-story switchbacks, while keeping flat corridors unchanged.
         let mut portals: Vec<(Vec3, Vec3)> = Vec::with_capacity(corridor.len() + 1);
         portals.push((start_proj, start_proj));
-        for pair in corridor.windows(2) {
-            let t0 = pair[0];
-            let t1 = pair[1];
+        let mut slice_z = start_proj.z;
+        for idx in 0..corridor.len().saturating_sub(1) {
+            let t0 = corridor[idx];
+            let t1 = corridor[idx + 1];
+            let z0 = self.triangles[t0].centroid.z;
+            let z1 = self.triangles[t1].centroid.z;
+            let upcoming_stair = corridor
+                .get(idx + 2)
+                .is_some_and(|&t2| (self.triangles[t2].centroid.z - z1).abs() > 12.0);
+            let stair_transition =
+                (z1 - z0).abs() > 12.0 || (z1 - slice_z).abs() > 48.0 || upcoming_stair;
             if let Some((left, right)) = self.shared_portal_edge(t0, t1) {
-                portals.push((left, right));
+                if stair_transition {
+                    let mid = left.add(right).scale(0.5);
+                    slice_z = z1;
+                    portals.push((mid, mid));
+                } else {
+                    portals.push((left, right));
+                }
             } else {
                 let mid = self.triangles[t0]
                     .centroid
                     .add(self.triangles[t1].centroid)
                     .scale(0.5);
+                slice_z = z1;
                 portals.push((mid, mid));
             }
         }
