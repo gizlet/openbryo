@@ -2062,7 +2062,7 @@ impl LevelUpOverlayState {
         Self {
             step: if rpg.pending_skill_points > 0 { 0 } else { 1 },
             points_remaining: rpg.pending_skill_points,
-            base_skills: rpg.all_skills(),
+            base_skills: rpg.all_base_skills(),
             added_skills: [0; 13],
             skill_selected: 0,
             perk_selected: 0,

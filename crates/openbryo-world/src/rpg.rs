@@ -1909,6 +1909,47 @@ impl RpgState {
         self.cached_stat_mods.dr_bonus.clamp(0.0, cap)
     }
 
+    /// Unmodified permanent base skill (`0..=100`) used by Level-Up capping and
+    /// `GetBaseActorValue`: base SPECIAL + GMST Tag bonus + Trait modifiers + spent points,
+    /// excluding temporary equipment (`ENCH`), chem/addiction (`ActiveEffect`), and radiation deltas.
+    pub fn base_skill(&self, skill: Skill) -> u8 {
+        let base = compute_base_skill(self.special, skill) as i32;
+        let idx = skill.index();
+        let tag = if self.tag_skills[idx] {
+            self.gmst.tag_skill_bonus as i32
+        } else {
+            0
+        };
+        let spent = self.skill_points_spent[idx] as i32;
+        let trait_delta = if self.has_trait(Trait::GoodNatured) {
+            match skill {
+                Skill::Speech
+                | Skill::Medicine
+                | Skill::Repair
+                | Skill::Science
+                | Skill::Barter => 5,
+                Skill::Guns
+                | Skill::Explosives
+                | Skill::MeleeWeapons
+                | Skill::Unarmed
+                | Skill::EnergyWeapons => -5,
+                _ => 0,
+            }
+        } else {
+            0
+        };
+        (base + tag + spent + trait_delta).clamp(0, 100) as u8
+    }
+
+    /// Snapshot of all 13 unmodified permanent base skills (`0..=100`).
+    pub fn all_base_skills(&self) -> [u8; 13] {
+        let mut out = [0u8; 13];
+        for s in Skill::ALL {
+            out[s.index()] = self.base_skill(s);
+        }
+        out
+    }
+
     /// Effective skill value (`0..=100`) combining effective SPECIAL + GMST Tag bonus + Trait modifiers +
     /// `ENCH`/`ActiveEffect`/`PERK` bonuses + spent points.
     pub fn skill(&self, skill: Skill) -> u8 {
@@ -2056,7 +2097,7 @@ impl RpgState {
         for (i, &add) in added_skills.iter().enumerate() {
             if add > 0 {
                 let sk = Skill::ALL[i];
-                let cur = self.skill(sk);
+                let cur = self.base_skill(sk);
                 let room = 100u8.saturating_sub(cur);
                 let actual = add.min(room);
                 self.skill_points_spent[i] = self.skill_points_spent[i].saturating_add(actual);
@@ -9633,5 +9674,27 @@ mod tests {
         assert!((rpg.player_dr(&esm) - 85.0).abs() < 1e-4);
         let (capped, _) = rpg.apply_weapon_hit(&esm, 100.0, Limb::Torso, 1.0);
         assert!((capped - 15.0).abs() < 1e-3, "expected 15 dmg at 85% DR cap, got {capped}");
+    }
+
+    #[test]
+    fn apply_level_up_caps_against_unmodified_base_skill_ignoring_armor_bonus() {
+        let mut rpg = RpgState::default();
+        let idx = Skill::Speech.index();
+        let start = rpg.base_skill(Skill::Speech);
+        // Simulate Vault 21 Jumpsuit (+2 Speech) equipped during Level Up.
+        rpg.cached_stat_mods.skill_delta[idx] = 2;
+        rpg.pending_skill_points = 100;
+        let need = 100u8.saturating_sub(start);
+        let mut add = [0u8; 13];
+        add[idx] = need;
+        rpg.apply_level_up(add, None).unwrap();
+        assert_eq!(
+            rpg.base_skill(Skill::Speech),
+            100,
+            "wearing +2 Speech clothing must not cap permanent base Speech at 98"
+        );
+        // Removing the clothing must leave permanent Speech at 100.
+        rpg.cached_stat_mods.skill_delta[idx] = 0;
+        assert_eq!(rpg.skill(Skill::Speech), 100);
     }
 }

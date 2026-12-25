@@ -634,29 +634,25 @@ impl Pilot {
                 } else {
                     republic::MEETING_SPEECH + 2
                 };
-                let pre_science = if matches!(plan.route, Route::YesMan | Route::Legion) {
-                    0
-                } else {
-                    100
-                };
-                let pre_guns = if plan.route == Route::Legion { 60 } else { 0 };
-                let pre_med = if plan.route == Route::Legion { 77 } else { 0 };
+                let pre_science = if plan.route == Route::YesMan { 0 } else { 100 };
+                let pre_med = if plan.route == Route::Legion { 75 } else { 0 };
+                let pre_guns = if plan.route == Route::Legion { 50 } else { 0 };
                 let post_med = if plan.route == Route::YesMan { 100 } else { 0 };
                 for (skill, needed) in [
                     (Skill::Speech, speech),
                     (Skill::Science, science),
                     (Skill::Medicine, medicine),
                     // Gomorrah needs Speech 80 (keep a 2-point margin against minor
-                    // debuffs); Legion skips Gomorrah and invests in Guns 60 before
-                    // Hidden Valley Ranger Dobson, then Medicine 77 for Caesar's
-                    // surgery (`VMS35`) before Speech 100 for Hoover Dam. Yes Man
-                    // caps Speech 100 before Science 100 / Medicine 100 so level 10
-                    // clears Lanius and Oliver peacefully before Dam Stimpaks.
+                    // debuffs); Legion skips Gomorrah and caps Science 100 for Hidden
+                    // Valley self-destruct + Medicine 75 for Caesar's surgery (`VMS35`)
+                    // + Guns 50 for Ranger Dobson before Speech 100 for Hoover Dam.
+                    // Yes Man caps Speech 100 before Science 100 / Medicine 100 so
+                    // level 10 clears Lanius and Oliver peacefully before Dam Stimpaks.
                     (Skill::Speech, mid_speech),
                     (Skill::Science, pre_science),
                     (Skill::Repair, repair_target),
-                    (Skill::Guns, pre_guns),
                     (Skill::Medicine, pre_med),
+                    (Skill::Guns, pre_guns),
                     (Skill::Speech, 100),
                     (Skill::Science, 100),
                     (Skill::Medicine, post_med),
@@ -674,13 +670,9 @@ impl Pilot {
                 return Ok(None);
             }
             AppOverlay::LevelUp(lu) if !plan.route.local() && lu.step == 1 => {
-                // The NCR route also needs earned Medicine points after the
-                // casino. Educated adds two points on each later level-up.
-                let wish: &[&str] = if plan.route == Route::Ncr && v.rpg.level == 5 {
-                    &["SwiftLearner", "Toughness"]
-                } else if plan.route == Route::Ncr {
-                    &["ConfirmedBachelor", "Educated", "Toughness"]
-                } else if v.rpg.level <= 6 {
+                // Educated adds two skill points per level; Swift Learner builds
+                // enough XP across all four factions to cap Speech 100 before Hoover Dam.
+                let wish: &[&str] = if v.rpg.level <= 6 {
                     &["ConfirmedBachelor", "Educated", "SwiftLearner", "Toughness"]
                 } else {
                     &["ConfirmedBachelor", "Educated", "Toughness"]
@@ -1175,7 +1167,16 @@ impl Pilot {
             || (q.edid == "VMQYesMan02" && active(v, id, 102))
             || matches!(
                 q.edid.as_str(),
-                "VMQTops" | "VMS23" | "VMS29" | "VMQYesMan03" | "VMQHouse7" | "VMQ05"
+                "VMQTops"
+                    | "VMS23"
+                    | "VMS29"
+                    | "VMQYesMan03"
+                    | "VMQHouse7"
+                    | "VMQ05"
+                    | "vHDBattleController"
+                    | "VHDHouseBattle"
+                    | "VHDIndependentBattle"
+                    | "VHDLegionBattle"
             ))
             && threat.is_none()
             && v.rpg.has_pending_level_up()
