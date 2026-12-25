@@ -20,6 +20,12 @@ const ENTRY: u32 = 0x15423c;
 const SECOND_TOWER: u32 = 0x1699f6;
 const THIRD_TOWER: u32 = 0x1699f5;
 const VAULT: u32 = 0x154238;
+const LEGATE_CAMP_EXT_GATE: u32 = 0x0014_65e7;
+const POWER_PLANT_04: u32 = 0x0014_4125;
+const POWER_PLANT_03: u32 = 0x0013_ec23;
+const POWER_PLANT_02: u32 = 0x0014_4126;
+const LEGATE_LANIUS: u32 = 0x0013_7a9d;
+const GENERAL_OLIVER_BASE: u32 = 0x0013_00a9;
 
 // (objective, physical reference, base, MESG). All use original ITXT 1.
 const COMMANDS: [(i32, u32, u32, u32); 3] = [
@@ -37,8 +43,18 @@ fn speaker(quest: u32) -> Option<(u32, u8)> {
 }
 
 pub(super) fn east_dam(v: &View<'_>, q: &QuestRecord) -> bool {
-    matches!(q.edid.as_str(), "VHDHouseBattle" | "VHDIndependentBattle")
-        && active(v, q.form_id, 40)
+    match q.edid.as_str() {
+        "VHDHouseBattle" | "VHDIndependentBattle" => active(v, q.form_id, 40),
+        "vHDBattleController" => {
+            active(v, q.form_id, 10)
+                && v.world.is_some_and(|w| {
+                    !w.scene.is_interior
+                        && w.world_edid == "WastelandNV"
+                        && w.player.foot_pos.x > 74_000.0
+                })
+        }
+        _ => false,
+    }
 }
 
 pub(super) fn crossing(v: &View<'_>, q: &QuestRecord) -> bool {
@@ -164,12 +180,40 @@ pub(super) fn goal(
     q: &QuestRecord,
     step: i32,
 ) -> Result<Option<(u32, Goal)>, String> {
-    if speaker(q.form_id).is_none() || !active(v, q.form_id, step) {
+    if !active(v, q.form_id, step) {
         return Ok(None);
     }
     let Some(w) = v.world else { return Ok(None) };
     let approach = |id| target(v, id, false, false).map(|(g, _)| (id, g));
     let cell = w.scene.cell_form_id;
+    // NCR Hoover Dam battle: follow the level-floor turbine corridor out of
+    // Power Plant 04 -> 03 -> 02 -> 01, then cross the east dam to the
+    // same-worldspace Legate's Camp XTEL gate.
+    if q.form_id == CONTROLLER && step == 10 {
+        if cell == Some(POWER_PLANT_04) {
+            return Ok(approach(0x0013_f074));
+        }
+        if cell == Some(POWER_PLANT_03) {
+            return Ok(approach(0x0014_42fb));
+        }
+        if cell == Some(POWER_PLANT_02) {
+            return Ok(approach(0x0014_4180));
+        }
+        if !w.scene.is_interior && w.world_edid == "WastelandNV" && w.player.foot_pos.x < 94_000.0 {
+            return Ok(approach(LEGATE_CAMP_EXT_GATE));
+        }
+        return Ok(None);
+    }
+    if speaker(q.form_id).is_none() {
+        return Ok(None);
+    }
+    if step == 40
+        && !w.scene.is_interior
+        && w.world_edid == "WastelandNV"
+        && w.player.foot_pos.x < 94_000.0
+    {
+        return Ok(approach(LEGATE_CAMP_EXT_GATE));
+    }
     if step == 30 {
         if cell == Some(PLANT) && v.rpg.unlocked_refs.contains(&0x133899) {
             return Ok(approach(0x133899));
@@ -237,6 +281,32 @@ pub(super) fn priority(
     session: &crate::DialogueSession,
     info: u32,
 ) -> Option<u8> {
+    if matches!(q.form_id, HOUSE | INDEPENDENT | CONTROLLER)
+        && (session.speaker_ref_id == LEGATE_LANIUS
+            || session.speaker_base_id == GENERAL_OLIVER_BASE)
+        && v.rpg.skill(crate::Skill::Speech) >= 100
+    {
+        let starts_fight = v
+            .esm
+            .dialogue()
+            .infos
+            .iter()
+            .find(|i| i.form_id == info)
+            .is_some_and(|rec| {
+                rec.result_scripts
+                    .iter()
+                    .chain(&rec.end_scripts)
+                    .any(|s| {
+                        openbryo_world::script::scda_calls_function(
+                            &s.bytecode,
+                            openbryo_world::script::FN_START_COMBAT,
+                        )
+                    })
+            });
+        if starts_fight {
+            return None;
+        }
+    }
     if speaker(q.form_id).is_none() {
         return Some(0);
     }
