@@ -13,6 +13,8 @@ const CAESAR: u32 = 0x0012_1ff0;
 const LANIUS: u32 = 0x0013_7a9d;
 
 pub(super) const CLINIC_MARKER: u32 = 0x000f_05db;
+const CRIMSON_CARAVAN: u32 = 0x000e_ec30;
+const FREESIDE_NORTH_GATE: u32 = 0x0013_a66a;
 const CLINIC_CELL: u32 = 0x000e_d19f;
 const CLINIC_EXT_DOOR: u32 = 0x000f_9dcc;
 const CLINIC_INT_EXIT: u32 = 0x000e_d1aa;
@@ -111,8 +113,14 @@ impl Caesar {
         }
         if surgery_active(v, q) {
             if v.rpg.item_count(SURGICAL_TOOLS) == 0 {
-                let pos = Vec3::from_array(v.esm.find_map_marker_by_id(CLINIC_MARKER)?.pos);
-                return (dist(w.player.foot_pos, pos) > 2_500.0).then_some(CLINIC_MARKER);
+                let clinic_pos = Vec3::from_array(v.esm.find_map_marker_by_id(CLINIC_MARKER)?.pos);
+                let marker = [CLINIC_MARKER, CRIMSON_CARAVAN, FREESIDE_NORTH_GATE]
+                    .into_iter()
+                    .find(|m| v.rpg.discovered_map_markers.contains(m))?;
+                let jump_pos = Vec3::from_array(v.esm.find_map_marker_by_id(marker)?.pos);
+                let cur_d = dist(w.player.foot_pos, clinic_pos);
+                let jump_d = dist(jump_pos, clinic_pos);
+                return (cur_d > 2_500.0 && cur_d > jump_d + 4_000.0).then_some(marker);
             }
             if !super::travel::arrived_at_fort(v) {
                 return Some(takeover::FORT);

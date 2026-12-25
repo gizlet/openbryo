@@ -1179,6 +1179,7 @@ impl Pilot {
                     | "VHDLegionBattle"
             ))
             && threat.is_none()
+            && !is_evacuating(v, q)
             && v.rpg.has_pending_level_up()
             && !w.director.player_controls.pipboy_disabled
         {
