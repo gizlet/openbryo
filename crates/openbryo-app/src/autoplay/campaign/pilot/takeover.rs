@@ -394,6 +394,13 @@ impl Pilot {
         let Some((root, allowed)) = commands(rid) else {
             return Ok(None);
         };
+        if matches!(v.overlay, AppOverlay::MessageBox(_))
+            && self
+                .last_terminal
+                .is_some_and(|(owner, menu, _)| owner == rid && menu == root)
+        {
+            self.last_terminal = None;
+        }
         let AppOverlay::Terminal(term) = v.overlay else {
             return Ok(None);
         };

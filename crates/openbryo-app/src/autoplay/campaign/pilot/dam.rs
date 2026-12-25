@@ -23,6 +23,11 @@ const THIRD_TOWER: u32 = 0x1699f5;
 const VAULT: u32 = 0x154238;
 const LEGATE_CAMP_EXT_GATE: u32 = 0x0014_65e7;
 const LEGATE_CAMP_GATE: u32 = 0x0014_4ee3;
+const CHECKPOINT_CELL: u32 = 0x0013_3880;
+const CHECKPOINT_EXT_WEST: u32 = 0x0013_3931;
+const CHECKPOINT_INT_WEST: u32 = 0x0013_3951;
+const CHECKPOINT_EXT_EAST: u32 = 0x0013_c8c9;
+const CHECKPOINT_INT_EAST: u32 = 0x0013_daaa;
 const ODECK_CELL: u32 = 0x0013_0dde;
 const ODECK_EXT_DOOR: u32 = 0x0013_155f;
 const ODECK_ELEV_DOOR: u32 = 0x0013_151c;
@@ -36,15 +41,17 @@ const GENERAL_OLIVER_CAMP: u32 = 0x0014_83f1;
 const LEGATE_END_TRIGGER: u32 = 0x0014_83fc;
 const HOUSE_SECURITRON: u32 = 0x0015_a0bc;
 const YES_MAN_CAMP: u32 = 0x0015_54ea;
-// Authored persistent ESM markers along the curved Hoover Dam highway from the
-// west observation-deck road ramp across the dam crest to the east spillway.
-const DAM_ROAD: &[u32] = &[
-    0x0013_a9b3, // vHDZone01TrooperMarker                (66745, 23882, 4357)
-    0x0013_1567, // VHDTowerDoorExt01REF                  (68279, 26270, 4344)
-    0x0013_1566, // VHDTowerDoorExt02REF                  (71992, 28996, 4344)
-    0x0013_1565, // VHDTowerDoorExt03REF                  (77623, 28992, 4344)
-    0x0013_7aa4, // VHDLegionPackageDestination02Marker   (81166, 27048, 4365)
-    0x0015_ce02, // vHDNCRZone09Trigger                   (84180, 23104, 4395)
+// Authored persistent ESM markers along the curved Hoover Dam highway west and
+// east of the central HooverDamIntCheckPoint interior cell.
+const DAM_WEST_ROAD: &[u32] = &[
+    0x0013_a9b3, // vHDZone01TrooperMarker (66745, 23882, 4357)
+    0x0013_1567, // VHDTowerDoorExt01REF   (68279, 26270, 4344)
+    0x0013_1566, // VHDTowerDoorExt02REF   (71992, 28996, 4344)
+];
+const DAM_EAST_ROAD: &[u32] = &[
+    0x0013_1565, // VHDTowerDoorExt03REF                (77623, 28992, 4344)
+    0x0013_7aa4, // VHDLegionPackageDestination02Marker (81166, 27048, 4365)
+    0x0015_ce02, // vHDNCRZone09Trigger                 (84180, 23104, 4395)
 ];
 // Authored persistent ESM markers along the canyon road from Legate's Camp
 // entrance gate through the main gate and central plaza up to Lanius's ridge.
@@ -223,14 +230,14 @@ pub(super) fn goal(
             .copied()
             .map(super::Vec3::from_array)
     };
-    let dam_road_east = |foot: super::Vec3| -> Option<(u32, Goal)> {
-        if foot.x < 67_800.0 && foot.y < 23_600.0 {
-            let rid = DAM_ROAD[0];
+    let dam_road_east = |foot: super::Vec3, road: &[u32]| -> Option<(u32, Goal)> {
+        if road.first() == Some(&DAM_WEST_ROAD[0]) && foot.x < 67_800.0 && foot.y < 23_600.0 {
+            let rid = DAM_WEST_ROAD[0];
             if let Some(pos) = marker_pos(rid) {
                 return Some((rid, Goal::Reach(pos)));
             }
         }
-        for &rid in &DAM_ROAD[1..] {
+        for &rid in road {
             if let Some(pos) = marker_pos(rid) {
                 if foot.x < pos.x - 180.0 && super::dist(foot, pos) > 360.0 {
                     return Some((rid, Goal::Reach(pos)));
@@ -239,8 +246,8 @@ pub(super) fn goal(
         }
         None
     };
-    let dam_road_west = |foot: super::Vec3| -> Option<(u32, Goal)> {
-        for &rid in DAM_ROAD.iter().rev() {
+    let dam_road_west = |foot: super::Vec3, road: &[u32]| -> Option<(u32, Goal)> {
+        for &rid in road.iter().rev() {
             if let Some(pos) = marker_pos(rid) {
                 if foot.x > pos.x + 180.0 && super::dist(foot, pos) > 360.0 {
                     return Some((rid, Goal::Reach(pos)));
@@ -259,8 +266,10 @@ pub(super) fn goal(
         }
         None
     };
+    // Omit the ridge top marker (index 3) when descending from Lanius's ridge:
+    // the switchback heads briefly east before looping down to the plaza.
     let legate_camp_west = |foot: super::Vec3, min_x: f32| -> Option<(u32, Goal)> {
-        for &rid in LEGATE_CAMP_ROAD.iter().rev() {
+        for &rid in LEGATE_CAMP_ROAD[..3].iter().rev() {
             if let Some(pos) = marker_pos(rid) {
                 if pos.x >= min_x && foot.x > pos.x + 160.0 && super::dist(foot, pos) > 320.0 {
                     return Some((rid, Goal::Reach(pos)));
@@ -269,10 +278,13 @@ pub(super) fn goal(
         }
         None
     };
-    // Legion Hoover Dam battle: exit Legate's Camp -> cross Hoover Dam road
-    // east-to-west -> Visitor Center -> level-floor PowerPlant01..04 -> Oliver.
+    // Legion Hoover Dam battle: exit Legate's Camp -> east dam -> Checkpoint ->
+    // west dam -> Visitor Center -> level-floor PowerPlant01..04 -> Oliver.
     if q.form_id == LEGION_BATTLE {
         if step == 10 {
+            if cell == Some(CHECKPOINT_CELL) {
+                return Ok(approach(CHECKPOINT_INT_WEST));
+            }
             if !w.scene.is_interior && w.world_edid == "WastelandNV" {
                 if w.player.foot_pos.x >= 94_000.0 {
                     if let Some(wp) = legate_camp_west(w.player.foot_pos, 0.0) {
@@ -280,7 +292,13 @@ pub(super) fn goal(
                     }
                     return Ok(approach(LEGATE_CAMP_GATE));
                 }
-                if let Some(wp) = dam_road_west(w.player.foot_pos) {
+                if w.player.foot_pos.x >= 74_800.0 {
+                    if let Some(wp) = dam_road_west(w.player.foot_pos, DAM_EAST_ROAD) {
+                        return Ok(Some(wp));
+                    }
+                    return Ok(approach(CHECKPOINT_EXT_EAST));
+                }
+                if let Some(wp) = dam_road_west(w.player.foot_pos, DAM_WEST_ROAD) {
                     return Ok(Some(wp));
                 }
                 return Ok(approach(ODECK_EXT_DOOR));
@@ -306,8 +324,8 @@ pub(super) fn goal(
         return Ok(None);
     }
     // NCR Hoover Dam battle: follow the level-floor turbine corridor out of
-    // Power Plant 04 -> 03 -> 02 -> 01, then follow the curved dam road to
-    // the same-worldspace Legate's Camp XTEL gate and up the camp road.
+    // Power Plant 04 -> 03 -> 02 -> 01, west dam -> Checkpoint -> east dam ->
+    // same-worldspace Legate's Camp XTEL gate -> camp road.
     if q.form_id == CONTROLLER {
         if step == 45 {
             if !w.scene.is_interior && w.world_edid == "WastelandNV" {
@@ -333,9 +351,18 @@ pub(super) fn goal(
             if cell == Some(POWER_PLANT_02) {
                 return Ok(approach(0x0014_4180));
             }
+            if cell == Some(CHECKPOINT_CELL) {
+                return Ok(approach(CHECKPOINT_INT_EAST));
+            }
             if !w.scene.is_interior && w.world_edid == "WastelandNV" {
+                if w.player.foot_pos.x < 74_800.0 {
+                    if let Some(wp) = dam_road_east(w.player.foot_pos, DAM_WEST_ROAD) {
+                        return Ok(Some(wp));
+                    }
+                    return Ok(approach(CHECKPOINT_EXT_WEST));
+                }
                 if w.player.foot_pos.x < 94_000.0 {
-                    if let Some(wp) = dam_road_east(w.player.foot_pos) {
+                    if let Some(wp) = dam_road_east(w.player.foot_pos, DAM_EAST_ROAD) {
                         return Ok(Some(wp));
                     }
                     return Ok(approach(LEGATE_CAMP_EXT_GATE));
@@ -373,7 +400,7 @@ pub(super) fn goal(
     }
     if step == 40 && !w.scene.is_interior && w.world_edid == "WastelandNV" {
         if w.player.foot_pos.x < 94_000.0 {
-            if let Some(wp) = dam_road_east(w.player.foot_pos) {
+            if let Some(wp) = dam_road_east(w.player.foot_pos, DAM_EAST_ROAD) {
                 return Ok(Some(wp));
             }
             return Ok(approach(LEGATE_CAMP_EXT_GATE));
@@ -473,6 +500,45 @@ pub(super) fn priority(
             });
         if starts_fight {
             return None;
+        }
+        // Peaceful Speech 100 resolutions for Lanius and General Oliver.
+        if session.speaker_ref_id == LEGATE_LANIUS
+            && matches!(
+                info,
+                0x0015_9430
+                    | 0x0015_9417
+                    | 0x0015_9415
+                    | 0x0015_943d
+                    | 0x0015_943e
+                    | 0x0015_943f
+                    | 0x0015_9693
+            )
+        {
+            return Some(29);
+        }
+        if session.speaker_base_id == GENERAL_OLIVER_BASE
+            && matches!(
+                info,
+                0x0015_96b8
+                    | 0x0015_96ba
+                    | 0x0015_96bb
+                    | 0x0015_993d
+                    | 0x0015_9951
+                    | 0x0015_96be
+                    | 0x0015_96bf
+                    | 0x0015_96c0
+                    | 0x0015_9946
+                    | 0x0015_9867
+                    | 0x0015_9937
+                    | 0x0015_9988
+                    | 0x0015_9987
+                    | 0x0015_998c
+                    | 0x0015_998d
+                    | 0x0014_c606
+                    | 0x0014_c604
+            )
+        {
+            return Some(29);
         }
     }
     if q.form_id == LEGION_BATTLE {
@@ -702,13 +768,25 @@ pub(super) fn check(esm: &crate::EsmIndex) {
         assert!(super::super::variable(esm, INDEPENDENT, key).is_ok());
     }
     assert!(super::super::variable(esm, CONTROLLER, "iBattleState").is_ok());
-    for &rid in DAM_ROAD.iter().chain(LEGATE_CAMP_ROAD) {
+    for &rid in DAM_WEST_ROAD
+        .iter()
+        .chain(DAM_EAST_ROAD)
+        .chain(LEGATE_CAMP_ROAD)
+    {
         assert!(
             esm.persistent_positions.contains_key(&rid),
             "Dam/Legate Camp road marker {rid:08X} missing from persistent_positions"
         );
     }
-    for rid in [LEGATE_CAMP_EXT_GATE, LEGATE_CAMP_GATE, LEGATE_END_TRIGGER] {
+    for rid in [
+        LEGATE_CAMP_EXT_GATE,
+        LEGATE_CAMP_GATE,
+        LEGATE_END_TRIGGER,
+        CHECKPOINT_EXT_WEST,
+        CHECKPOINT_INT_WEST,
+        CHECKPOINT_EXT_EAST,
+        CHECKPOINT_INT_EAST,
+    ] {
         assert!(
             esm.persistent_positions.contains_key(&rid),
             "Battle landmark {rid:08X} missing from persistent_positions"

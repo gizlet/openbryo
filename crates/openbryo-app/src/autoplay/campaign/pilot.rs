@@ -1165,7 +1165,11 @@ impl Pilot {
             || valley::train(&q.edid, recruiting, |i| active(v, id, i))
             || caesar::train(v, q)
             || republic::grant::train(&q.edid, |i| active(v, id, i))
-            || matches!(q.edid.as_str(), "VMQTops" | "VMS23" | "VMS29"))
+            || (q.edid == "VMQYesMan02" && active(v, id, 102))
+            || matches!(
+                q.edid.as_str(),
+                "VMQTops" | "VMS23" | "VMS29" | "VMQYesMan03" | "VMQHouse7" | "VMQ05"
+            ))
             && threat.is_none()
             && v.rpg.has_pending_level_up()
             && !w.director.player_controls.pipboy_disabled
