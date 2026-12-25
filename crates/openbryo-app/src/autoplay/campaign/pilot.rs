@@ -975,8 +975,8 @@ impl Pilot {
                 return Ok(Some(InputFrame::press(CONTROLLER_BUTTON_B)));
             }
         }
-        let conserving_vault_ammo = regulators::conserving_ammo(v, q);
-        if evacuating || conserving_vault_ammo {
+        let in_vault_regulators = regulators::in_vault(v, q);
+        if evacuating || in_vault_regulators {
             if let Some(pad) = self.combat.emergency_stimpak(v, dt, 0.75) {
                 return Ok(Some(pad));
             }
@@ -986,7 +986,7 @@ impl Pilot {
             i.count > 0 && openbryo_world::rpg::is_engine_stimpak(v.esm, i.form_id)
         });
         let urgent_aid = v.rpg.hp < v.rpg.max_hp * 0.65;
-        if ((travelling || evacuating || conserving_vault_ammo || q.edid == "VMQTops")
+        if ((travelling || evacuating || in_vault_regulators || q.edid == "VMQTops")
             || (urgent_aid && !has_stimpak))
             && v.rpg.hp < v.rpg.max_hp * 0.75
             && aid_cooldown_ready(self.last_meal, evacuating, v.rpg.hp, v.rpg.max_hp)
@@ -1005,7 +1005,7 @@ impl Pilot {
             .iter()
             .filter(|a| {
                 !evacuating
-                    && !conserving_vault_ammo
+                    && !regulators::ignore_threat(v, q, dist(a.pos, w.player.foot_pos))
                     && !approach_security
                     && !crossfire
                     && (a.hostile || self.office.assailant(v, a.form_id))
@@ -1080,7 +1080,12 @@ impl Pilot {
         let key = (id, obj.map_or(-1, |o| o.index), rid);
         if matches!(goal, Goal::Reach(pos) if dist(w.player.foot_pos, pos) < 25.0) {
             self.waiting += dt;
-            if self.waiting > 30.0 {
+            let wait_limit = if republic::grant::watching_arrival(v, q, rid) {
+                120.0
+            } else {
+                30.0
+            };
+            if self.waiting > wait_limit {
                 return Err(format!("Reached {} QOBJ={} marker {rid:08X} without an interaction or quest transition", q.edid,key.1));
             }
         } else {

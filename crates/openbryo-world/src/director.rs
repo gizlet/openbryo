@@ -2496,13 +2496,30 @@ impl ScriptDirector {
         let mut out = DirectorTickOutput::default();
         rpg.game_hour = hour.rem_euclid(24.0);
         rpg.advance_rng_epoch();
-        self.object_groups.retain(|&id, (_, elapsed)| {
+        self.object_groups.retain(|&id, (group, elapsed)| {
             if !scene.activators.iter().any(|a| a.form_id == id) {
                 self.fired_onload.remove(&id);
                 rpg.actor_anim_groups.remove(&id);
                 return false;
             }
-            if rpg.is_ref_enabled(esm, id) { *elapsed += dt; }
+            if rpg.is_ref_enabled(esm, id) {
+                *elapsed += dt;
+                // Finite (`CYCLE_CLAMP`) object animations finish once `elapsed`
+                // reaches the NIF clip's duration so `IsAnimPlaying` returns 0
+                // while `object_groups` keeps the mesh clamped at its final pose.
+                let finished = if let Some(motion) = scene
+                    .batches
+                    .iter()
+                    .find_map(|b| (b.material.visibility_ref == id).then_some(b.material.motion.as_deref()).flatten())
+                {
+                    motion.finite_duration(*group).is_some_and(|dur| *elapsed >= dur)
+                } else {
+                    *group != 0 && *elapsed >= 2.5
+                };
+                if finished {
+                    rpg.actor_anim_groups.remove(&id);
+                }
+            }
             true
         });
         self.loaded_script_triggers.retain(|id| {
@@ -4721,7 +4738,8 @@ impl ScriptDirector {
                 runtimes[idx].anim_group_timer = 2.5;
             } else if scene.activators.iter().find(|a| a.form_id == actor_ref)
                 .and_then(|a| esm.resolve_object_script(a.base_id))
-                .and_then(|sid| esm.scripts.get(&sid)).is_some_and(|sc| sc.has_model_groups())
+                .and_then(|sid| esm.scripts.get(&sid))
+                .is_some_and(|sc| sc.has_model_groups() || sc.calls_on_self(0, 0x1013))
             {
                 self.object_groups.insert(actor_ref, (group_id, 0.0));
             }
@@ -8776,6 +8794,131 @@ mod tests {
         assert!(
             session.choices.iter().any(|c| c.dial_id == REPLY_DIAL && c.info_form_id == Some(REPLY_INFO)),
             "requested topic's linked choices must be offered interactively"
+        );
+    }
+
+    #[test]
+    fn finite_object_play_group_clears_is_anim_playing_after_duration() {
+        use crate::scene::ActivatorInstance;
+        use crate::{AlphaMode, MaterialProps, MeshBatch};
+        use openbryo_formats::esm::{BaseObject, ScriptRecord};
+        use openbryo_formats::kf::KfClip;
+        use openbryo_formats::math::{Aabb, Transform};
+        use openbryo_formats::nif::motion::{MotionBinding, MotionNode, ObjectRig};
+        use std::sync::Arc;
+
+        const ACTI_REF: u32 = 0x12fccd;
+        const ACTI_BASE: u32 = 0x130c72;
+        const SCRIPT_ID: u32 = 0x130c73;
+
+        let (mut esm, mut scene) = empty_test_world();
+        esm.base_objects.insert(
+            ACTI_BASE,
+            BaseObject {
+                form_id: ACTI_BASE,
+                sig: *b"ACTI",
+                edid: "Vertibird".into(),
+                full_name: "Presidential Vertibird".into(),
+                desc: String::new(),
+                model: Some("meshes/vehicles/bf1anim01.nif".into()),
+                alt_textures: vec![],
+                open_sound_id: None,
+                close_sound_id: None,
+                script_id: Some(SCRIPT_ID),
+                furn_marker_flags: 0,
+            },
+        );
+        // Minimal GameMode block calling PlayGroup Right (group 6) on self.
+        let game = event_block(
+            BLOCK_GAME_MODE,
+            &[],
+            &statement(crate::script::FN_PLAY_GROUP, &[6, 0, 0, 0]),
+        );
+        esm.scripts.insert(
+            SCRIPT_ID,
+            ScriptRecord {
+                form_id: SCRIPT_ID,
+                edid: "VertibirdScript".into(),
+                script_type: 0,
+                ref_count: 0,
+                compiled_size: game.len() as u32,
+                var_count: 0,
+                bytecode: game,
+                vars: vec![],
+                refs: vec![],
+            },
+        );
+        scene.activators.push(ActivatorInstance {
+            form_id: ACTI_REF,
+            base_id: ACTI_BASE,
+            edid: "Vertibird".into(),
+            name: "Presidential Vertibird".into(),
+            pos: Vec3::ZERO,
+            aabb: Aabb::EMPTY,
+            is_radio: false,
+            radio_starts_on: false,
+        });
+        let rig = Arc::new(ObjectRig {
+            nodes: vec![MotionNode {
+                name: "root".into(),
+                parent: None,
+                bind: Transform::IDENTITY,
+            }],
+            clips: vec![KfClip {
+                name: "Right".into(),
+                duration: 0.2,
+                cycle_type: 2, // CYCLE_CLAMP
+                frequency: 1.0,
+                weight: 1.0,
+                accum_root: None,
+                text_keys: vec![],
+                tracks: HashMap::new(),
+            }],
+        });
+        let mut mat = MaterialProps::default();
+        mat.visibility_ref = ACTI_REF;
+        mat.motion = Some(Box::new(MotionBinding {
+            rig,
+            node: 0,
+            placement: Transform::IDENTITY,
+        }));
+        scene.batches.push(MeshBatch {
+            texture_path: None,
+            alpha_mode: AlphaMode::Opaque,
+            double_sided: false,
+            unlit: false,
+            material: mat,
+            vertices: vec![],
+            indices: vec![],
+            aabb: Aabb::EMPTY,
+            layer: 0,
+            max_draw_dist: 0.0,
+        });
+
+        let mut dir = ScriptDirector::new();
+        let mut ai = RadiantAiState::default();
+        let mut rpg = RpgState::default();
+        let mut rep = ScriptExecReport::default();
+        rpg.actor_anim_groups.insert(ACTI_REF, 6);
+        rep.play_anim_groups.push((ACTI_REF, 6));
+        dir.ingest_external_report(rep, &scene, &esm, &mut rpg, &mut ai, &mut [], Vec3::ZERO, 12.0);
+        assert_eq!(dir.object_groups.get(&ACTI_REF), Some(&(6, 0.0)));
+        assert_eq!(rpg.actor_anim_groups.get(&ACTI_REF), Some(&6));
+
+        // Still playing at 0.10s (< 0.20s)
+        dir.step(0.10, 12.0, Vec3::ZERO, &scene, &esm, &mut rpg, &mut ai, &mut []);
+        assert_eq!(rpg.actor_anim_groups.get(&ACTI_REF), Some(&6));
+
+        // Finished at 0.22s (>= 0.20s, before any new GameMode PlayGroup):
+        // IsAnimPlaying clears while object_groups stays clamped.
+        dir.step(0.12, 12.0, Vec3::ZERO, &scene, &esm, &mut rpg, &mut ai, &mut []);
+        assert!(
+            !rpg.actor_anim_groups.contains_key(&ACTI_REF),
+            "finite CYCLE_CLAMP clip must clear IsAnimPlaying once elapsed >= duration"
+        );
+        assert!(
+            dir.object_groups.get(&ACTI_REF).is_some_and(|&(g, t)| g == 6 && t >= 0.2),
+            "object_groups must retain clamped pose after clip completes"
         );
     }
 }

@@ -2904,7 +2904,13 @@ pub(crate) fn emit_refr(
     let initially_enabled = is_refr_initially_enabled(esm, refr);
     let base = esm.base_objects.get(&refr.base_id)?;
     let is_pickable = is_pickable_item_sig(&base.sig);
-    let script_visible = !initially_enabled && esm.scripted_disabled_refs.contains_key(&refr.form_id);
+    let xesp_scripted_acti = !initially_enabled
+        && refr.enable_parent_id.is_some()
+        && &base.sig == b"ACTI"
+        && base.script_id.is_some()
+        && !base.full_name.trim().is_empty();
+    let script_visible = !initially_enabled
+        && (esm.scripted_disabled_refs.contains_key(&refr.form_id) || xesp_scripted_acti);
     if !initially_enabled && !script_visible && !is_pickable && static_sink.is_none() {
         return None;
     }
@@ -2918,8 +2924,11 @@ pub(crate) fn emit_refr(
     let is_swing_door = &base.sig == b"DOOR" && refr.xtel.is_none() && initially_enabled;
     if is_swing_door {
         nif_cache.ensure_door_model(vfs, model_path);
-    } else if script_visible && base.script_id.and_then(|id| esm.scripts.get(&id))
-        .is_some_and(|sc| sc.has_model_groups())
+    } else if script_visible
+        && base
+            .script_id
+            .and_then(|id| esm.scripts.get(&id))
+            .is_some_and(|sc| sc.has_model_groups() || sc.calls_on_self(0, 0x1013))
     {
         nif_cache.ensure_model_motion(vfs, model_path);
     }

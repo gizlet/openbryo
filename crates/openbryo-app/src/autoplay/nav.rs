@@ -522,9 +522,23 @@ impl Nav {
                     };
                     self.bypass = self.approach.reverse(foot);
                     if self.bypass.is_empty() {
-                        self.bypass = detour::around(&s.collider, foot, dest);
+                        let ignore_actor = match goal {
+                            Goal::Actor(i) | Goal::Follow(i) => w.runtimes.get(i).map(|rt| rt.form_id),
+                            _ => enemy.map(|rt| rt.form_id),
+                        };
+                        let blockers: Vec<Vec3> = w
+                            .runtimes
+                            .iter()
+                            .filter(|rt| {
+                                rt.is_alive_active()
+                                    && Some(rt.form_id) != ignore_actor
+                                    && dist(foot, rt.pos) < 760.0
+                            })
+                            .map(|rt| rt.pos)
+                            .collect();
+                        self.bypass = detour::around(&s.collider, &blockers, foot, dest);
                         if self.bypass.is_empty() && indoor && dist(dest, target) > 48.0 {
-                            self.bypass = detour::around(&s.collider, foot, target);
+                            self.bypass = detour::around(&s.collider, &blockers, foot, target);
                         }
                     }
                     println!(

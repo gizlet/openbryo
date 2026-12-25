@@ -90,6 +90,12 @@ pub(in super::super) fn outbound(v: &View<'_>, q: &QuestRecord) -> bool {
         && active(v, PROTECTION, 10)
 }
 
+/// Watching Bear Force One fly in and land at the podium during `VMQ03a QOBJ 20`
+/// spans the full NIF landing sequence plus Colonel Moore's intro and bomber approach.
+pub(in super::super) fn watching_arrival(v: &View<'_>, q: &QuestRecord, rid: u32) -> bool {
+    rid == PODIUM && duty(v, q) && active(v, PROTECTION, 20)
+}
+
 fn task(v: &View<'_>) -> Option<i32> {
     // Reporting a lead takes precedence over the ongoing protection job.
     [60, 15, 10, 20]

@@ -13,7 +13,14 @@ const SPACING: f32 = 32.0;
 const RANGE: f32 = 640.0;
 type Grid = (i16, i16);
 
-fn probe(scene: &SpatialCollider, from: Vec3, x: f32, y: f32) -> Option<Vec3> {
+fn blocked_by_actor(point: Vec3, blockers: &[Vec3]) -> bool {
+    let clearance = PLAYER_RADIUS * 2.4;
+    blockers.iter().any(|&a| {
+        (point.z - a.z).abs() < PLAYER_STAND_HEIGHT && dist(point, a) < clearance
+    })
+}
+
+fn probe(scene: &SpatialCollider, blockers: &[Vec3], from: Vec3, x: f32, y: f32) -> Option<Vec3> {
     let mut p = from;
     for t in [0.5, 1.0] {
         let x = from.x + t * (x - from.x);
@@ -21,6 +28,9 @@ fn probe(scene: &SpatialCollider, from: Vec3, x: f32, y: f32) -> Option<Vec3> {
         let (z, _) =
             scene.ground_height_below(x, y, p.z + PLAYER_STEP_HEIGHT, PLAYER_STEP_HEIGHT * 2.2)?;
         p = Vec3::new(x, y, z);
+        if blocked_by_actor(p, blockers) {
+            return None;
+        }
         let projected = scene.resolve_capsule_horizontal(
             p,
             PLAYER_RADIUS,
@@ -145,8 +155,13 @@ pub(super) fn rejoin(foot: Vec3, path: &[Vec3], previous: Option<Vec3>) -> usize
     index
 }
 
-pub(super) fn around(scene: &SpatialCollider, start: Vec3, goal: Vec3) -> Vec<Vec3> {
-    search(start, goal, |from, x, y| probe(scene, from, x, y))
+pub(super) fn around(
+    scene: &SpatialCollider,
+    blockers: &[Vec3],
+    start: Vec3,
+    goal: Vec3,
+) -> Vec<Vec3> {
+    search(start, goal, |from, x, y| probe(scene, blockers, from, x, y))
 }
 
 /// Remember the last few seconds of an exterior approach. When emerging
@@ -287,5 +302,18 @@ mod tests {
         assert!(search(Vec3::ZERO, goal, |_, x, y| (x <= 0.0)
             .then_some(Vec3::new(x, y, 0.0)))
         .is_empty());
+    }
+
+    #[test]
+    fn actor_blockers_push_detour_around_standing_guards() {
+        let guard = [Vec3::new(64.0, 0.0, 0.0)];
+        let goal = Vec3::new(192.0, 0.0, 0.0);
+        let route = search(Vec3::ZERO, goal, |_, x, y| {
+            let p = Vec3::new(x, y, 0.0);
+            (!blocked_by_actor(p, &guard)).then_some(p)
+        });
+        assert!(!route.is_empty());
+        assert!(route.iter().all(|&p| !blocked_by_actor(p, &guard)));
+        assert!(dist(route[0], goal) < SPACING);
     }
 }

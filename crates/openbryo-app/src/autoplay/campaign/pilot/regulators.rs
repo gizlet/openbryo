@@ -19,12 +19,22 @@ pub(super) fn evacuating(v: &View<'_>, q: &QuestRecord) -> bool {
 }
 
 /// Preserve limited post-Tops firearm rounds for the three vault cooling
-/// regulators instead of spending them on optional roadside or turret fights.
-pub(super) fn conserving_ammo(v: &View<'_>, q: &QuestRecord) -> bool {
+/// regulators: ignore optional vault turrets/Securitrons on QOBJ 5, and on the
+/// southern approach (QOBJ 1) only engage hostiles closing within melee range.
+pub(super) fn ignore_threat(v: &View<'_>, q: &QuestRecord, threat_dist: f32) -> bool {
+    if q.form_id != LEGION {
+        return false;
+    }
+    if active(v, LEGION, 5) && v.world.is_some_and(|w| w.scene.cell_form_id == Some(VAULT)) {
+        return true;
+    }
+    active(v, LEGION, 1) && threat_dist > 220.0
+}
+
+pub(super) fn in_vault(v: &View<'_>, q: &QuestRecord) -> bool {
     q.form_id == LEGION
-        && (active(v, LEGION, 1)
-            || (active(v, LEGION, 5)
-                && v.world.is_some_and(|w| w.scene.cell_form_id == Some(VAULT))))
+        && active(v, LEGION, 5)
+        && v.world.is_some_and(|w| w.scene.cell_form_id == Some(VAULT))
 }
 
 #[derive(Default)]

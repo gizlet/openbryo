@@ -42,6 +42,26 @@ fn group_name(id: u16) -> Option<&'static str> {
 }
 
 impl MotionBinding {
+    /// Duration (in seconds) of a finite (`CYCLE_CLAMP`) animation group, or
+    /// `None` if the clip loops or is absent from this rig.
+    pub fn finite_duration(&self, group: u16) -> Option<f32> {
+        let name = group_name(group)?;
+        let clip = self
+            .rig
+            .clips
+            .iter()
+            .find(|c| c.name.eq_ignore_ascii_case(name))?;
+        if clip.cycle_type != 2 || clip.duration <= 1e-4 {
+            return None;
+        }
+        let freq = if clip.frequency > 0.01 {
+            clip.frequency
+        } else {
+            1.0
+        };
+        Some(clip.duration / freq)
+    }
+
     /// Sample the full parent chain, retaining bind channels that have no keys.
     /// Never substitute a different sequence when a requested group is missing.
     pub fn sample(&self, group: u16, elapsed: f32) -> Option<Transform> {
