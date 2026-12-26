@@ -76,6 +76,57 @@ fn stick(error: f32, speed: f32, dt: f32) -> f32 {
     }
 }
 
+/// When an actor stands directly between the player and an XTEL door's center,
+/// look for an unobstructed point on the door's frame (e.g. above the NPC's head
+/// or near either jamb) that still yields `LookHit::Door(door_idx)` through the
+/// real interaction ray. Returns the door center unchanged when unobstructed.
+fn door_aim_point(view: &View<'_>, w: &crate::ActiveWorld, door_idx: usize) -> Vec3 {
+    let p = &w.player;
+    let s = &w.scene;
+    let b = s.doors[door_idx].aabb;
+    let center = b.center();
+    let eye = p.eye_pos();
+    let probe = |pt: Vec3| -> LookHit {
+        let mut cam = camera_from_player(p, s, 70.0);
+        cam.yaw_deg = p.yaw_deg + relative_bearing_deg(p.yaw_deg, eye, pt);
+        cam.pitch_deg = (pt.z - eye.z)
+            .atan2(dist(eye, pt))
+            .to_degrees()
+            .clamp(-85.0, 85.0);
+        compute_look_hit_filtered(&cam, s, &w.runtimes, &view.rpg.picked_up_refs, |id| {
+            !view.rpg.destroyed_refs.contains(&id) && view.rpg.is_ref_enabled(view.esm, id)
+        })
+    };
+    if Goal::Door(door_idx).matches(probe(center)) {
+        return center;
+    }
+    let ix = ((b.max.x - b.min.x) * 0.25).clamp(2.0, 12.0);
+    let iy = ((b.max.y - b.min.y) * 0.25).clamp(2.0, 12.0);
+    let iz = ((b.max.z - b.min.z) * 0.15).clamp(2.0, 10.0);
+    let top = (b.max.z - iz).max(center.z);
+    let hi = (b.max.z - iz * 2.5).max(center.z);
+    let low = (b.min.z + iz * 2.0).min(center.z);
+    let candidates = [
+        Vec3::new(center.x, center.y, top),
+        Vec3::new(center.x, center.y, hi),
+        Vec3::new(b.min.x + ix, b.min.y + iy, top),
+        Vec3::new(b.max.x - ix, b.max.y - iy, top),
+        Vec3::new(b.min.x + ix, b.max.y - iy, top),
+        Vec3::new(b.max.x - ix, b.min.y + iy, top),
+        Vec3::new(b.min.x + ix, center.y, center.z),
+        Vec3::new(b.max.x - ix, center.y, center.z),
+        Vec3::new(center.x, b.min.y + iy, center.z),
+        Vec3::new(center.x, b.max.y - iy, center.z),
+        Vec3::new(center.x, center.y, low),
+    ];
+    for pt in candidates {
+        if Goal::Door(door_idx).matches(probe(pt)) {
+            return pt;
+        }
+    }
+    center
+}
+
 pub(super) fn aim(
     frame: &mut InputFrame,
     w: &crate::ActiveWorld,
@@ -258,7 +309,11 @@ impl Nav {
         let same_level = within_floor(foot, base, indoor);
         let mut close = distance <= reach && same_level;
         if close {
-            let (yaw, pitch) = aim(&mut pad, w, target, dt);
+            let aim_target = match goal {
+                Goal::Door(i) => door_aim_point(view, w, i),
+                _ => target,
+            };
+            let (yaw, pitch) = aim(&mut pad, w, aim_target, dt);
             match goal {
                 Goal::Reach(_) | Goal::Follow(_) => {
                     self.anchor = None;
