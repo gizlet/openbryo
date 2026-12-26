@@ -31,7 +31,8 @@ def read_door_index(data):
 
 def read_patrol_index(data):
     # Checksums also cover fields from OBIDX and are verified by the runtime.
-    check(len(data) >= 24 and data[:8] == b'OBPAT01\0', 'invalid patrol header')
+    check(len(data) >= 24 and data[:8] in (b'OBPAT01\0', b'OBPAT02\0'), 'invalid patrol header')
+    has_marker_links = data[:8] == b'OBPAT02\0'
     pos = 8
     end = len(data) - 4
 
@@ -60,6 +61,12 @@ def read_patrol_index(data):
         if length:
             take(length)
             take(count() * 4)
+    if has_marker_links:
+        records = take(count() * 8)
+        previous = 0
+        for owner, target in struct.iter_unpack('<II', records):
+            check(owner > previous and target > 0, 'invalid patrol marker link')
+            previous = owner
     check(pos == end, 'extra patrol bytes')
     return actions
 

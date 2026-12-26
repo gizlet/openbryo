@@ -67,6 +67,16 @@ class AcceptanceTests(unittest.TestCase):
                     good[:16] + b'\x02' + good[17:]]:
             with self.assertRaises(ValueError):
                 read_patrol_index(bad)
+        header_v2 = struct.pack('<8sIIBIIII', b'OBPAT02\0', 1, 42, 0, 1, 63, 64, 1)
+        links = struct.pack('<IIIII', 2, 70, 71, 80, 81)
+        good_v2 = header_v2 + script + links + crc
+        self.assertEqual(read_patrol_index(good_v2), 1)
+        for bad in (header_v2 + script + crc,
+                    header_v2 + script + struct.pack('<III', 1, 70, 0) + crc,
+                    header_v2 + script + struct.pack('<IIIII', 2, 80, 81, 70, 71) + crc,
+                    good_v2[:-1], good_v2 + b'?'):
+            with self.assertRaises(ValueError):
+                read_patrol_index(bad)
 
     def test_dialogue_tables_keep_signed_positions_and_check_flags(self):
         def make(magic, rows):
