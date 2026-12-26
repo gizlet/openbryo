@@ -643,7 +643,8 @@ impl Pilot {
             AppOverlay::PipBoy(pb)
                 if !plan.route.local()
                     && v.rpg.has_pending_level_up()
-                    && !is_evacuating(v, &v.esm.quests[&id]) =>
+                    && (!is_evacuating(v, &v.esm.quests[&id])
+                        || dam::crossing(v, &v.esm.quests[&id])) =>
             {
                 let button = if pb.tab == crate::PipBoyTab::Stats {
                     CONTROLLER_BUTTON_A
