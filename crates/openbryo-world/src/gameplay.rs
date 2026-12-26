@@ -506,6 +506,22 @@ impl VatsSession {
         (yaw, pitch)
     }
 
+    /// Maximum total V.A.T.S. attacks supported by the equipped ranged weapon's
+    /// remaining clip + reserve ammo, or `None` when melee, god mode, or
+    /// ammunition is unconstrained.
+    pub fn max_ammo_shots(&self, esm: &EsmIndex, rpg: &RpgState) -> Option<u32> {
+        if rpg.god_mode || self.is_melee {
+            return None;
+        }
+        let (_, clip, reserve, _) = rpg.equipped_weapon_ammo_status(esm)?;
+        let cost = self
+            .attack
+            .weapon
+            .and_then(|id| esm.weapons.get(&id))
+            .map_or(1, crate::combat::rounds_per_attack);
+        (cost > 0).then(|| clip.saturating_add(reserve) / cost)
+    }
+
     /// Queue a shot at the currently highlighted body part if AP and queue capacity permit.
     pub fn queue_selected(
         &mut self,
@@ -535,12 +551,8 @@ impl VatsSession {
             return Err("Not enough AP");
         }
         if let Some(e) = esm.filter(|_| !rpg.god_mode && !self.is_melee) {
-            if let Some((_, clip, reserve, _)) = rpg.equipped_weapon_ammo_status(e) {
-                let cost = self.attack.weapon.and_then(|id| e.weapons.get(&id))
-                    .map_or(1, crate::combat::rounds_per_attack);
-                if cost > 0 && clip.saturating_add(reserve) / cost <= self.queued.len() as u32 {
-                    return Err("Not enough ammunition");
-                }
+            if self.max_ammo_shots(e, rpg).is_some_and(|cap| cap <= self.queued.len() as u32) {
+                return Err("Not enough ammunition");
             }
         }
         let stats = self.part_stats_with_esm(esm, cam_pos, scene, runtimes, rpg);

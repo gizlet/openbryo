@@ -763,12 +763,14 @@ impl Pilot {
                         .get(index)
                         .is_some_and(|rt| rt.form_id == rid && rt.hostile && rt.is_alive_active())
                 });
+                let ammo_shots = session.max_ammo_shots(v.esm, v.rpg).unwrap_or(u32::MAX);
                 let button = if let Some(target) = selected {
                     if target != session.selected_target {
                         CONTROLLER_BUTTON_DPAD_RIGHT
                     } else if !session.queued.is_empty()
                         && (session.remaining_ap(v.rpg) < session.ap_cost_per_shot
                             || session.queued.len() >= 3
+                            || session.queued.len() as u32 >= ammo_shots
                             || session.projected_damage_on_target(session.current_actor_idx())
                                 >= w.runtimes[session.current_actor_idx()].hp)
                     {
@@ -788,6 +790,7 @@ impl Pilot {
                             .unwrap();
                         if stat.hit_chance == 0
                             || session.remaining_ap(v.rpg) < session.ap_cost_per_shot
+                            || session.queued.len() as u32 >= ammo_shots
                         {
                             CONTROLLER_BUTTON_B
                         } else {
