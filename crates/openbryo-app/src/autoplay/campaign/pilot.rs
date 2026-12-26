@@ -459,6 +459,7 @@ impl Pilot {
                         return Ok(Some(row(s.selected, i, CONTROLLER_BUTTON_A)));
                     }
                     self.caesar.finish_usanagi();
+                    self.restock.finish_speaker(caesar::USANAGI);
                 } else {
                     self.restock.finish_speaker(s.speaker_ref_id);
                 }

@@ -14,7 +14,13 @@ const BARRACKS02_EXT_DOOR: u32 = 0x0010_4a3d;
 const BARRACKS02_INT_EXIT: u32 = 0x0010_4a30;
 // Unowned, unlocked Gun Cabinets (Combat Armor + Missiles + Frag Grenades) and
 // Drug/First Aid Kits inside NellisBarracks02.
-const BARRACKS02_CONTAINERS: &[u32] = &[0x0010_57a2, 0x0010_57b4, 0x0010_8461, 0x0010_21c5];
+const BARRACKS02_CONTAINERS: &[u32] = &[
+    0x0010_57a2,
+    0x0010_57b4,
+    0x0010_7382,
+    0x0010_8461,
+    0x0010_21c5,
+];
 
 pub(super) const ADA_STRAUS: u32 = 0x000c_e94e;
 pub(super) const ADA_STRAUS_BASE: u32 = 0x000c_e88c;
@@ -22,18 +28,19 @@ pub(super) const DOC_MITCHELL: u32 = 0x0010_4c0f;
 pub(super) const DOC_MITCHELL_BASE: u32 = 0x0010_4c0c;
 const DOC_HOUSE: u32 = 0x0010_3df9;
 const DOC_HOUSE_EXIT: u32 = 0x0010_3e61;
-const DOC_HOUSE_KITS: &[u32] = &[0x0010_62c5, 0x0010_62c6];
+const DOC_HOUSE_KITS: &[u32] = &[0x0010_62c5, 0x0010_62c6, 0x0010_62a9];
 
 pub(super) const MED_X: u32 = 0x0005_0f8f;
 pub(super) const BUFFOUT: u32 = 0x0001_5163;
 
-const TARGET_STIMPAKS: u32 = 28;
+const TARGET_STIMPAKS: u32 = 34;
 
 #[derive(Default)]
 pub(super) struct Restock {
     visited_barracks: bool,
     visited_ada: bool,
     visited_mitchell: bool,
+    visited_usanagi: bool,
     done: bool,
 }
 
@@ -73,11 +80,14 @@ impl Restock {
     pub(super) fn bartering(&self, speaker_ref_id: u32) -> bool {
         !self.done
             && ((speaker_ref_id == ADA_STRAUS && !self.visited_ada)
-                || (speaker_ref_id == DOC_MITCHELL && !self.visited_mitchell))
+                || (speaker_ref_id == DOC_MITCHELL && !self.visited_mitchell)
+                || (speaker_ref_id == super::caesar::USANAGI && !self.visited_usanagi))
     }
 
     pub(super) fn is_doctor_base(&self, base_id: u32) -> bool {
-        !self.done && matches!(base_id, ADA_STRAUS_BASE | DOC_MITCHELL_BASE)
+        !self.done
+            && (matches!(base_id, ADA_STRAUS_BASE | DOC_MITCHELL_BASE)
+                || (base_id == super::caesar::USANAGI_BASE && !self.visited_usanagi))
     }
 
     pub(super) fn finish_speaker(&mut self, speaker_ref_id: u32) {
@@ -85,6 +95,8 @@ impl Restock {
             self.visited_ada = true;
         } else if speaker_ref_id == DOC_MITCHELL {
             self.visited_mitchell = true;
+        } else if speaker_ref_id == super::caesar::USANAGI {
+            self.visited_usanagi = true;
         }
     }
 
@@ -93,7 +105,16 @@ impl Restock {
             self.visited_ada = true;
         } else if base_id == DOC_MITCHELL_BASE {
             self.visited_mitchell = true;
+        } else if base_id == super::caesar::USANAGI_BASE {
+            self.visited_usanagi = true;
         }
+    }
+
+    fn can_visit_usanagi(&self, v: &View<'_>) -> bool {
+        !self.visited_usanagi
+            && v.rpg
+                .discovered_map_markers
+                .contains(&super::caesar::CLINIC_MARKER)
     }
 
     pub(super) fn is_active(&self, v: &View<'_>, q: &QuestRecord, idx: i32) -> bool {
@@ -101,12 +122,16 @@ impl Restock {
             return false;
         }
         v.world.is_some_and(|w| {
-            matches!(w.scene.cell_form_id, Some(BARRACKS02_CELL | DOC_HOUSE))
-                || (!w.scene.is_interior
-                    && w.world_edid == "WastelandNV"
-                    && (!self.visited_barracks
-                        || (stimpak_count(v) < TARGET_STIMPAKS
-                            && (!self.visited_ada || !self.visited_mitchell))))
+            matches!(
+                w.scene.cell_form_id,
+                Some(BARRACKS02_CELL | DOC_HOUSE) | Some(super::caesar::CLINIC_CELL)
+            ) || (!w.scene.is_interior
+                && w.world_edid == "WastelandNV"
+                && (!self.visited_barracks
+                    || (stimpak_count(v) < TARGET_STIMPAKS
+                        && (!self.visited_ada
+                            || !self.visited_mitchell
+                            || self.can_visit_usanagi(v)))))
         })
     }
 
@@ -135,6 +160,8 @@ impl Restock {
             (NOVAC_MARKER, 4_500.0)
         } else if !self.visited_mitchell && stimpak_count(v) < TARGET_STIMPAKS {
             (GOODSPRINGS_MARKER, 4_500.0)
+        } else if self.can_visit_usanagi(v) && stimpak_count(v) < TARGET_STIMPAKS {
+            (super::caesar::CLINIC_MARKER, 2_500.0)
         } else {
             return None;
         };
@@ -157,7 +184,8 @@ impl Restock {
         let Some(w) = v.world else { return Ok(None) };
         let in_barracks = w.scene.cell_form_id == Some(BARRACKS02_CELL);
         let in_doc_house = w.scene.cell_form_id == Some(DOC_HOUSE);
-        if w.scene.is_interior && !in_barracks && !in_doc_house {
+        let in_clinic = w.scene.cell_form_id == Some(super::caesar::CLINIC_CELL);
+        if w.scene.is_interior && !in_barracks && !in_doc_house && !in_clinic {
             return Ok(None);
         }
         if !w.scene.is_interior && w.world_edid != "WastelandNV" {
@@ -177,7 +205,7 @@ impl Restock {
                 return Ok(Some((BARRACKS02_INT_EXIT, g)));
             }
         }
-        if !self.visited_barracks && !in_doc_house {
+        if !self.visited_barracks && !in_doc_house && !in_clinic {
             if let Some((g, _)) = target(v, BARRACKS02_EXT_DOOR, false, false) {
                 return Ok(Some((BARRACKS02_EXT_DOOR, g)));
             }
@@ -186,15 +214,15 @@ impl Restock {
 
         // Step 1: Trade surplus ordnance/armor for Super Stimpaks & chems with Ada Straus.
         let stims = stimpak_count(v);
-        if !self.visited_ada && !in_doc_house && stims < TARGET_STIMPAKS {
+        if !self.visited_ada && !in_doc_house && !in_clinic && stims < TARGET_STIMPAKS {
             if let Some((g, _)) = target(v, ADA_STRAUS, false, false) {
                 return Ok(Some((ADA_STRAUS, g)));
             }
             self.visited_ada = true;
         }
 
-        // Step 2: Loot Doc Mitchell's First Aid Kits and trade for his Stimpaks.
-        if !self.visited_mitchell && stims < TARGET_STIMPAKS {
+        // Step 2: Loot Doc Mitchell's First Aid Kits & Sunset Sarsaparilla Crate and trade.
+        if !self.visited_mitchell && !in_clinic && stims < TARGET_STIMPAKS {
             if in_doc_house {
                 if let Some(kit) = next_unlooted(v, DOC_HOUSE_KITS) {
                     if let Some((g, _)) = target(v, kit, false, false) {
@@ -210,6 +238,26 @@ impl Restock {
         if in_doc_house {
             if let Some((g, _)) = target(v, DOC_HOUSE_EXIT, false, false) {
                 return Ok(Some((DOC_HOUSE_EXIT, g)));
+            }
+        }
+
+        // Step 3: If still below target Stimpaks and the New Vegas Medical Clinic
+        // was already discovered earlier in the run, trade remaining surplus with Usanagi.
+        if self.can_visit_usanagi(v) && stims < TARGET_STIMPAKS {
+            if in_clinic {
+                if let Some((g, _)) = target(v, super::caesar::USANAGI, false, false) {
+                    return Ok(Some((super::caesar::USANAGI, g)));
+                }
+                self.visited_usanagi = true;
+            } else if let Some((g, _)) = target(v, super::caesar::CLINIC_EXT_DOOR, false, false) {
+                return Ok(Some((super::caesar::CLINIC_EXT_DOOR, g)));
+            } else {
+                self.visited_usanagi = true;
+            }
+        }
+        if in_clinic {
+            if let Some((g, _)) = target(v, super::caesar::CLINIC_INT_EXIT, false, false) {
+                return Ok(Some((super::caesar::CLINIC_INT_EXIT, g)));
             }
         }
 
