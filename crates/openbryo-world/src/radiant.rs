@@ -282,20 +282,26 @@ pub(crate) fn specific_topic(esm: &EsmIndex, topic: Option<u32>) -> Option<u32> 
 }
 
 /// A zero-radius listener location can name a scripted `OnTrigger` volume
-/// (e.g. Hidden Valley escort) or a pure spatial `XPRM` dialogue zone
-/// (`script_id == 0`, e.g. `VHDLegionLegateFinalTalkTrigger` in Power Plant 04).
-/// Unrelated location markers, one-shot entry triggers and older packages
-/// without PLD2 keep their usual approach rules.
+/// (e.g. Hidden Valley escort) or, when `PTDT` specifies distance 0, a pure
+/// spatial `XPRM` dialogue zone (`script_id == 0`, e.g.
+/// `VHDLegionLegateFinalTalkTrigger` in Power Plant 04).
+/// Unrelated location markers, one-shot entry triggers, scriptless zones with
+/// explicit `PTDT` approach distances, and older packages without PLD2 keep
+/// their usual approach rules.
 pub(crate) fn player_dialogue_area(
     pack: &PackageRecord, scene: &Scene, esm: &EsmIndex, rpg: &RpgState, player: Vec3,
 ) -> Option<bool> {
-    if !pack.target.is_some_and(|t| t.target_type == 0 && t.target_id == PLAYER_REF_ID) {
-        return None;
-    }
+    let target = pack
+        .target
+        .filter(|t| t.target_type == 0 && t.target_id == PLAYER_REF_ID)?;
     let area = esm.dialogue_target_locations.get(&pack.form_id)?;
     if area.loc_type != 0 || area.loc_id == 0 || area.radius != 0 { return None; }
     let trigger = scene.triggers.iter().find(|tv| tv.form_id == area.loc_id)?;
-    if trigger.script_id != 0 {
+    if trigger.script_id == 0 {
+        if target.count_or_dist != 0 {
+            return None;
+        }
+    } else {
         let program = esm.scripts.get(&trigger.script_id)?;
         if !crate::script::has_event_block(&program.bytecode, crate::script::BLOCK_ON_TRIGGER) {
             return None;

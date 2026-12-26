@@ -4052,7 +4052,7 @@ impl ScriptDirector {
         }
 
         for tv in &scene.triggers {
-            if !rpg.is_ref_enabled(esm, tv.form_id) {
+            if tv.script_id == 0 || !rpg.is_ref_enabled(esm, tv.form_id) {
                 continue;
             }
             // Apply the trigger's authored device state before its first
@@ -9489,6 +9489,14 @@ mod tests {
             dialogue_range_for_package(&pack, 0, speaker, player_out, &scene, &esm, &rpg),
             220.0,
             "player outside PLD2 volume keeps default 220u range"
+        );
+        // Scriptless PLD2 zones with an explicit non-zero PTDT distance (e.g. HVRanger)
+        // must keep ordinary ForceGreet approach rules rather than gating on the box.
+        let mut sized_pack = pack;
+        sized_pack.target.as_mut().unwrap().count_or_dist = 500;
+        assert_eq!(
+            player_dialogue_area(&sized_pack, &scene, &esm, &rpg, player_out),
+            None
         );
     }
 }

@@ -612,10 +612,7 @@ pub fn validate_fast_travel_from_world(
     };
     let land_pos = marker.fast_travel_pos();
     let land_rot_z = marker.fast_travel_rot_z();
-    let grid = (
-        (land_pos[0] / CELL_SIZE).floor() as i32,
-        (land_pos[1] / CELL_SIZE).floor() as i32,
-    );
+    let grid = marker.fast_travel_grid();
     let mut from_xy = [player_pos.x, player_pos.y];
     let mut to_xy = [land_pos[0], land_pos[1]];
     if let (Some(cw), Some(dw)) = (cur_world, esm.find_world(&world_edid)) {

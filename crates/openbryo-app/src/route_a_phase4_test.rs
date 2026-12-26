@@ -132,12 +132,20 @@ pub fn run_test_route_a_phase4(
             false,
         )
         .map_err(|e| format!("Fast Travel to '{}' failed: {e:?}", mk.full_name))?;
-        if dest.grid != mk.grid() {
+        if dest.grid != mk.fast_travel_grid() {
             return Err(format!(
                 "Fast Travel grid mismatch for '{}': {:?} != {:?}",
                 mk.full_name,
                 dest.grid,
-                mk.grid()
+                mk.fast_travel_grid()
+            ));
+        }
+        if dest.pos != Vec3::from_array(mk.fast_travel_pos()) {
+            return Err(format!(
+                "Fast Travel landing pos mismatch for '{}': {:?} != {:?}",
+                mk.full_name,
+                dest.pos,
+                mk.fast_travel_pos()
             ));
         }
     }

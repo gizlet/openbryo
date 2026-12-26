@@ -5973,6 +5973,16 @@ impl MapMarkerRecord {
             (self.pos[1] / 4096.0).floor() as i32,
         )
     }
+
+    /// Exterior grid cell of the fast-travel landing point (`XLKR` heading marker when authored).
+    #[inline]
+    pub fn fast_travel_grid(&self) -> (i32, i32) {
+        let p = self.fast_travel_pos();
+        (
+            (p[0] / 4096.0).floor() as i32,
+            (p[1] / 4096.0).floor() as i32,
+        )
+    }
 }
 
 /// Persistent `XTEL` teleport door record indexed once during `EsmIndex::open` for generic
