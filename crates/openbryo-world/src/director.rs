@@ -9182,4 +9182,106 @@ mod tests {
         assert_eq!(spoken, vec![71, 73]);
         assert!(exited, "silent middle SayTo (72) must fire SayToDone and reach conclusion");
     }
+
+    #[test]
+    fn swapping_disguise_armor_runs_on_unequip_and_clears_faction_membership() {
+        use crate::script::{FN_ADD_TO_FACTION, FN_REMOVE_FROM_FACTION};
+        use openbryo_formats::esm::ArmorRecord;
+
+        let (mut esm, scene) = empty_test_world();
+        let disguise_id = 0x000E_E692;
+        let plain_id = 0x0002_0420;
+        let enemy_fac = 0x0013_E401;
+        let script_id = 0x0013_E402;
+        let make_armor = |form_id: u32, edid: &str, script_id: Option<u32>| ArmorRecord {
+            form_id,
+            edid: edid.into(),
+            full_name: edid.into(),
+            biped_flags: 0x04,
+            male_model: None,
+            female_model: None,
+            world_model: None,
+            male_alt_textures: Vec::new(),
+            female_alt_textures: Vec::new(),
+            value: 50,
+            health: 100,
+            weight: 10.0,
+            ar: 10,
+            dt: 10.0,
+            enchantment_id: None,
+            repair_list_id: None,
+            script_id,
+            biped_model_list_id: None,
+        };
+        esm.armors.insert(disguise_id, make_armor(disguise_id, "NCRTrooperArmor", Some(script_id)));
+        esm.armors.insert(plain_id, make_armor(plain_id, "CombatArmor", None));
+        esm.base_objects.insert(
+            disguise_id,
+            openbryo_formats::esm::BaseObject {
+                form_id: disguise_id,
+                sig: *b"ARMO",
+                edid: "NCRTrooperArmor".into(),
+                full_name: "NCR Trooper Armor".into(),
+                desc: String::new(),
+                model: None,
+                alt_textures: Vec::new(),
+                open_sound_id: None,
+                close_sound_id: None,
+                script_id: Some(script_id),
+                furn_marker_flags: 0,
+            },
+        );
+
+        let ref_call = |target_slot: u8, op: u16, payload: &[u8]| {
+            let mut out = vec![0x1c, 0x00, target_slot, 0x00];
+            out.extend_from_slice(&statement(op, payload));
+            out
+        };
+        let add_fac = ref_call(1, FN_ADD_TO_FACTION, &[2, 0, b'r', 2, 0, b'n', 0, 0, 0, 0]);
+        let rem_fac = ref_call(1, FN_REMOVE_FROM_FACTION, &[1, 0, b'r', 2, 0]);
+        let bytecode = [
+            event_block(BLOCK_ON_EQUIP, &[], &add_fac),
+            event_block(BLOCK_ON_UNEQUIP, &[], &rem_fac),
+        ]
+        .concat();
+        esm.scripts.insert(
+            script_id,
+            ScriptRecord {
+                form_id: script_id,
+                edid: "DisguiseArmorScript".into(),
+                script_type: 0,
+                ref_count: 2,
+                compiled_size: bytecode.len() as u32,
+                var_count: 0,
+                bytecode,
+                vars: vec![],
+                refs: vec![PLAYER_REF_ID, enemy_fac],
+            },
+        );
+
+        let mut rpg = RpgState::default();
+        rpg.add_item(&esm, disguise_id, 1);
+        rpg.add_item(&esm, plain_id, 1);
+        let mut ai = RadiantAiState::new(&scene, &esm);
+        let mut dir = ScriptDirector::new();
+
+        let _ = rpg.equip_or_use(&esm, disguise_id);
+        let _ = dir.on_item_equip(disguise_id, PLAYER_REF_ID, &scene, &esm, &mut rpg, &mut ai, &mut [], Vec3::ZERO, 12.0);
+        assert!(
+            rpg.faction_runtime.player_factions(PLAYER_REF_ID).iter().any(|&(f, _)| f == enemy_fac),
+            "equipping disguise armor must add disguise enemy faction"
+        );
+
+        let prev_armor = rpg.equipped_armor;
+        let _ = rpg.equip_or_use(&esm, plain_id);
+        assert_eq!(rpg.equipped_armor, Some(plain_id));
+        if let Some(old) = prev_armor.filter(|&id| id != plain_id) {
+            let _ = dir.on_item_unequip(old, PLAYER_REF_ID, &scene, &esm, &mut rpg, &mut ai, &mut [], Vec3::ZERO, 12.0);
+        }
+        let _ = dir.on_item_equip(plain_id, PLAYER_REF_ID, &scene, &esm, &mut rpg, &mut ai, &mut [], Vec3::ZERO, 12.0);
+        assert!(
+            !rpg.faction_runtime.player_factions(PLAYER_REF_ID).iter().any(|&(f, _)| f == enemy_fac),
+            "swapping off disguise armor must run OnUnequip and clear disguise enemy faction"
+        );
+    }
 }

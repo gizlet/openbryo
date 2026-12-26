@@ -10947,8 +10947,23 @@ fn main() {
                                 }
                                 if nav_accept {
                                     let fid = ids[pb.item_selected];
+                                    let prev_weapon = rpg.equipped_weapon;
+                                    let prev_armor = rpg.equipped_armor;
                                     match rpg.equip_or_use(&esm, fid) {
                                         UseItemOutcome::EquippedWeapon(name) => {
+                                            if let Some(old_fid) = prev_weapon.filter(|&id| id != fid) {
+                                                let _ = director.on_item_unequip(
+                                                    old_fid,
+                                                    PLAYER_REF_ID,
+                                                    scene,
+                                                    &esm,
+                                                    &mut rpg,
+                                                    radiant,
+                                                    runtimes,
+                                                    player.foot_pos,
+                                                    hour,
+                                                );
+                                            }
                                             let _ = director.on_item_equip(
                                                 fid,
                                                 PLAYER_REF_ID,
@@ -11016,6 +11031,19 @@ fn main() {
                                             toast_msg = Some((msg, now + 2.0));
                                         }
                                         UseItemOutcome::EquippedArmor(name) => {
+                                            if let Some(old_fid) = prev_armor.filter(|&id| id != fid) {
+                                                let _ = director.on_item_unequip(
+                                                    old_fid,
+                                                    PLAYER_REF_ID,
+                                                    scene,
+                                                    &esm,
+                                                    &mut rpg,
+                                                    radiant,
+                                                    runtimes,
+                                                    player.foot_pos,
+                                                    hour,
+                                                );
+                                            }
                                             let _ = director.on_item_equip(
                                                 fid,
                                                 PLAYER_REF_ID,

@@ -1109,9 +1109,15 @@ impl Pilot {
                     (eff_dt > 0.0).then_some((item.form_id, eff_dt))
                 })
                 .max_by(|a, b| a.1.total_cmp(&b.1));
+            let wearing_disguise = v
+                .rpg
+                .equipped_armor
+                .is_some_and(|cur| openbryo_world::stage2::resolve_armor_disguise(v.esm, cur).is_some());
             if let Some((armor_id, eff_dt)) = best_armor {
                 if v.rpg.equipped_armor != Some(armor_id)
-                    && (v.rpg.equipped_armor.is_none() || eff_dt > current_dt + 2.0)
+                    && (v.rpg.equipped_armor.is_none()
+                        || wearing_disguise
+                        || eff_dt > current_dt + 2.0)
                 {
                     self.equip_item = Some(armor_id);
                     return Ok(Some(InputFrame::press(CONTROLLER_BUTTON_B)));
