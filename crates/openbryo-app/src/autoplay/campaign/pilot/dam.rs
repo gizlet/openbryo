@@ -843,11 +843,14 @@ pub(super) fn check(esm: &crate::EsmIndex) {
             "Dam/Legate Camp road marker {rid:08X} missing from persistent_positions"
         );
     }
+    assert!(
+        esm.interior_cells.iter().any(|c| c.form_id == LEGATE_CAMP_TENT),
+        "LegateCampTent interior {LEGATE_CAMP_TENT:08X} missing"
+    );
     for rid in [
         LEGATE_CAMP_EXT_GATE,
         LEGATE_CAMP_GATE,
         LEGATE_END_TRIGGER,
-        LEGATE_TENT_TRIGGER,
         OLIVER_INT_DOOR,
         OLIVER_REF,
         CHECKPOINT_EXT_WEST,
