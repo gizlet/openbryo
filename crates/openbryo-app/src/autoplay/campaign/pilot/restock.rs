@@ -28,7 +28,7 @@ pub(super) const DOC_MITCHELL: u32 = 0x0010_4c0f;
 pub(super) const DOC_MITCHELL_BASE: u32 = 0x0010_4c0c;
 const DOC_HOUSE: u32 = 0x0010_3df9;
 const DOC_HOUSE_EXIT: u32 = 0x0010_3e61;
-const DOC_HOUSE_KITS: &[u32] = &[0x0010_62c5, 0x0010_62c6, 0x0010_62a9];
+const DOC_HOUSE_KITS: &[u32] = &[0x0010_62c5, 0x0010_62c6];
 
 pub(super) const MED_X: u32 = 0x0005_0f8f;
 pub(super) const BUFFOUT: u32 = 0x0001_5163;
