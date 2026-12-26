@@ -1796,11 +1796,15 @@ pub fn parse_nif_with_skeleton(
     }
 
     // Extract optional weapon sighting, projectile & shell-casing helper node translations in NIF root space.
+    // Iterate in authored block-index order so multi-barrel NIFs (e.g. multiplasrifle.nif) are deterministic.
+    let mut ordered_nodes: Vec<(usize, &(String, Transform))> =
+        nif_node_info.iter().map(|(&idx, info)| (idx, info)).collect();
+    ordered_nodes.sort_unstable_by_key(|(idx, _)| *idx);
     let mut sighting_node: Option<Vec3> = None;
     let mut sighting_fallback: Option<Vec3> = None;
     let mut projectile_node: Option<Vec3> = None;
     let mut shell_casing_node: Option<Vec3> = None;
-    for (name, xf) in nif_node_info.values() {
+    for (_, (name, xf)) in ordered_nodes {
         if sighting_node.is_none() && name.eq_ignore_ascii_case("##sightingnode") {
             sighting_node = Some(xf.translation);
         } else if sighting_fallback.is_none() && name.eq_ignore_ascii_case("sightingnode") {

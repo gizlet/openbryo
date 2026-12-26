@@ -1598,7 +1598,9 @@ pub fn run_pack(cfg: &PackConfig) -> Result<PackReport> {
     }
     let mut packed_meshes: Vec<PackedMesh> = Vec::new();
     let mut seen_mesh_paths: HashSet<String> = HashSet::new();
-    for wid in &needed_weapon_ids {
+    let mut sorted_weapon_ids: Vec<u32> = needed_weapon_ids.iter().copied().collect();
+    sorted_weapon_ids.sort_unstable();
+    for wid in &sorted_weapon_ids {
         let Some(weap) = esm.weapons.get(wid) else {
             continue;
         };
@@ -1617,15 +1619,14 @@ pub fn run_pack(cfg: &PackConfig) -> Result<PackReport> {
                 add_sound_path(&vfs, &soun.filename, max_sfx_variants, &mut needed_sfx);
             }
         }
-        let Some(model_path) = weap.model.as_deref() else {
-            continue;
-        };
-        let norm = normalize_vfs_path(model_path);
-        if !seen_mesh_paths.insert(norm.clone()) {
-            continue;
-        }
-        if let Some(pm) = bake_viewmodel_mesh(&vfs, &norm, cfg.pbr_maps, &mut needed_textures) {
-            packed_meshes.push(pm);
+        if let Some(model_path) = weap.model.as_deref() {
+            let norm = normalize_vfs_path(model_path);
+            if seen_mesh_paths.insert(norm.clone()) {
+                if let Some(pm) = bake_viewmodel_mesh(&vfs, &norm, cfg.pbr_maps, &mut needed_textures)
+                {
+                    packed_meshes.push(pm);
+                }
+            }
         }
         // Pack optional `WEAP::WNAM` 1st-person static viewmodel mesh when present.
         if let Some(stat_id) = weap.first_person_model_id {
