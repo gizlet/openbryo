@@ -35,6 +35,11 @@ const POWER_PLANT_01: u32 = 0x0012_06d8;
 const POWER_PLANT_04: u32 = 0x0014_4125;
 const POWER_PLANT_03: u32 = 0x0013_ec23;
 const POWER_PLANT_02: u32 = 0x0014_4126;
+const OLIVER_AREA: u32 = 0x0013_3172;
+const OLIVER_REF: u32 = 0x0013_4db4;
+const OLIVER_INT_DOOR: u32 = 0x0013_334a;
+const LEGATE_CAMP_TENT: u32 = 0x0014_7554;
+const LEGATE_TENT_TRIGGER: u32 = 0x0014_da63;
 const LEGATE_LANIUS: u32 = 0x0013_7a9d;
 const GENERAL_OLIVER_BASE: u32 = 0x0013_00a9;
 const GENERAL_OLIVER_CAMP: u32 = 0x0014_83f1;
@@ -55,12 +60,24 @@ const DAM_EAST_ROAD: &[u32] = &[
 ];
 // Authored persistent ESM markers along the canyon road from Legate's Camp
 // entrance gate through the main gate and central plaza up to Lanius's ridge.
-const LEGATE_CAMP_ROAD: &[u32] = &[
+pub(super) const LEGATE_CAMP_ROAD: &[u32] = &[
     0x0015_a0bc, // VHDSecuritronHouseREF                    (102569, 18669, 5344)
     0x0014_83f2, // vHDLegateCampOliverMarker                (103968, 18720, 5358)
     0x0014_80b9, // VHDLegionLegateCampPreBattleEnableMarker (106144, 19152, 5248)
     0x0016_9561, // VLegateWaitPlayerMarker                  (108663, 20071, 5955)
 ];
+
+pub(super) fn legate_camp_east_waypoint(v: &View<'_>, foot: super::Vec3) -> Option<(u32, Goal)> {
+    for &rid in LEGATE_CAMP_ROAD {
+        if let Some(&raw) = v.esm.persistent_positions.get(&rid) {
+            let pos = super::Vec3::from_array(raw);
+            if foot.x < pos.x - 160.0 && super::dist(foot, pos) > 320.0 {
+                return Some((rid, Goal::Reach(pos)));
+            }
+        }
+    }
+    None
+}
 
 // (objective, physical reference, base, MESG). All use original ITXT 1.
 const COMMANDS: [(i32, u32, u32, u32); 3] = [
@@ -218,12 +235,27 @@ pub(super) fn goal(
     q: &QuestRecord,
     step: i32,
 ) -> Result<Option<(u32, Goal)>, String> {
-    if !active(v, q.form_id, step) {
-        return Ok(None);
-    }
     let Some(w) = v.world else { return Ok(None) };
     let approach = |id| target(v, id, false, false).map(|(g, _)| (id, g));
     let cell = w.scene.cell_form_id;
+    // After Lanius's greeting completes VMQ02 (stage 100), VHDLegionBattle is
+    // still at stage 0 until the 1.5s OnTrigger fade inside LegateCampTent runs
+    // `SetStage VHDLegionBattle 10` and teleports the player outside.
+    if q.form_id == LEGION_BATTLE && cell == Some(LEGATE_CAMP_TENT) {
+        if v.rpg.said_infos.contains(&0x0014_658e) {
+            if let Some(trig) = w.scene.triggers.iter().find(|t| t.form_id == LEGATE_TENT_TRIGGER)
+            {
+                if super::dist(w.player.foot_pos, trig.pos) > 120.0 {
+                    return Ok(Some((LEGATE_TENT_TRIGGER, Goal::Reach(trig.pos))));
+                }
+            }
+            return Ok(Some((LEGATE_LANIUS, Goal::Reach(w.player.foot_pos))));
+        }
+        return Ok(approach(LEGATE_LANIUS));
+    }
+    if !active(v, q.form_id, step) {
+        return Ok(None);
+    }
     let marker_pos = |rid: u32| -> Option<super::Vec3> {
         v.esm
             .persistent_positions
@@ -307,6 +339,9 @@ pub(super) fn goal(
             if cell == Some(ODECK_CELL) {
                 return Ok(approach(ODECK_ELEV_DOOR));
             }
+            if cell == Some(POWER_PLANT_01) {
+                return Ok(approach(0x0014_4127));
+            }
         }
         if step == 20 {
             if cell == Some(POWER_PLANT_01) {
@@ -320,6 +355,22 @@ pub(super) fn goal(
             }
             if cell == Some(POWER_PLANT_04) {
                 return Ok(approach(0x0013_3173));
+            }
+            if cell == Some(OLIVER_AREA) {
+                if get_quest_var(v.esm, v.rpg, LEGION_BATTLE, "OliverFightDone").unwrap_or(0.0)
+                    >= 2.0
+                {
+                    return Ok(Some((OLIVER_REF, Goal::Reach(w.player.foot_pos))));
+                }
+                return Ok(approach(OLIVER_REF));
+            }
+        }
+        if step == 40 || step == 41 {
+            if cell == Some(OLIVER_AREA) {
+                return Ok(approach(OLIVER_INT_DOOR));
+            }
+            if cell == Some(POWER_PLANT_04) {
+                return Ok(approach(LEGATE_LANIUS));
             }
         }
         return Ok(None);
@@ -543,13 +594,26 @@ pub(super) fn priority(
         }
     }
     if q.form_id == LEGION_BATTLE {
-        return match (session.speaker_base_id, info) {
-            (GENERAL_OLIVER_BASE, 0x0014_c606 | 0x0014_c604)
-                if v.rpg.skill(crate::Skill::Speech) >= 100 =>
-            {
-                Some(28)
+        if session.speaker_base_id == GENERAL_OLIVER_BASE
+            && v.rpg.skill(crate::Skill::Speech) >= 100
+        {
+            // Avoid INFOs that activate VHDLegionOliverBattleTriggerREF when talking Oliver down.
+            if matches!(info, 0x0014_c600 | 0x0014_c609 | 0x0014_c60c | 0x0014_c610) {
+                return None;
             }
-            (_, 0x0014_c60f) if session.speaker_ref_id == LEGATE_LANIUS => Some(28),
+            return Some(match info {
+                0x0014_0c7a | 0x0014_c60b => 26,
+                0x0014_c5fd | 0x0014_c5ff => 27,
+                0x0014_c602 | 0x0014_c603 => 28,
+                0x0014_c606 | 0x0014_c604 => 29,
+                _ => 0,
+            });
+        }
+        return match (session.speaker_ref_id, info) {
+            (LEGATE_LANIUS, 0x0014_4ed3 | 0x0014_4ed5) => Some(26),
+            (LEGATE_LANIUS, 0x0014_658d) => Some(28),
+            (LEGATE_LANIUS, 0x0014_658e) => Some(29),
+            (LEGATE_LANIUS, 0x0014_c60f) => Some(28),
             _ => Some(0),
         };
     }
@@ -783,6 +847,9 @@ pub(super) fn check(esm: &crate::EsmIndex) {
         LEGATE_CAMP_EXT_GATE,
         LEGATE_CAMP_GATE,
         LEGATE_END_TRIGGER,
+        LEGATE_TENT_TRIGGER,
+        OLIVER_INT_DOOR,
+        OLIVER_REF,
         CHECKPOINT_EXT_WEST,
         CHECKPOINT_INT_WEST,
         CHECKPOINT_EXT_EAST,

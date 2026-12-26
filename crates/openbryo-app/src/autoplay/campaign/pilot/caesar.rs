@@ -280,6 +280,18 @@ impl Caesar {
                 && w.world_edid == "WastelandNV"
                 && w.player.foot_pos.x >= 94_000.0
             {
+                // From the north canyon entry (102889, 23306), descend first to the
+                // south canyon bend marker (102569, 18669) so the path does not cross
+                // the x=102400 tile seam while targeting Lanius's tent door in (26,5).
+                if w.player.foot_pos.y > 19_400.0 && w.player.foot_pos.x < 104_500.0 {
+                    let bend = super::dam::LEGATE_CAMP_ROAD[0];
+                    if let Some(&pos) = v.esm.persistent_positions.get(&bend) {
+                        return Ok(Some((bend, Goal::Reach(Vec3::from_array(pos)))));
+                    }
+                }
+                if let Some(wp) = super::dam::legate_camp_east_waypoint(v, w.player.foot_pos) {
+                    return Ok(Some(wp));
+                }
                 return Ok(approach(LANIUS));
             }
         }
@@ -347,6 +359,10 @@ pub(super) fn priority(v: &View<'_>, q: &QuestRecord, speaker: u32, info: u32) -
         }
         // Caesar QOBJ 120: affirm readiness for Hoover Dam (triggers VEndGameWarningMsgLegion).
         (CAESAR, 0x0016_3c01) if active(v, VMQ02, 120) => 29,
+        // Lanius tent briefing if VMQ02 is still the active quest during greeting.
+        (LANIUS, 0x0014_4ed3 | 0x0014_4ed5) => 26,
+        (LANIUS, 0x0014_658d) => 28,
+        (LANIUS, 0x0014_658e) => 29,
         _ => 0,
     }
 }

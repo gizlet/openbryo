@@ -3173,6 +3173,14 @@ impl ScriptDirector {
         });
         out.activation_consumed = !run_default;
         self.apply_report(rep, scene, esm, rpg, radiant, runtimes, player_pos, hour, &mut out);
+        // When an OnActivate script explicitly launches a scripted conversation
+        // on the activated actor (e.g. VLegateScript's second OnActivate block
+        // calling StartConversation Player VHDLegateCongratulatesYou), suppress
+        // the default generic GREETING activation so take_force_greet_dialogue
+        // opens the scripted topic instead.
+        if out.force_greet_refs.contains(&ref_id) {
+            out.activation_consumed = true;
+        }
         if !out.activation_consumed && out.player_teleport.is_none() {
             Self::activation_idle(ref_id, activator_id, scene, esm, rpg, runtimes, &mut out);
             self.queue_talking_activator(ref_id, base_id, activator_id, esm, rpg);
@@ -9283,5 +9291,118 @@ mod tests {
             !rpg.faction_runtime.player_factions(PLAYER_REF_ID).iter().any(|&(f, _)| f == enemy_fac),
             "swapping off disguise armor must run OnUnequip and clear disguise enemy faction"
         );
+    }
+
+    #[test]
+    fn multi_block_on_activate_start_conversation_consumes_default_activation() {
+        use crate::script::{FN_ACTIVATE, FN_START_CONVERSATION};
+        use openbryo_formats::esm::{DialogueDatabase, DialogueInfo, DialogueTopic};
+
+        const ACTOR_REF: u32 = 0x0013_7A9D;
+        const ACTOR_BASE: u32 = 0x0013_00AA;
+        const SCRIPT_ID: u32 = 0x0014_3E27;
+        const CONGRATS_DIAL: u32 = 0x0014_C5EB;
+        const CONGRATS_INFO: u32 = 0x0014_C60F;
+
+        let mut db = DialogueDatabase::default();
+        db.topics.insert(
+            CONGRATS_DIAL,
+            DialogueTopic {
+                form_id: CONGRATS_DIAL,
+                edid: "VHDLegateCongratulatesYou".into(),
+                full_name: "VHDLegateCongratulatesYou".into(),
+                dialogue_type: 0,
+                flags: 0,
+            },
+        );
+        db.infos.push(DialogueInfo {
+            form_id: CONGRATS_INFO,
+            dial_id: CONGRATS_DIAL,
+            quest_id: 0,
+            flags: 0,
+            prev_info_id: None,
+            prompt_override: None,
+            responses: vec!["The Legion will swell.".into()],
+            response_numbers: vec![1],
+            response_sound_id: None,
+            conditions: vec![],
+            linked_topics: vec![],
+            follow_up_infos: vec![],
+            add_topics: vec![],
+            speaker_id: Some(ACTOR_BASE),
+            result_scripts: vec![],
+            end_scripts: vec![],
+        });
+        db.topic_infos.insert(CONGRATS_DIAL, vec![0]);
+        db.speaker_infos.insert(ACTOR_BASE, vec![0]);
+
+        let mut esm = crate::rpg::test_dialogue_esm(db);
+        esm.base_objects.insert(
+            ACTOR_BASE,
+            openbryo_formats::esm::BaseObject {
+                form_id: ACTOR_BASE,
+                sig: *b"NPC_",
+                edid: "VHDLegionLegateLanius".into(),
+                full_name: "Legate Lanius".into(),
+                desc: String::new(),
+                model: None,
+                alt_textures: Vec::new(),
+                open_sound_id: None,
+                close_sound_id: None,
+                script_id: Some(SCRIPT_ID),
+                furn_marker_flags: 0,
+            },
+        );
+        // Two Begin OnActivate blocks, matching VLegateScript:
+        // Block 1 runs Activate (default), Block 2 runs StartConversation Player <Topic>.
+        let block1 = event_block(BLOCK_ON_ACTIVATE, &[], &statement(FN_ACTIVATE, &[0, 0]));
+        let block2 = event_block(
+            BLOCK_ON_ACTIVATE,
+            &[],
+            &statement(FN_START_CONVERSATION, &[2, 0, b'r', 1, 0, b'r', 2, 0]),
+        );
+        let bytecode = [block1, block2].concat();
+        esm.scripts.insert(
+            SCRIPT_ID,
+            ScriptRecord {
+                form_id: SCRIPT_ID,
+                edid: "VLegateScript".into(),
+                script_type: 0,
+                ref_count: 2,
+                compiled_size: bytecode.len() as u32,
+                var_count: 0,
+                bytecode,
+                vars: vec![],
+                refs: vec![PLAYER_REF_ID, CONGRATS_DIAL],
+            },
+        );
+
+        let (_, mut scene) = empty_test_world();
+        scene.actors.push(make_actor(ACTOR_REF, ACTOR_BASE, "Legate Lanius", Vec3::new(0.0, 100.0, 0.0)));
+        let mut rpg = RpgState::default();
+        let mut runtimes = ActorRuntime::from_scene_actors(&scene.actors, &rpg);
+        let mut ai = RadiantAiState::new(&scene, &esm);
+        let mut dir = ScriptDirector::new();
+
+        let out = dir.on_activate(
+            ACTOR_REF,
+            ACTOR_BASE,
+            PLAYER_REF_ID,
+            &scene,
+            &esm,
+            &mut rpg,
+            &mut ai,
+            &mut runtimes,
+            Vec3::ZERO,
+            12.0,
+        );
+        assert!(
+            out.activation_consumed,
+            "StartConversation on activated actor must consume default generic GREETING"
+        );
+        let (_, sess, _) = dir
+            .take_force_greet_dialogue(&scene, &esm, &mut rpg, &mut ai, &mut runtimes, Vec3::ZERO, 12.0)
+            .expect("scripted StartConversation topic must open via take_force_greet_dialogue");
+        assert_eq!(sess.current_info_id, Some(CONGRATS_INFO));
     }
 }
