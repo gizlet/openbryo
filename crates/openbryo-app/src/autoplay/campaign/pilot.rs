@@ -160,7 +160,9 @@ fn clinic_sell_candidate(
         item.count > 0
             && (openbryo_world::rpg::is_engine_stimpak(v.esm, item.form_id)
                 || (item.form_id == caesar::DOCTOR_BAG
-                    && v.rpg.item_count(caesar::DOCTOR_BAG) == 0))
+                    && v.rpg.item_count(caesar::DOCTOR_BAG) == 0)
+                || (item.form_id == restock::MED_X && v.rpg.item_count(restock::MED_X) < 2)
+                || (item.form_id == restock::BUFFOUT && v.rpg.item_count(restock::BUFFOUT) < 1))
             && session.buy_price(v.esm, v.rpg, item.form_id) > avail_budget
     });
     if !needs_stimpak_caps {
@@ -294,6 +296,9 @@ fn select_barter_aid(
         }) {
             return Some(i);
         }
+        // Keep leftover caps for Stimpaks at the next doctor instead of spending
+        // them on low-heal food/drinks.
+        return None;
     }
     stock
         .iter()
@@ -1151,7 +1156,11 @@ impl Pilot {
         }
         if evacuating || in_vault_regulators {
             let stim_thresh = if dam::east_dam(v, q) && !w.scene.is_interior {
-                0.78
+                if q.edid == "VHDLegionBattle" {
+                    0.68
+                } else {
+                    0.78
+                }
             } else {
                 0.45
             };
