@@ -1470,7 +1470,15 @@ pub fn simulate_scheduled_portal_transitions(
         }
     }
 
-    // Gather candidate persistent actors in this local neighborhood + any already in `world_actors`.
+    let anchor_tiles = if !anchor_scene.is_interior {
+        Some(anchor_scene.collider.terrain().cells())
+    } else {
+        None
+    };
+
+    // Gather candidate persistent actors in this local neighborhood + any already in `world_actors`
+    // + off-screen travelers in the same worldspace whose `PACK_TYPE_TRAVEL` marker falls inside
+    // the loaded exterior tiles of `anchor_scene`.
     let mut candidates: Vec<u32> = Vec::new();
     let mut seen: HashSet<u32> = HashSet::new();
     for (&aid, meta) in &esm.persistent_actors {
@@ -1499,7 +1507,32 @@ pub fn simulate_scheduled_portal_transitions(
         } else {
             false
         };
-        if in_neighborhood && seen.insert(aid) {
+        let travelling_into_anchor = !in_neighborhood
+            && home_node == anchor_node
+            && anchor_tiles.is_some_and(|tiles| {
+                !tiles.is_empty()
+                    && esm
+                        .resolve_actor_packages(meta.base_id, meta.is_creature)
+                        .into_iter()
+                        .chain(crate::radiant::script_package(rpg, aid))
+                        .any(|pid| {
+                            esm.packages.get(&pid).is_some_and(|p| {
+                                p.package_type == PACK_TYPE_TRAVEL
+                                    && p.location.is_some_and(|l| {
+                                        l.loc_type == 0
+                                            && esm.persistent_positions.get(&l.loc_id).is_some_and(
+                                                |pos| {
+                                                    let g = crate::streaming::world_pos_to_grid(
+                                                        pos[0], pos[1],
+                                                    );
+                                                    tiles.contains_key(&g)
+                                                },
+                                            )
+                                    })
+                            })
+                        })
+            });
+        if (in_neighborhood || travelling_into_anchor) && seen.insert(aid) {
             candidates.push(aid);
         }
     }
@@ -1565,6 +1598,60 @@ pub fn simulate_scheduled_portal_transitions(
             continue;
         };
         if dest.node == cur_node {
+            // Same-worldspace off-screen `PACK_TYPE_TRAVEL`: when an actor is off-screen
+            // outside the newly loaded exterior tiles and their active travel destination
+            // sits inside those loaded tiles (>1 cell away), advance them cleanly into the
+            // destination tile so `reconcile_scene_actors` spawns them and Radiant AI runs
+            // the package's `OnEnd` script (e.g. Cato arriving in the Hoover Dam crowd).
+            if pack.package_type != PACK_TYPE_TRAVEL || cur_node != anchor_node {
+                continue;
+            }
+            let Some(tiles) = anchor_tiles.filter(|t| !t.is_empty()) else {
+                continue;
+            };
+            let Some(target_pos) = dest.pos else {
+                continue;
+            };
+            let cur_grid = crate::streaming::world_pos_to_grid(cur_pos.x, cur_pos.y);
+            let dest_grid = crate::streaming::world_pos_to_grid(target_pos.x, target_pos.y);
+            if tiles.contains_key(&cur_grid)
+                || !tiles.contains_key(&dest_grid)
+                || horiz_dist(cur_pos, target_pos) <= 4096.0
+            {
+                continue;
+            }
+            let world_idx = match cur_node {
+                PortalNode::Worldspace(wid) => esm.worlds.iter().position(|w| w.form_id == wid),
+                _ => None,
+            };
+            let Some(world_idx) = world_idx else { continue };
+            let (cell_id, cell_name, world_edid) =
+                describe_owner_at_pos(esm, DoorOwner::World { world_idx }, target_pos.to_array());
+            let hp = rpg
+                .world_actors
+                .get(aid)
+                .map(|p| p.hp)
+                .unwrap_or_else(|| {
+                    esm.actor_base_profile(meta.base_id)
+                        .map(|p| crate::combat::actor_max_health(Some(esm), &p, rpg.level))
+                        .unwrap_or(0.0)
+                });
+            rpg.world_actors.record(ActorWorldPlacement {
+                actor_ref_id: aid,
+                base_id: meta.base_id,
+                is_creature: meta.is_creature,
+                edid: meta.edid.clone(),
+                cell_id,
+                cell_name,
+                world_edid,
+                pos: target_pos.to_array(),
+                yaw_rad: 0.0,
+                active_pack_id: override_pid,
+                is_following_player: false,
+                is_dead: false,
+                hp,
+            });
+            moved += 1;
             continue;
         }
         // Only transition if a real `XTEL` portal path exists in `CellPortalGraph`!
@@ -1926,5 +2013,157 @@ mod tests {
             .expect("multi-world path must resolve in 5 hops");
         assert_eq!(path.len(), 5);
         assert_eq!(path.last().unwrap().to_node, w_l38);
+    }
+
+    #[test]
+    fn offscreen_same_worldspace_travel_advances_into_loaded_exterior_tiles() {
+        use crate::physics::SpatialCollider;
+        use crate::scene::{CameraSpawn, SceneStats};
+        use crate::terrain::TerrainHeightMap;
+        use openbryo_formats::esm::{
+            NpcRecord, PackageLocation, PackageRecord, PackageSchedule, PersistentActorMeta,
+        };
+        let mut esm = make_two_interior_esm();
+        let actor_ref = 0x0013_F372;
+        let actor_base = 0x0013_F371;
+        let pack_id = 0x0013_F376;
+        let dest_marker = 0x0013_F379;
+        let home_pos = [58_094.0, 7_143.0, 5_071.0]; // tile (14, 1)
+        let dest_pos = [67_518.0, 21_661.0, 4_510.0]; // tile (16, 5)
+        esm.persistent_positions.insert(dest_marker, dest_pos);
+        esm.door_owners
+            .insert(dest_marker, DoorOwner::World { world_idx: 0 });
+        esm.packages.insert(
+            pack_id,
+            PackageRecord {
+                form_id: pack_id,
+                edid: "TestCrowdTravel".into(),
+                package_type: PACK_TYPE_TRAVEL,
+                flags: 0,
+                schedule: PackageSchedule::default(),
+                location: Some(PackageLocation {
+                    loc_type: 0,
+                    loc_id: dest_marker,
+                    radius: 0,
+                }),
+                target: None,
+                conditions: Vec::new(),
+                on_begin_script: None,
+                on_end_script: None,
+                on_change_script: None,
+            },
+        );
+        esm.npcs.insert(
+            actor_base,
+            NpcRecord {
+                form_id: actor_base,
+                edid: "TestTraveler".into(),
+                full_name: "Traveler".into(),
+                race_id: None,
+                voice_type_id: None,
+                template_id: None,
+                hair_id: None,
+                hair_color: None,
+                eyes_id: None,
+                head_parts: Vec::new(),
+                skeleton_model: None,
+                is_female: false,
+                acbs_flags: 0,
+                services: 0,
+                level: 10,
+                base_health: 100,
+                aggression: 0,
+                inventory: Vec::new(),
+                item_counts: Vec::new(),
+                factions: Vec::new(),
+                packages: vec![pack_id],
+                script_id: None,
+                combat_style_id: None,
+                class_id: None,
+                starts_dead: false,
+                repair_skill: 0,
+                fggs: None,
+                fgga: None,
+                fgts: None,
+                stats: Default::default(),
+            },
+        );
+        esm.persistent_actors.insert(
+            actor_ref,
+            PersistentActorMeta {
+                ref_id: actor_ref,
+                base_id: actor_base,
+                is_creature: false,
+                edid: "TestTravelerREF".into(),
+                home_owner: DoorOwner::World { world_idx: 0 },
+                home_pos,
+                home_rot_z: 0.0,
+            },
+        );
+
+        let graph = CellPortalGraph::from_esm(&esm);
+        let mut terrain = TerrainHeightMap::default();
+        // Load a 3x3 exterior grid centered on (16, 4) — includes (16, 5), excludes (14, 1).
+        for gx in 15..=17 {
+            for gy in 3..=5 {
+                terrain.insert(gx, gy, vec![4_450.0; 33 * 33]);
+            }
+        }
+        let mut collider = SpatialCollider::default();
+        collider.set_terrain(terrain);
+        let anchor = Scene {
+            name: "HooverDamExt".into(),
+            display_name: "HooverDamExt".into(),
+            cell_form_id: Some(WASTELAND_NV_WORLD_ID),
+            cell_owner_id: None,
+            encounter_zone_id: None,
+            acoustic_space_id: None,
+            is_interior: false,
+            sun_dir: Vec3::Z,
+            sun_color: [1.0; 3],
+            ambient_color: [0.5; 3],
+            sky_color: [0.5; 3],
+            ground_color: [0.3; 3],
+            fog_color: [0.5; 3],
+            fog_near: 100.0,
+            fog_far: 2000.0,
+            batches: Vec::new(),
+            point_lights: Vec::new(),
+            doors: Vec::new(),
+            swing_doors: Vec::new(),
+            actors: Vec::new(),
+            world_items: Vec::new(),
+            containers: Vec::new(),
+            activators: Vec::new(),
+            terminals: Vec::new(),
+            furniture: Vec::new(),
+            target_bottles: Vec::new(),
+            navmeshes: Vec::new(),
+            markers: Vec::new(),
+            triggers: Vec::new(),
+            sound_emitters: Vec::new(),
+            grass_patches: Vec::new(),
+            particle_emitters: Vec::new(),
+            placed_explosives: Vec::new(),
+            building_footprints: Vec::new(),
+            water: None,
+            extra_water_planes: Vec::new(),
+            collider,
+            default_camera: CameraSpawn {
+                pos: Vec3::new(66_193.0, 20_029.0, 4_465.0),
+                yaw_deg: 0.0,
+                pitch_deg: 0.0,
+            },
+            stats: SceneStats::default(),
+        };
+
+        let mut rpg = RpgState::new_game(&esm);
+        let moved = simulate_scheduled_portal_transitions(12.0, &anchor, &graph, &esm, &mut rpg);
+        assert_eq!(moved, 1);
+        let pl = rpg
+            .world_actors
+            .get(actor_ref)
+            .expect("offscreen traveler must advance into loaded destination tile");
+        assert_eq!(pl.pos, dest_pos);
     }
 }

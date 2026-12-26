@@ -31,6 +31,7 @@ const SURGERY_OK_MSG: u32 = 0x0015_79ac;
 
 const BOULDER_MARKER: u32 = 0x000c_df06;
 const CATO: u32 = 0x0013_f372;
+const CATO_CROWD_MARKER: u32 = 0x0013_f379;
 pub(super) const NCR_TROOPER_ARMOR: u32 = 0x000e_e692;
 const ODECK_CELL: u32 = 0x0013_0dde;
 const ODECK_EXT_DOOR: u32 = 0x0013_155f;
@@ -245,6 +246,19 @@ impl Caesar {
                 }
                 if w.scene.cell_form_id == Some(ODECK_CELL) {
                     return Ok(approach(ODECK_INT_EXIT));
+                }
+                if w.runtimes
+                    .iter()
+                    .any(|rt| rt.form_id == CATO && rt.is_alive_active())
+                {
+                    return Ok(approach(CATO));
+                }
+                if let Some(&crowd) = v.esm.persistent_positions.get(&CATO_CROWD_MARKER) {
+                    let pt = Vec3::from_array(crowd);
+                    if dist(w.player.foot_pos, pt) <= 180.0 {
+                        return Ok(Some((CATO_CROWD_MARKER, Goal::Reach(w.player.foot_pos))));
+                    }
+                    return Ok(Some((CATO_CROWD_MARKER, Goal::Reach(pt))));
                 }
                 return Ok(approach(CATO));
             }
