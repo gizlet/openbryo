@@ -3840,7 +3840,17 @@ pub(crate) fn try_extract_trigger_volume(esm: &EsmIndex, refr: &PlacedRef) -> Op
     if prim.prim_type != 1 && prim.prim_type != 2 && prim.prim_type != 4 {
         return None;
     }
-    let script_id = esm.resolve_object_script(refr.base_id)?;
+    let script_id = match esm.resolve_object_script(refr.base_id) {
+        Some(id) => id,
+        None if esm
+            .dialogue_target_locations
+            .values()
+            .any(|loc| loc.loc_type == 0 && loc.loc_id == refr.form_id) =>
+        {
+            0
+        }
+        None => return None,
+    };
     let base_edid = esm
         .base_objects
         .get(&refr.base_id)

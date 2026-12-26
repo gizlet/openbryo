@@ -1209,7 +1209,18 @@ impl ScriptDirector {
             if area == Some(false) { return None; }
             let (distance, range) = if topic.is_some() || area.is_some() {
                 if !radiant.at_dialogue_location(pack, rt.pos, scene, esm, rpg, runtimes) { return None; }
-                (delta.length(), crate::radiant::dialogue_range(target.count_or_dist))
+                (
+                    delta.length(),
+                    crate::radiant::dialogue_range_for_package(
+                        pack,
+                        target.count_or_dist,
+                        rt.pos,
+                        player_pos,
+                        scene,
+                        esm,
+                        rpg,
+                    ),
+                )
             } else {
                 if !radiant.is_override(idx, id, pack_id, rpg) { return None; }
                 (delta.x.hypot(delta.y), crate::radiant::greeting_range(target.count_or_dist))
@@ -9404,5 +9415,80 @@ mod tests {
             .take_force_greet_dialogue(&scene, &esm, &mut rpg, &mut ai, &mut runtimes, Vec3::ZERO, 12.0)
             .expect("scripted StartConversation topic must open via take_force_greet_dialogue");
         assert_eq!(sess.current_info_id, Some(CONGRATS_INFO));
+    }
+
+    #[test]
+    fn scriptless_pld2_dialogue_volume_triggers_force_greet_when_both_actors_inside() {
+        use crate::radiant::{dialogue_range_for_package, player_dialogue_area};
+        use openbryo_formats::esm::{
+            PackageLocation, PackageRecord, PackageTarget, PACK_TYPE_DIALOGUE,
+        };
+
+        let (mut esm, mut scene) = empty_test_world();
+        let rpg = RpgState::default();
+        let pack = PackageRecord {
+            form_id: 0x0014_C63B,
+            edid: "VHDLegionOliverFightLegateWalkOut".into(),
+            package_type: PACK_TYPE_DIALOGUE,
+            flags: 0,
+            schedule: Default::default(),
+            location: Some(PackageLocation {
+                loc_type: 0,
+                loc_id: 0x0014_C62E,
+                radius: 0,
+            }),
+            target: Some(PackageTarget {
+                target_type: 0,
+                target_id: PLAYER_REF_ID,
+                count_or_dist: 0,
+            }),
+            conditions: vec![],
+            on_begin_script: None,
+            on_end_script: None,
+            on_change_script: None,
+        };
+        esm.dialogue_target_locations.insert(
+            pack.form_id,
+            PackageLocation {
+                loc_type: 0,
+                loc_id: 0x0014_C652,
+                radius: 0,
+            },
+        );
+        // Scriptless XPRM dialogue volume (matches VHDLegionLegateFinalTalkTrigger in PowerPlant04).
+        scene.triggers.push(TriggerVolume {
+            form_id: 0x0014_C652,
+            base_id: 0x0014_C651,
+            edid: String::new(),
+            base_edid: "VHDLegionLegateFinalTalkTrigger".into(),
+            script_id: 0,
+            pos: Vec3::new(5536.0, -12976.0, 11072.0),
+            rot: [0.0; 3],
+            half_extents: [224.0, 208.0, 240.0],
+            prim_type: 1,
+        });
+        let speaker = Vec3::new(5536.0, -12816.0, 10880.0);
+        let player_in = Vec3::new(5541.1, -13175.6, 10880.0);
+        let player_out = Vec3::new(5541.1, -13400.0, 10880.0);
+
+        assert_eq!(
+            player_dialogue_area(&pack, &scene, &esm, &rpg, player_out),
+            Some(false)
+        );
+        assert_eq!(
+            player_dialogue_area(&pack, &scene, &esm, &rpg, player_in),
+            Some(true)
+        );
+        let dist_in = player_in.sub(speaker).length();
+        assert!(dist_in > 350.0);
+        assert!(
+            dialogue_range_for_package(&pack, 0, speaker, player_in, &scene, &esm, &rpg) >= dist_in,
+            "both actors inside pure spatial PLD2 dialogue volume must satisfy range"
+        );
+        assert_eq!(
+            dialogue_range_for_package(&pack, 0, speaker, player_out, &scene, &esm, &rpg),
+            220.0,
+            "player outside PLD2 volume keeps default 220u range"
+        );
     }
 }

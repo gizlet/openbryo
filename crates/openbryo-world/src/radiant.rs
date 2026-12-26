@@ -281,8 +281,9 @@ pub(crate) fn specific_topic(esm: &EsmIndex, topic: Option<u32>) -> Option<u32> 
     topic.filter(|id| esm.dialogue().topics.get(id).is_none_or(|t| !t.edid.eq_ignore_ascii_case("GREETING")))
 }
 
-/// A zero-radius listener location can name a scripted volume. An ongoing
-/// OnTrigger block needs the player to stay inside during the handoff.
+/// A zero-radius listener location can name a scripted `OnTrigger` volume
+/// (e.g. Hidden Valley escort) or a pure spatial `XPRM` dialogue zone
+/// (`script_id == 0`, e.g. `VHDLegionLegateFinalTalkTrigger` in Power Plant 04).
 /// Unrelated location markers, one-shot entry triggers and older packages
 /// without PLD2 keep their usual approach rules.
 pub(crate) fn player_dialogue_area(
@@ -294,12 +295,54 @@ pub(crate) fn player_dialogue_area(
     let area = esm.dialogue_target_locations.get(&pack.form_id)?;
     if area.loc_type != 0 || area.loc_id == 0 || area.radius != 0 { return None; }
     let trigger = scene.triggers.iter().find(|tv| tv.form_id == area.loc_id)?;
-    let program = esm.scripts.get(&trigger.script_id)?;
-    if !crate::script::has_event_block(&program.bytecode, crate::script::BLOCK_ON_TRIGGER) {
-        return None;
+    if trigger.script_id != 0 {
+        let program = esm.scripts.get(&trigger.script_id)?;
+        if !crate::script::has_event_block(&program.bytecode, crate::script::BLOCK_ON_TRIGGER) {
+            return None;
+        }
     }
     Some(rpg.is_ref_enabled(esm, trigger.form_id) && !rpg.destroyed_refs.contains(&trigger.form_id)
         && trigger.contains_actor(player))
+}
+
+/// Effective dialogue reach for a `PACK_TYPE_DIALOGUE` package. When `PTDT`
+/// specifies distance 0 and `PLD2` names a pure spatial `XPRM` zone (`script_id == 0`)
+/// containing both the speaker and the player, the authored zone itself bounds
+/// the conversation instead of clamping to the 220u default radius.
+pub(crate) fn dialogue_range_for_package(
+    pack: &PackageRecord,
+    distance: i32,
+    speaker: Vec3,
+    listener: Vec3,
+    scene: &Scene,
+    esm: &EsmIndex,
+    rpg: &RpgState,
+) -> f32 {
+    let base = dialogue_range(distance);
+    if distance == 0
+        && pack
+            .target
+            .is_some_and(|t| t.target_type == 0 && t.target_id == PLAYER_REF_ID)
+    {
+        if let Some(area) = esm.dialogue_target_locations.get(&pack.form_id) {
+            if area.loc_type == 0 && area.loc_id != 0 && area.radius == 0 {
+                if let Some(tv) = scene
+                    .triggers
+                    .iter()
+                    .find(|tv| tv.form_id == area.loc_id && tv.script_id == 0)
+                {
+                    if rpg.is_ref_enabled(esm, tv.form_id)
+                        && !rpg.destroyed_refs.contains(&tv.form_id)
+                        && tv.contains_actor(speaker)
+                        && tv.contains_actor(listener)
+                    {
+                        return listener.sub(speaker).length().max(base);
+                    }
+                }
+            }
+        }
+    }
+    base
 }
 
 /// Generic ForceGreet event emitted by `PACK_TYPE_DIALOGUE` once an NPC reaches talk range.
@@ -1925,7 +1968,15 @@ impl RadiantAiState {
         }
         let delta = listener.sub(rt.pos);
         if !delta.length().is_finite() { return; }
-        let range = dialogue_range(target.count_or_dist);
+        let range = dialogue_range_for_package(
+            pack,
+            target.count_or_dist,
+            rt.pos,
+            listener,
+            scene,
+            esm,
+            rpg,
+        );
         if delta.length() > range {
             if marker.is_none() {
                 self.step_travel_or_escort(i, dt, listener, false, player, 125.0, 36.0, actor, rt, &scene.collider);
