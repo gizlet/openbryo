@@ -388,8 +388,14 @@ pub fn run_test_route_a_phase3(
     let expl_proj = esm
         .projectiles
         .values()
-        .find(|p| p.explosion_id.and_then(|id| esm.explosions.get(&id)).is_some() && p.speed > 200.0)
-        .ok_or("No explosive PROJ with valid EXPL found in ESM")?;
+        .filter(|p| {
+            p.explosion_id
+                .and_then(|id| esm.explosions.get(&id))
+                .is_some_and(|e| e.radius > 50.0)
+                && p.speed > 200.0
+        })
+        .min_by_key(|p| p.form_id)
+        .ok_or("No explosive PROJ with valid EXPL (radius > 50) found in ESM")?;
     let spawn_pt = Vec3::new(head_pt.x, head_pt.y - 220.0, head_pt.z);
     let mut active_projs = vec![spawn_projectile_from_esm(
         esm,

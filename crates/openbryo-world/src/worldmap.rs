@@ -5,7 +5,6 @@ use openbryo_formats::esm::{EsmIndex, MapMarkerRecord};
 use openbryo_formats::math::Vec3;
 
 use crate::rpg::{QuestWaypoint, RpgState};
-use crate::terrain::CELL_SIZE;
 
 /// Bethesda distance threshold (`~31 m`, 2200 units) for automatic exterior MapMarker discovery.
 pub const PROXIMITY_DISCOVERY_RADIUS: f32 = 2200.0;

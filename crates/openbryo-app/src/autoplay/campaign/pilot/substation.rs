@@ -209,7 +209,8 @@ impl super::Pilot {
             return Ok(());
         }
         if let Some((index, report, before)) = state.offered.take() {
-            if previous.held(CONTROLLER_BUTTON_A) && !matches!(v.overlay, AppOverlay::MessageBox(_))
+            if previous.held(CONTROLLER_BUTTON_A)
+                && !matches!(v.overlay, AppOverlay::MessageBox(m) if m.record_id == Some(MESSAGE))
             {
                 state.pressed = Some((index, report, before, frame));
                 println!("[substation] f={frame} {} QOBJ={index} message={MESSAGE:08X} ITXT=1 chips={before}",q.edid);
