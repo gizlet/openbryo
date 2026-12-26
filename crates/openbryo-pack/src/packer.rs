@@ -4953,8 +4953,10 @@ mod tests {
             grup(&0x20u32.to_le_bytes(), 1, &grup(&[0, 0, 0, 0], 4, &[make_cell(0x200, 0, 0, true), make_cell(0x201, 0, 1, false)].concat())),
             rec(b"WRLD", 0x30, &sub(b"EDID", b"TestMap01\0")),
             grup(&0x30u32.to_le_bytes(), 1, &grup(&[0, 0, 0, 0], 4, &make_cell(0x300, 0, 0, true))),
-            rec(b"WRLD", 0x40, &sub(b"EDID", b"MainWorldmini\0")),
+            rec(b"WRLD", 0x40, &sub(b"EDID", b"FXDummyWorld\0")),
             grup(&0x40u32.to_le_bytes(), 1, &grup(&[0, 0, 0, 0], 4, &make_cell(0x400, 0, 0, true))),
+            rec(b"WRLD", 0x50, &[sub(b"EDID", b"MainWorldmini\0"), sub(b"WNAM", &0x10u32.to_le_bytes()), sub(b"DATA", &[1])].concat()),
+            grup(&0x50u32.to_le_bytes(), 1, &grup(&[0, 0, 0, 0], 4, &make_cell(0x500, 0, 0, true))),
         ]
         .concat();
         esm.extend_from_slice(&grup(b"WRLD", 0, &wrlds));
@@ -4963,8 +4965,8 @@ mod tests {
         let idx = EsmIndex::open_at_path(&esm_path).unwrap();
 
         let plan = enumerate_multi_world_plan(&idx, &[], true, PackPreset::AllWorlds, true, PackPlanOptions::default());
-        assert_eq!(plan.worlds, vec!["MainWorld".to_string(), "CityWorld".to_string()]);
-        assert_eq!(plan.total_exterior_tiles(), 3); // 2 in MainWorld + 1 in CityWorld
+        assert_eq!(plan.worlds, vec!["MainWorld".to_string(), "CityWorld".to_string(), "MainWorldmini".to_string()]);
+        assert_eq!(plan.total_exterior_tiles(), 4); // 2 in MainWorld + 1 in CityWorld + 1 in MainWorldmini
         assert_eq!(plan.skipped_empty_exterior, 2);
 
         let _ = fs::remove_dir_all(&root);

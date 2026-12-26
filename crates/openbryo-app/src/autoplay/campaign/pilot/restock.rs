@@ -30,12 +30,14 @@ pub(super) const DOC_MITCHELL: u32 = 0x0010_4c0f;
 pub(super) const DOC_MITCHELL_BASE: u32 = 0x0010_4c0c;
 const DOC_HOUSE: u32 = 0x0010_3df9;
 const DOC_HOUSE_EXIT: u32 = 0x0010_3e61;
-const DOC_HOUSE_KITS: &[u32] = &[0x0010_62c5, 0x0010_62c6, 0x0010_62c3, 0x0010_62c2];
+const DOC_HOUSE_KITS: &[u32] = &[0x0010_62c3, 0x0010_62c5, 0x0010_62c6, 0x0010_62c2];
 
 pub(super) const MED_X: u32 = 0x0005_0f8f;
 pub(super) const BUFFOUT: u32 = 0x0001_5163;
 
-const TARGET_STIMPAKS: u32 = 34;
+fn target_stimpaks(q: &QuestRecord) -> u32 {
+    if q.edid == "VMQ02" { 34 } else { 28 }
+}
 
 #[derive(Default)]
 pub(super) struct Restock {
@@ -130,7 +132,7 @@ impl Restock {
             ) || (!w.scene.is_interior
                 && w.world_edid == "WastelandNV"
                 && (!self.visited_barracks
-                    || (stimpak_count(v) < TARGET_STIMPAKS
+                    || (stimpak_count(v) < target_stimpaks(q)
                         && (!self.visited_ada
                             || !self.visited_mitchell
                             || self.can_visit_usanagi(v)))))
@@ -158,11 +160,11 @@ impl Restock {
                 NELLIS_MARKER
             };
             (m, 18_000.0)
-        } else if !self.visited_ada && stimpak_count(v) < TARGET_STIMPAKS {
+        } else if !self.visited_ada && stimpak_count(v) < target_stimpaks(q) {
             (NOVAC_MARKER, 4_500.0)
-        } else if !self.visited_mitchell && stimpak_count(v) < TARGET_STIMPAKS {
+        } else if !self.visited_mitchell && stimpak_count(v) < target_stimpaks(q) {
             (GOODSPRINGS_MARKER, 4_500.0)
-        } else if self.can_visit_usanagi(v) && stimpak_count(v) < TARGET_STIMPAKS {
+        } else if self.can_visit_usanagi(v) && stimpak_count(v) < target_stimpaks(q) {
             (super::caesar::CLINIC_MARKER, 2_500.0)
         } else {
             return None;
@@ -216,7 +218,8 @@ impl Restock {
 
         // Step 1: Trade surplus ordnance/armor for Super Stimpaks & chems with Ada Straus.
         let stims = stimpak_count(v);
-        if !self.visited_ada && !in_doc_house && !in_clinic && stims < TARGET_STIMPAKS {
+        let goal_stims = target_stimpaks(q);
+        if !self.visited_ada && !in_doc_house && !in_clinic && stims < goal_stims {
             if let Some((g, _)) = target(v, ADA_STRAUS, false, false) {
                 return Ok(Some((ADA_STRAUS, g)));
             }
@@ -224,7 +227,7 @@ impl Restock {
         }
 
         // Step 2: Loot Doc Mitchell's First Aid Kits & Sunset Sarsaparilla Crate and trade.
-        if !self.visited_mitchell && !in_clinic && stims < TARGET_STIMPAKS {
+        if !self.visited_mitchell && !in_clinic && stims < goal_stims {
             if in_doc_house {
                 if let Some(kit) = next_unlooted(v, DOC_HOUSE_KITS) {
                     if let Some((g, _)) = target(v, kit, false, false) {
@@ -245,7 +248,7 @@ impl Restock {
 
         // Step 3: If still below target Stimpaks and the New Vegas Medical Clinic
         // was already discovered earlier in the run, trade remaining surplus with Usanagi.
-        if self.can_visit_usanagi(v) && stims < TARGET_STIMPAKS {
+        if self.can_visit_usanagi(v) && stims < goal_stims {
             if in_clinic {
                 if let Some((g, _)) = target(v, super::caesar::USANAGI, false, false) {
                     return Ok(Some((super::caesar::USANAGI, g)));

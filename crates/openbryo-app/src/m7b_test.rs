@@ -44,6 +44,7 @@ const PLAYABLE_WORLDS_EXPECTED: &[&str] = &[
     "GamorrahWorld",
     "FreesideFortWorld",
     "GreenhouseWorld01",
+    "WastelandNVmini",
 ];
 
 #[cfg(unix)]
@@ -157,9 +158,9 @@ pub fn run_test_m7b(
     if esm.worlds.len() < 14 {
         return Err(format!("expected >= 14 WRLD records, got {}", esm.worlds.len()));
     }
-    if playable_names.len() != 10 {
+    if playable_names.len() != 11 {
         return Err(format!(
-            "expected 10 playable worldspaces, got {} ({:?})",
+            "expected 11 playable worldspaces, got {} ({:?})",
             playable_names.len(),
             playable_names
         ));
@@ -880,7 +881,7 @@ pub fn run_test_m7b(
             sync_lod_and_budget(&mut streamer, &mut lod_mgr, "WastelandNV", g.0, g.1);
         }
 
-        // Switch across ALL 10 playable worlds.
+        // Switch across ALL 11 playable worlds.
         for &w_edid in PLAYABLE_WORLDS_EXPECTED {
             let grids = ds.exterior_tile_grids(w_edid);
             let center = grids[grids.len() / 2];

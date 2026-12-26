@@ -101,10 +101,10 @@ pub fn run_test_engine_b2(
     }
 
     let playable = esm.playable_worlds();
-    if playable.len() != 10 {
+    if playable.len() != 11 {
         let names: Vec<&str> = playable.iter().map(|w| w.edid.as_str()).collect();
         return Err(format!(
-            "expected 10 playable non-test worldspaces, got {} ({names:?})",
+            "expected 11 playable non-test worldspaces, got {} ({names:?})",
             playable.len()
         ));
     }
@@ -112,7 +112,6 @@ pub fn run_test_engine_b2(
         "TestMap01",
         "FXInvertedDaylightWorld",
         "FFEncounterWorld",
-        "WastelandNVmini",
     ] {
         let w = esm
             .find_world(excluded)
@@ -120,6 +119,12 @@ pub fn run_test_engine_b2(
         if w.is_playable_worldspace() {
             return Err(format!("{excluded} was erroneously marked playable"));
         }
+    }
+    if !esm
+        .find_world("WastelandNVmini")
+        .is_some_and(|w| w.is_playable_worldspace())
+    {
+        return Err("WastelandNVmini (Camp McCarran exterior) must be playable".into());
     }
 
     let strip = esm
@@ -152,7 +157,7 @@ pub fn run_test_engine_b2(
             ));
         }
         println!(
-            "[PASS 1/3] WRLD compat (legacy v{}): {} worlds, 10 playable, default={} OK",
+            "[PASS 1/3] WRLD compat (legacy v{}): {} worlds, 11 playable, default={} OK",
             pack_ver.unwrap_or(0),
             esm.worlds.len(),
             def_world.edid
@@ -239,7 +244,7 @@ pub fn run_test_engine_b2(
             return Err(format!("unexpected cross-world fast travel dest: {ft_dest:?}"));
         }
 
-        // Verify --all-worlds plan enumerates all 10 playable worldspaces and skips empty/test tiles
+        // Verify --all-worlds plan enumerates all 11 playable worldspaces and skips empty/test tiles
         let all_plan = enumerate_multi_world_plan(
             esm,
             &[],
@@ -248,9 +253,9 @@ pub fn run_test_engine_b2(
             true,
             PackPlanOptions::default(),
         );
-        if all_plan.worlds.len() != 10 {
+        if all_plan.worlds.len() != 11 {
             return Err(format!(
-                "all-worlds plan expected 10 worlds, got {}",
+                "all-worlds plan expected 11 worlds, got {}",
                 all_plan.worlds.len()
             ));
         }
@@ -290,7 +295,7 @@ pub fn run_test_engine_b2(
         }
 
         println!(
-            "[PASS 1/3] WRLD metadata & all-worlds plan: 14 total, 10 playable, default={}, {} pop tiles ({} skipped empty), {} interiors, {} map markers, ONAM & CANT_FAST_TRAVEL OK",
+            "[PASS 1/3] WRLD metadata & all-worlds plan: 14 total, 11 playable, default={}, {} pop tiles ({} skipped empty), {} interiors, {} map markers, ONAM & CANT_FAST_TRAVEL OK",
             def_world.edid,
             total_pop_tiles,
             all_plan.skipped_empty_exterior,

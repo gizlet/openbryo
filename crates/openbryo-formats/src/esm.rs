@@ -5879,7 +5879,6 @@ impl WorldMeta {
         if low.starts_with("test")
             || low.starts_with("fx")
             || low.starts_with("ffencounter")
-            || low.ends_with("mini")
         {
             return false;
         }
@@ -27840,7 +27839,7 @@ mod tests {
             let fnv = EsmIndex::open(fnv_esm).unwrap();
             assert_eq!(fnv.worlds.len(), 14);
             assert_eq!(fnv.default_world().unwrap().edid, "WastelandNV");
-            assert_eq!(fnv.playable_worlds().len(), 10);
+            assert_eq!(fnv.playable_worlds().len(), 11);
             let strip = fnv.find_world("TheStripWorldNew").unwrap();
             assert_eq!(strip.parent_world_id, Some(0x000D_A726));
             assert_eq!(strip.parent_use_flags, 0x0004);
@@ -27851,7 +27850,7 @@ mod tests {
             assert!(!fnv.find_world("Lucky38World").unwrap().can_fast_travel());
             assert!(fnv.find_world("BoulderCityWorld").unwrap().can_fast_travel());
             assert!(!fnv.find_world("TestMap01").unwrap().is_playable_worldspace());
-            assert!(!fnv.find_world("WastelandNVmini").unwrap().is_playable_worldspace());
+            assert!(fnv.find_world("WastelandNVmini").unwrap().is_playable_worldspace());
         }
     }
 
