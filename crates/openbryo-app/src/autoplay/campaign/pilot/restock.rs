@@ -12,12 +12,14 @@ pub(super) const GOODSPRINGS_MARKER: u32 = 0x000c_df51;
 const BARRACKS02_CELL: u32 = 0x0010_2197;
 const BARRACKS02_EXT_DOOR: u32 = 0x0010_4a3d;
 const BARRACKS02_INT_EXIT: u32 = 0x0010_4a30;
-// Unowned, unlocked Gun Cabinets (Combat Armor + Missiles + Frag Grenades) and
-// Drug/First Aid Kits inside NellisBarracks02.
+// Unowned, unlocked Gun Cabinets (Combat Armor + Missiles + Frag Grenades),
+// Boomer Footlockers, and Drug/First Aid Kits inside NellisBarracks02.
 const BARRACKS02_CONTAINERS: &[u32] = &[
     0x0010_57a2,
     0x0010_57b4,
     0x0010_7382,
+    0x0010_8460,
+    0x0010_7383,
     0x0010_8461,
     0x0010_21c5,
 ];
@@ -28,7 +30,7 @@ pub(super) const DOC_MITCHELL: u32 = 0x0010_4c0f;
 pub(super) const DOC_MITCHELL_BASE: u32 = 0x0010_4c0c;
 const DOC_HOUSE: u32 = 0x0010_3df9;
 const DOC_HOUSE_EXIT: u32 = 0x0010_3e61;
-const DOC_HOUSE_KITS: &[u32] = &[0x0010_62c5, 0x0010_62c6];
+const DOC_HOUSE_KITS: &[u32] = &[0x0010_62c5, 0x0010_62c6, 0x0010_62c3, 0x0010_62c2];
 
 pub(super) const MED_X: u32 = 0x0005_0f8f;
 pub(super) const BUFFOUT: u32 = 0x0001_5163;

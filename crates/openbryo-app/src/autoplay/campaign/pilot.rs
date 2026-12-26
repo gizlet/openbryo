@@ -189,8 +189,8 @@ fn clinic_sell_candidate(
             let fid = item.form_id;
             if item.count == 0
                 || v.rpg.is_quest_item(fid)
-                || v.rpg.equipped_weapon == Some(fid)
-                || v.rpg.equipped_armor == Some(fid)
+                || (v.rpg.equipped_weapon == Some(fid) && item.count <= 1)
+                || (v.rpg.equipped_armor == Some(fid) && item.count <= 1)
             {
                 return None;
             }
