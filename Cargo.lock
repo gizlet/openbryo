@@ -125,8 +125,8 @@ dependencies = [
 
 [[package]]
 name = "game-kit-gfx"
-version = "0.3.0"
-source = "git+https://github.com/gizlet/game-kit?tag=v0.3.0#3f62539f54e80623ddd646da44c07e0b337e45b8"
+version = "0.3.2"
+source = "git+https://github.com/gizlet/game-kit?tag=v0.3.2#0e2723beba6b46d5ef468bf943d3cfa94f681962"
 dependencies = [
  "ash",
  "game-kit-host",
@@ -134,8 +134,8 @@ dependencies = [
 
 [[package]]
 name = "game-kit-host"
-version = "0.3.0"
-source = "git+https://github.com/gizlet/game-kit?tag=v0.3.0#3f62539f54e80623ddd646da44c07e0b337e45b8"
+version = "0.3.2"
+source = "git+https://github.com/gizlet/game-kit?tag=v0.3.2#0e2723beba6b46d5ef468bf943d3cfa94f681962"
 dependencies = [
  "ab_glyph",
  "lewton",
@@ -145,8 +145,8 @@ dependencies = [
 
 [[package]]
 name = "game-kit-pack"
-version = "0.3.0"
-source = "git+https://github.com/gizlet/game-kit?tag=v0.3.0#3f62539f54e80623ddd646da44c07e0b337e45b8"
+version = "0.3.2"
+source = "git+https://github.com/gizlet/game-kit?tag=v0.3.2#0e2723beba6b46d5ef468bf943d3cfa94f681962"
 dependencies = [
  "crc32fast",
  "flate2",
